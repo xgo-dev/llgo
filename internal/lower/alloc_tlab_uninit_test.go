@@ -22,12 +22,19 @@ func buildSmallAllocPkg(pkgPath string, wordSz, addrSz int64) *goir.Package {
 	ptrI64 := pkg.AddPointerType(i64T)
 
 	scan32T := pkg.AddStructType("Scan32", []goir.FieldDesc{
+		{Name: "p0", TypeID: ptrI64},
+		{Name: "p1", TypeID: ptrI64},
+		{Name: "p2", TypeID: ptrI64},
+		{Name: "p3", TypeID: ptrI64},
+	})
+	ptrScan32 := pkg.AddPointerType(scan32T)
+	mixedScan32T := pkg.AddStructType("MixedScan32", []goir.FieldDesc{
 		{Name: "p", TypeID: ptrI64},
 		{Name: "a", TypeID: i64T},
 		{Name: "b", TypeID: i64T},
 		{Name: "c", TypeID: i64T},
 	})
-	ptrScan32 := pkg.AddPointerType(scan32T)
+	ptrMixedScan32 := pkg.AddPointerType(mixedScan32T)
 	noscan64T := pkg.AddArrayType(i64T, 8)
 	ptrNoScan64 := pkg.AddPointerType(noscan64T)
 	noscan1024T := pkg.AddArrayType(i64T, 128)
@@ -42,6 +49,7 @@ func buildSmallAllocPkg(pkgPath string, wordSz, addrSz int64) *goir.Package {
 		pkg.AddFunc(fb)
 	}
 	addAllocFn("Alloc32Scan", scan32T, ptrScan32)
+	addAllocFn("Alloc32MixedScan", mixedScan32T, ptrMixedScan32)
 	addAllocFn("Alloc64NoScan", noscan64T, ptrNoScan64)
 	addAllocFn("Alloc1024NoScan", noscan1024T, ptrNoScan1024)
 	addAllocFn("init", scan32T, ptrScan32)
@@ -118,6 +126,7 @@ func TestInlineTLABBumpEmissionAndCoreGates(t *testing.T) {
 			}
 
 			fn32 := cgu.Func("example.com/tlabtest.Alloc32Scan")
+			fn32Mixed := cgu.Func("example.com/tlabtest.Alloc32MixedScan")
 			fn64 := cgu.Func("example.com/tlabtest.Alloc64NoScan")
 			fn1024 := cgu.Func("example.com/tlabtest.Alloc1024NoScan")
 			fnInit := cgu.Func("example.com/tlabtest.init")
@@ -128,6 +137,9 @@ func TestInlineTLABBumpEmissionAndCoreGates(t *testing.T) {
 				!lirFuncHasFieldOff(fn64, gc.TLABCurOffset(bin64, 8)) ||
 				!lirFuncHasFieldOff(fn64, gc.TLABEndOffset(bin64, 8)) {
 				t.Fatal("missing inline TLAB SoA offsets")
+			}
+			if lirFuncHasFieldOff(fn32Mixed, tlsOff) || !lirFuncHasCall(fn32Mixed, "runtime.gcAlloc") {
+				t.Fatal("Alloc32MixedScan (mixed ptr/scalar) must call runtime.gcAlloc directly for precise heapBits")
 			}
 			if lirFuncHasFieldOff(fn1024, tlsOff) || !lirFuncHasCall(fn1024, "runtime.gcAllocNoScan") {
 				t.Fatal("Alloc1024NoScan (> 512B) must call runtime.gcAllocNoScan directly")

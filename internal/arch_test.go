@@ -76,7 +76,7 @@ var packageLayerRules = map[string]layerRule{
 	},
 
 	"cmd/llgo-compile":  {allowedModuleImports: []string{"internal/compiler", "internal/toolcompile", "internal/backend", "internal/backend/llvm"}, allowLLVM: true},
-	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa", "diag", "directive", "target", "types", "internal/parser", "internal/midway", "internal/plan9asm", "internal/backend", "internal/lir", "internal/coro", "internal/opt", "internal/opt/inline", "internal/pgo", "internal/lower", "internal/rtcontract", "internal/runtime/gc"}},
+	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa", "diag", "directive", "target", "types", "internal/parser", "internal/midway", "internal/plan9asm", "internal/backend", "internal/lir", "internal/coro", "internal/opt", "internal/opt/inline", "internal/pgo", "internal/lower", "internal/rtcontract", "internal/runtime/gc", "internal/ssa"}},
 
 	// Internal strictly one-way compiler pipeline
 	"internal/pgo":                        {stdlibOnly: true},
@@ -121,7 +121,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/opt/escape":                 {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/preempt":                {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/prove":                  {allowedModuleImports: []string{"internal/ssa", "internal/goir"}},
-	"internal/opt":                        {allowedModuleImports: []string{"directive", "target", "internal/ssa", "internal/goir", "internal/ipa", "internal/opt/devirtualize", "internal/opt/ehlocal", "internal/opt/inline", "internal/opt/preempt", "internal/opt/escape", "internal/opt/prove"}},
+	"internal/opt":                        {allowedModuleImports: []string{"directive", "target", "internal/ssa", "internal/goir", "internal/ipa", "internal/pgo", "internal/opt/devirtualize", "internal/opt/ehlocal", "internal/opt/inline", "internal/opt/preempt", "internal/opt/escape", "internal/opt/prove"}},
 	"internal/coro":                       {allowedModuleImports: []string{"internal/bitvec", "internal/ssa", "internal/goir", "internal/ipa", "internal/runtime/gc"}},
 	"internal/lower/typelayout":           {allowedModuleImports: []string{"directive", "target", "internal/goir", "internal/lir"}},
 	"internal/lower/reflectdata":          {allowedModuleImports: []string{"directive", "target", "internal/goir", "internal/lir", "internal/lower/typelayout"}},

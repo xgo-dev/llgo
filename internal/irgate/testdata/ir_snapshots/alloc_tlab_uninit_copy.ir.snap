@@ -1,43 +1,66 @@
 ; LLGo Canonical Normalized LLVM IR Snapshot (target: linux/amd64, -O2)
 ; Regenerate intentionally with: go test ./internal/irgate -run TestIRShowcaseFullSnapshot -update-ir-snapshots
 
-define hidden ptr @"main.ShowcaseTLABAlloc32Scan"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+define hidden ptr @"main.ShowcaseTLABAlloc32Scan"(ptr readonly %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = alloca [24 x i8], align 8
+  %v1 = getelementptr inbounds i8, ptr %arg1, i64 48
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = icmp eq ptr %v2, null
+  %v4 = call i1 @"llvm.expect.i1"(i1 %v3, i1 false)
+  br i1 %v4, label %bb3, label %bb1
+bb1:
+  %v5 = getelementptr inbounds i8, ptr %v2, i64 48
+  %v6 = getelementptr inbounds i8, ptr %v2, i64 432
+  %v7 = load ptr, ptr %v5, align 8
+  %v8 = load ptr, ptr %v6, align 8
+  %v9 = ptrtoint ptr %v7 to i64
+  %v10 = ptrtoint ptr %v8 to i64
+  %v11 = icmp ult i64 %v9, %v10
+  %v12 = call i1 @"llvm.expect.i1"(i1 %v11, i1 true)
+  br i1 %v12, label %bb2, label %bb3
+bb2:
+  %v13 = getelementptr inbounds i8, ptr %v7, i64 32
+  store ptr %v13, ptr %v5, align 8
+  br label %bb4
+bb3:
+  %v14 = getelementptr i8, ptr %v0, i64 16
+  store ptr null, ptr %v14, align 8
+  call void @"runtime.gcPush1"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v15 = getelementptr i8, ptr %v0, i64 16
+  store ptr %arg0, ptr %v15, align 8
+  %v16 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 32, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb4
+bb4:
+  %v17 = phi ptr [ %v7, %bb2 ], [ %v16, %bb3 ]
+  %v18 = getelementptr inbounds i8, ptr %v17, i64 0
+  store ptr @"main.tlabAnchor", ptr %v18, align 8
+  %v19 = getelementptr inbounds i8, ptr %v17, i64 8
+  store ptr %arg0, ptr %v19, align 8
+  %v20 = getelementptr inbounds i8, ptr %v17, i64 16
+  store ptr @"main.tlabAnchor", ptr %v20, align 8
+  %v21 = getelementptr inbounds i8, ptr %v17, i64 24
+  store ptr %arg0, ptr %v21, align 8
+  %v22 = getelementptr i8, ptr %v17, i64 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v22, i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret ptr %v17
+}
+
+define hidden ptr @"main.ShowcaseTLABAlloc32MixedScan"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
 bb0:
   %v0 = add i64 %arg0, 1
   %v1 = add i64 %arg0, 2
-  %v2 = getelementptr inbounds i8, ptr %arg1, i64 48
-  %v3 = load ptr, ptr %v2, align 8
-  %v4 = icmp eq ptr %v3, null
-  %v5 = call i1 @"llvm.expect.i1"(i1 %v4, i1 false)
-  br i1 %v5, label %bb3, label %bb1
-bb1:
-  %v6 = getelementptr inbounds i8, ptr %v3, i64 48
-  %v7 = getelementptr inbounds i8, ptr %v3, i64 432
-  %v8 = load ptr, ptr %v6, align 8
-  %v9 = load ptr, ptr %v7, align 8
-  %v10 = ptrtoint ptr %v8 to i64
-  %v11 = ptrtoint ptr %v9 to i64
-  %v12 = icmp ult i64 %v10, %v11
-  %v13 = call i1 @"llvm.expect.i1"(i1 %v12, i1 true)
-  br i1 %v13, label %bb2, label %bb3
-bb2:
-  %v14 = getelementptr inbounds i8, ptr %v8, i64 32
-  store ptr %v14, ptr %v6, align 8
-  br label %bb4
-bb3:
-  %v15 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 32, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
-  br label %bb4
-bb4:
-  %v16 = phi ptr [ %v8, %bb2 ], [ %v15, %bb3 ]
-  %v17 = getelementptr inbounds i8, ptr %v16, i64 0
-  store ptr @"main.tlabAnchor", ptr %v17, align 8
-  %v18 = getelementptr inbounds i8, ptr %v16, i64 8
-  store i64 %arg0, ptr %v18, align 8
-  %v19 = getelementptr inbounds i8, ptr %v16, i64 16
-  store i64 %v0, ptr %v19, align 8
-  %v20 = getelementptr inbounds i8, ptr %v16, i64 24
-  store i64 %v1, ptr %v20, align 8
-  ret ptr %v16
+  %v2 = call ptr @"runtime.gcAlloc"(i64 32, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v3 = getelementptr inbounds i8, ptr %v2, i64 0
+  store ptr @"main.tlabAnchor", ptr %v3, align 8
+  %v4 = getelementptr inbounds i8, ptr %v2, i64 8
+  store i64 %arg0, ptr %v4, align 8
+  %v5 = getelementptr inbounds i8, ptr %v2, i64 16
+  store i64 %v0, ptr %v5, align 8
+  %v6 = getelementptr inbounds i8, ptr %v2, i64 24
+  store i64 %v1, ptr %v6, align 8
+  ret ptr %v2
 }
 
 define hidden ptr @"main.ShowcaseTLABAlloc64NoScan"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {

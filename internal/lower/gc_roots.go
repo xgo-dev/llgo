@@ -2,15 +2,17 @@ package lower
 
 import (
 	"encoding/binary"
+	"fmt"
 	"strconv"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 // GCRootRegisterSym returns the canonical symbol name of the package global GC
-// root registration helper emitted by Stage 6 when HasGlobalGCRoots(pkg) holds.
+// root registration helper emitted by lowering when HasGlobalGCRoots(pkg) holds.
 func GCRootRegisterSym(pkgPath string) string {
 	return pkgPath + ".$registerGCRoots"
 }
@@ -326,6 +328,151 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 		callID := fn.AddValue(b0, lir.OpCall, tl.voidT, int64(lir.CCGo), regRtSym, nodePtr)
 		fn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		fn.SetBlock(b0, lir.BlockRet, nil, nil)
+	}
+	return nil
+}
+
+type coroDescEmit struct {
+	nodeSym string
+	meta    goir.CoroFrameMeta
+}
+
+type coroDescTable struct {
+	byOrig map[string]string
+	items  []coroDescEmit
+}
+
+// coroDescNodeFor lazily assigns a package-qualified LinkInternal descriptor
+// node symbol (`<pkg>.$<idx>$gcCoroNode`) for origSym when origSym has a
+// lowered coroutine frame bitmap descriptor. Because the node is referenced
+// only by origSym's cold frame-allocation call (coroAllocFrameDesc /
+// __llgo.coro.ensureFrame), dead coroutines and their $resume bodies remain
+// 100% strippable by linker --gc-sections / -dead_strip / /OPT:REF.
+func (pl *pkgLowerer) coroDescNodeFor(origSym string) string {
+	if !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg == nil || origSym == "" {
+		return ""
+	}
+	if pl.coroDescs != nil {
+		if sym, ok := pl.coroDescs.byOrig[origSym]; ok {
+			return sym
+		}
+	}
+	meta, ok := pl.pkg.CoroFrameMeta(origSym)
+	if !ok || meta.ResumeSym == "" || meta.PtrData <= 0 || len(meta.PtrBitmap) == 0 {
+		return ""
+	}
+	resFn := pl.pkg.Func(meta.ResumeSym)
+	if !resFn.Valid() || !resFn.IsDefined() {
+		return ""
+	}
+	if pl.coroDescs == nil {
+		pl.coroDescs = &coroDescTable{byOrig: make(map[string]string)}
+	}
+	nodeSym := pl.pkg.PkgPath() + ".$" + strconv.Itoa(len(pl.coroDescs.items)) + "$gcCoroNode"
+	pl.seenGlobals[nodeSym] = true
+	pl.coroDescs.byOrig[origSym] = nodeSym
+	pl.coroDescs.items = append(pl.coroDescs.items, coroDescEmit{
+		nodeSym: nodeSym,
+		meta:    meta,
+	})
+	return nodeSym
+}
+
+func (fl *funcLowerer) emitCoroAllocCall(szVal ssa.ValueID) ssa.ValueID {
+	if nodeSym := fl.pl.coroDescNodeFor(fl.goFn.Sym()); nodeSym != "" {
+		nodePtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, nodeSym)
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrameDesc", szVal, nodePtr)
+	}
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrame", szVal)
+}
+
+// emitCoroFrameDescs materializes the packed bitmap blob (`<pkg>.$gcCoroBitmaps`)
+// and per-coroutine 6-word intrusive descriptor nodes (`<pkg>.$<idx>$gcCoroNode`)
+// requested by live lowered coroutine allocation sites. Each node is LinkInternal
+// and referenced strictly by its owner coroutine so lir.ShardCGU co-locates the
+// owner, node, and LinkInternal $resume in one shard while preserving full linker
+// dead-stripping.
+func emitCoroFrameDescs(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typeLowerer, caps gc.GCModeCaps) error {
+	if !caps.NeedsShadowRoots || pkg == nil || pl.coroDescs == nil || len(pl.coroDescs.items) == 0 {
+		return nil
+	}
+
+	funcBySym := make(map[string]*lir.Func, len(cgu.Funcs))
+	for _, fn := range cgu.Funcs {
+		if fn != nil && fn.Spec.Sym != "" {
+			funcBySym[fn.Spec.Sym] = fn
+		}
+	}
+
+	items := pl.coroDescs.items
+	bitmapOffs := make([]int64, len(items))
+	var bitmapBlob []byte
+	for i, it := range items {
+		rf := funcBySym[it.meta.ResumeSym]
+		if rf == nil || rf.NumBlocks() == 0 {
+			return fmt.Errorf("coro desc %s: missing lowered resume func %s", it.nodeSym, it.meta.ResumeSym)
+		}
+		bitmapOffs[i] = int64(len(bitmapBlob))
+		bitmapBlob = append(bitmapBlob, it.meta.PtrBitmap...)
+	}
+
+	ws := pkg.WordSize()
+	putWord := func(dst []byte, v uint64) {
+		if ws == 8 {
+			binary.LittleEndian.PutUint64(dst, v)
+		} else {
+			binary.LittleEndian.PutUint32(dst, uint32(v))
+		}
+	}
+
+	goPtrMemT := tl.goPtrMemT
+	goPtrAlign := tl.tm.GoPtrAlign
+
+	bitmapsSym := pkg.PkgPath() + ".$gcCoroBitmaps"
+	pl.seenGlobals[bitmapsSym] = true
+	bitmapsT := cgu.AddArrayType(tl.i8T, int64(len(bitmapBlob)))
+	cgu.Globals = append(cgu.Globals, lir.Global{
+		Sym:     bitmapsSym,
+		TypeID:  bitmapsT,
+		Linkage: lir.LinkInternal,
+		Vis:     lir.VisHidden,
+		Const:   true,
+		Align:   1,
+		Data:    bitmapBlob,
+	})
+
+	// runtime.gcCoroDescNode = struct {
+	//   next *gcCoroDescNode; registered uint32 (+pad);
+	//   resumePC uintptr; ptrData uintptr; ptrBitmap *byte; bitmapLen uintptr
+	// }
+	nodeSize := 6 * ws
+	nodeT := cgu.AddStructType(nodeSize, goPtrAlign, false, goPtrMemT, tl.wordT, goPtrMemT, tl.wordT, goPtrMemT, tl.wordT)
+	for i, it := range items {
+		nodeData := make([]byte, nodeSize)
+		putWord(nodeData[3*ws:4*ws], uint64(it.meta.PtrData))
+		putWord(nodeData[5*ws:6*ws], uint64(len(it.meta.PtrBitmap)))
+		cgu.Globals = append(cgu.Globals, lir.Global{
+			Sym:     it.nodeSym,
+			TypeID:  nodeT,
+			Linkage: lir.LinkInternal,
+			Vis:     lir.VisHidden,
+			Const:   false,
+			Align:   int32(goPtrAlign),
+			Data:    nodeData,
+			Relocs: []lir.Reloc{
+				{
+					Offset: 2 * ws,
+					Sym:    it.meta.ResumeSym,
+					Kind:   lir.RelocAbsFuncPtr,
+				},
+				{
+					Offset: 4 * ws,
+					Sym:    bitmapsSym,
+					Addend: bitmapOffs[i],
+					Kind:   lir.RelocAbsPtr,
+				},
+			},
+		})
 	}
 	return nil
 }

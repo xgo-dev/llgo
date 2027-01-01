@@ -13,6 +13,9 @@ var gcConcMarkingFlag uint32
 func gcHasPendingMarkWork() bool { return false }
 
 //go:nosplit
+func gcHasPendingBgSweep() bool { return false }
+
+//go:nosplit
 func gcWorkerRunDedicatedMark(mp *mState, curP *pState, done *uint32) bool {
 	_, _, _ = mp, curP, done
 	return false
@@ -20,6 +23,12 @@ func gcWorkerRunDedicatedMark(mp *mState, curP *pState, done *uint32) bool {
 
 //go:nosplit
 func gcWorkerRunIdleMark(mp *mState, curP *pState, done *uint32) bool {
+	_, _, _ = mp, curP, done
+	return false
+}
+
+//go:nosplit
+func gcWorkerRunBgSweep(mp *mState, curP *pState, done *uint32) bool {
 	_, _, _ = mp, curP, done
 	return false
 }

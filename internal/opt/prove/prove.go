@@ -63,7 +63,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 		return nil
 	}
 
-	dt := fn.DomTree()
+	dt := fn.DomTreeWithCache(opts.Cache)
 	rpo := dt.RPO()
 	if len(rpo) == 0 {
 		return nil

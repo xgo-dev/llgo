@@ -8,6 +8,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -339,6 +340,7 @@ func (d *Driver) startDecoupledFrontPkg(
 	cfg build.Config,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
+	pgoProf *pgo.Profile,
 	diskCache *DiskCache,
 	diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte,
@@ -413,7 +415,7 @@ func (d *Driver) startDecoupledFrontPkg(
 		}
 
 		builtL1, builtL2, pkgDiags, timings, err := d.compileStage12PackageWithHook(
-			ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+			ctx, cfg, spec, goTC, pgoProf, diskCache, diskWriter, effectiveOverlay, ovIdx,
 			pkgNode, pkgPath, srcDigest, l2Key, srcBytes, depLookup, preParsed, trace, curLane, hook,
 		)
 		if err != nil {
@@ -452,6 +454,7 @@ func (d *Driver) getOrCompileFrontPkg(
 	cfg build.Config,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
+	pgoProf *pgo.Profile,
 	diskCache *DiskCache,
 	diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte,
@@ -470,7 +473,7 @@ func (d *Driver) getOrCompileFrontPkg(
 		return l1, l2, nil, stage12Timings{}, false, nil
 	}
 	return d.compileFrontPkgAfterMiss(
-		ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+		ctx, cfg, spec, goTC, pgoProf, diskCache, diskWriter, effectiveOverlay, ovIdx,
 		pkgNode, pkgPath, srcDigest, l1Key, l2Key, srcBytes, depLookup, preParsed,
 		cpuSem, estBytes, trace,
 	)
@@ -483,6 +486,7 @@ func (d *Driver) compileFrontPkgAfterMiss(
 	cfg build.Config,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
+	pgoProf *pgo.Profile,
 	diskCache *DiskCache,
 	diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte,
@@ -516,7 +520,7 @@ func (d *Driver) compileFrontPkgAfterMiss(
 		}
 		lane := trace.acquireLane()
 		builtL1, builtL2, pkgDiags, timings, err := d.compileStage12Package(
-			ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+			ctx, cfg, spec, goTC, pgoProf, diskCache, diskWriter, effectiveOverlay, ovIdx,
 			pkgNode, pkgPath, srcDigest, l2Key, srcBytes, depLookup, preParsed, trace, lane,
 		)
 		trace.releaseLane(lane)

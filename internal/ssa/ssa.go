@@ -110,9 +110,13 @@ type Cache struct {
 
 // Reset prepares c for reuse on another function without releasing backing arrays.
 func (c *Cache) Reset() {
-	clear(c.boolScratch)
 	c.boolScratch = c.boolScratch[:0]
 	c.blkScratch = c.blkScratch[:0]
+}
+
+// Oversized reports whether c retains scratch buffers exceeding limit elements.
+func (c *Cache) Oversized(limit int) bool {
+	return c == nil || cap(c.boolScratch) > limit || cap(c.blkScratch) > limit
 }
 
 func (c *Cache) allocBoolSlice(n int) []bool {

@@ -32,18 +32,19 @@ const (
 // lowering metadata and pre-shadow LIR bodies are released immediately rather
 // than buffered across the entire package.
 type shadowStream struct {
-	pkg         *goir.Package
-	cgu         *lir.CGU
-	facts       *ipa.ProgramFacts
-	tl          *typeLowerer
-	mayRecover  map[string]bool
-	targetSpec  *target.Spec
-	prePaths    map[goir.TypeID][][]int
-	inlineCache *ssa.Cache
-	localCache  ssa.Cache
-	workers     int
-	pending     []shadowJob
-	pendingVals int
+	pkg          *goir.Package
+	cgu          *lir.CGU
+	facts        *ipa.ProgramFacts
+	tl           *typeLowerer
+	mayRecover   map[string]bool
+	targetSpec   *target.Spec
+	prePaths     map[goir.TypeID][][]int
+	inlineCache  *ssa.Cache
+	localCache   ssa.Cache
+	workerCaches []ssa.Cache
+	workers      int
+	pending      []shadowJob
+	pendingVals  int
 }
 
 func newShadowStream(
@@ -72,6 +73,7 @@ func newShadowStream(
 	}
 	if s.workers > 1 {
 		s.pending = make([]shadowJob, 0, shadowWindowFuncs)
+		s.workerCaches = make([]ssa.Cache, s.workers)
 	}
 	return s
 }
@@ -136,16 +138,16 @@ func (s *shadowStream) Flush() error {
 		wg       sync.WaitGroup
 	)
 	wg.Add(nWorkers)
-	for range nWorkers {
+	for wi := range nWorkers {
+		workerCache := &s.workerCaches[wi]
 		go func() {
 			defer wg.Done()
-			var localCache ssa.Cache
 			for {
 				idx := int(nextIdx.Add(1) - 1)
 				if idx >= len(s.pending) {
 					return
 				}
-				err := s.runOne(s.pending[idx], &localCache)
+				err := s.runOne(s.pending[idx], workerCache)
 				s.pending[idx].meta = nil
 				if err != nil {
 					errMu.Lock()

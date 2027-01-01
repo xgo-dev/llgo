@@ -522,16 +522,16 @@ func gcFlushLocalCounters(mp *mState) {
 func gcFlushAllLocalCounters() {
 	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
 		if lb := mp.localLiveBytes; lb > 0 {
-			mp.localLiveBytes = 0
-			gcLiveBytes += lb
+			gcStoreLocalU64(&mp.localLiveBytes, 0)
+			rtAtomicXadd64(&gcLiveBytes, int64(lb))
 		}
 		if ta := mp.localTotalAlloc; ta > 0 {
-			mp.localTotalAlloc = 0
-			gcTotalAlloc += ta
+			gcStoreLocalU64(&mp.localTotalAlloc, 0)
+			rtAtomicXadd64(&gcTotalAlloc, int64(ta))
 		}
 		if ao := mp.localAllocs; ao > 0 {
-			mp.localAllocs = 0
-			gcTotalAllocs += ao
+			gcStoreLocalU64(&mp.localAllocs, 0)
+			rtAtomicXadd64(&gcTotalAllocs, int64(ao))
 		}
 	}
 }
@@ -649,13 +649,13 @@ func rtReadGCAllStats(live, totalAlloc, totalAllocs, cycles, forced, freed *uint
 		}
 	}
 	if cycles != nil {
-		*cycles = gcNumCycles
+		*cycles = rtAtomicLoad64(&gcNumCycles)
 	}
 	if forced != nil {
 		*forced = rtAtomicLoad64(&gcNumForcedCycles)
 	}
 	if freed != nil {
-		*freed = gcFreedObjects
+		*freed = rtAtomicLoad64(&gcFreedObjects)
 	}
 	gcStatsLock.unlock()
 }

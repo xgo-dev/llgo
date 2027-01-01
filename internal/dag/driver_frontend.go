@@ -91,6 +91,7 @@ type preparedBuild struct {
 	userOverlay        map[string][]byte
 	effectiveOverlay   map[string][]byte
 	overlayIndex       *overlayIndex
+	sourceDigestEnv    *sourceDigestEnv
 	graph              *packages.Graph
 	entryNode          *packages.GraphNode
 	entryPkgPath       string
@@ -109,7 +110,6 @@ type preparedBuild struct {
 	pkgOverrides       map[string]map[string]string
 	pgoProfile         *pgo.Profile
 	pgoDigest          [32]byte
-	pgoUnbind          func()
 	optLevel           build.OptLevel
 	diags              []diag.Diagnostic
 	cguRequiresRuntime bool
@@ -225,17 +225,11 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		return nil, errors.New("dag: pattern matched zero packages")
 	}
 	entryNode := graph.Roots[0]
-	spec, pgoProf, pgoDigest, pgoUnbind, err := setupBuildPGOAndCover(cfg, spec, goTC, effectiveTags, effectiveOverlay, cacheDir, graph, preloaded)
+	pgoProf, pgoDigest, err := setupBuildPGOAndCover(cfg, spec, goTC, effectiveTags, effectiveOverlay, cacheDir, graph, preloaded)
 	if err != nil {
 		return nil, err
 	}
 	cfg.OptLevel = effectiveAutoPGOOptLevel(cfg, spec, pgoProf)
-	keepPGO := false
-	defer func() {
-		if !keepPGO {
-			pgoUnbind()
-		}
-	}()
 
 	var entryParsed *parsedNodeFiles
 	// Entry specialization: rewrite statically safe fmt, encoding/binary, and
@@ -299,9 +293,13 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		return nil, err
 	}
 	transDepsByPkg := computeTransitiveDeps(topo, pkgPathByID, nodeByPkg)
+	srcEnv, err := newSourceDigestEnv(cfg, d.statIndex)
+	if err != nil {
+		return nil, err
+	}
 
 	frontRes, err := d.runFrontendDAG(
-		ctx, cfg, spec, goTC, effectiveTags, effectiveOverlay, ovIndex, diskCache, diskWriter,
+		ctx, cfg, spec, goTC, effectiveTags, effectiveOverlay, ovIndex, srcEnv, pgoProf, diskCache, diskWriter,
 		sched, frontSem, topo, pkgPathByID, idxByPkg, transDepsByPkg, entryParsed, trace,
 	)
 	entryParsed = nil
@@ -337,6 +335,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		userOverlay:      userOverlay,
 		effectiveOverlay: effectiveOverlay,
 		overlayIndex:     ovIndex,
+		sourceDigestEnv:  srcEnv,
 		graph:            graph,
 		entryNode:        entryNode,
 		entryPkgPath:     entryPkgPath,
@@ -461,13 +460,12 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		prep.factsEncoding = compiler.NewFactsEncoding(facts)
 	}
 	prep.reachableOrder = reachableOrder
+	prep.pgoProfile, prep.pgoDigest = pgoProf, pgoDigest
 	if err := d.syncRuntimeMemProfileVariantAndIPA(ctx, cfg, spec, prep, diskCache, sched, effectiveTags, currentDisableMProf, trace); err != nil {
 		return nil, err
 	}
 	releaseUnreachableL2Pkgs(prep)
-	prep.spec, prep.pgoUnbind = finalizeBuildSpecPGO(spec, cfg, pgoProf, pgoUnbind)
-	prep.pgoProfile, prep.pgoDigest = pgoProf, pgoDigest
-	keepPGO = true
+	prep.spec = applySanitizerCFlags(spec, cfg)
 	prep.pkgOverrides = build.PartitionStringOverrides(ldSpec.StringOverrides, entryNode.PkgPath, entryNode.Name == "main", entryPkgPath)
 	return prep, nil
 }
@@ -482,18 +480,18 @@ type stage12Timings struct {
 type frontExportTransition func(data []byte, hash [32]byte, s1Start time.Time) (nextLane int, s2Start time.Time, s1Ref traceSpanRef, err error)
 
 func (d *Driver) compileStage12Package(
-	ctx context.Context, cfg build.Config, spec *target.Spec, goTC *toolchain.GoToolchain, diskCache *DiskCache, diskWriter *asyncDiskWriter,
+	ctx context.Context, cfg build.Config, spec *target.Spec, goTC *toolchain.GoToolchain, pgoProf *pgo.Profile, diskCache *DiskCache, diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte, ovIdx *overlayIndex, node *packages.GraphNode, pkgPath string,
 	srcDigest, l2Key [32]byte, srcBytes int64, depLookup depExportLookup, preParsed *parsedNodeFiles, trace *traceRecorder, tid int,
 ) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, error) {
 	return d.compileStage12PackageWithHook(
-		ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+		ctx, cfg, spec, goTC, pgoProf, diskCache, diskWriter, effectiveOverlay, ovIdx,
 		node, pkgPath, srcDigest, l2Key, srcBytes, depLookup, preParsed, trace, tid, nil,
 	)
 }
 
 func (d *Driver) compileStage12PackageWithHook(
-	ctx context.Context, cfg build.Config, spec *target.Spec, goTC *toolchain.GoToolchain, diskCache *DiskCache, diskWriter *asyncDiskWriter,
+	ctx context.Context, cfg build.Config, spec *target.Spec, goTC *toolchain.GoToolchain, pgoProf *pgo.Profile, diskCache *DiskCache, diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte, ovIdx *overlayIndex, node *packages.GraphNode, pkgPath string,
 	srcDigest, l2Key [32]byte, srcBytes int64, depLookup depExportLookup, preParsed *parsedNodeFiles, trace *traceRecorder, tid int,
 	onExport frontExportTransition,
@@ -507,7 +505,7 @@ func (d *Driver) compileStage12PackageWithHook(
 		Files:         make([]compiler.SourceFile, len(node.GoFiles)),
 		HasAsm:        node.HasPlan9Asm(),
 		AsmGlobalDefs: node.AsmGlobalDefs,
-		MaxInlineCost: compiler.PGOInlineCostLimit(spec, pkgPath),
+		MaxInlineCost: compiler.PGOInlineCostLimit(pgoProf, pkgPath),
 		TrimPath:      d.buildNodeTrimPath(cfg.TrimPath, node, goTC),
 	}
 	req.SetDepExportLookup(depLookup.knownPaths, depLookup.lookup)
@@ -664,7 +662,7 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 		l2.pkgMu.Unlock()
 		return nil, fmt.Errorf("dag: missing graph node for %s", pkgPath)
 	}
-	_, builtL2, _, _, err := d.compileStage12Package(ctx, cfg, prep.spec, prep.goTC, diskCache, prep.diskWriter, prep.effectiveOverlay, prep.overlayIndex, node, pkgPath, l2.srcDigest, l2.l2Key, l2.srcBytes, prep.depExportLookupFor(pkgPath), nil, nil, 0)
+	_, builtL2, _, _, err := d.compileStage12Package(ctx, cfg, prep.spec, prep.goTC, prep.pgoProfile, diskCache, prep.diskWriter, prep.effectiveOverlay, prep.overlayIndex, node, pkgPath, l2.srcDigest, l2.l2Key, l2.srcBytes, prep.depExportLookupFor(pkgPath), nil, nil, 0)
 	if err != nil {
 		l2.pkgMu.Unlock()
 		return nil, err

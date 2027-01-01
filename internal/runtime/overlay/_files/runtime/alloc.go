@@ -119,29 +119,30 @@ func cframeHasHeader() bool { return true }
 func rtAllocZeroed(size uintptr) unsafe.Pointer { return gcAllocObjectNoTrigger(size, false) }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcAlloc(size uintptr, rtti unsafe.Pointer) unsafe.Pointer {
-	return gcAllocObject(size, rtti != nil && (*rtABIType)(rtti).ptrBytes == 0)
+	if size == 0 {
+		return unsafe.Pointer(&gcZeroBase)
+	}
+	if rtti != nil {
+		rt := (*rtABIType)(rtti)
+		if rt.ptrBytes == 0 {
+			return gcAllocObject(size, true)
+		}
+		if size <= gcMaxSmallSize {
+			p := gcAllocObject(size, false)
+			if rtTypeHasFlatGCData(rt) && rt.size > 0 && size >= rt.size {
+				gcSetSmallHeapBits(p, size, rt)
+			}
+			return p
+		}
+		return gcAllocLargeWithTrigger(gTLS.m, size, false, 0, rtti)
+	}
+	return gcAllocObject(size, false)
 }
 
 //go:nosplit
 func gcAllocNoScan(size uintptr) unsafe.Pointer { return gcAllocObject(size, true) }
-
-// gcAllocFromPM and gcAllocNoScanFromPM are called exclusively by compiler-emitted
-// preserve_mostcc cold allocation thunks (__llgo.pm.gcAlloc*), passing mode=4 so
-// MemProfile backtracing skips the synthetic thunk frame and attributes samples
-// directly to the user leaf caller.
-//
-//go:nosplit
-//go:nowritebarrierrec
-func gcAllocFromPM(size uintptr, rtti unsafe.Pointer) unsafe.Pointer {
-	return gcAllocObjectSlow(gTLS.m, size, rtti != nil && (*rtABIType)(rtti).ptrBytes == 0, 4)
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func gcAllocNoScanFromPM(size uintptr) unsafe.Pointer {
-	return gcAllocObjectSlow(gTLS.m, size, true, 4)
-}
 
 //go:nosplit
 func cframeInSlabFast(addr uintptr) bool {

@@ -17,6 +17,10 @@ import (
 const allocTLABUninitCopyShowcaseSrc = `package main
 
 type tlabObj32Scan struct {
+	a, b, c, d *int
+}
+
+type tlabObj32MixedScan struct {
 	p       *int
 	a, b, c int64
 }
@@ -36,8 +40,13 @@ type tlabObj1024NoScan struct {
 var tlabAnchor = 7
 
 //go:noinline
-func ShowcaseTLABAlloc32Scan(i int64) *tlabObj32Scan {
-	return &tlabObj32Scan{p: &tlabAnchor, a: i, b: i + 1, c: i + 2}
+func ShowcaseTLABAlloc32Scan(p *int) *tlabObj32Scan {
+	return &tlabObj32Scan{a: &tlabAnchor, b: p, c: &tlabAnchor, d: p}
+}
+
+//go:noinline
+func ShowcaseTLABAlloc32MixedScan(i int64) *tlabObj32MixedScan {
+	return &tlabObj32MixedScan{p: &tlabAnchor, a: i, b: i + 1, c: i + 2}
 }
 
 //go:noinline
@@ -120,7 +129,8 @@ func ShowcaseGuardPointerElem(src []*int) []*int {
 }
 
 func main() {
-	_ = ShowcaseTLABAlloc32Scan(1)
+	_ = ShowcaseTLABAlloc32Scan(&tlabAnchor)
+	_ = ShowcaseTLABAlloc32MixedScan(1)
 	_ = ShowcaseTLABAlloc64NoScan(2)
 	_ = ShowcaseTLABAlloc512NoScan(3)
 	_ = ShowcaseTLABAlloc1024NoScan(4)
@@ -214,6 +224,13 @@ func TestAllocTLABAndUninitMakeCopySnapshotGate(t *testing.T) {
 	checkInlineTLAB("alloc_tlab:inline_64B_noscan", "main.ShowcaseTLABAlloc64NoScan", bin64, "__llgo.pm.gcAllocNoScan", "runtime.gcAllocNoScan")
 	checkInlineTLAB("alloc_tlab:inline_512B_noscan", "main.ShowcaseTLABAlloc512NoScan", bin512, "__llgo.pm.gcAllocNoScan", "runtime.gcAllocNoScan")
 
+	fn32Mixed := mod.funcs["main.ShowcaseTLABAlloc32MixedScan"]
+	add("alloc_tlab:mixed_scan_uses_precise_gcAlloc",
+		fn32Mixed != nil &&
+			slices.Contains(fn32Mixed.calls, "runtime.gcAlloc") &&
+			!slices.Contains(fn32Mixed.calls, "__llgo.pm.gcAlloc"),
+		"ShowcaseTLABAlloc32MixedScan (mixed ptr/scalar) must call runtime.gcAlloc for precise heapBits")
+
 	fn1024 := mod.funcs["main.ShowcaseTLABAlloc1024NoScan"]
 	add("alloc_tlab:gt512_uses_direct_alloc",
 		fn1024 != nil &&
@@ -295,6 +312,7 @@ func TestAllocTLABAndUninitMakeCopySnapshotGate(t *testing.T) {
 
 	snapFuncs := []string{
 		"main.ShowcaseTLABAlloc32Scan",
+		"main.ShowcaseTLABAlloc32MixedScan",
 		"main.ShowcaseTLABAlloc64NoScan",
 		"main.ShowcaseTLABAlloc512NoScan",
 		"main.ShowcaseTLABAlloc1024NoScan",

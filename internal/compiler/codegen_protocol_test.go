@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -398,19 +399,40 @@ func TestPGOActionIndexes(t *testing.T) {
 	if indexed.CallSiteWeight("main.main", 4, "dep.Double") != 0 || indexed.CallSiteWeight("main.main", 3, "dep.Double") != 100 {
 		t.Fatal("line-specific PGO weights were not restored")
 	}
-	unbind := BindPGO(req.Options.Target, indexed)
-	defer unbind()
+	if PGOInlineCostLimit(indexed, "dep") == 0 {
+		t.Fatal("expected non-zero PGOInlineCostLimit for hot package dep")
+	}
+	if PGOInlineCostLimit(nil, "dep") != 0 {
+		t.Fatal("expected 0 PGOInlineCostLimit for nil profile")
+	}
 	for _, cc := range []Compiler{new(Local), subprocess(t)} {
 		if _, err := cc.GenerateCode(t.Context(), req); err != nil {
 			t.Fatalf("%T: %v", cc, err)
 		}
-		if PGOInlineCostLimit(req.Options.Target, "dep") == 0 {
-			t.Fatalf("%T lost driver profile", cc)
-		}
 	}
-	unbind()
-	if PGOInlineCostLimit(req.Options.Target, "dep") != 0 {
-		t.Fatal("profile leaked across actions")
+	// Concurrent GenerateCode calls sharing one *target.Spec with distinct
+	// explicit Options.PGO values must execute cleanly with zero shared state.
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	local := new(Local)
+	for i := range errs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			r := *req
+			if idx%2 == 0 {
+				r.Options.PGO = indexed
+			} else {
+				r.Options.PGO = nil
+			}
+			_, errs[idx] = local.GenerateCode(t.Context(), &r)
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent worker %d: %v", i, err)
+		}
 	}
 }
 

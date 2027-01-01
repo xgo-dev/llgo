@@ -55,3 +55,31 @@ func gcAllocNoScanRaw(size uintptr) (unsafe.Pointer, bool) {
 	raw := gcAllocObjectSlow(gTLS.m, size, true, 2)
 	return unsafe.Pointer(uintptr(raw) &^ 1), (uintptr(raw) & 1) != 0
 }
+
+// gcAllocFromPM and gcAllocNoScanFromPM are called exclusively by compiler-emitted
+// preserve_mostcc cold allocation thunks (__llgo.pm.gcAlloc*), passing mode=4 so
+// MemProfile backtracing skips the synthetic thunk frame and attributes samples
+// directly to the user leaf caller.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocFromPM(size uintptr, rtti unsafe.Pointer) unsafe.Pointer {
+	if rtti != nil {
+		rt := (*rtABIType)(rtti)
+		if rt.ptrBytes == 0 {
+			return gcAllocObjectSlow(gTLS.m, size, true, 4)
+		}
+		p := gcAllocObjectSlow(gTLS.m, size, false, 4)
+		if size <= gcMaxSmallSize && rtTypeHasFlatGCData(rt) && rt.size > 0 && size >= rt.size {
+			gcSetSmallHeapBits(p, size, rt)
+		}
+		return p
+	}
+	return gcAllocObjectSlow(gTLS.m, size, false, 4)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocNoScanFromPM(size uintptr) unsafe.Pointer {
+	return gcAllocObjectSlow(gTLS.m, size, true, 4)
+}

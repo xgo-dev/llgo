@@ -282,7 +282,7 @@ func TestConcurrentGCMarkStaticInvariants(t *testing.T) {
 			"gcWBBufferPair": true,
 		}
 
-		for _, file := range []string{"gc_workbuf.go", "gc_wbbuf.go", "gc_mark_concurrent.go"} {
+		for _, file := range []string{"gc_workbuf.go", "gc_newspan.go", "gc_corodesc.go", "gc_wbbuf.go", "gc_mark_concurrent.go"} {
 			src := byName[file]
 			if src == "" {
 				t.Fatalf("missing %s", file)

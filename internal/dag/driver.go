@@ -406,9 +406,6 @@ func (d *Driver) buildWithGraphAndDiag(
 	if prepared.factsEncoding != nil {
 		defer prepared.factsEncoding.Close()
 	}
-	if prepared.pgoUnbind != nil {
-		defer prepared.pgoUnbind()
-	}
 	diskWriter.Go(func() { _ = d.statIndex.SaveFile(statIndexPath) })
 	cfg.OptLevel = prepared.optLevel
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, false); err != nil {

@@ -165,9 +165,6 @@ func TestLinuxAMD64SanitizerOverlayParityAcrossPaths(t *testing.T) {
 			if err != nil {
 				t.Fatalf("prepareFrontendAndIPA(%s): %v", tc.name, err)
 			}
-			if prep.pgoUnbind != nil {
-				defer prep.pgoUnbind()
-			}
 			frontRTFiles := extractOverlayRuntimeFiles(prep.effectiveOverlay, goroot)
 
 			// 4. Runtime-unit path (runtime_unit.go: buildOverlayConfig + overlay.Resolve).

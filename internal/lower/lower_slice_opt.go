@@ -194,9 +194,14 @@ func (fl *funcLowerer) emitGrowSliceCall(
 	bGrow, bMerge ssa.BlockID,
 	v goir.Value,
 	growSym string,
+	elemT goir.Type,
 	oldPtr, oldLen, oldCap, addLen, elemSzVal, outCapPtr ssa.ValueID,
 ) (grownPtr, grownCap ssa.ValueID) {
-	grownPtr = fl.lirFn.AddValue(bGrow, lir.OpCall, fl.tl.ptrT, 0, growSym, oldPtr, oldLen, oldCap, addLen, elemSzVal, outCapPtr)
+	growArg := elemSzVal
+	if growSym == "runtime.growslice" {
+		growArg = fl.lirFn.AddValue(bGrow, lir.OpSymAddr, fl.tl.ptrT, 0, fl.pl.typeGCRTTISym(elemT))
+	}
+	grownPtr = fl.lirFn.AddValue(bGrow, lir.OpCall, fl.tl.ptrT, 0, growSym, oldPtr, oldLen, oldCap, addLen, growArg, outCapPtr)
 	fl.setValDebug(grownPtr, v)
 	fl.markSafepoint(grownPtr, nil)
 	loadBlk := bGrow
@@ -268,7 +273,7 @@ func (fl *funcLowerer) lowerFusedAppendMake(v, mk goir.Value) error {
 	bMerge := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{needGrow}, []ssa.BlockID{bGrow, bNoGrow})
 
-	grownPtr, grownCap := fl.emitGrowSliceCall(bGrow, bMerge, v, growSym, oldPtr, oldLen, oldCap, mkLenVal, elemSzVal, outCapPtr)
+	grownPtr, grownCap := fl.emitGrowSliceCall(bGrow, bMerge, v, growSym, elemT, oldPtr, oldLen, oldCap, mkLenVal, elemSzVal, outCapPtr)
 
 	var newPtr, newCap ssa.ValueID
 	if elemSz > 0 {

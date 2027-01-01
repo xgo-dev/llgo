@@ -50,6 +50,35 @@ func (fl *funcLowerer) canInlineTLABBump(allocT goir.Type) bool {
 	return sz > 0 && sz <= gc.TLABMaxInlineSize
 }
 
+// allocTypeAllPtrWords reports whether every word in [0, allocT.Size()) is a
+// GC pointer word. Free/swept slots in small scan spans default to all-1s
+// heapBits (with trailing size-class padding zeroed), so all-pointer objects
+// can bump directly from the scan TLAB with exact precision and zero bitmap
+// writes; mixed pointer/scalar objects route through runtime.gcAlloc so
+// gcSetSmallHeapBits records exact pointer bitmaps.
+func (fl *funcLowerer) allocTypeAllPtrWords(allocT goir.Type) bool {
+	sz := allocT.Size()
+	if sz <= 0 || sz > gc.TLABMaxInlineSize {
+		return false
+	}
+	wordSz := fl.tl.wordSize
+	nWords := (sz + wordSz - 1) / wordSz
+	if nWords <= 0 || nWords > 64 {
+		return false
+	}
+	var mask uint64
+	goir.VisitPtrWords(allocT, 0, wordSz, func(wordIdx int64) {
+		if wordIdx >= 0 && wordIdx < nWords {
+			mask |= uint64(1) << uint(wordIdx)
+		}
+	})
+	want := ^uint64(0)
+	if nWords < 64 {
+		want = (uint64(1) << uint(nWords)) - 1
+	}
+	return mask == want
+}
+
 func (fl *funcLowerer) lowerHeapAlloc(v goir.Value) error {
 	allocT := fl.allocElemType(v)
 	if allocT.Size() == 0 {
@@ -58,7 +87,7 @@ func (fl *funcLowerer) lowerHeapAlloc(v goir.Value) error {
 		return nil
 	}
 	noscan := v.HasFlag(goir.FlagNoScan) || !allocT.HasPointers()
-	if fl.canInlineTLABBump(allocT) {
+	if fl.canInlineTLABBump(allocT) && (noscan || fl.allocTypeAllPtrWords(allocT)) {
 		if bin, elemSize, ok := gc.TLABSmallBin(allocT.Size(), noscan); ok {
 			return fl.emitInlineTLABBump(v, allocT, noscan, bin, elemSize)
 		}

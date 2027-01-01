@@ -67,7 +67,7 @@ func ComputeCost(fn goir.Func) int32 {
 // canMapCalleeTypes verifies without mutating pkg that every type referenced
 // anywhere in callee's reachable CFG can be mapped into pkg; if not, optional
 // inlining cleanly skips this call site rather than failing compilation.
-func canMapCalleeTypes(typeIdx *goir.TypeMapper, callee goir.Func) bool {
+func canMapCalleeTypes(typeIdx *goir.TypeMapper, callee goir.Func, cache *ssa.Cache) bool {
 	checked := make(map[goir.TypeID]bool, 16)
 	checkType := func(t goir.Type) bool {
 		if !t.Valid() {
@@ -80,7 +80,7 @@ func canMapCalleeTypes(typeIdx *goir.TypeMapper, callee goir.Func) bool {
 		checked[t.ID()] = res
 		return res
 	}
-	dt := callee.DomTree()
+	dt := callee.DomTreeWithCache(cache)
 	for _, bid := range dt.RPO() {
 		cb := callee.Block(bid)
 		for ci := range cb.NumValues() {
@@ -315,10 +315,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		opts.OptimizeSize = false
 	}
 	lim := resolveInlineLimits(opts)
-	pgoProf := opts.PGO
-	if pgoProf == nil && len(opts.HotEdges) == 0 {
-		pgoProf = lookupBoundPGO(opts.Target)
-	}
+	pgoProf := opts.PGO.WithIndexes()
 
 	typeIdx := goir.NewTypeMapper(pkg)
 	order, localCallCount, localAddrTaken := bottomUpFuncOrder(pkg)
@@ -431,7 +428,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			if f, found := opts.ReadBody(sym); found && f.Valid() && f.IsDefined() {
 				if !f.IsNoInline() && !f.HasUintptrEscapes() && !f.SkipCrossPkgInline() && !wrapperMayRecover(f) &&
 					bodyHasher.Hash(f) == cand.InlineBodyHash {
-					if c, sinfo := calleeCost(f); c >= 0 && canMapCalleeTypes(typeIdx, f) {
+					if c, sinfo := calleeCost(f); c >= 0 && canMapCalleeTypes(typeIdx, f, opts.Cache) {
 						sup := cand.SuppressLoopPreempt || f.SuppressLoopPreempt() || f.IsNoSplit()
 						ent = crossPkgEntry{fn: f, cost: c, sizeInfo: sinfo, eligible: true, suppressLoopPreempt: sup, noRace: cand.IsNoRace || f.IsNoRace()}
 					}
@@ -551,17 +548,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				break
 			}
 
-			dt := caller.DomTree()
-			loops := caller.Loops()
-			loopDepth := make([]int, caller.NumBlocks())
-			for _, L := range loops {
-				for _, bid := range L.Blocks {
-					if L.Depth > loopDepth[bid] {
-						loopDepth[bid] = L.Depth
-					}
-				}
-			}
-
+			dt := caller.DomTreeWithCache(opts.Cache)
+			loopInfo := caller.LoopInfoWithCache(opts.Cache)
 			liveBlks := goir.ConstReachableBlocks(caller)
 			wrapperCallID, isThinWrapper := ssa.NoValue, false
 			if round == 0 {
@@ -571,7 +559,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			// panic-bearing error helpers called >= 3 times (e.g. switch error
 			// arms in a validator) are not multiplied across the caller and do
 			// not bloat the caller past DefaultMaxCost for its own callers.
-			nonLoopCallCounts := countNonLoopDirectCalls(caller, dt, liveBlks, loopDepth)
+			nonLoopCallCounts := countNonLoopDirectCalls(caller, dt, liveBlks, loopInfo)
 			sites := make(map[ssa.ValueID]inlineTarget)
 			estValues := caller.NumValues()
 			callerHasDefer := caller.HasFeature(goir.FeatHasDefer)
@@ -580,7 +568,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 					continue
 				}
 				b := caller.Block(bid)
-				depth := loopDepth[bid]
+				depth := loopInfo.LoopDepth(bid)
 				for vi := range b.NumValues() {
 					v := caller.Value(b.ValueID(vi))
 					if inlinedTotal+len(sites) >= lim.maxTinyLeafInlines || estValues >= lim.maxTinyLeafCallerValues {
@@ -693,7 +681,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				if !caller.IsDefined() || !caller.HasFeature(goir.FeatHasDirectCall) {
 					break
 				}
-				dt := caller.DomTree()
+				dt := caller.DomTreeWithCache(opts.Cache)
 				liveBlks := goir.ConstReachableBlocks(caller)
 				sites := make(map[ssa.ValueID]inlineTarget)
 				estValues := caller.NumValues()

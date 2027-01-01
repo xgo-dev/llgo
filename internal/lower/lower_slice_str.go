@@ -181,7 +181,7 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 		bMerge := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{needGrow}, []ssa.BlockID{bGrow, bMerge})
 
-		grownPtr, grownCap := fl.emitGrowSliceCall(bGrow, bMerge, v, growSym, oldPtr, oldLen, oldCap, otherLen, elemSzVal, outCapPtr)
+		grownPtr, grownCap := fl.emitGrowSliceCall(bGrow, bMerge, v, growSym, elemT, oldPtr, oldLen, oldCap, otherLen, elemSzVal, outCapPtr)
 
 		fl.curBlk = bMerge
 		newPtr := fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.ptrT, 0, "", oldPtr, grownPtr)
@@ -245,7 +245,7 @@ func (fl *funcLowerer) lowerSliceAppend(v goir.Value) error {
 		bMerge := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{needGrow}, []ssa.BlockID{bGrow, bMerge})
 
-		grownPtr, grownCap := fl.emitGrowSliceCall(bGrow, bMerge, v, growSym, oldPtr, oldLen, oldCap, addLenVal, elemSzVal, outCapPtr)
+		grownPtr, grownCap := fl.emitGrowSliceCall(bGrow, bMerge, v, growSym, elemT, oldPtr, oldLen, oldCap, addLenVal, elemSzVal, outCapPtr)
 
 		fl.curBlk = bMerge
 		newPtr = fl.lirFn.AddValue(bMerge, lir.OpPhi, fl.tl.ptrT, 0, "", oldPtr, grownPtr)
