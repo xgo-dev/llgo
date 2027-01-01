@@ -462,6 +462,7 @@ func entersyscall() {
 	}
 }
 
+//go:noinline
 //go:nosplit
 //go:nowritebarrier
 func exitsyscall() {
@@ -470,20 +471,10 @@ func exitsyscall() {
 		return
 	}
 	if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
-		if rtAtomicLoadSeq32(&mp.cSlow) != 0 {
+		if rtAtomicLoadSeq32(&mp.cSlow) != 0 ||
+			(rtAtomicLoadSeq32(&gcSTWRequested) != 0 && unsafe.Pointer(mp) != rtAtomicLoadPtr(&gcCollectorM)) {
 			exitsyscallSlow(mp)
 			return
-		}
-		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-			gcSTWPark()
-			if rtNeedsPForGo(mp) {
-				if pp := (*pState)(mp.p); pp == nil || pp.id >= rtNumProcs() {
-					if pp != nil {
-						rtReleasePIdle(mp)
-					}
-					rtEnsurePForGo(mp)
-				}
-			}
 		}
 		if mp.activePanic != nil {
 			mp.activePanic = nil

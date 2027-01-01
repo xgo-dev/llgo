@@ -20,6 +20,7 @@ var (
 	gcInProgress   uint32
 	gcSTWRequested uint32
 	gcSTWSeq       uint32
+	gcCollectorM   unsafe.Pointer
 )
 
 //go:nosplit
