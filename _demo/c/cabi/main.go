@@ -4,10 +4,6 @@ import (
 	_ "unsafe"
 )
 
-const (
-	LLGoFiles = "wrap/wrap.c"
-)
-
 type point struct {
 	x int32
 	y int32

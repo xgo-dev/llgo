@@ -381,6 +381,11 @@ func (p *Package) AddGlobal(g Global) int {
 	return len(p.globals) - 1
 }
 
+func (p *Package) SetGlobal(i int, g Global) {
+	p.requireMutable()
+	p.globals[i] = g
+}
+
 func (p *Package) AddEmbed(e EmbedBlob) int {
 	p.requireMutable()
 	p.embeds = append(p.embeds, e)

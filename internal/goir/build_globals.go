@@ -45,9 +45,20 @@ func (b *pkgBuilder) registerGlobals() error {
 		}
 		if external {
 			if idx, dup := seenExternal[sym]; dup {
-				if align > b.pkg.globals[idx].Align {
-					b.pkg.globals[idx].Align = align
+				prev := b.pkg.Global(idx)
+				if !weak {
+					prev.Weak = false
 				}
+				if align > prev.Align {
+					prev.Align = align
+				}
+				if b.pkg.Type(tid).Size() > b.pkg.Type(prev.TypeID).Size() {
+					prev.TypeID = tid
+				}
+				if prev.Storage == 0 && storage != 0 {
+					prev.Storage = storage
+				}
+				b.pkg.SetGlobal(idx, prev)
 				continue
 			}
 		}

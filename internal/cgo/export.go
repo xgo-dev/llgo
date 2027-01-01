@@ -295,31 +295,12 @@ func emitCompanionCSource(pa *PackageAnalysis, hasExportHeader bool) []byte {
 		b.WriteString(pa.Preamble.RawPreamble)
 		b.WriteString("\n\n")
 	}
-	for _, name := range slices.Sorted(maps.Keys(pa.Funcs)) {
-		fn := pa.Funcs[name]
+	for _, key := range slices.Sorted(maps.Keys(pa.Funcs)) {
+		fn := pa.Funcs[key]
 		if !fn.IsStatic || !fn.HasBody {
 			continue
 		}
-		retC := "void"
-		if !fn.IsVoid {
-			retC = fn.Return.CString()
-		}
-		var params, args []string
-		if len(fn.Params) == 0 {
-			params = []string{"void"}
-		} else {
-			for i, p := range fn.Params {
-				pname := fmt.Sprintf("p%d", i)
-				params = append(params, p.Type.CString()+" "+pname)
-				args = append(args, pname)
-			}
-		}
-		fmt.Fprintf(&b, "%s _llgo_cgo_static_%s(%s) {\n", retC, fn.Name, strings.Join(params, ", "))
-		if fn.IsVoid {
-			fmt.Fprintf(&b, "\t%s(%s);\n}\n\n", fn.Name, strings.Join(args, ", "))
-		} else {
-			fmt.Fprintf(&b, "\treturn %s(%s);\n}\n\n", fn.Name, strings.Join(args, ", "))
-		}
+		writeStaticWrapper(&b, key, fn)
 	}
 	return []byte(b.String())
 }
