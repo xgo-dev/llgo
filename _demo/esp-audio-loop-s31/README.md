@@ -31,8 +31,5 @@ capture RMS/peak, packet count/bytes, and decoded duration.
 
 The demo allocates its capture/playback buffers before creating the I2S
 channel objects and closes each channel before the next allocation-heavy
-phase. This avoids a dev-runtime issue observed on this branch where a
-long-lived Go heap object's fields (the i2s channel handle) were overwritten
-after subsequent Go heap allocations. The Opus codec states use the
-package's dedicated 48 KiB `_sbrk` pool on links without the radio's
-malloc wrapper.
+phase. The Opus codec states use the package's dedicated 48 KiB `_sbrk`
+pool on links without the radio's malloc wrapper.
