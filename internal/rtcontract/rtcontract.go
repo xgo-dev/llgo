@@ -375,6 +375,7 @@ var symTable = map[string]SymAttr{
 	"runtime.checkBounds":                AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
 	"runtime.checkSliceBounds":           AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
 	"runtime.checkNil":                   AttrDirectPanic | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
+	"runtime.panicNil":                   AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
 	"runtime.panicBoundsCode":            AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
 	"runtime.panicSliceConvert":          AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,
 	"runtime.panicdivide":                AttrDirectPanic | AttrNoReturn | AttrCold | AttrNoHeapArgTrap | AttrPrePopTrap,

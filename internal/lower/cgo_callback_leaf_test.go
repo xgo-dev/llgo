@@ -228,7 +228,7 @@ func main() {
 
 	// 2b. Cold-trap pure-leaf cQsort comparators (named, helper-calling, anonymous):
 	//     0 cgocallbackEnter/Exit/Unwind, 0 gcPush, 0 tlsPtr, 0 gTLS reload,
-	//     redirecting cold nil checks to __llgo.ctrap.runtime.checkNil.
+	//     redirecting cold nil checks to __llgo.ctrap.runtime.panicNil.
 	for _, sym := range []string{
 		"main.pureQsortCmp$ctram.cdecl",
 		"main.pureQsortHelperCmp$ctram.cdecl",
@@ -241,7 +241,7 @@ func main() {
 		if tr.Spec.HasAttr(lir.AttrPreserveFP) {
 			t.Errorf("%s should omit AttrPreserveFP on zero-guard pure-leaf path", sym)
 		}
-		for _, forbidden := range []string{"runtime.cgocallbackEnter", "runtime.cgocallbackExit", "runtime.cgocallbackUnwind", "runtime.tlsPtr", "runtime.checkNil"} {
+		for _, forbidden := range []string{"runtime.cgocallbackEnter", "runtime.cgocallbackExit", "runtime.cgocallbackUnwind", "runtime.tlsPtr", "runtime.checkNil", "runtime.panicNil"} {
 			if countCallSym(tr, forbidden) != 0 {
 				t.Errorf("%s unexpectedly called %s", sym, forbidden)
 			}
@@ -249,21 +249,21 @@ func main() {
 		if countCallPrefix(tr, "runtime.gcPush") != 0 || hasSymAddr(tr, "runtime.gTLS") {
 			t.Errorf("%s unexpectedly touched GC shadow stack or runtime.gTLS", sym)
 		}
-		if countCallSym(tr, "__llgo.ctrap.runtime.checkNil") == 0 {
-			t.Errorf("%s expected out-of-line __llgo.ctrap.runtime.checkNil cold trap", sym)
+		if countCallSym(tr, "__llgo.ctrap.runtime.panicNil") == 0 {
+			t.Errorf("%s expected out-of-line __llgo.ctrap.runtime.panicNil cold trap", sym)
 		}
 	}
 
 	// Verify out-of-line cold trap thunk itself performs full cgocallbackEnter(1) + Unwind.
-	trapThunk := cgu.Func("__llgo.ctrap.runtime.checkNil")
+	trapThunk := cgu.Func("__llgo.ctrap.runtime.panicNil")
 	if trapThunk == nil {
-		t.Fatal("missing __llgo.ctrap.runtime.checkNil")
+		t.Fatal("missing __llgo.ctrap.runtime.panicNil")
 	}
 	if arg, ok := firstCGOCallbackEnterArg(t, trapThunk); !ok || arg != 1 {
-		t.Fatalf("__llgo.ctrap.runtime.checkNil cgocallbackEnter arg = (%d, %v), want (1, true)", arg, ok)
+		t.Fatalf("__llgo.ctrap.runtime.panicNil cgocallbackEnter arg = (%d, %v), want (1, true)", arg, ok)
 	}
-	if countCallSym(trapThunk, "runtime.checkNil") != 1 || countCallSym(trapThunk, "runtime.cgocallbackUnwind") != 1 {
-		t.Fatalf("__llgo.ctrap.runtime.checkNil missing checkNil/cgocallbackUnwind")
+	if countCallSym(trapThunk, "runtime.panicNil") != 1 || countCallSym(trapThunk, "runtime.cgocallbackUnwind") != 1 {
+		t.Fatalf("__llgo.ctrap.runtime.panicNil missing panicNil/cgocallbackUnwind")
 	}
 
 	// 3. Disqualified callbacks MUST retain full cgocallbackEnter(1) + Exit + Unwind.

@@ -434,6 +434,12 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 		elided[id] = true
 	}
 
+	canUseImplicitNil := supportsImplicitNilCheck(fl.pl.opts) &&
+		!fl.pl.pkg.Policy().IsRuntimePkg() &&
+		!fl.goFn.Sig().IsNativeFunc() &&
+		!fl.pl.cCallbackTargets[fl.goFn.Sym()] &&
+		!fl.hasDefer && !fl.ownsDStackFrame
+
 	var dfs func(bid ssa.BlockID)
 	dfs = func(bid ssa.BlockID) {
 		pMark := len(ptrTrail)
@@ -501,6 +507,10 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 				} else if isPtrLike(argV) {
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilPtr(argID, bid, pos, 0) {
 						markElided(vid)
+					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil && fl.hasGuaranteedZeroPageAccess(gb, pos, v, argID, elided) {
+						markElided(vid)
+						fl.meta.usedImplicitNilCheck = true
+						markPtr(argID)
 					} else {
 						markPtr(argID)
 					}
@@ -514,6 +524,10 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 				if isPtrLike(fv) {
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilPtr(fvID, bid, pos, 0) {
 						markElided(vid)
+					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil && !fv.Type().IsNativeFunc() {
+						markElided(vid)
+						fl.meta.usedImplicitNilCheck = true
+						markPtr(fvID)
 					} else {
 						markPtr(fvID)
 					}
@@ -526,6 +540,12 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 				if isIfaceVal(v.Arg(0)) {
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilIface(iid, bid, pos) {
 						markElided(vid)
+					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil {
+						if funOff, _, _ := fl.ifaceCallFunOffset(v); funOff+fl.tl.wordSize <= implicitNilPageBytes {
+							markElided(vid)
+							fl.meta.usedImplicitNilCheck = true
+						}
+						markIface(iid)
 					} else {
 						markIface(iid)
 					}

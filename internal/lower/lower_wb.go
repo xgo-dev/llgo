@@ -208,7 +208,7 @@ func (fl *funcLowerer) skipInlineRangeWBGuard() bool {
 	if fl.lirFn.Spec.Attr&(lir.AttrCold|lir.AttrMinSize|lir.AttrOptSize) != 0 || fl.inColdBlock {
 		return true
 	}
-	if fl.pl.opts.OptimizeSize && !fl.isCurGoBlockInLoop() {
+	if (fl.pl.opts.OptimizeSize || (fl.isResumeFn && fl.pl.pkg.PkgPath() != "runtime" && TargetSupportsPreserveMostCC(fl.pl.opts.Target))) && !fl.isCurGoBlockInLoop() {
 		return true
 	}
 	sym := fl.lirFn.Spec.Sym
@@ -234,8 +234,7 @@ func (fl *funcLowerer) emitGuardedRangeWBStore(dstPtr ssa.ValueID, size int64, e
 
 	gcStateAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.gcPhase")
 	gcState := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.i32T, 4, "", gcStateAddr)
-	cMark := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i32T, 1, "")
-	markOn := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", gcState, cMark)
+	markOn := fl.lirFn.AddValue(fl.curBlk, lir.OpTrunc, fl.tl.i1T, 0, "", gcState)
 	fl.lirFn.Value(markOn).AddFlags(lir.FlagUnlikely)
 
 	bSlow := fl.lirFn.AddBlock()

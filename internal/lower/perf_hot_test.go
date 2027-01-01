@@ -615,9 +615,10 @@ func TestLowerWriteBarrierLeafTLSAndCoroFrameOpt(t *testing.T) {
 		t.Fatalf("lower.Run: %v", err)
 	}
 	fnH := cgu.Func("example.com/wbopt.HeapSinglePtr")
-	if countCallSym(fnH, "__llgo.inline.gcWriteBarrier") != 4 || countCallSym(fnH, "__llgo.inline.gcWriteBarrierRange") != 0 {
-		t.Fatalf("HeapSinglePtr WB counts = (%d, %d), want (4, 0)",
-			countCallSym(fnH, "__llgo.inline.gcWriteBarrier"), countCallSym(fnH, "__llgo.inline.gcWriteBarrierRange"))
+	singleWBs := countCallSym(fnH, "__llgo.inline.gcWriteBarrier") + countCallSym(fnH, "__llgo.inline.gcWriteBarrierCond") + countCallSym(fnH, "__llgo.pm.gcWriteBarrierCheck")
+	rangeWBs := countCallSym(fnH, "__llgo.inline.gcWriteBarrierRange") + countCallSym(fnH, "__llgo.inline.gcWriteBarrierRangeCond") + countCallSym(fnH, "__llgo.pm.gcWriteBarrierRangeCheck")
+	if singleWBs != 4 || rangeWBs != 0 {
+		t.Fatalf("HeapSinglePtr WB counts = (%d, %d), want (4, 0)", singleWBs, rangeWBs)
 	}
 	fnL := cgu.Func("example.com/wbopt.LeafWB")
 	if countCallSym(fnL, "runtime.tlsPtr") != 0 {
@@ -631,14 +632,16 @@ func TestLowerWriteBarrierLeafTLSAndCoroFrameOpt(t *testing.T) {
 		b := fnL.Block(ssa.BlockID(bi))
 		for vi := range b.NumValues() {
 			v := fnL.Value(b.ValueID(vi))
-			if v.Op == lir.OpCall && (v.AuxSym == "__llgo.inline.gcWriteBarrier" || v.AuxSym == "__llgo.inline.gcWriteBarrierRange") && v.NumArgs() != wantWBArity {
+			if v.Op == lir.OpCall && (v.AuxSym == "__llgo.inline.gcWriteBarrier" || v.AuxSym == "__llgo.inline.gcWriteBarrierRange" ||
+				v.AuxSym == "__llgo.pm.gcWriteBarrierCheck" || v.AuxSym == "__llgo.pm.gcWriteBarrierRangeCheck") && v.NumArgs() != wantWBArity {
 				t.Fatalf("%s arity = %d, want %d", v.AuxSym, v.NumArgs(), wantWBArity)
 			}
 		}
 	}
 	for _, sym := range []string{"example.com/wbopt.CoroParent", "example.com/wbopt.CoroParent$resume"} {
 		fn := cgu.Func(sym)
-		if countCallSym(fn, "__llgo.inline.gcWriteBarrier")+countCallSym(fn, "__llgo.inline.gcWriteBarrierRange") != 0 {
+		if countCallSym(fn, "__llgo.inline.gcWriteBarrier")+countCallSym(fn, "__llgo.inline.gcWriteBarrierRange")+
+			countCallSym(fn, "__llgo.pm.gcWriteBarrierCheck")+countCallSym(fn, "__llgo.pm.gcWriteBarrierRangeCheck") != 0 {
 			t.Fatalf("%s emitted unexpected WB on coro frame/retOut store", sym)
 		}
 	}

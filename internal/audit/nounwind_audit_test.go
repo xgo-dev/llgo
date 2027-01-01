@@ -77,6 +77,7 @@ var unwindSinks = map[string]bool{
 	"C._Unwind_RaiseException":         true,
 	"C._Unwind_Resume":                 true,
 	"runtime.checkNil":                 true,
+	"runtime.panicNil":                 true,
 	"runtime.checkBounds":              true,
 	"runtime.checkSliceBounds":         true,
 	"runtime.panicBoundsCode":          true,

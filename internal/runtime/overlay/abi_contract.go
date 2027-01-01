@@ -66,6 +66,7 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "rtPanicWrap", Category: "eh_checks"},
 		{Name: "checkBounds", Category: "eh_checks"},
 		{Name: "checkNil", Category: "eh_checks"},
+		{Name: "panicNil", Category: "eh_checks"},
 		{Name: "checkSliceBounds", Category: "eh_checks"},
 		{Name: "panicBoundsCode", Category: "eh_checks"},
 		{Name: "panicdivide", Category: "eh_checks"},

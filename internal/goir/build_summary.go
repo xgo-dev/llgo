@@ -341,6 +341,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 			if !fs.LocalMayPanic && valueLocalMayPanic(p, f, v) {
 				fs.LocalMayPanic = true
 			}
+			if !fs.LocalMayNilFault && pkgPath != "runtime" && !f.Sig().IsNativeFunc() && !f.HasFeature(FeatHasDefer) && valueLocalMayNilFault(v) {
+				fs.LocalMayNilFault = true
+			}
 			switch op {
 			case OpAtomic:
 				fs.HasAtomicOp = true

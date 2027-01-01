@@ -114,7 +114,7 @@ func ehInitPanicChainAndTrace(ex *llgoException) {
 		fpPtr = &curFPs[0]
 	}
 	var curN int
-	if ex.flags&ehFlagFault != 0 {
+	if ex.flags&(ehFlagFault|ehFlagFaultTrace) != 0 {
 		curN = ehBacktraceUnwindWithFP(2, &curPCs[0], &curEntries[0], fpPtr, ehMaxTraceFrames, ehMaxTraceFrames)
 	} else {
 		curN = ehBacktraceWithFP(2, &curPCs[0], &curEntries[0], fpPtr, ehMaxTraceFrames, ehMaxTraceFrames)
@@ -291,6 +291,7 @@ const (
 		"runtime.rtRuntimeErrorPanic\x00" +
 		"runtime.rtRangeFuncPanic\x00" +
 		"runtime.checkNil\x00" +
+		"runtime.panicNil\x00" +
 		"runtime.checkBounds\x00" +
 		"runtime.checkSliceBounds\x00" +
 		"runtime.panicdivide\x00" +

@@ -482,6 +482,100 @@ func isRetFlagGCPop(v *lir.Value) bool {
 	return v.Op == lir.OpCall && v.NumArgs() >= 2 && v.AuxSym == "runtime.gcPop"
 }
 
+func funcHasDeferFaultPath(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options, fn *lir.Func, implicitNilFuncs map[string]bool, sym string) bool {
+	if facts == nil || facts.HasPanicOnFault() {
+		return true
+	}
+	if !targetUsesNativeEH(opts.Target) || !supportsImplicitNilCheck(opts) {
+		return false
+	}
+	return (pkg != nil && pkg.PkgPath() == "runtime") || funcMayNilFaultForSym(pkg, facts, fn, implicitNilFuncs, sym)
+}
+
+func funcMayNilFaultForSym(pkg *goir.Package, facts *ipa.ProgramFacts, preFn *lir.Func, implicitNilFuncs map[string]bool, sym string) bool {
+	if implicitNilFuncs[sym] {
+		return true
+	}
+	if facts == nil {
+		return funcMayNilFaultLocal(preFn, pkg, implicitNilFuncs)
+	}
+	if ff := facts.Func(sym); ff.Reachable() {
+		return ff.MayNilFault()
+	}
+	base := sym
+	if strings.HasSuffix(base, "$resume") {
+		if ownerSym, _, ok := resolveCoroOwnerMeta(pkg, base); ok && ownerSym != "" {
+			base = ownerSym
+		} else {
+			base = trimResumeSuffix(base)
+		}
+	}
+	base = strings.TrimSuffix(base, "$resumeUnwind")
+	base = strings.TrimSuffix(base, "$deferUnwind")
+	base = strings.TrimSuffix(base, ".$deferChain")
+	base = strings.TrimSuffix(base, "$go")
+	if base != "" && base != sym {
+		if ff := facts.Func(base); ff.Reachable() {
+			return ff.MayNilFault()
+		}
+	}
+	if pkg != nil && pkg.Func(sym).IsDefined() {
+		return funcMayNilFaultLocal(preFn, pkg, implicitNilFuncs)
+	}
+	return false
+}
+
+// funcMayNilFaultLocal is the conservative standalone fallback when facts == nil:
+// returns true iff preFn invokes an implicit-nil callee in the current CGU, an
+// indirect call, or an unresolved external non-runtime function.
+func funcMayNilFaultLocal(preFn *lir.Func, pkg *goir.Package, implicitNilFuncs map[string]bool) bool {
+	if preFn == nil {
+		return false
+	}
+	for bi := range preFn.NumBlocks() {
+		b := preFn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			switch v.Op {
+			case lir.OpCallIndirect:
+				if !v.HasFlag(lir.FlagNoUnwind) {
+					return true
+				}
+			case lir.OpCall:
+				if v.HasFlag(lir.FlagNoUnwind) || v.AuxSym == "" {
+					continue
+				}
+				csym := v.AuxSym
+				if implicitNilFuncs[csym] {
+					return true
+				}
+				if strings.HasPrefix(csym, "runtime.") || strings.HasPrefix(csym, "__llgo") || strings.HasPrefix(csym, "llvm.") {
+					continue
+				}
+				if pkg != nil && pkg.Func(csym).IsDefined() {
+					continue
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func preFnHasTier2PredTo(preFn *lir.Func, rpo []ssa.BlockID, target ssa.BlockID) bool {
+	for _, bid := range rpo {
+		b := preFn.Block(bid)
+		if b.Kind() != lir.BlockInvoke || b.NumSuccs() < 2 || b.Succ(1) != target {
+			continue
+		}
+		if b.NumControls() > 0 && preFn.Value(b.Control(0)).HasFlag(lir.FlagNativeEH) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func findB1AnchorBlock(preFn *lir.Func, dt *ssa.DomTree, targetLPad ssa.BlockID) ssa.BlockID {
 	anchor := ssa.BlockID(0)
 	tb := preFn.Block(targetLPad)

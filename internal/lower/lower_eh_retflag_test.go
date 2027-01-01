@@ -224,6 +224,9 @@ func blockEndsWithRetFlagUnwind(fn *lir.Func, b *lir.Block) bool {
 			if sv.Op == lir.OpCall && (sv.AuxSym == "runtime.ehTakeUnwind" || sv.AuxSym == "runtime.gcPop") {
 				return true
 			}
+			if sv.Op == lir.OpSymAddr && sv.AuxSym == "runtime.ehFaultAnchorFlag" {
+				return true
+			}
 		}
 		if sb.Kind() == lir.BlockRet {
 			return true

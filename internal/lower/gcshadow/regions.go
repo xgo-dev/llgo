@@ -116,6 +116,7 @@ func computeShadowPlan(
 	plan *liveness.Plan,
 	activeRanges []StackRange,
 	zeroRangeSlots []ssa.ValueID,
+	hasReachableLPad bool,
 ) shadowPlan {
 	nBlocks := preFn.NumBlocks()
 	isSPBlk := make([]bool, nBlocks)
@@ -153,12 +154,13 @@ func computeShadowPlan(
 
 	spBlocks = markAllIterSafepointLoopHeaders(preFn, dt, rpo, reachable, isSPBlk, spBlocks)
 
-	if !in.HasDefer && !hasManualShadowPushPop(preFn, rpo) {
+	pinEntry := in.HasImplicitFault && hasReachableLPad
+	if !in.HasDefer && !pinEntry && !hasManualShadowPushPop(preFn, rpo) {
 		if sp, ok := tryMultiRegionPlan(preFn, dt, rpo, reachable, in, isSPBlk, spBlocks, activeRanges, zeroRangeSlots); ok {
 			return sp
 		}
 	}
-	return buildSingleRegionPlan(preFn, dt, rpo, reachable, in, spBlocks, activeRanges, zeroRangeSlots)
+	return buildSingleRegionPlan(preFn, dt, rpo, reachable, in, spBlocks, activeRanges, zeroRangeSlots, pinEntry)
 }
 
 func buildSingleRegionPlan(
@@ -170,10 +172,14 @@ func buildSingleRegionPlan(
 	spBlocks []ssa.BlockID,
 	activeRanges []StackRange,
 	zeroRangeSlots []ssa.ValueID,
+	pinEntry bool,
 ) shadowPlan {
 	nBlocks := preFn.NumBlocks()
 	inRegion := make([]bool, nBlocks)
 	pushBlock := domLCA(dt, spBlocks)
+	if pinEntry {
+		pushBlock = 0
+	}
 	for {
 		if pushBlock == 0 {
 			copy(inRegion, reachable)

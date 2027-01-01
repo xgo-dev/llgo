@@ -18,7 +18,7 @@ var (
 	errCorruptPlan  = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 32
+const planCodecVersion uint32 = 33
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a two-envelope binary format: a compact summary envelope (header flags,
@@ -108,6 +108,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 			ff.paramCount != 0,
 			ff.mayRecover,
 			ff.pkgInternal,
+			ff.mayNilFault,
 		))
 		if ff.paramSuspendMask != 0 {
 			dw.WriteUvarint(ff.paramSuspendMask)
@@ -354,7 +355,7 @@ func (p *ProgramFacts) decodeDetails() error {
 		for range nFuncs {
 			k := r.ReadInternedString()
 			ffFlags := r.ReadUvarint()
-			if r.Err() == nil && ffFlags & ^uint64(0x7ff) != 0 {
+			if r.Err() == nil && ffFlags & ^uint64(0xfff) != 0 {
 				r.Failf("invalid FuncFacts flags 0x%x", ffFlags)
 			}
 			var psm uint64
@@ -370,6 +371,7 @@ func (p *ProgramFacts) decodeDetails() error {
 				maySuspend:        ffFlags&(1<<1) != 0,
 				maySafepoint:      ffFlags&(1<<2) != 0,
 				mayPanic:          ffFlags&(1<<3) != 0,
+				mayNilFault:       ffFlags&(1<<11) != 0,
 				mayRecover:        ffFlags&(1<<9) != 0,
 				noNormalSafepoint: ffFlags&(1<<4) != 0,
 				baseMaySuspend:    ffFlags&(1<<5) != 0,

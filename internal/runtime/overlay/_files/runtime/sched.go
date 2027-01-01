@@ -380,7 +380,7 @@ func rtFastrandn(n uint32) uint32 {
 //go:nosplit
 //go:nowritebarrierrec
 func gcWriteBarrier(dst, val unsafe.Pointer) {
-	if rtAtomicLoadRelaxed32(&gcPhase) != gcPhaseMark || dst == nil {
+	if rtAtomicLoadRelaxed32(&gcPhase) != gcPhaseMark || uintptr(dst) < rtFaultMinNonNilAddr {
 		return
 	}
 	oldVal := *(*unsafe.Pointer)(dst)
@@ -400,7 +400,7 @@ func gcWriteBarrier(dst, val unsafe.Pointer) {
 //go:nosplit
 //go:nowritebarrierrec
 func gcWriteBarrierRange(dst unsafe.Pointer, size uintptr) {
-	if rtAtomicLoadRelaxed32(&gcPhase) != gcPhaseMark || dst == nil || size == 0 {
+	if rtAtomicLoadRelaxed32(&gcPhase) != gcPhaseMark || uintptr(dst) < rtFaultMinNonNilAddr || size == 0 {
 		return
 	}
 	gcShadeRangeWords(dst, size)

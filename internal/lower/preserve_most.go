@@ -61,13 +61,13 @@ type preserveMostTarget struct {
 
 func preserveMostTargetForInlineHook(inlineSym string) (preserveMostTarget, bool) {
 	switch inlineSym {
-	case "__llgo.inline.gcWriteBarrier":
+	case "__llgo.inline.gcWriteBarrier", "__llgo.inline.gcWriteBarrierCond":
 		return preserveMostTarget{
 			targetSym: "runtime.gcWriteBarrier",
 			thunkSym:  "__llgo.pm.gcWriteBarrier",
 			noUnwind:  true,
 		}, true
-	case "__llgo.inline.gcWriteBarrierRange":
+	case "__llgo.inline.gcWriteBarrierRange", "__llgo.inline.gcWriteBarrierRangeCond":
 		return preserveMostTarget{
 			targetSym: "runtime.gcWriteBarrierRange",
 			thunkSym:  "__llgo.pm.gcWriteBarrierRange",
@@ -286,8 +286,7 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec, hasPanicOnFault
 			bDone := thunk.AddBlock()
 			gcStateAddr := thunk.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gcPhase")
 			gcState := thunk.AddValue(b0, lir.OpLoad, i32T, 4, "", gcStateAddr)
-			c1 := thunk.AddValue(b0, lir.OpConstInt, i32T, 1, "")
-			on := thunk.AddValue(b0, lir.OpICmp, i1T, lir.ICmpEQ, "", gcState, c1)
+			on := thunk.AddValue(b0, lir.OpTrunc, i1T, 0, "", gcState)
 			cFalse := thunk.AddValue(b0, lir.OpConstInt, i1T, 0, "")
 			unlikelyOn := thunk.AddValue(b0, lir.OpLLVMIntrinsic, i1T, 0, "llvm.expect.i1", on, cFalse)
 			thunk.SetBlock(b0, lir.BlockIf, []ssa.ValueID{unlikelyOn}, []ssa.BlockID{bSlow, bDone})

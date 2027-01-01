@@ -10,7 +10,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
-	"github.com/xgo-dev/llgo/target"
 )
 
 type shadowJob struct {
@@ -37,7 +36,7 @@ type shadowStream struct {
 	facts        *ipa.ProgramFacts
 	tl           *typeLowerer
 	mayRecover   map[string]bool
-	targetSpec   *target.Spec
+	opts         Options
 	prePaths     map[goir.TypeID][][]int
 	inlineCache  *ssa.Cache
 	localCache   ssa.Cache
@@ -53,7 +52,7 @@ func newShadowStream(
 	facts *ipa.ProgramFacts,
 	tl *typeLowerer,
 	mayRecover map[string]bool,
-	targetSpec *target.Spec,
+	opts Options,
 	cache *ssa.Cache,
 ) *shadowStream {
 	s := &shadowStream{
@@ -62,7 +61,7 @@ func newShadowStream(
 		facts:      facts,
 		tl:         tl,
 		mayRecover: mayRecover,
-		targetSpec: targetSpec,
+		opts:       opts,
 		prePaths:   make(map[goir.TypeID][][]int),
 		workers:    min(runtime.GOMAXPROCS(0), 4),
 	}
@@ -80,11 +79,12 @@ func newShadowStream(
 
 func (s *shadowStream) runOne(job shadowJob, cache *ssa.Cache) error {
 	markNoUnwindCalls(s.cgu.Funcs[job.fnIdx], s.facts)
-	if err := applyShadowAndTLS(s.cgu, job.fnIdx, s.tl, job.meta, job.caps, job.restoreLPad, cache, s.prePaths); err != nil {
+	faultPath := job.meta.hasDefer && funcHasDeferFaultPath(s.pkg, s.facts, s.opts, s.cgu.Funcs[job.fnIdx], nil, job.fn.Sym())
+	if err := applyShadowAndTLS(s.cgu, job.fnIdx, s.tl, job.meta, job.caps, job.restoreLPad, faultPath, cache, s.prePaths); err != nil {
 		return err
 	}
-	applyDeferRecoverCallAttrs(s.pkg, s.cgu.Funcs[job.fnIdx], job.fn, job.meta, s.facts, s.mayRecover)
-	applyFuncNoUnwindAttr(s.pkg, s.cgu.Funcs[job.fnIdx], job.fn, job.meta, s.facts, s.targetSpec)
+	applyDeferRecoverCallAttrs(s.pkg, s.cgu.Funcs[job.fnIdx], job.fn, job.meta, s.facts, s.mayRecover, faultPath)
+	applyFuncNoUnwindAttr(s.pkg, s.cgu.Funcs[job.fnIdx], job.fn, job.meta, s.facts, s.opts.Target)
 	applyNoInlineTailCallAttr(s.pkg, s.cgu.Funcs[job.fnIdx], job.fn)
 	return nil
 }

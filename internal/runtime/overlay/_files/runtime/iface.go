@@ -704,7 +704,8 @@ func rtPanicWrap(recvRTTI unsafe.Pointer, methPtr *byte, methLen int) {
 	if pkg != "" {
 		prefix = pkg + "." + short
 	}
-	gopanic(plainError("value method " + prefix + "." + meth + " called using nil *" + short + " pointer"))
+	var e any = plainError("value method " + prefix + "." + meth + " called using nil *" + short + " pointer")
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&e)))
 }
 
 // rtCheckReflectNotInHeap rejects reflection-driven Go-heap allocations of

@@ -17,8 +17,8 @@ const (
 	winExceptionIntDivideByZero uint32 = 0xC0000094
 	winExceptionIntOverflow     uint32 = 0xC0000095
 
-	winFaultMinNonNilAddr uintptr = 0x1000
-	winEFlagsDF           uint32  = 0x400
+	rtFaultMinNonNilAddr uintptr = 0x1000
+	winEFlagsDF          uint32  = 0x400
 
 	winFaultKindMemAddr uint32 = 1
 	winFaultKindNilMem  uint32 = 2
@@ -275,7 +275,7 @@ func rtWinVEHHandler(ep *winExceptionPointers) int32 {
 		}
 		if rtFaultCurrentGPanicOnFault() {
 			kind = winFaultKindMemAddr
-		} else if faultAddr < winFaultMinNonNilAddr {
+		} else if faultAddr < rtFaultMinNonNilAddr {
 			kind = winFaultKindNilMem
 		} else {
 			return winExceptionContinueSearch

@@ -555,7 +555,7 @@ func isInternalDeferRuntimeHelper(sym string) bool {
 		return true
 	}
 	switch sym {
-	case "runtime.setClosureCtx", "runtime.getClosureCtx", "runtime.checkNil":
+	case "runtime.setClosureCtx", "runtime.getClosureCtx", "runtime.checkNil", "runtime.panicNil":
 		return true
 	}
 	return strings.HasPrefix(sym, "runtime.gc") ||
@@ -583,11 +583,11 @@ func isDerivedFromSlot(fn *lir.Func, id ssa.ValueID, slots map[ssa.ValueID]bool)
 }
 
 // applyDeferRecoverCallAttrs enforces call-site frame and fault-recovery
-// preservation at -O2 (called from shadowJobs in lower.go): marks deferred
+// preservation at -O2 (called from shadowStream in lower.go): marks deferred
 // invokes and unwind/recover-wrapper calls FlagNoInline, marks defer_mask
-// volatile, and under SetPanicOnFault also marks deferLiveSlots and
+// volatile, and when hasFaultPath is true also marks deferLiveSlots and
 // gc_shadow_frame accesses volatile.
-func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts, mayRecover map[string]bool) {
+func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts, mayRecover map[string]bool, hasFaultPath bool) {
 	if fn == nil || fn.NumBlocks() == 0 {
 		return
 	}
@@ -618,7 +618,7 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 			liveSlots[slot] = true
 		}
 		addSlot(meta.deferMaskSlot)
-		if facts == nil || facts.HasPanicOnFault() {
+		if hasFaultPath {
 			for _, slot := range meta.deferLiveSlots {
 				addSlot(slot)
 			}
@@ -707,8 +707,8 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 // applyFuncNoUnwindAttr marks fn with lir.AttrNoUnwind when it has no defers
 // and every call in its finalized LIR is proven non-unwinding. When
 // facts.HasPanicOnFault() is true, all defined functions receive the target's
-// fault unwind-table attribute and non-runtime functions omit AttrNoUnwind so
-// calls remain unwindable.
+// fault unwind-table attribute; functions eliding nil checks via hardware page-0
+// traps receive AttrUWTableAsync for exact per-PC forced unwinding.
 func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts, targetSpec *target.Spec) {
 	if fn == nil || fn.NumBlocks() == 0 {
 		return
@@ -718,6 +718,9 @@ func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta
 		if pkg == nil || !pkg.Policy().IsRuntimePkg() {
 			return
 		}
+	}
+	if meta != nil && meta.usedImplicitNilCheck {
+		fn.Spec.Attr |= lir.AttrUWTableAsync
 	}
 	if meta == nil || meta.hasDefer {
 		return

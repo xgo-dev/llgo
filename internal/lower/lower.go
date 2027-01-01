@@ -36,14 +36,10 @@ type Options struct {
 	GCCaps    gc.GCModeCaps
 	CallConv  directive.CallConv
 	Cache     *ssa.Cache
-	// DebugInfo controls whether Stage 6 emits source-location, inline-site,
-	// and (unless LineTablesOnly is set) full DWARF metadata into the CGU.
-	// On native OS targets the driver sets DebugInfo=true unconditionally (with
-	// LineTablesOnly=true when -g was not requested) so Stage 7 can populate
-	// .llgo_pcln for runtime.Caller/CallersFrames/tracebacks; separately,
-	// backend.Options.DebugInfo controls whether full DWARF sections are kept
-	// in the final object file. Like Go's default pclntab before -trimpath,
-	// .llgo_pcln embeds compiler-visible source paths from these line tables.
+	// DebugInfo controls LIR source-loc/inline-site (and when !LineTablesOnly,
+	// full DWARF) emission. Native OS builds set DebugInfo=true (LineTablesOnly
+	// without -g) so backend populates .llgo_pcln; backend.Options.DebugInfo
+	// independently controls final object DWARF retention.
 	DebugInfo                       bool
 	LineTablesOnly                  bool // Emit source locs/inline sites without DWARF types or local vars
 	StringOverrides                 map[string]string
@@ -53,6 +49,7 @@ type Options struct {
 	DisableOpt                      bool // Honor per-package -gcflags=-N (AttrOptNone | AttrNoInline across LTO)
 	OptimizeSize                    bool // -Os/-Oz: outline non-loop write barriers and range WB guards
 	MinSize                         bool // -Oz: outline all write barriers and range WB guards
+	Sanitizer                       bool // -race/-asan/-msan active: keep explicit nil checks
 	DisableSingleThreadCCallElision bool // Force full m.cState isolation even when !UsesGoSpawn
 	SaturatingFloatToInt            bool // Use saturating float-to-int lowering (-gcflags=-d=converthash=qy)
 }
@@ -158,7 +155,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	pl := newPkgLowerer(pkg, cgu, facts, opts, tl)
 	pl.mayRecover = mayRecover
 	liveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
-	shadows := newShadowStream(pkg, cgu, facts, tl, pl.mayRecover, opts.Target, opts.Cache)
+	shadows := newShadowStream(pkg, cgu, facts, tl, pl.mayRecover, opts, opts.Cache)
+	var implicitNilFuncs map[string]bool
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
 		if fn.IsDefined() && liveFuncs != nil && !liveFuncs[fn.Sym()] {
@@ -176,6 +174,12 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			return nil, err
 		}
 		if fnIdx >= 0 && meta != nil {
+			if meta.usedImplicitNilCheck {
+				if implicitNilFuncs == nil {
+					implicitNilFuncs = make(map[string]bool)
+				}
+				implicitNilFuncs[fn.Sym()] = true
+			}
 			fnCaps := opts.GCCaps
 			if pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
 				fnCaps.NeedsShadowRoots = false
@@ -209,18 +213,19 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		return nil, fmt.Errorf("lower coro descs: %w", err)
 	}
 	pl.emitCoroEnsureFrameHelper()
-	lowerReturnFlagEH(cgu, pkg, facts, opts, pl.mayRecover, pl.cCallbackWrappers)
+	lowerReturnFlagEH(cgu, pkg, facts, opts, pl.mayRecover, pl.cCallbackWrappers, implicitNilFuncs)
 	attachRuntimeDeclAttrs(cgu, pl)
 
 	// Attach alwaysinline runtime GC/TLS hooks before freezing CGU (ShardCGU
 	// replicates them on demand into referencing shards).
 	if opts.InlineRuntimeHooks && !opts.DisableInline {
 		if err := gcshadow.AttachRuntimeInlineHooksWithOptions(cgu, pkg.WordSize(), gcshadow.InlineHookOptions{
-			UseNativeTLS: targetSupportsNativeTLS(opts.Target),
-			OptimizeSize: opts.OptimizeSize,
-			MinSize:      opts.MinSize,
-			SkipVerify:   true,
-			Cache:        opts.Cache,
+			UseNativeTLS:          targetSupportsNativeTLS(opts.Target),
+			OptimizeSize:          opts.OptimizeSize,
+			OutlineDenseNonLoopWB: pkg.PkgPath() != "runtime" && TargetSupportsPreserveMostCC(opts.Target),
+			MinSize:               opts.MinSize,
+			SkipVerify:            true,
+			Cache:                 opts.Cache,
 		}); err != nil {
 			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
 		}
@@ -426,6 +431,7 @@ func applyShadowAndTLS(
 	meta *funcLowerMeta,
 	caps gc.GCModeCaps,
 	restoreLPad bool,
+	hasImplicitFault bool,
 	cache *ssa.Cache,
 	prePaths map[goir.TypeID][][]int,
 ) error {
@@ -441,6 +447,7 @@ func applyShadowAndTLS(
 		TLSCalls:               meta.tlsCalls,
 		StackRanges:            meta.stackRanges,
 		HasDefer:               meta.hasDefer,
+		HasImplicitFault:       hasImplicitFault,
 		RestoreShadowTopOnLPad: restoreLPad,
 		DisableResumeTLSParam:  disableResumeTLS,
 		EHSlot:                 meta.ehSlot,

@@ -174,8 +174,15 @@ func main() {
 	if mainArt == nil || mainArt.IR == "" {
 		t.Fatal("missing main package IR")
 	}
-	if strings.Contains(mainArt.IR, "landingpad") || strings.Contains(mainArt.IR, "invoke ") {
-		t.Fatalf("expected pure-Go -O0 defer/recover functions to use Tier-2 Return-Flag EH (0 landingpad/invoke):\n%s", mainArt.IR)
+	for _, line := range strings.Split(mainArt.IR, "\n") {
+		if strings.Contains(line, "invoke ") && !strings.Contains(line, `"runtime.ehFaultAnchor"`) {
+			t.Fatalf("expected pure-Go -O0 defer/recover calls to use Tier-2 Return-Flag EH (only cold ehFaultAnchor may invoke), got: %s", strings.TrimSpace(line))
+		}
+	}
+	mainMod := parseIRModule(mainArt.IR)
+	if strMapFn := mainMod.funcs["main.stringAndMapOpsWithDefer"]; strMapFn == nil ||
+		strings.Contains(strMapFn.raw, "landingpad") || strings.Contains(strMapFn.raw, "invoke ") {
+		t.Fatalf("expected pointer-free main.stringAndMapOpsWithDefer to have 0 landingpad/invoke:\n%v", strMapFn)
 	}
 	if !strings.Contains(mainArt.IR, `"runtime.ehTakeUnwind"`) {
 		t.Fatalf("expected Tier-2 Return-Flag unwind consumer runtime.ehTakeUnwind in main IR:\n%s", mainArt.IR)

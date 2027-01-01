@@ -289,6 +289,7 @@ func ClassifyFlags(cguID, sym string) uint32 {
 	case "runtime.rtRuntimeErrorPanic",
 		"runtime.rtRangeFuncPanic",
 		"runtime.checkNil",
+		"runtime.panicNil",
 		"runtime.checkBounds",
 		"runtime.checkSliceBounds",
 		"runtime.panicdivide",

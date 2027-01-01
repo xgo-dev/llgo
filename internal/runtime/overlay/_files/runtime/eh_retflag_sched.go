@@ -394,7 +394,7 @@ func ehScanFallbackRoots() {
 //go:nowritebarrierrec
 func ehTryPauseStepResume(ex *llgoException) bool {
 	if mp := gTLS.m; mp != nil && !mp.scratchResumeIsRoot {
-		ex.flags |= ehFlagCoroPause
+		ex.flags = (ex.flags &^ ehFlagFault) | ehFlagCoroPause
 		mp.pendingUnwindEx = unsafe.Pointer(ex)
 		mp.scratchResumeStatus = coroUnwind
 		return true

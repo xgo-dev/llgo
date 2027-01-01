@@ -96,14 +96,23 @@ func rtLinuxFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
 //go:nosplit
 //go:norace
 func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
-	if !rtFaultCurrentGPanicOnFault() || uctx == nil {
+	if uctx == nil {
 		rtLinuxFallbackFatal(sig, info, uctx)
 		return
 	}
-
 	var faultAddr uintptr
+	hasAddr := false
 	if info != nil && unsafe.Sizeof(uintptr(0)) == 8 {
 		faultAddr = uintptr(*(*uint64)(unsafe.Add(info, 16)))
+		hasAddr = true
+	}
+	if GOARCH == "arm64" && faultAddr == 0 {
+		faultAddr = uintptr(*(*uint64)(unsafe.Add(uctx, 176)))
+		hasAddr = true
+	}
+	if !rtFaultShouldRecover(rtLinuxIsSyncFault(info), hasAddr, faultAddr) {
+		rtLinuxFallbackFatal(sig, info, uctx)
+		return
 	}
 	panicPC := rtFaultPanicCodePtr()
 	if panicPC == 0 {
@@ -120,9 +129,6 @@ func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		if trampPC == 0 {
 			rtLinuxFallbackFatal(sig, info, uctx)
 			return
-		}
-		if faultAddr == 0 {
-			faultAddr = uintptr(*(*uint64)(unsafe.Add(uctx, 176)))
 		}
 		pc := uintptr(*(*uint64)(unsafe.Add(uctx, 440)))
 		*(*uint64)(unsafe.Add(uctx, 184)) = uint64(faultAddr) // x0 = faultAddr

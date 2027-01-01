@@ -20,7 +20,7 @@ bb0:
   call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   br i1 %v9, label %bb1, label %bb2
 bb1:
-  %v10 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v10 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$0$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v11 = getelementptr inbounds i8, ptr %v10, i64 0
   store ptr %v7, ptr %v11, align 8
   %v12 = ptrtoint ptr @"main.CoroPlainUnwind$resume" to i64
@@ -131,7 +131,7 @@ bb0:
   %v2 = alloca [8 x i8], align 8
   %v3 = alloca [64 x i8], align 8
   %v4 = alloca [8 x i8], align 8
-  %v5 = alloca [64 x i8], align 8
+  %v5 = alloca [64 x i8], align 16
   %v6 = getelementptr i8, ptr %arg2, i64 16
   %v7 = load ptr, ptr %v6, align 8
   %v8 = getelementptr i8, ptr %v7, i64 16
@@ -215,7 +215,7 @@ bb4:
   store ptr null, ptr %v49, align 8
   %v50 = getelementptr i8, ptr %v5, i64 48
   store ptr null, ptr %v50, align 8
-  %v51 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 56, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v51 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 56, ptr @"main.$1$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v52 = getelementptr inbounds i8, ptr %v51, i64 0
   store ptr %v53, ptr %v52, align 8
   %v54 = ptrtoint ptr @"main.CoroDeferUnwind$resume" to i64
@@ -341,7 +341,7 @@ bb0:
   %v3 = alloca [8 x i8], align 8
   %v4 = alloca [8 x i8], align 8
   %v5 = alloca [8 x i8], align 8
-  %v6 = alloca [72 x i8], align 8
+  %v6 = alloca [72 x i8], align 16
   %v7 = getelementptr i8, ptr %arg3, i64 16
   %v8 = load ptr, ptr %v7, align 8
   %v9 = getelementptr i8, ptr %v8, i64 16

@@ -22,6 +22,7 @@ const (
 	ehFlagForeignCxx   uint32 = 1 << 7
 	ehFlagFallback     uint32 = 1 << 8
 	ehFlagHasTrace     uint32 = 1 << 9
+	ehFlagFaultTrace   uint32 = 1 << 10
 
 	ehSlotFlagGoexitActive   uint16 = 1 << 0
 	ehSlotFlagSuperseded     uint16 = 1 << 1
@@ -106,7 +107,7 @@ func ehReleaseEx(ex *llgoException) {
 	if ex == nil {
 		return
 	}
-	if ex.flags&ehFlagFault != 0 {
+	if ex.flags&(ehFlagFault|ehFlagFaultTrace) != 0 {
 		rtClearPanicTrace(unsafe.Pointer(ex))
 	}
 	ehFreeException(ex)

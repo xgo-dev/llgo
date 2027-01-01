@@ -732,8 +732,8 @@ func (fl *funcLowerer) resolveSRetSlot(v goir.Value, ls loweredSig) ssa.ValueID 
 	return callID
 }
 
-// emitNilCheckPtr guards ptr against nil, invoking runtime.checkNil on the trap
-// path (wrapped in BlockInvoke when fl.hasDefer so defers/recover unwind cleanly).
+// emitNilCheckPtr guards ptr against nil, invoking 0-arg runtime.panicNil on
+// the trap path (wrapped in BlockInvoke when fl.hasDefer so defers unwind).
 func (fl *funcLowerer) emitNilCheckPtr(ptr ssa.ValueID, src goir.Value) {
 	if fl.pl.pkg.PkgPath() == "runtime" && fl.goFn.IsNoSplit() {
 		return
@@ -744,7 +744,7 @@ func (fl *funcLowerer) emitNilCheckPtr(ptr ssa.ValueID, src goir.Value) {
 	bTrap := fl.lirFn.AddBlock()
 	bOK := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bTrap, bOK})
-	pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkNil", nilPtr)
+	pCall := fl.lirFn.AddValue(bTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.panicNil")
 	fl.finishPanicBlock(bTrap, pCall, src)
 	fl.curBlk = bOK
 }

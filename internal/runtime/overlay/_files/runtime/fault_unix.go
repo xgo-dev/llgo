@@ -5,7 +5,7 @@ package runtime
 import "unsafe"
 
 // Hardware fault-to-panic error type and shared Unix signal redirection helpers
-// for runtime/debug.SetPanicOnFault.
+// for runtime/debug.SetPanicOnFault and page-0 implicit nil checks.
 
 var rtPanicOnFault bool
 
@@ -29,14 +29,25 @@ func ehLLVMFrameAddress(level int32) unsafe.Pointer
 
 var rtFaultNoTailGuard uint32
 
+// rtFaultMinNonNilAddr is the low-page address guard threshold (matching Go's
+// minZeroPage = 4096) below which synchronous hardware faults on Go threads
+// are converted into Go nil-pointer dereference panics.
+const rtFaultMinNonNilAddr uintptr = 4096
+
 // rtPanicFault is the ucontext redirection target for synchronous SIGSEGV and
-// SIGBUS faults when the current goroutine has panicOnFault enabled.
+// SIGBUS faults when the current goroutine has panicOnFault enabled or hits an
+// unmapped page-0 implicit nil-check dereference.
 //
 //go:noinline
 func rtPanicFault(addr uintptr) {
-	var e any = errorAddressString{
-		msg:  "invalid memory address or nil pointer dereference",
-		addr: addr,
+	var e any
+	if rtFaultCurrentGPanicOnFault() {
+		e = errorAddressString{
+			msg:  "invalid memory address or nil pointer dereference",
+			addr: addr,
+		}
+	} else {
+		e = errorString("invalid memory address or nil pointer dereference")
 	}
 	ehRaiseFaultVal(*(*efaceWord)(unsafe.Pointer(&e)))
 	rtAtomicStoreRelaxed32(&rtFaultNoTailGuard, 1)
@@ -63,4 +74,21 @@ func rtFaultCurrentGPanicOnFault() bool {
 		return gp.panicOnFault
 	}
 	return rtPanicOnFault
+}
+
+// rtFaultShouldRecover reports whether a hardware fault signal should be
+// redirected to rtPanicFault: always when SetPanicOnFault is active, or for
+// synchronous page-0 nil dereferences (< 4096) executing in Go code on a Go M.
+//
+//go:nosplit
+//go:norace
+func rtFaultShouldRecover(isSync, hasAddr bool, faultAddr uintptr) bool {
+	if rtFaultCurrentGPanicOnFault() {
+		return true
+	}
+	mp := gTLS.m
+	if !isSync || !hasAddr || faultAddr >= rtFaultMinNonNilAddr || mp == nil {
+		return false
+	}
+	return int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState)))) == mCStateGo
 }

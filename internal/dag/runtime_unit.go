@@ -122,6 +122,7 @@ func (d *Driver) buildRuntimeUnitCGU(
 	opts.DisableInline = rtGC.DisableInline
 	opts.DisableOpt = rtGC.DisableOpt
 	opts.Race = cfg.Race
+	opts.Sanitizer = cfg.SanitizerEnabled()
 	opts.PGO = prof
 	out, err := cc.GenerateCode(ctx, &compiler.CodegenRequest{
 		Package: front.Package, Facts: plan.Facts, Options: opts, BackendOptions: rtOpts,

@@ -469,7 +469,7 @@ func ehRaiseFaultVal(ef efaceWord) {
 		osExit(2)
 	}
 	ex.panicVal = ef
-	ex.flags |= ehFlagFault
+	ex.flags |= ehFlagFault | ehFlagFaultTrace
 	if slotRaw := ehGetSlot(); slotRaw != nil {
 		slot := (*llgoEHSlot)(slotRaw)
 		if prevEx := slot.ex; prevEx != nil && prevEx != ex && prevEx.flags&(ehFlagGoexit|ehFlagForeignCxx) == 0 {

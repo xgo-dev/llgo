@@ -10,7 +10,7 @@ bb0:
   %v1 = alloca [8 x i8], align 8
   %v2 = alloca [64 x i8], align 8
   %v3 = alloca [8 x i8], align 8
-  %v4 = alloca [32 x i8], align 8
+  %v4 = alloca [32 x i8], align 16
   %v5 = getelementptr i8, ptr %v4, i64 8
   store i32 0, ptr %v5, align 4
   %v6 = getelementptr i8, ptr %v4, i64 12
@@ -101,7 +101,7 @@ bb0:
   %v1 = alloca [8 x i8], align 8
   %v2 = alloca [64 x i8], align 8
   %v3 = alloca [8 x i8], align 8
-  %v4 = alloca [32 x i8], align 8
+  %v4 = alloca [32 x i8], align 16
   %v5 = getelementptr i8, ptr %arg1, i64 16
   %v6 = load ptr, ptr %v5, align 8
   %v7 = getelementptr i8, ptr %v6, i64 16
@@ -205,7 +205,7 @@ bb0:
   %v2 = alloca [64 x i8], align 8
   %v3 = alloca [8 x i8], align 8
   %v4 = alloca [24 x i8], align 8
-  %v5 = alloca [32 x i8], align 8
+  %v5 = alloca [32 x i8], align 16
   %v6 = getelementptr i8, ptr %v5, i64 8
   store i32 0, ptr %v6, align 4
   %v7 = getelementptr i8, ptr %v5, i64 12

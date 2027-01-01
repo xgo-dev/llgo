@@ -51,7 +51,7 @@ func (fl *funcLowerer) postLowerValue(gb goir.Block, vi int, v goir.Value, befor
 		}
 		checkID := ssa.NoValue
 		for id, end := ssa.ValueID(beforeVals), fl.lirFn.NumValues(); int(id) < end; id++ {
-			if lv := fl.lirFn.Value(id); lv.Op == lir.OpCall && lv.AuxSym == "runtime.checkNil" {
+			if lv := fl.lirFn.Value(id); lv.Op == lir.OpCall && (lv.AuxSym == "runtime.panicNil" || lv.AuxSym == "runtime.checkNil") {
 				checkID = id
 				break
 			}

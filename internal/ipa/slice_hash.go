@@ -61,6 +61,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(ff.maySuspend)
 		writeBool(ff.maySafepoint)
 		writeBool(ff.mayPanic)
+		writeBool(ff.mayNilFault)
 		writeBool(ff.mayRecover)
 		writeBool(ff.noNormalSafepoint)
 		writeBool(ff.baseMaySuspend)
@@ -502,6 +503,19 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 	}
 
 	anyChanged := false
+	mergeCallee := func(ff *FuncFacts, cf FuncFacts) bool {
+		changed := (!ff.maySuspend && cf.maySuspend) ||
+			(!ff.maySafepoint && (cf.maySafepoint || cf.maySuspend)) ||
+			(!ff.mayPanic && cf.mayPanic) ||
+			(!ff.mayRecover && cf.mayRecover) ||
+			(!ff.mayNilFault && cf.mayNilFault)
+		ff.maySuspend = ff.maySuspend || cf.maySuspend
+		ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
+		ff.mayPanic = ff.mayPanic || cf.mayPanic
+		ff.mayRecover = ff.mayRecover || cf.mayRecover
+		ff.mayNilFault = ff.mayNilFault || cf.mayNilFault
+		return changed
+	}
 	for _, s := range summaries {
 		if s == nil {
 			continue
@@ -518,14 +532,8 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 				}
 				cf, known := p.funcs[callee]
 				if !known {
-					cf = p.Func(callee)
 					ff := p.funcs[fs.Sym]
-					origSusp, origSP, origPan, origRec := ff.maySuspend, ff.maySafepoint, ff.mayPanic, ff.mayRecover
-					ff.maySuspend = ff.maySuspend || cf.maySuspend
-					ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
-					ff.mayPanic = ff.mayPanic || cf.mayPanic
-					ff.mayRecover = ff.mayRecover || cf.mayRecover
-					if ff.maySuspend != origSusp || ff.maySafepoint != origSP || ff.mayPanic != origPan || ff.mayRecover != origRec || ff.noNormalSafepoint {
+					if mergeCallee(&ff, p.Func(callee)) || ff.noNormalSafepoint {
 						ff.noNormalSafepoint = !ff.maySafepoint && leafLocal[fs.Sym]
 						p.funcs[fs.Sym] = ff
 						anyChanged = true
@@ -533,31 +541,23 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 					continue
 				}
 				callersOf[callee] = append(callersOf[callee], fs.Sym)
-				if cf.maySuspend || cf.maySafepoint || cf.mayPanic || cf.mayRecover {
+				if cf.maySuspend || cf.maySafepoint || cf.mayPanic || cf.mayRecover || cf.mayNilFault {
 					enqueue(callee)
 				}
 			}
-			if ff := p.funcs[fs.Sym]; ff.maySuspend || ff.maySafepoint || ff.mayPanic || ff.mayRecover {
+			if ff := p.funcs[fs.Sym]; ff.maySuspend || ff.maySafepoint || ff.mayPanic || ff.mayRecover || ff.mayNilFault {
 				enqueue(fs.Sym)
 			}
 		}
 	}
 
-	// Each function has three monotone boolean facts (maySuspend, maySafepoint,
-	// mayPanic) that only transition false -> true, so each node is dequeued at
-	// most 3 times and total edge visits are bounded by 3 * E.
 	for head := 0; head < len(queue); head++ {
 		callee := queue[head]
 		inQueue[callee] = false
 		cf := p.funcs[callee]
 		for _, caller := range callersOf[callee] {
 			ff := p.funcs[caller]
-			origSusp, origSP, origPan, origRec := ff.maySuspend, ff.maySafepoint, ff.mayPanic, ff.mayRecover
-			ff.maySuspend = ff.maySuspend || cf.maySuspend
-			ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
-			ff.mayPanic = ff.mayPanic || cf.mayPanic
-			ff.mayRecover = ff.mayRecover || cf.mayRecover
-			if ff.maySuspend != origSusp || ff.maySafepoint != origSP || ff.mayPanic != origPan || ff.mayRecover != origRec {
+			if mergeCallee(&ff, cf) {
 				ff.noNormalSafepoint = !ff.maySafepoint && leafLocal[caller]
 				p.funcs[caller] = ff
 				anyChanged = true
@@ -659,12 +659,14 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 			maySusp := fs.LocalSuspend || fs.HasIndirectCall || unresolvedIface || unresolvedIndirect
 			maySP := fs.LocalSafepoint || maySusp || unresolvedIndirectAny
 			mayPan := fs.LocalMayPanic || fs.HasIndirectCall || unresolvedIface || unresolvedIndirectAny || s.Reach == nil
+			mayNil := fs.LocalMayNilFault || fs.HasIndirectCall || unresolvedIface || unresolvedIndirectAny || s.Reach == nil
 			mayRec := fs.LocalRecover || dynIndirect || unresolvedIface || unresolvedIndirectAny
 			pureIntrinsic := isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym))
 			if pureIntrinsic {
 				maySusp = false
 				maySP = false
 				mayPan = isStdIntrinsicMayPanic(fs.Sym) || (fs.IsDecl && isArchSIMDMayPanic(fs.Sym))
+				mayNil = false
 				mayRec = false
 			}
 			if !fs.IsDecl || !definedFuncs[fs.Sym] {
@@ -676,6 +678,7 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 					maySuspend:        maySusp,
 					maySafepoint:      maySP,
 					mayPanic:          mayPan,
+					mayNilFault:       mayNil,
 					mayRecover:        mayRec,
 					noNormalSafepoint: !maySP && (fs.IsLocallyPureLeaf() || pureIntrinsic),
 					baseMaySuspend:    maySusp,

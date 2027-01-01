@@ -39,7 +39,9 @@ func (fl *funcLowerer) suppressWriteBarrier() bool {
 }
 
 func isWriteBarrierSym(sym string) bool {
-	if sym == "__llgo.inline.gcWriteBarrier" || sym == "__llgo.inline.gcWriteBarrierRange" {
+	switch sym {
+	case "__llgo.inline.gcWriteBarrier", "__llgo.inline.gcWriteBarrierRange",
+		"__llgo.inline.gcWriteBarrierCond", "__llgo.inline.gcWriteBarrierRangeCond":
 		return true
 	}
 	return rtcontract.IsWriteBarrierHelper(sym)

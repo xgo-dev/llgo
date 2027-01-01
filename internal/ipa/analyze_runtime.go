@@ -448,6 +448,7 @@ var rtEHSyms = []string{
 	"runtime.rtPanicFault",
 	"runtime.checkBounds",
 	"runtime.checkNil",
+	"runtime.panicNil",
 	"runtime.checkSliceBounds",
 	"runtime.panicBoundsCode",
 	"runtime.panicdivide",

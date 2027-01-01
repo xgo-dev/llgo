@@ -305,14 +305,22 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 			strings.Contains(rangeDwrap.raw, "runtime.gorecoverDefer") &&
 			!strings.Contains(rangeDwrap.raw, `@"runtime.gorecover"(`),
 		fmt.Sprintf("range-over-func $dwrap (%s) must call runtime.gorecoverDefer", rangeDwrapName))
+	chainOnlyFaultAnchorInvoke := func(raw string) bool {
+		for _, line := range strings.Split(raw, "\n") {
+			if strings.Contains(line, "invoke ") && !strings.Contains(line, `"runtime.ehFaultAnchor"`) {
+				return false
+			}
+		}
+		return true
+	}
 	add("coro_defer_unwind:defer_chain_resume_has_retflag_and_resumeUnwind",
 		chainFn != nil && chainRes != nil && chainResUnw != nil &&
-			!strings.Contains(chainRes.raw, "landingpad") &&
+			chainOnlyFaultAnchorInvoke(chainRes.raw) &&
 			strings.Contains(chainRes.raw, "runtime.ehTakeUnwind") &&
 			strings.Contains(chainRes.raw, "main.$deferChain$resumeUnwind") &&
 			strings.Contains(chainResUnw.raw, "runtime.ehSupersedePanicDeferChild") &&
 			strings.Contains(chainResUnw.raw, "main.$deferChain"),
-		"main.$deferChain$resume must use Return-Flag EH (0 landingpad) calling $resumeUnwind with ehSupersedePanicDeferChild")
+		"main.$deferChain$resume must use Return-Flag EH (only cold ehFaultAnchor may invoke) calling $resumeUnwind with ehSupersedePanicDeferChild")
 
 	// 8. MultiDeferPure control: ZERO $resume/$sb$resume, ZERO $deferUnwind$resume, ZERO coroAllocFrame, ZERO gcAlloc.
 	pureFn := mainMod.funcs["main.MultiDeferPure"]

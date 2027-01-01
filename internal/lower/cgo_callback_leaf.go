@@ -101,6 +101,7 @@ func (pl *pkgLowerer) emitPendingCCallbackTrampolines() error {
 func isAllowedPureLeafColdTrapSym(sym string) bool {
 	switch sym {
 	case "runtime.checkNil",
+		"runtime.panicNil",
 		"runtime.checkBounds",
 		"runtime.checkSliceBounds",
 		"runtime.panicBoundsCode",
@@ -126,6 +127,10 @@ func (pl *pkgLowerer) isAllowedColdTrapCall(fn *lir.Func, b *lir.Block, v *lir.V
 	}
 	if v.AuxSym == "runtime.checkNil" {
 		if v.NumArgs() != 1 || v.Arg(0).Op != lir.OpConstNull {
+			return false
+		}
+	} else if v.AuxSym == "runtime.panicNil" {
+		if v.NumArgs() != 0 {
 			return false
 		}
 	} else {
@@ -485,7 +490,7 @@ func (pl *pkgLowerer) emitZeroGuardColdTrapTrampoline(
 			var nid ssa.ValueID
 			if isColdTrap {
 				thunkSym, thunkSig := pl.ensureColdTrapThunk(v.AuxSym, v)
-				if v.AuxSym == "runtime.checkNil" {
+				if v.AuxSym == "runtime.checkNil" || v.AuxSym == "runtime.panicNil" {
 					nid = dst.AddValue(bid, lir.OpCall, pl.tl.voidT, int64(lir.CCC), thunkSym)
 				} else if needDefer {
 					nid = dst.AddValue(bid, lir.OpCall, pl.tl.voidT, int64(lir.CCC), thunkSym)
@@ -585,7 +590,7 @@ func (pl *pkgLowerer) emitZeroGuardColdTrapTrampoline(
 func (pl *pkgLowerer) ensureColdTrapThunk(trapSym string, callVal *lir.Value) (string, lir.FuncSig) {
 	thunkSym := "__llgo.ctrap." + trapSym
 	var params []lir.ParamSpec
-	if trapSym != "runtime.checkNil" {
+	if trapSym != "runtime.checkNil" && trapSym != "runtime.panicNil" {
 		params = make([]lir.ParamSpec, callVal.NumArgs())
 		for i := range params {
 			params[i] = lir.ParamSpec{TypeID: callVal.Arg(i).TypeID}
@@ -617,7 +622,7 @@ func (pl *pkgLowerer) ensureColdTrapThunk(trapSym string, callVal *lir.Value) (s
 	var trapArgs []ssa.ValueID
 	if trapSym == "runtime.checkNil" {
 		trapArgs = []ssa.ValueID{fn.AddValue(b0, lir.OpConstNull, pl.tl.ptrT, 0, "")}
-	} else {
+	} else if trapSym != "runtime.panicNil" {
 		trapArgs = make([]ssa.ValueID, len(params))
 		for i, ps := range params {
 			trapArgs[i] = fn.AddValue(b0, lir.OpParam, ps.TypeID, int64(i), fmt.Sprintf("p%d", i))

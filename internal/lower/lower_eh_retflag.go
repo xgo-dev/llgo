@@ -33,6 +33,7 @@ func lowerReturnFlagEH(
 	opts Options,
 	mayRecover map[string]bool,
 	cCallbackWrappers map[string]bool,
+	implicitNilFuncs map[string]bool,
 ) {
 	if cgu == nil || opts.Target == nil {
 		return
@@ -46,6 +47,7 @@ func lowerReturnFlagEH(
 	useNativeTLS := targetSupportsNativeTLS(opts.Target)
 	usesNativeEH := targetUsesNativeEH(opts.Target)
 	hasFaultB1 := usesNativeEH && facts != nil && facts.HasPanicOnFault()
+	implicitNilActive := usesNativeEH && supportsImplicitNilCheck(opts)
 	faultUWAttr := faultUWTableAttr(opts.Target)
 	needCxxWalkTable := opts.Target.UsesDwarfEH() && !hasFaultB1 && facts != nil &&
 		(facts.HasCCallback() || facts.ProgramCaps().PluginHostOpenWorld)
@@ -91,12 +93,27 @@ func lowerReturnFlagEH(
 		trackDepth := shouldTrackReturnFlagDepth(pkg, preFn, goFn, facts, mayRecover)
 		needs := scanRetFlagEHNeeds(preFn, facts, cguNoUnwind)
 
+		usedImplicitNil := implicitNilFuncs[sym]
+		fnMayNilFault := implicitNilActive && (usedImplicitNil || isRuntimePkg || funcMayNilFaultForSym(pkg, facts, preFn, implicitNilFuncs, sym))
+		fnFaultB1 := (hasFaultB1 && !isRuntimePkg) || (implicitNilActive && (isRuntimePkg || fnMayNilFault))
+		fnFaultUWAttr := faultUWAttr
+		if !hasFaultB1 {
+			if usedImplicitNil {
+				fnFaultUWAttr = lir.AttrUWTableAsync
+			} else {
+				fnFaultUWAttr = lir.AttrUWTableSync
+			}
+		}
+		needSyncUW := needCxxWalkTable || (fnMayNilFault && (needs.hasUnwindCall || needs.hasTier2EH))
+
 		keepUnwindable := needs.hasNativeTier3 ||
 			(hasFaultB1 && !isRuntimePkg) ||
 			(usesNativeEH && rtcontract.HasAttr(sym, rtcontract.AttrNeedsUnwindTable))
 		if !keepUnwindable {
 			preFn.Spec.Attr |= lir.AttrNoUnwind
-			if needCxxWalkTable {
+			if usedImplicitNil {
+				preFn.Spec.Attr |= lir.AttrUWTableAsync
+			} else if needSyncUW {
 				preFn.Spec.Attr |= lir.AttrUWTableSync
 			}
 		}
@@ -107,8 +124,8 @@ func lowerReturnFlagEH(
 		coroUnwRet := isCoroUnwindRetFunc(pkg, goFn, preFn)
 		postFn, uTLS, uGlobDepth, uFault := rewriteFuncReturnFlagEH(
 			cgu, preFn, types, tlsLayout, facts, cguNoUnwind,
-			trackDepth, useNativeTLS, hasFaultB1 && !isRuntimePkg,
-			faultUWAttr, coroUnwRet, needs, keepUnwindable, needCxxWalkTable,
+			trackDepth, useNativeTLS, fnFaultB1,
+			fnFaultUWAttr, coroUnwRet, needs, keepUnwindable, needSyncUW,
 		)
 		cgu.Funcs[fnIdx] = postFn
 		usedGTLS = usedGTLS || uTLS
@@ -189,9 +206,13 @@ func rewriteFuncReturnFlagEH(
 	var b1TargetOrig, b1AnchorOrig ssa.BlockID = ssa.NoBlock, ssa.NoBlock
 	var b1Tier2Take, b1FaultLP ssa.BlockID
 	var b1Ex2Val, b1Ex3Val ssa.ValueID
+	b1AnchorInTier2 := false
 	if injectB1 {
 		b1TargetOrig = needs.firstTier2LPad
-		b1AnchorOrig = findB1AnchorBlock(preFn, dt, b1TargetOrig)
+		b1AnchorInTier2 = preFnHasTier2PredTo(preFn, rpo, b1TargetOrig)
+		if !b1AnchorInTier2 {
+			b1AnchorOrig = findB1AnchorBlock(preFn, dt, b1TargetOrig)
+		}
 		b1Tier2Take = postFn.AddBlock()
 		b1FaultLP = postFn.AddBlock()
 	}
@@ -384,7 +405,7 @@ func rewriteFuncReturnFlagEH(
 		postID ssa.ValueID
 	}
 	var deferred []deferredArgs
-	b1AnchorEmitted := false
+	b1AnchorEmitted := b1AnchorInTier2
 
 	for _, origBID := range blockOrder {
 		ob := preFn.Block(origBID)
@@ -435,9 +456,13 @@ func rewriteFuncReturnFlagEH(
 					continue
 				}
 				if injectB1 && origBID == b1TargetOrig {
-					ex2 := postFn.AddValue(b1Tier2Take, lir.OpCall, types.ptrT, int64(lir.CCGo), "runtime.ehTakeUnwind")
+					takeBlk := b1Tier2Take
+					if b1AnchorInTier2 {
+						takeBlk = emitB1FaultAnchor(b1Tier2Take)
+					}
+					ex2 := postFn.AddValue(takeBlk, lir.OpCall, types.ptrT, int64(lir.CCGo), "runtime.ehTakeUnwind")
 					postFn.Value(ex2).AddFlags(lir.FlagNoUnwind)
-					postFn.SetBlock(b1Tier2Take, lir.BlockPlain, nil, []ssa.BlockID{curBlk})
+					postFn.SetBlock(takeBlk, lir.BlockPlain, nil, []ssa.BlockID{curBlk})
 					b1Ex2Val = ex2
 
 					rawEx := postFn.AddValue(b1FaultLP, lir.OpLandingPad, types.ptrT, 0, "__llgo_eh_personality")
@@ -464,7 +489,7 @@ func rewriteFuncReturnFlagEH(
 			case lir.OpResume:
 				exArg := valMap[pv.ArgID(0)]
 				emitUnwindCleanup(curBlk, curShadow)
-				if hasFaultB1 && needs.hasTier2LPad {
+				if hasFaultB1 && needs.hasTier2LPad && !coroUnwRet {
 					_ = postFn.AddValue(curBlk, lir.OpCall, types.voidT, int64(lir.CCGo), "runtime.ehResumeFaultOrSetUnwind", exArg)
 				} else {
 					setU := postFn.AddValue(curBlk, lir.OpCall, types.voidT, int64(lir.CCGo), "runtime.ehSetUnwind", exArg)

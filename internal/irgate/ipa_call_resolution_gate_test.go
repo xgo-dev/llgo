@@ -198,10 +198,10 @@ func main() {
 // TestE2E_IPACallResolutionIRGate locks down end-to-end LLVM IR codegen for
 // unified IPA call-target resolution across ParamCallMask, ParamIfaceCalls,
 // FactoryClosureCalls (via ImmutableGlobalFactory), and immutable globals:
-//  1. Pure callers emit nounwind with zero runtime.gcPush* and zero EH
-//     landingpads even around defer (deferAroundPureCB).
-//  2. Panicking/recovering callbacks and interface receivers omit nounwind
-//     and preserve invoke+landingpad unwind edges (deferAroundPanicCB).
+//  1. Pure callers emit nounwind call sites with zero runtime.gcPush* and zero
+//     EH unwind checks around defer (deferAroundPureCB).
+//  2. Panicking/recovering callbacks and interface receivers omit call-site
+//     nounwind and preserve Tier-1 return-flag unwind edges (deferAroundPanicCB).
 func TestE2E_IPACallResolutionIRGate(t *testing.T) {
 	t.Parallel()
 	drv, be := sharedTestDriverWithBackend(t)
@@ -283,24 +283,48 @@ func TestE2E_IPACallResolutionIRGate(t *testing.T) {
 		t.Errorf("main.deferAroundPureCB must NOT emit invoke around pure callback caller:\n%s", deferPureIR)
 	}
 
-	for _, sym := range []string{
-		"main.callPanicCB",
-		"main.callRecoverCB",
-		"main.callPanicIface",
-		"main.callPanicFactory",
+	for _, tc := range []struct {
+		sym      string
+		callFrag string
+	}{
+		{"main.callPanicCB", `call i64 @"main.applyChecked"`},
+		{"main.callRecoverCB", `call i64 @"main.applyChecked"`},
+		{"main.callPanicIface", `call i64 @"main.runIfaceChecked"`},
+		{"main.callPanicFactory", `call i64 (i64, ptr)`},
 	} {
-		fnIR := llvm.ExtractFuncIR(mainArt.IR, sym)
+		fnIR := llvm.ExtractFuncIR(mainArt.IR, tc.sym)
 		if fnIR == "" {
-			t.Fatalf("missing IR for %s", sym)
+			t.Fatalf("missing IR for %s", tc.sym)
 		}
-		if irFuncHasAttr(mainArt.IR, fnIR, "nounwind") {
-			t.Errorf("%s must NOT carry nounwind:\n%s", sym, fnIR)
+		found := false
+		for _, line := range strings.Split(fnIR, "\n") {
+			if strings.Contains(line, tc.callFrag) {
+				found = true
+				if strings.Contains(line, "nounwind") {
+					t.Errorf("%s call site must NOT carry nounwind:\n%s", tc.sym, fnIR)
+				}
+			}
+		}
+		if !found {
+			t.Errorf("%s missing expected call %q:\n%s", tc.sym, tc.callFrag, fnIR)
 		}
 	}
 
 	deferPanicIR := llvm.ExtractFuncIR(mainArt.IR, "main.deferAroundPanicCB")
-	if deferPanicIR == "" || !strings.Contains(deferPanicIR, "invoke ") || !strings.Contains(deferPanicIR, "landingpad ") {
-		t.Errorf("main.deferAroundPanicCB must retain invoke+landingpad:\n%s", deferPanicIR)
+	if deferPanicIR == "" || !strings.Contains(deferPanicIR, `runtime.ehTakeUnwind`) {
+		t.Errorf("main.deferAroundPanicCB must retain Tier-1 return-flag unwind check:\n%s", deferPanicIR)
+	}
+	foundPanicCall := false
+	for _, line := range strings.Split(deferPanicIR, "\n") {
+		if strings.Contains(line, `call i64 @"main.callPanicCB"`) {
+			foundPanicCall = true
+			if strings.Contains(line, "nounwind") {
+				t.Errorf("main.deferAroundPanicCB callPanicCB call must NOT carry nounwind:\n%s", deferPanicIR)
+			}
+		}
+	}
+	if !foundPanicCall {
+		t.Errorf("main.deferAroundPanicCB missing call to main.callPanicCB:\n%s", deferPanicIR)
 	}
 
 	if runtime.GOOS != "windows" && runtime.GOARCH != "wasm" {

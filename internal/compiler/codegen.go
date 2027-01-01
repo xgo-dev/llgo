@@ -55,6 +55,7 @@ type LowerOptions struct {
 	OptimizeSize                    bool
 	FastO0                          bool
 	Race                            bool
+	Sanitizer                       bool
 	DebugInfo                       bool
 	LineTablesOnly                  bool
 	StringOverrides                 map[string]string
@@ -332,7 +333,7 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 		LineTablesOnly: o.LineTablesOnly, StringOverrides: o.StringOverrides,
 		HideInternalSymbols: o.HideInternalSymbols, InlineRuntimeHooks: o.InlineRuntimeHooks,
 		DisableInline: o.DisableInline, DisableOpt: o.DisableOpt,
-		OptimizeSize: o.OptimizeSize, MinSize: o.MinSize,
+		OptimizeSize: o.OptimizeSize, MinSize: o.MinSize, Sanitizer: o.Sanitizer,
 		SaturatingFloatToInt:            o.SaturatingFloatToInt,
 		DisableSingleThreadCCallElision: o.DisableSingleThreadCCallElision,
 	})

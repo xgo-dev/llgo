@@ -186,6 +186,7 @@ func rtIsDeferUnwindSymName(name string) bool {
 const rtSkipLogicalFuncNames = "runtime.rtRuntimeErrorPanic\x00" +
 	"runtime.rtRangeFuncPanic\x00" +
 	"runtime.checkNil\x00" +
+	"runtime.panicNil\x00" +
 	"runtime.checkBounds\x00" +
 	"runtime.checkSliceBounds\x00" +
 	"runtime.panicdivide\x00" +

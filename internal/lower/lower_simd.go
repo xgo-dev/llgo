@@ -121,7 +121,7 @@ func (pl *pkgLowerer) synthesizeArchSIMDDecl(lirFn *lir.Func, goFn goir.Func, ls
 		bTrap := lirFn.AddBlock()
 		bOK := lirFn.AddBlock()
 		lirFn.SetBlock(se.CurBlk, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bTrap, bOK})
-		pCall := lirFn.AddValue(bTrap, lir.OpCall, pl.tl.voidT, int64(lir.CCGo), "runtime.checkNil", nilPtr)
+		pCall := lirFn.AddValue(bTrap, lir.OpCall, pl.tl.voidT, int64(lir.CCGo), "runtime.panicNil")
 		lirFn.Value(pCall).AddFlags(lir.FlagCold)
 		lirFn.SetBlock(bTrap, lir.BlockUnreachable, nil, nil)
 		se.CurBlk = bOK
