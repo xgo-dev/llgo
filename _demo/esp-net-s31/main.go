@@ -68,39 +68,34 @@ func connectWifi() (uint32, bool) {
 	println("net: target ch", int(target.Channel), "rssi", int(target.Rssi))
 	events := wifi.Subscribe(wifi.EvStaConnected, wifi.EvStaDisconnected, wifi.EvGotIP)
 	defer events.Close()
+	guard := wifi.NewDirectConnectGuard(target.Bssid, int(target.Channel))
+	defer guard.Close()
 	deadline := time.Now().Add(30 * time.Second)
 	var ip uint32
-	for attempt := 0; attempt < 5 && ip == 0 && time.Now().Before(deadline); attempt++ {
-		if rc := wifi.DirectConnect(target.Bssid, int(target.Channel)); rc != 0 {
-			println("net: direct connect rc", int(rc))
-		}
-		for time.Now().Before(deadline) {
-			got := false
-			for {
-				ev, err := events.Next(0)
-				if err != nil {
-					break
-				}
-				if ev.Kind == wifi.EvGotIP && ev.IP != 0 {
-					ip = ev.IP
-					got = true
-					break
-				}
-				if ev.Kind == wifi.EvStaDisconnected {
-					println("net: disconnected reason", ev.Aux, "attempt", attempt)
-					got = true
-					break
-				}
-			}
-			if ip != 0 {
+	if rc := guard.Arm(); rc != 0 {
+		println("net: direct connect rc", int(rc))
+	}
+	for ip == 0 && time.Now().Before(deadline) {
+		for {
+			ev, err := events.Next(0)
+			if err != nil {
 				break
 			}
-			if got {
-				time.Sleep(500 * time.Millisecond)
+			if ev.Kind == wifi.EvGotIP && ev.IP != 0 {
+				ip = ev.IP
 				break
 			}
-			time.Sleep(50 * time.Millisecond)
+			if ev.Kind == wifi.EvStaDisconnected {
+				println("net: disconnected reason", ev.Aux)
+			}
 		}
+		if ip != 0 {
+			break
+		}
+		if rc, rearmed := guard.Poll(3000); rearmed {
+			println("net: rearm rc", int(rc))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	if ip == 0 {
 		println("net: no ip")
