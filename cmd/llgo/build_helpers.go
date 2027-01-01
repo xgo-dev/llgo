@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -44,8 +43,8 @@ func executeBuildSession(
 }
 
 // tryBuildNonMainPackages handles `llgo build` on non-main library packages
-// (matching `go build ./libpkg` and `go build -o out.a file.go`) without
-// attempting to link a main executable.
+// (matching `go build ./libpkg`, `go build -o out.a file.go`, and
+// `go build -o <dir> ./libpkg`) via the driver's cached non-main build path.
 func tryBuildNonMainPackages(
 	ctx context.Context,
 	drv *dag.Driver,
@@ -66,22 +65,10 @@ func tryBuildNonMainPackages(
 			return false, 0
 		}
 	}
-	emitObj := cfg.OutputPath != "" && len(graph.Roots) == 1
-	arts, metrics, err := drv.InspectPackages(ctx, cfg, emitObj, patterns...)
+	metrics, err := drv.BuildNonMainPackages(ctx, cfg, graph, patterns...)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo build: %v\n", err)
 		return true, 1
-	}
-	if emitObj {
-		root := graph.Roots[0]
-		if art := arts[root.PkgPath]; art != nil && len(art.Object) > 0 {
-			if info, statErr := os.Stat(cfg.OutputPath); statErr != nil || !info.IsDir() {
-				if err := writeFileAtomic(cfg.OutputPath, art.Object, 0o644); err != nil {
-					fmt.Fprintf(stderr, "llgo build: write %s: %v\n", cfg.OutputPath, err)
-					return true, 1
-				}
-			}
-		}
 	}
 	if fl.verbose {
 		printMetrics(stderr, metrics)

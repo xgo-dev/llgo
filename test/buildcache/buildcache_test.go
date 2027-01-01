@@ -69,7 +69,7 @@ func parseTelemetry(t *testing.T, stderr string) buildTelemetry {
 			out.depSummariesDecoded, _ = strconv.Atoi(v)
 		case k == "pkgs_loaded":
 			out.pkgsLoaded, _ = strconv.Atoi(v)
-		case strings.HasPrefix(k, "pkgs_") && strings.HasSuffix(k, "2"):
+		case k == "pkgs_stage2":
 			out.pkgsFrontend, _ = strconv.Atoi(v)
 		case k == "cgus_rebuilt":
 			out.cgusRebuilt, _ = strconv.Atoi(v)
@@ -102,20 +102,15 @@ func loadTraceEvents(t *testing.T, tracePath string) []traceEvent {
 }
 
 // frontendBuiltPkgs returns packages that executed GoIR compilation in trace
-// events (spans carrying args.pkg whose name ends with ":"+pkg and is not
-// a codegen/lower/midend/cgo/asm span).
+// events (complete spans with cat=="stage2" and name=="stage2:"+pkg).
 func frontendBuiltPkgs(events []traceEvent) map[string]int {
 	counts := make(map[string]int)
 	for _, ev := range events {
-		if ev.Ph != "X" || ev.Args == nil {
+		if ev.Ph != "X" || ev.Cat != "stage2" || ev.Args == nil {
 			continue
 		}
 		pkg, _ := ev.Args["pkg"].(string)
-		if pkg == "" || !strings.HasSuffix(ev.Name, ":"+pkg) {
-			continue
-		}
-		prefix := strings.TrimSuffix(ev.Name, ":"+pkg)
-		if strings.HasSuffix(prefix, "2") {
+		if pkg != "" && ev.Name == "stage2:"+pkg {
 			counts[pkg]++
 		}
 	}
