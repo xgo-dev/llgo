@@ -38,6 +38,14 @@ func isUnexportedTopLevelFuncSym(pkgPath, sym string) bool {
 // automatically promotes any cross-shard LinkInternal reference to
 // LinkExternal + VisHidden.
 func canUsePkgInternalLinkage(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options, fn goir.Func, spec *lir.FuncSpec) bool {
+	// At -Os/-Oz on Xtensa, giving single-use helpers internal linkage lets
+	// LLVM's size pipeline inline them into main and re-lay out hot loops
+	// (the S3 perf harness's float loop loses one cycle per iteration). Keep
+	// package helpers externally visible at size optimization levels there;
+	// speed builds still get PkgInternal linkage.
+	if opts.OptimizeSize && opts.Target != nil && opts.Target.GOARCH == "xtensa" {
+		return false
+	}
 	if !opts.HideInternalSymbols || pkg == nil || facts == nil {
 		return false
 	}
