@@ -27,7 +27,8 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `chipinfo` | C3, S3, S31 | eFuse model/revision/MAC and SPI flash JEDEC ID via RDID |
 | `wallclock` | C3, S3, S31 | Settable bare-metal wall clock anchored via `runtime.SetWallTime` (SNTP/TLS) |
 | `dac` | S3, S31 | 8-bit DAC API (S3 RTC DAC on GPIO17/18; S31 LP_DAC) |
-| `wifi` | C3 flash | Experimental Wi-Fi radio binding and setup probe; no IP stack yet (C `internal/radio` glue + ESP-IDF C3 blobs) |
+| `wifi` | C3 flash | Experimental Wi-Fi radio binding, trusted hardware entropy and STA association (C `internal/radio` glue + ESP-IDF C3 blobs) |
+| `lwip` | C3 flash | Bare-metal lwIP 2.2.0 netif/DHCP stack; shares the C3 radio arena and registers station netif hooks |
 | `bmperf` | C3, S3, S31 | Bare-metal cycle counter and spin helpers |
 | `internal/flash` | C3, S3, S31 | Cache-safe SPI flash read/write/erase (ROM primitives in sibling C) and ESP-IDF partition table lookup |
 | `nvs` | C3, S3, S31 | NVS v2 key-value store on a flash partition (pure-Go store engine, fixed default offsets when no partition table entry names an NVS partition) |
@@ -43,13 +44,12 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `lpcore` | S3, S31 | LP core (ULP-RISC-V on S3, LP core on S31) image load, run, stop and wakeup sources |
 | `core1` | S3, S31 | Second HP core boot and one-job work slot; hardware side only (the runtime has no core-1 worker binding yet) |
 
-`wifi` is an experimental C3 flash setup probe: the radio bring-up state
-machine and the shared C glue are host-testable, but there is no lwIP/DHCP
-stack and station/AP association is disabled until the target has a trusted
-entropy source. The remaining higher-level packages from the old branch
-(`ota`, the network stack/TLS, Bluetooth and the full radio stacks) are not
-ported yet: they still need stdlib that the bare-metal runtime does not
-provide yet.
+`wifi` is an experimental C3 flash binding: the radio bring-up state
+machine, trusted hardware entropy source and STA association are available;
+`lwip` provides the C3 bare-metal netif/DHCP stack and registers its hooks
+through the radio package. The remaining higher-level packages from the old
+branch (`ota`, TLS, Bluetooth and the full radio stacks) are not ported yet:
+they still need stdlib that the bare-metal runtime does not provide yet.
 
 `sleep` and `pm` carry the register tables, the sleep flow and the policy
 layer (host-testable with fake register windows). The old runtime hooks that
