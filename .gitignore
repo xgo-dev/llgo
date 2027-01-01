@@ -13,6 +13,9 @@
 !pkg/esp/internal/mbedtls/_lib/*.a
 !pkg/esp/internal/mbedtls/_lib-f/*.a
 !pkg/esp/internal/mbedtls/_lib-s3/*.a
+!pkg/esp/internal/opus/_lib/*.a
+!pkg/esp/internal/opus/_lib-s3/*.a
+pkg/esp/internal/opus/scripts/obj*/
 
 test.db
 demo.ll

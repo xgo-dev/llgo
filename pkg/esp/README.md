@@ -34,6 +34,8 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `ws` | all (host tests); C3 flash on device | Pure-Go RFC 6455 WebSocket client over the transport `Conn` interface; SHA-1/base64 in-package, automatic ping/pong and close handshake |
 | `sntp` | C3 flash | SNTP client over `pkg/esp/net` UDP; anchors `pkg/esp/wallclock` / `runtime.SetWallTime` |
 | `internal/mbedtls` | C3, S3, S31 (archives) | Prebuilt mbedTLS 4.1.1 archives and headers (`_lib` RV32IMC, `_lib-f` RV32F, `_lib-s3` Xtensa) with reproducible build scripts and MANIFEST |
+| `opus` | C3, S3, S31 | Fixed-point Opus codec binding (encode/decode S16 PCM, packet-loss concealment, bitrate/complexity/frame-size ctls); prebuilt archives via `internal/opus` |
+| `internal/opus` | C3, S3, S31 (archives) | Prebuilt fixed-point Opus archives and headers (`_lib` C3/S31, `_lib-s3` Xtensa) with MANIFEST |
 | `bmperf` | C3, S3, S31 | Bare-metal cycle counter and spin helpers |
 | `internal/flash` | C3, S3, S31 | Cache-safe SPI flash read/write/erase (ROM primitives in sibling C) and ESP-IDF partition table lookup |
 | `ota` | C3 flash, S31 flash | OTA application update: partition/otadata handling, streaming image validation (chip, flash mode, checksum, SHA-256) and HTTP(S) download via `pkg/esp/net`/`tls`; host-testable fake flash and connections |

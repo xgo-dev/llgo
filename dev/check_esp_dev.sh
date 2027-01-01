@@ -25,8 +25,8 @@
 # `-tags esp32s3` and `-tags esp32s31`, all coverage-gated),
 # an llgo build matrix of `_demo/esp-hello-dev` and `_demo/esp-periph-dev`
 # (gpio + i2c + spi + uart plus link probes for wdt/twai/lpcore/core1/fs/nvs/sdcard/usbhost/lcd/camera/sleep/pm)
-# across the ESP32-C3/S3/S31 targets, a C3 flash-basic link probe for TLS,
-# and the
+# across the ESP32-C3/S3/S31 targets, C3 flash-basic link probe for TLS,
+# opus link/roundtrip probes for C3/S3/S31, and the
 # emulator checks: a hello smoke (esp32c3-emu by default) and an optional
 # ESP32-S31 main-return regression with an IDF boot fixture.
 #
@@ -309,6 +309,16 @@ if [[ "$quick" != 1 ]]; then
 			tail -n 20 "$log" | sed 's/^/  /'
 			fail=1
 		fi
+		for target in esp32c3-flash-basic esp32s3 esp32s31-flash; do
+			log="$tmp/build-esp-opus-dev-$target.log"
+			if (cd "$root/_demo/esp-opus-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -o "$tmp/esp-opus-dev-$target.elf" .) >"$log" 2>&1; then
+				echo "PASS build esp-opus-dev ($target)"
+			else
+				echo "FAIL build esp-opus-dev ($target)"
+				tail -n 20 "$log" | sed 's/^/  /'
+				fail=1
+			fi
+		done
 	fi
 
 	if [[ "$no_emu" != 1 ]]; then

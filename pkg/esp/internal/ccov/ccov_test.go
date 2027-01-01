@@ -194,6 +194,7 @@ var cExcluded = []cExclusion{
 		path:   "pkg/esp/espnow/espnow_glue_esp32c3.c",
 		reason: "C3 ESP-NOW glue over the vendor libespnow.a stack and esp_wifi/esp_now headers; callbacks copy into a static SPSC ring and require C3 radio/ROM linking, no host path",
 	},
+	{path: "pkg/esp/opus/opus_glue.c", reason: "Opus handle-table/glue over the prebuilt bare-metal fixed-point archive; requires a target codec archive and bare-metal allocation, no host path"},
 	{path: "pkg/esp/lwip/altcp.c", reason: "vendored lwIP 2.2.0 source; requires bare-metal OSAL/SoC integration and is validated by C3 hardware/emulation, no host harness"},
 	{path: "pkg/esp/lwip/altcp_alloc.c", reason: "vendored lwIP 2.2.0 source; requires bare-metal OSAL/SoC integration and is validated by C3 hardware/emulation, no host harness"},
 	{path: "pkg/esp/lwip/altcp_tcp.c", reason: "vendored lwIP 2.2.0 source; requires bare-metal OSAL/SoC integration and is validated by C3 hardware/emulation, no host harness"},
