@@ -38,6 +38,7 @@ var (
 	gcPercentVal      int64
 	gcPercentSet      bool
 	gcInProgress      uint32
+	gcHeapCapacity    uintptr // bare-metal heap window; 0 on hosts/unbounded
 	gcDeadSpans       *gcSpan
 	gcDeadSpanBytes   uint64
 )
@@ -101,8 +102,9 @@ func gcMaybeTrigger(allocBytes uintptr) {
 	}
 	live := rtAtomicLoad64(&gcLiveBytes)
 	add := uint64(allocBytes)
-	if live > maxU64-add || live+add >= target {
-		if gcLimiterShouldDefer(live, add) {
+	heapFull := gcHeapCapacity != 0 && gcOSHeapBytes+cframeOSBytes+8*1024 > uint64(gcHeapCapacity)
+	if live > maxU64-add || live+add >= target || heapFull {
+		if !heapFull && gcLimiterShouldDefer(live, add) {
 			return
 		}
 		gcCollect()

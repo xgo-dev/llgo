@@ -690,6 +690,13 @@ func rtSetMemoryLimit(in int64) int64 {
 //go:nosplit
 func gcEffectivePercent() int64 {
 	if !gcPercentSet {
+		if !gcIsNativeOS() {
+			// Bounded bare-metal heaps are often only a few tens of KiB and
+			// cannot grow to GOGC's default 2x live target; collect at a
+			// smaller growth step so dead spans are reclaimed before the
+			// bump window is exhausted.
+			return 10
+		}
 		return 100
 	}
 	return gcPercentVal
