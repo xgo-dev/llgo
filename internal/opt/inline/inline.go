@@ -315,10 +315,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		opts.OptimizeSize = false
 	}
 	lim := resolveInlineLimits(opts)
-	pgoProf := opts.PGO
-	if pgoProf == nil && len(opts.HotEdges) == 0 {
-		pgoProf = lookupBoundPGO(opts.Target)
-	}
+	pgoProf := opts.PGO.WithIndexes()
 
 	typeIdx := goir.NewTypeMapper(pkg)
 	order, localCallCount, localAddrTaken := bottomUpFuncOrder(pkg)

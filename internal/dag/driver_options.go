@@ -422,14 +422,6 @@ func effectiveAutoPGOOptLevel(cfg build.Config, spec *target.Spec, pgoProf *pgo.
 	return cfg.OptLevel
 }
 
-func bindBuildPGO(spec *target.Spec, prof *pgo.Profile) (*target.Spec, func()) {
-	if spec == nil || prof == nil {
-		return spec, func() {}
-	}
-	cp := *spec
-	return &cp, compiler.BindPGO(&cp, prof)
-}
-
 func setupBuildPGOAndCover(
 	cfg build.Config,
 	spec *target.Spec,
@@ -439,30 +431,17 @@ func setupBuildPGOAndCover(
 	cacheDir string,
 	graph *packages.Graph,
 	preloaded *packages.Graph,
-) (*target.Spec, *pgo.Profile, [32]byte, func(), error) {
+) (*pgo.Profile, [32]byte, error) {
 	pgoProf, pgoDigest, err := resolveBuildPGO(cfg, graph.Roots[0])
 	if err != nil {
-		return spec, nil, [32]byte{}, func() {}, err
+		return nil, [32]byte{}, err
 	}
-	boundSpec, unbind := bindBuildPGO(spec, pgoProf)
 	if isBuildCoverEnabled(cfg) && preloaded == nil {
-		if err := instrumentBuildGraphForCover(cfg, boundSpec, goTC, effectiveTags, effectiveOverlay, cacheDir, graph); err != nil {
-			unbind()
-			return spec, nil, [32]byte{}, func() {}, err
+		if err := instrumentBuildGraphForCover(cfg, spec, goTC, effectiveTags, effectiveOverlay, cacheDir, graph); err != nil {
+			return nil, [32]byte{}, err
 		}
 	}
-	return boundSpec, pgoProf, pgoDigest, unbind, nil
-}
-
-func finalizeBuildSpecPGO(spec *target.Spec, cfg build.Config, prof *pgo.Profile, unbind func()) (*target.Spec, func()) {
-	finalSpec := applySanitizerCFlags(spec, cfg)
-	if finalSpec != spec && prof != nil {
-		if unbind != nil {
-			unbind()
-		}
-		return bindBuildPGO(finalSpec, prof)
-	}
-	return finalSpec, unbind
+	return pgoProf, pgoDigest, nil
 }
 
 func mixL2InlineCostKey(l2Key [32]byte, maxInlineCost int32) [32]byte {

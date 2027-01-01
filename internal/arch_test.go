@@ -121,7 +121,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/opt/escape":                 {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/preempt":                {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/prove":                  {allowedModuleImports: []string{"internal/ssa", "internal/goir"}},
-	"internal/opt":                        {allowedModuleImports: []string{"directive", "target", "internal/ssa", "internal/goir", "internal/ipa", "internal/opt/devirtualize", "internal/opt/ehlocal", "internal/opt/inline", "internal/opt/preempt", "internal/opt/escape", "internal/opt/prove"}},
+	"internal/opt":                        {allowedModuleImports: []string{"directive", "target", "internal/ssa", "internal/goir", "internal/ipa", "internal/pgo", "internal/opt/devirtualize", "internal/opt/ehlocal", "internal/opt/inline", "internal/opt/preempt", "internal/opt/escape", "internal/opt/prove"}},
 	"internal/coro":                       {allowedModuleImports: []string{"internal/bitvec", "internal/ssa", "internal/goir", "internal/ipa", "internal/runtime/gc"}},
 	"internal/lower/typelayout":           {allowedModuleImports: []string{"directive", "target", "internal/goir", "internal/lir"}},
 	"internal/lower/reflectdata":          {allowedModuleImports: []string{"directive", "target", "internal/goir", "internal/lir", "internal/lower/typelayout"}},

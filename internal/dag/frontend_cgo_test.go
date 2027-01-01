@@ -158,7 +158,7 @@ func TestFrontendFlagOnlyAndTimings(t *testing.T) {
 		overlay := map[string][]byte{path: []byte(src)}
 		trace := newTraceRecorder(true)
 		drv := &Driver{compiler: &timedFrontend{start: trace.origin.Add(5 * time.Millisecond)}}
-		_, l2, _, timing, err := drv.compileStage12Package(t.Context(), cfg, spec, nil, nil, nil, overlay, newOverlayIndex(overlay), node, "p", [32]byte{}, [32]byte{}, int64(len(src)), depExportLookup{}, nil, trace, 0)
+		_, l2, _, timing, err := drv.compileStage12Package(t.Context(), cfg, spec, nil, nil, nil, nil, overlay, newOverlayIndex(overlay), node, "p", [32]byte{}, [32]byte{}, int64(len(src)), depExportLookup{}, nil, trace, 0)
 		if err != nil {
 			t.Fatal(err)
 		}

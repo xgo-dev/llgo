@@ -256,20 +256,13 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 	work := r.Package.Derive()
 	path := work.PkgPath()
 	o := r.Options
-	// PGO bindings are keyed by target pointer. Scope the binding to this
-	// action so local calls can run concurrently and replay and exec do not
-	// rely on the driver's in-memory registry.
-	if o.PGO != nil {
-		spec := *o.Target
-		o.Target = &spec
-		defer BindPGO(o.Target, o.PGO.WithIndexes())()
-	}
 	opts := opt.Options{
 		Target:        o.Target,
 		DisableInline: o.DisableInline || o.DisableOpt,
 		OptimizeSize:  o.OptimizeSize,
 		FastO0:        o.FastO0,
 		Race:          o.Race,
+		PGO:           o.PGO.WithIndexes(),
 	}
 	lookup := bodyLookup{source: r.Bodies, blocked: o.BlockedInlinePkgs}
 	if r.Bodies != nil && !opts.DisableInline {
@@ -426,12 +419,8 @@ const (
 	CoroNone      = coro.ModeNone
 )
 
-func BindPGO(spec *target.Spec, prof *pgo.Profile) func() {
-	return inline.BindPGO(spec, prof)
-}
-
-func PGOInlineCostLimit(spec *target.Spec, pkgPath string) int32 {
-	return inline.PGOInlineCostLimit(spec, pkgPath)
+func PGOInlineCostLimit(prof *pgo.Profile, pkgPath string) int32 {
+	return inline.PGOInlineCostLimit(prof, pkgPath)
 }
 
 func TargetSupportsSwiftSelfTLS(spec *target.Spec) bool {

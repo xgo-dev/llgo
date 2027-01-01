@@ -1,65 +1,22 @@
 package inline
 
-import (
-	"sync"
-
-	"github.com/xgo-dev/llgo/internal/pgo"
-	"github.com/xgo-dev/llgo/target"
-)
+import "github.com/xgo-dev/llgo/internal/pgo"
 
 // DefaultHotMaxCost is the default PGO-boosted inline cost ceiling (4x default).
 const DefaultHotMaxCost int32 = DefaultMaxCost * 4
 
-var (
-	boundPGOMu sync.RWMutex
-	boundPGO   = make(map[*target.Spec]*pgo.Profile)
-)
-
-// BindPGO binds prof to a build-scoped *target.Spec pointer so downstream
-// inline.Run invocations receiving that spec automatically apply PGO hot-edge
-// budgets without mutating shared driver state. Callers MUST defer the returned
-// unbind function.
-func BindPGO(spec *target.Spec, prof *pgo.Profile) func() {
-	if spec == nil || prof == nil {
-		return func() {}
-	}
-	boundPGOMu.Lock()
-	boundPGO[spec] = prof
-	boundPGOMu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			boundPGOMu.Lock()
-			delete(boundPGO, spec)
-			boundPGOMu.Unlock()
-		})
-	}
-}
-
-func lookupBoundPGO(spec *target.Spec) *pgo.Profile {
-	if spec == nil {
-		return nil
-	}
-	boundPGOMu.RLock()
-	prof := boundPGO[spec]
-	boundPGOMu.RUnlock()
-	return prof
-}
-
-// PGOInlineCostLimit returns DefaultHotMaxCost when spec has a bound PGO
-// profile with at least one hot callee in pkgPath, or 0 otherwise (preserving
-// the canonical default inline ceiling).
-func PGOInlineCostLimit(spec *target.Spec, pkgPath string) int32 {
-	if prof := lookupBoundPGO(spec); prof != nil && prof.HasHotCalleeInPkg(pkgPath) {
+// PGOInlineCostLimit returns DefaultHotMaxCost when prof has at least one hot
+// callee in pkgPath, or 0 otherwise (preserving the canonical default inline
+// ceiling).
+func PGOInlineCostLimit(prof *pgo.Profile, pkgPath string) int32 {
+	if prof != nil && prof.HasHotCalleeInPkg(pkgPath) {
 		return DefaultHotMaxCost
 	}
 	return 0
 }
 
-// IsPGOHotFunc reports whether sym has hot CPU profile weight in the PGO
-// profile bound to spec.
-func IsPGOHotFunc(spec *target.Spec, sym string) bool {
-	prof := lookupBoundPGO(spec)
+// IsPGOHotFunc reports whether sym has hot CPU profile weight in prof.
+func IsPGOHotFunc(prof *pgo.Profile, sym string) bool {
 	if prof == nil || sym == "" {
 		return false
 	}
