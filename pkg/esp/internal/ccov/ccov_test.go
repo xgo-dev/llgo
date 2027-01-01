@@ -190,6 +190,10 @@ var cExcluded = []cExclusion{
 		path:   "pkg/esp/internal/flash/flash_esp32s31.c",
 		reason: "IRAM-resident flash driver calling ROM spiflash/cache primitives at fixed addresses with RISC-V CSR interrupt masking; no host path",
 	},
+	{
+		path:   "pkg/esp/espnow/espnow_glue_esp32c3.c",
+		reason: "C3 ESP-NOW glue over the vendor libespnow.a stack and esp_wifi/esp_now headers; callbacks copy into a static SPSC ring and require C3 radio/ROM linking, no host path",
+	},
 	{path: "pkg/esp/lwip/altcp.c", reason: "vendored lwIP 2.2.0 source; requires bare-metal OSAL/SoC integration and is validated by C3 hardware/emulation, no host harness"},
 	{path: "pkg/esp/lwip/altcp_alloc.c", reason: "vendored lwIP 2.2.0 source; requires bare-metal OSAL/SoC integration and is validated by C3 hardware/emulation, no host harness"},
 	{path: "pkg/esp/lwip/altcp_tcp.c", reason: "vendored lwIP 2.2.0 source; requires bare-metal OSAL/SoC integration and is validated by C3 hardware/emulation, no host harness"},
