@@ -226,24 +226,19 @@ func rtChooseReflectRetShape(info rtReflectSigInfo, stackRetBytes uint32, regArg
 		}
 	}
 	if GOARCH == "arm" {
-		// LLVM RetCC_ARM_AAPCS_VFP returns <=4 integer words (r0..r3) and <=8
-		// VFP floats directly in registers; >4 int words or >8 floats use hidden
-		// sret in r0.
+		// LLVM RetCC_ARM_AAPCS_Common returns <=4 integer words (r0..r3)
+		// sequentially (including split i64 halves, without even-register
+		// alignment); >4 int words demote to hidden sret in r0. Keep float
+		// returns on sret (ARM packs float32 pairs into s0/s1 inside d0 rather
+		// than d0/d1; VFP float-register reflectcall dispatch is not wired).
 		if info.retKnown {
-			if info.retIntWords > 4 || info.retFloatWords > 8 {
+			if info.retIntWords > 4 || info.retFloatWords > 0 {
 				return rtRetShapeSRet
 			}
-		} else if info.retIntWords > 4 || info.retFloatWords > 8 || (info.retFloatWords == 0 && stackRetBytes > 16) {
+		} else if info.retIntWords > 4 || info.retFloatWords > 0 || stackRetBytes > 16 {
 			return rtRetShapeSRet
 		}
-		switch info.retFloatWords {
-		case 1:
-			return rtRetShapeFloat1
-		case 2:
-			return rtRetShapeFloat2
-		default:
-			return rtRetShapeDefault
-		}
+		return rtRetShapeDefault
 	}
 	return rtRetShapeDefault
 }

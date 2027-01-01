@@ -129,7 +129,7 @@ func rtPlanCCGoReturn(ftyp *rtABIFuncType) rtCCGoRetPlan {
 		case "386":
 			plan.hiddenSRet = totalInts > 3 || totalFloats > 2
 		case "arm":
-			plan.hiddenSRet = totalInts > 4 || totalFloats > 8
+			plan.hiddenSRet = totalInts > 4 || totalFloats > 0
 		}
 	}
 	plan.usesSRet = plan.explicitSRet || plan.hiddenSRet
@@ -544,6 +544,9 @@ func (w *rtCCGoRetWriter) writeValue(t *rtABIType, src unsafe.Pointer) {
 		w.writeIntWord(uintptr(*(*uint32)(src)))
 	case abi.Int64, abi.Uint64:
 		if rtMakeFuncPtrSize == 4 {
+			// Both RetCC_X86_32_C and RetCC_ARM_AAPCS_Common assign split i64
+			// return halves sequentially (no even-register alignment on ARM
+			// returns, unlike CC_ARM_AAPCS parameter passing).
 			w.writeIntWord(uintptr(*(*uint32)(src)))
 			w.writeIntWord(uintptr(*(*uint32)(unsafe.Add(src, 4))))
 		} else {

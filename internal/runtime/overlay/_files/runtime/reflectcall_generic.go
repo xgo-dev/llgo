@@ -179,44 +179,15 @@ func rtReflectCallDispatch(fn, stackArgs unsafe.Pointer, stackArgsSize, stackRet
 		}
 	}
 
-	switch shape {
-	case rtRetShapeFloat1:
-		var f func(
-			uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
-			uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
-		) (uintptr, uintptr, uintptr, uintptr, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, r3, rf0 := f(
-			args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-			args[8], args[9], args[10], args[11], args[12], args[13], args[14], args[15],
-		)
-		intBuf := [4]uintptr{r0, r1, r2, r3}
-		fltBuf := [1]uint64{rtReflectFloat64ToBits(rf0)}
-		rtReflectFinishWideGenericRegs(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, intBuf[:], fltBuf[:])
-	case rtRetShapeFloat2:
-		var f func(
-			uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
-			uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
-		) (uintptr, uintptr, uintptr, uintptr, float64, float64)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, r3, rf0, rf1 := f(
-			args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-			args[8], args[9], args[10], args[11], args[12], args[13], args[14], args[15],
-		)
-		intBuf := [4]uintptr{r0, r1, r2, r3}
-		fltBuf := [2]uint64{rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1)}
-		rtReflectFinishWideGenericRegs(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, intBuf[:], fltBuf[:])
-	default:
-		var f func(
-			uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
-			uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
-		) (uintptr, uintptr, uintptr, uintptr)
-		*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-		r0, r1, r2, r3 := f(
-			args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
-			args[8], args[9], args[10], args[11], args[12], args[13], args[14], args[15],
-		)
-		intBuf := [4]uintptr{r0, r1, r2, r3}
-		rtReflectFinishWideGenericRegs(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, intBuf[:], nil)
-	}
+	var f func(
+		uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
+		uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr, uintptr,
+	) (uintptr, uintptr, uintptr, uintptr)
+	*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+	r0, r1, r2, r3 := f(
+		args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7],
+		args[8], args[9], args[10], args[11], args[12], args[13], args[14], args[15],
+	)
+	intBuf := [4]uintptr{r0, r1, r2, r3}
+	rtReflectFinishWideGenericRegs(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, intBuf[:], nil)
 }

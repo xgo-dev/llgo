@@ -276,6 +276,9 @@ func rtReflectReadCCGoRegsToMem(t *rtABIType, dst unsafe.Pointer, intRegs []uint
 		*(*uint32)(dst) = uint32(v)
 	case abi.Int64, abi.Uint64:
 		if ws == 4 {
+			// Both RetCC_X86_32_C and RetCC_ARM_AAPCS_Common assign split i64
+			// return halves sequentially (unlike CC_ARM_AAPCS arguments, ARM
+			// returns do not align i64 to an even register pair).
 			lo, ok1 := rtReflectReadIntReg(intRegs, ii)
 			hi, ok2 := rtReflectReadIntReg(intRegs, ii)
 			if !ok1 || !ok2 {

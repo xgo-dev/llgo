@@ -1,10 +1,12 @@
 package overlay_test
 
 import (
+	"bytes"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	gotypes "go/types"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
@@ -13,6 +15,37 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 )
+
+func extractIRFuncBody(t *testing.T, ir, sym string) string {
+	t.Helper()
+	quoted := `@"` + sym + `"(`
+	plain := `@` + sym + `(`
+	pos := 0
+	for {
+		idx := strings.Index(ir[pos:], "define ")
+		if idx < 0 {
+			t.Fatalf("runtime IR missing definition of %s", sym)
+		}
+		lineStart := pos + idx
+		if lineStart > 0 && ir[lineStart-1] != '\n' {
+			pos = lineStart + len("define ")
+			continue
+		}
+		lineEnd := strings.IndexByte(ir[lineStart:], '\n')
+		if lineEnd < 0 {
+			t.Fatalf("runtime IR malformed definition header for %s", sym)
+		}
+		header := ir[lineStart : lineStart+lineEnd]
+		if strings.Contains(header, quoted) || strings.Contains(header, plain) {
+			end := strings.Index(ir[lineStart:], "\n}\n")
+			if end < 0 {
+				t.Fatalf("runtime IR malformed body for %s", sym)
+			}
+			return ir[lineStart : lineStart+end]
+		}
+		pos = lineStart + lineEnd + 1
+	}
+}
 
 // TestABI32DwarfEHAndWin386ReturnFlagEH verifies:
 //   - Issue #3692 / #3280 (linux/386): __llgo_eh_personality sets the i386 EH
@@ -198,6 +231,94 @@ func TestABI32ReflectCallReturnShapesAndWasmNativePtr(t *testing.T) {
 		art := getSharedRuntimeIR(t, spec, fullOpenWorldConfig(backend.OptO2), backend.OptO2)
 		if !strings.Contains(art.ir, "{ i32, i32, i32, i32 }") {
 			t.Fatal("linux/arm runtime IR missing 4-word register return { i32, i32, i32, i32 } for reflectcall")
+		}
+		for _, forbid := range []string{"{ i32, i32, i32, i32, double }", "{ i32, i32, i32, i32, double, double }"} {
+			if strings.Contains(art.ir, forbid) {
+				t.Fatalf("linux/arm runtime IR must keep float returns on sret, found %s", forbid)
+			}
+		}
+
+		// Verify rtChooseReflectRetShape on linux/arm routes >4 int words or
+		// any float return (>0) to rtRetShapeSRet (i8 3) and never emits
+		// rtRetShapeFloat1 (i8 6) / rtRetShapeFloat2 (i8 7) or >8 float check.
+		chooseBody := extractIRFuncBody(t, art.ir, "runtime.rtChooseReflectRetShape")
+		hasSGT := func(body, rhs string) bool {
+			for _, line := range strings.Split(body, "\n") {
+				if strings.Contains(line, "icmp sgt i32 ") && strings.HasSuffix(strings.TrimSpace(line), ", "+rhs) {
+					return true
+				}
+			}
+			return false
+		}
+		if !hasSGT(chooseBody, "4") || !hasSGT(chooseBody, "0") {
+			t.Fatalf("linux/arm rtChooseReflectRetShape missing >4 int / >0 float checks:\n%s", chooseBody)
+		}
+		if hasSGT(chooseBody, "8") {
+			t.Fatalf("linux/arm rtChooseReflectRetShape must not use >8 float threshold:\n%s", chooseBody)
+		}
+		for _, forbid := range []string{"ret i8 6", "ret i8 7"} {
+			if strings.Contains(chooseBody, forbid) {
+				t.Fatalf("linux/arm rtChooseReflectRetShape must not contain %q:\n%s", forbid, chooseBody)
+			}
+		}
+
+		// Verify rtPlanCCGoReturn on linux/arm matches emitReflectMakeFuncARM32
+		// (hiddenSRet for totalInts > 4 || totalFloats > 0, never > 8).
+		planBody := extractIRFuncBody(t, art.ir, "runtime.rtPlanCCGoReturn")
+		if hasSGT(planBody, "8") {
+			t.Fatalf("linux/arm rtPlanCCGoReturn must not use >8 float threshold:\n%s", planBody)
+		}
+		if !hasSGT(planBody, "4") || !hasSGT(planBody, "0") {
+			t.Fatalf("linux/arm rtPlanCCGoReturn missing >4 int / >0 float hiddenSRet checks:\n%s", planBody)
+		}
+	})
+
+	t.Run("LinuxARMInt64ReturnSequentialRegs", func(t *testing.T) {
+		t.Parallel()
+		clangPath, err := exec.LookPath("clang")
+		if err != nil {
+			t.Skipf("clang unavailable: %v", err)
+		}
+		// Lock down LLVM RetCC_ARM_AAPCS_Common ground truth: unlike CC_ARM_AAPCS
+		// arguments, multi-value i64 returns pack sequentially into r0..r3 without
+		// even-register alignment (so {i32, i64} -> r0, r1, r2 and {i32, i64, i32}
+		// -> r0, r1, r2, r3 with no hidden sret).
+		const probeIR = `
+define { i32, i64 } @ret_i32_i64() {
+  ret { i32, i64 } { i32 11, i64 8589934595 }
+}
+define { i32, i64, i32 } @ret_i32_i64_i32() {
+  ret { i32, i64, i32 } { i32 11, i64 8589934595, i32 22 }
+}
+`
+		cmd := exec.Command(clangPath, "--target=armv7-unknown-linux-gnueabihf", "-O2", "-x", "ir", "-", "-S", "-o", "-")
+		cmd.Stdin = strings.NewReader(probeIR)
+		var out, errBuf bytes.Buffer
+		cmd.Stdout = &out
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			errTxt := errBuf.String()
+			if strings.Contains(errTxt, "unable to create target") || strings.Contains(errTxt, "unknown target") ||
+				strings.Contains(errTxt, "No available targets") || strings.Contains(errTxt, "unsupported target") {
+				t.Skipf("clang lacks armv7-unknown-linux-gnueabihf target: %s", strings.TrimSpace(errTxt))
+			}
+			t.Fatalf("clang armv7 probe failed: %v\n%s", err, errTxt)
+		}
+		asm := out.String()
+		for _, want := range []string{
+			"ret_i32_i64:",
+			"ret_i32_i64_i32:",
+			"mov\tr0, #11",
+			"mov\tr1, #3",
+			"mov\tr2, #2",
+			"mov\tr3, #22",
+		} {
+			if !strings.Contains(asm, want) {
+				t.Fatalf("LLVM armv7 RetCC probe missing %q:\n%s", want, asm)
+			}
+		}
+		if strings.Contains(asm, "str\t") {
+			t.Fatalf("LLVM armv7 {i32, i64, i32} unexpectedly spilled to hidden sret:\n%s", asm)
 		}
 	})
 
