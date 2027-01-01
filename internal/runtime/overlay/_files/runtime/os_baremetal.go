@@ -37,13 +37,6 @@ var (
 	bmHeapLimit  uintptr
 	bmHeapInited bool
 	bmFreeHead   uintptr
-	// Optional PSRAM extension of the bare-metal heap (S31). The SRAM bump
-	// window stays the primary segment; when it fills, osAllocPages falls
-	// back to this range and adds it to gcHeapCapacity.
-	bmPsramBase  uintptr
-	bmPsramCur   uintptr
-	bmPsramLimit uintptr
-	bmPsramTried bool
 	bmRandState  uint64 = 0x9e3779b97f4a7c15
 	// Bare-metal wall clock anchor. When bmWallSet is true,
 	// osWalltimeNs returns bmWallBase + the current monotonic reading;
@@ -107,22 +100,6 @@ func bmSleepNsHook(ns int64) {
 //go:nosplit
 func bmTicksPerUsHook() uint32 { return 0 }
 
-// Optional external RAM range supplied by boards that bring up PSRAM. The
-// weak defaults return 0, so other bare-metal targets keep the SRAM-only
-// bump heap. S31's esp32s31-psram.c provides the strong C hooks.
-//
-//go:linkname bmPsramHeapStart C.llgo_psram_heap_start
-//llgointernal:weak
-//go:noinline
-//go:nosplit
-func bmPsramHeapStart() uintptr { return 0 }
-
-//go:linkname bmPsramHeapEnd C.llgo_psram_heap_end
-//llgointernal:weak
-//go:noinline
-//go:nosplit
-func bmPsramHeapEnd() uintptr { return 0 }
-
 // llgo_baremetal_idle_wait_ns is the optional board idle wait. Boards that
 // can light-sleep (S3/S31) provide a strong C implementation that calls the
 // weak llgo_baremetal_idle_light_sleep hook exported by pkg/esp/pm and falls
@@ -158,37 +135,6 @@ func bmInitHeap() {
 	bmHeapCur = bmHeapBase
 	bmHeapLimit = base + uintptr(len(bmFallbackHeap))
 	bmSetHeapCapacity(bmHeapLimit - bmHeapBase)
-}
-
-//go:nosplit
-func bmInitPsram() {
-	if bmPsramTried {
-		return
-	}
-	bmPsramTried = true
-	start := bmPsramHeapStart()
-	end := bmPsramHeapEnd()
-	if start == 0 || end <= start {
-		return
-	}
-	base := (start + 7) &^ 7
-	limit := end &^ 7
-	if limit <= base {
-		return
-	}
-	// Fixed PSRAM layout shared with the wake-word glue: [0, 1 MiB) holds
-	// the srmodels container read through llgo_psram_heap_start, [1 MiB,
-	// 5 MiB) is espsr's newlib sbrk arena, and the collector heap starts at
-	// 5 MiB. Keep the three ranges disjoint.
-	const psramReserve = uintptr(5 << 20)
-	if limit-base <= psramReserve {
-		return
-	}
-	base += psramReserve
-	bmPsramBase = base
-	bmPsramCur = base
-	bmPsramLimit = limit
-	bmSetHeapCapacity((bmHeapLimit - bmHeapBase) + (limit - base))
 }
 
 //go:nosplit
@@ -249,15 +195,7 @@ func osAllocPages(size uintptr) unsafe.Pointer {
 		bmHeapCur += aligned
 		return p
 	}
-	bmInitPsram()
-	if bmPsramBase != 0 && bmPsramCur <= bmPsramLimit && aligned <= bmPsramLimit-bmPsramCur {
-		p := unsafe.Pointer(bmPsramCur)
-		bmPsramCur += aligned
-		memclrNoHeapPointers(p, aligned)
-		return p
-	}
-	println("osAllocPages fail size/used/cap", int(aligned), int((bmHeapCur-bmHeapBase)+(bmPsramCur-bmPsramBase)), int((bmHeapLimit-bmHeapBase)+(bmPsramLimit-bmPsramBase)))
-	return nil
+	return osAllocPagesSlow(aligned)
 }
 
 //go:nosplit
@@ -348,9 +286,6 @@ func AddBaremetalClockTicks(ticks uint32) {
 }
 
 //go:nosplit
-func osNanotime() int64 { return bmNanotimeHook() + bmClockOffsetNs }
-
-//go:nosplit
 //go:nowritebarrierrec
 //go:norace
 func osSignalNanotime() int64 { return osNanotime() }
@@ -380,18 +315,6 @@ func osGetRandom(dst *byte, n uintptr) {
 
 //go:nosplit
 func osSleepNs(ns int64) { bmSleepNsHook(ns) }
-
-// osIdleWaitNs waits for the scheduler's idle park. On bare metal it first
-// lets a light-sleep hook park the CPU (and compensate the clock) when the
-// wait is long enough; otherwise it keeps the existing busy-wait path.
-//
-//go:nosplit
-func osIdleWaitNs(ns int64) {
-	if ns <= 0 {
-		return
-	}
-	bmIdleWaitNsHook(ns)
-}
 
 //go:nosplit
 func osYield() {}
