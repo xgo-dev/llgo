@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"syscall"
@@ -481,6 +482,65 @@ func runBrowserServerForRun(binPath string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+func hasConfiguredFlash(spec *target.Spec) bool {
+	if spec == nil {
+		return false
+	}
+	if m := strings.TrimSpace(spec.FlashMethod); m != "" {
+		return !strings.EqualFold(m, "command") || strings.TrimSpace(spec.FlashCommand) != ""
+	}
+	return strings.TrimSpace(spec.FlashCommand) != ""
+}
+
+func validateHostRunTarget(spec *target.Spec, fl *runCLIFlags) error {
+	return validateRunTarget(spec, fl, runtime.GOOS, runtime.GOARCH)
+}
+
+func validateRunTarget(spec *target.Spec, fl *runCLIFlags, hostGOOS, hostGOARCH string) error {
+	if spec == nil {
+		return nil
+	}
+	if fl != nil && strings.TrimSpace(fl.execProg) != "" {
+		return nil
+	}
+	useBrowser := (fl != nil && fl.browser) ||
+		(spec.IsWasm() && spec.GOOS == "js" &&
+			(fl == nil || !fl.emulator) && strings.TrimSpace(spec.Emulator) == "")
+	if useBrowser {
+		return nil
+	}
+	useEmulator := (fl != nil && fl.emulator) ||
+		(strings.TrimSpace(spec.Emulator) != "" &&
+			(spec.IsWasm() || (spec.IsBareMetal() && !hasConfiguredFlash(spec))))
+	if useEmulator {
+		return nil
+	}
+	if spec.IsBareMetal() && hasConfiguredFlash(spec) {
+		return nil
+	}
+	if spec.IsWasm() {
+		hint := `pass -exec <runner> or use "llgo build"`
+		if spec.GOOS == "wasip1" {
+			hint = `pass -target=wasi, -exec <runner>, or use "llgo build"`
+		}
+		return fmt.Errorf("cannot execute %s/%s binary directly on %s/%s host (%s)",
+			spec.GOOS, spec.GOARCH, hostGOOS, hostGOARCH, hint)
+	}
+	if spec.IsBareMetal() {
+		name := spec.Name
+		if name == "" {
+			name = spec.GOOS + "/" + spec.GOARCH
+		}
+		return fmt.Errorf("cannot execute bare-metal target %q on %s/%s host without an emulator or flash method (pass -exec <runner> or use \"llgo build\")",
+			name, hostGOOS, hostGOARCH)
+	}
+	if (spec.GOOS != "" && spec.GOOS != hostGOOS) || (spec.GOARCH != "" && spec.GOARCH != hostGOARCH) {
+		return fmt.Errorf("cannot execute cross-compiled target %s/%s on %s/%s host without -exec or a configured emulator (use \"llgo build\" to cross-compile, or pass -exec <runner>)",
+			spec.GOOS, spec.GOARCH, hostGOOS, hostGOARCH)
+	}
+	return nil
+}
+
 func runBinaryFileName(spec *target.Spec) string {
 	if spec == nil {
 		return "llgo-run-bin"
@@ -519,7 +579,7 @@ func executeRunTarget(
 
 	useEmulator := fl.emulator ||
 		(strings.TrimSpace(fl.execProg) == "" && spec != nil && strings.TrimSpace(spec.Emulator) != "" &&
-			(spec.IsWasm() || (spec.IsBareMetal() && flash.EffectiveMethod(spec, "") == "")))
+			(spec.IsWasm() || (spec.IsBareMetal() && !hasConfiguredFlash(spec))))
 	if useEmulator {
 		cmd, err := buildEmulatorCommand(spec, binPath, progArgs, fl.port, fl.baudRate, llgoRoot, cfg.CacheDir, fileEnv, stderr)
 		if err != nil {
@@ -541,7 +601,7 @@ func executeRunTarget(
 		return 0
 	}
 
-	if strings.TrimSpace(fl.execProg) == "" && spec != nil && spec.IsBareMetal() && flash.EffectiveMethod(spec, "") != "" {
+	if strings.TrimSpace(fl.execProg) == "" && spec != nil && spec.IsBareMetal() && hasConfiguredFlash(spec) {
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 		opts := flash.Options{

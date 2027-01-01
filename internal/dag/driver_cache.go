@@ -24,7 +24,7 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v55"
+	driverConfigRevision     = "llgo-driver-v56"
 	diskFrontendCacheVersion = 27
 )
 
@@ -597,7 +597,7 @@ func shardManifestConfig(pkgCfg [32]byte, opts lir.ShardOptions) [32]byte {
 
 func computePreAsmKey(l2Key [32]byte, sigs map[string]plan9asm.FuncSig, goAsmH string, aliases map[string]string) [32]byte {
 	h := sha256.New()
-	writeLenStr(h, "llgo-pre-asm-v5")
+	writeLenStr(h, "llgo-pre-asm-v6")
 	h.Write(l2Key[:])
 	writeLenStr(h, goAsmH)
 	writeU64(h, uint64(len(aliases)))
