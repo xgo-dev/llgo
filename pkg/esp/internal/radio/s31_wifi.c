@@ -358,10 +358,16 @@ int32_t espradio_s31_wifi_init(void) {
          * side only marks itself ready. WiFi-only builds read zero and take
          * the arm path here. */
         extern uint32_t coex_pti_tab_ptr;
+        extern uint8_t coex_pti_tab[];
         if (coex_pti_tab_ptr == 0) {
             (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
             (void)coex_pre_init();
             (void)coex_init();
+            /* Publish the shared arming marker: coex_pti_tab_ptr is the
+             * fixed slot the baseband time-grant loop reads, and it also
+             * tells a later Bluedroid bring-up that coex must not be
+             * re-initialized under the running WiFi driver. */
+            coex_pti_tab_ptr = (uint32_t)(uintptr_t)coex_pti_tab;
         }
         s_coex_ready = true;
     }

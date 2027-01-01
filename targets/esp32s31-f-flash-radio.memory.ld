@@ -2,5 +2,10 @@
 # Radio builds opt in through this target; plain esp32s31-f-flash leaves the
 # arena empty and gives the slack to the Go heap.
 
-S31_OSAL_ARENA_RESERVE = 131072;
+/* radio/s31_arena.c contributes a 60 KiB .wifiarena placeholder; add
+ * 84 KiB here to provide a 144 KiB OSAL SRAM window. WiFi + BT/BLE
+ * coexistence needs the extra headroom beyond the 128 KiB WiFi-only setup:
+ * the controller's SRAM-only packed-pointer allocations and vendor task
+ * stacks exhaust 128 KiB, causing small btdm allocations to fail. */
+S31_OSAL_ARENA_RESERVE = 86016;
 INCLUDE "targets/esp32s31-f-flash.memory.ld"

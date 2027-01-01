@@ -119,9 +119,9 @@ func backingStack(depth uint32) (stack []byte, top uintptr) {
 	// tinygogc.Alloc panic at the fourth task). The stacks live for the
 	// library session and never free, so the arena is the right owner;
 	// they also drop out of the GC scan set entirely.
-	p := cTaskStackAlloc(uint32(n))
+	p := cTaskBackingStackAlloc(uint32(n))
 	if p == 0 {
-		cfatal("task stack arena exhausted")
+		cfatal("task backing stack exhausted")
 	}
 	stack = unsafe.Slice((*byte)(unsafe.Pointer(p)), int(n))
 	top = p + n - 32
@@ -130,6 +130,9 @@ func backingStack(depth uint32) (stack []byte, top uintptr) {
 
 //go:linkname cTaskStackAlloc C.llgo_osal_task_stack_alloc
 func cTaskStackAlloc(n uint32) uintptr
+
+//go:linkname cTaskBackingStackAlloc C.llgo_osal_task_backing_stack_alloc
+func cTaskBackingStackAlloc(n uint32) uintptr
 
 func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int32 {
 	if fn == 0 || handleOut == 0 {

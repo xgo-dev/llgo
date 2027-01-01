@@ -923,6 +923,16 @@ void *llgo_osal_task_stack_alloc(unsigned long size) {
     return p;
 }
 
+/* Backing storage for the synthetic task TCB we hand to Bluedroid. The
+ * actual vendor task runs on the vendortask stack; this buffer is only the
+ * legal stack range the blob may switch to for controller/coex callbacks.
+ * It is not a running task stack, so it can use the general arena's
+ * PSRAM-first allocation and keep the scarce internal-SRAM arena for the
+ * packed-pointer BT allocations and real vendortask stacks. */
+void *llgo_osal_task_backing_stack_alloc(unsigned long size) {
+    return osal_arena_malloc((size_t)size);
+}
+
 /* Paired with llgo_osal_task_stack_alloc: vendor-task stacks that fall back
  * to the OSAL arena are owned by the arena, so return them to its free list
  * instead of leaking a block on every repeated vendortask.Run. */

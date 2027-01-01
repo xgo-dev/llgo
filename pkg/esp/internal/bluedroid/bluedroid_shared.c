@@ -148,17 +148,19 @@ esp_err_t llgo_bluedroid_acquire(void) {
     }
 
     if (!s_coex_armed) {
-        (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
-        (void)coex_pre_init();
-        (void)coex_init();
-        /* Publish the PTI table pointer the ROM slot holds. The BB's power/
-         * time-grant loop reads coex_pti_tab_ptr through this fixed slot; a
-         * null/stale value leaves the baseband waiting for a grant - the
-         * radio scheduler never starts (esp-radio's btdm2 sets this same
-         * pointer explicitly for the S31). */
-        {
-            extern uint8_t coex_pti_tab[];
-            extern uint32_t coex_pti_tab_ptr;
+        extern uint8_t coex_pti_tab[];
+        extern uint32_t coex_pti_tab_ptr;
+        /* WiFi on S31 arms the same coex module and publishes this marker
+         * (radio/s31_wifi.c). A second coex_init here resets the grant
+         * scheduler and the BB/PTI state under the running WiFi driver. */
+        if (coex_pti_tab_ptr == 0) {
+            (void)esp_coex_adapter_register(&g_coex_adapter_funcs);
+            (void)coex_pre_init();
+            (void)coex_init();
+            /* Publish the PTI table pointer the ROM slot holds. The BB's
+             * power/time-grant loop reads coex_pti_tab_ptr through this
+             * fixed slot; a null/stale value leaves the baseband waiting
+             * for a grant - the radio scheduler never starts. */
             coex_pti_tab_ptr = (uint32_t)(uintptr_t)coex_pti_tab;
         }
         s_coex_armed = 1;
