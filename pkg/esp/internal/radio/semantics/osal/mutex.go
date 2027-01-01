@@ -1,12 +1,12 @@
 package osal
 
-import "sync"
+import "github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/spinlock"
 
 // Mutex is a recursive mutex with the C3/S31 OSAL owner discipline. The
 // owner is the calling task identity; a second task cannot enter until the
 // owner fully unwinds its recursion count.
 type Mutex struct {
-	state   sync.Mutex
+	state   spinlock.Lock
 	owner   TaskID
 	count   uint32
 	deleted bool

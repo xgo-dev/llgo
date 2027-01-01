@@ -1,12 +1,12 @@
 package osal
 
-import "sync"
+import "github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/spinlock"
 
 // Queue is the target-neutral byte-item queue semantic. Target adapters may
 // keep their own storage (the C3 C queue, S31's ring) but use these rules for
 // capacity, front/back insertion, copy bounds, timeout and delete behavior.
 type Queue struct {
-	mu       sync.Mutex
+	mu       spinlock.Lock
 	capacity int
 	itemSize int
 	storage  []byte

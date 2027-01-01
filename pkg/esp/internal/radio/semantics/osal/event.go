@@ -1,13 +1,13 @@
 package osal
 
-import "sync"
+import "github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/spinlock"
 
 // EventGroup mirrors the OSAL event-group contract shared by both targets:
 // SetBits/ClearBits return the resulting mask and Wait returns the snapshot
 // observed when the condition became true (before clear-on-exit), or the last
 // snapshot on timeout/yield failure.
 type EventGroup struct {
-	mu      sync.Mutex
+	mu      spinlock.Lock
 	bits    uint32
 	deleted bool
 }

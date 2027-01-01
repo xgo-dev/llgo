@@ -4,7 +4,7 @@
 // transitions and counters so both sides can be tested on the host.
 package netif
 
-import "sync"
+import "github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/spinlock"
 
 // IDF error codes used by the C netif adapters.
 const (
@@ -20,7 +20,7 @@ const (
 // State is the small connected/tx-enabled state machine shared by the glue
 // and netif adapters. The zero value is disconnected with TX disabled.
 type State struct {
-	mu        sync.Mutex
+	mu        spinlock.Lock
 	connected bool
 	txEnabled bool
 	rxStarted bool
@@ -162,7 +162,7 @@ type Frame struct {
 // Ring is the host-testable RX ring contract (C3/S3 uses this shape in
 // netif_pure.c; S31 delivers frames directly to its hook).
 type Ring struct {
-	mu       sync.Mutex
+	mu       spinlock.Lock
 	frames   []Frame
 	capacity int
 	head     int

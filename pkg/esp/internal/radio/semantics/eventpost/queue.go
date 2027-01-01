@@ -5,7 +5,7 @@
 // that the consumer reports once before draining the queued events.
 package eventpost
 
-import "sync"
+import "github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/spinlock"
 
 // QueueCapacity is the fixed glue-event capacity. It matches the original
 // radio mailbox size and stays small because the upper layer polls it
@@ -36,7 +36,7 @@ const (
 
 // Queue is a fixed-capacity FIFO mailbox. The zero value is ready to use.
 type Queue struct {
-	mu       sync.Mutex
+	mu       spinlock.Lock
 	ring     [QueueCapacity]Entry
 	head     int
 	tail     int
