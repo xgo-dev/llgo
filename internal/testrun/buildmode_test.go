@@ -39,6 +39,7 @@ func TestResolveTestOutputPathLibraryBuildModes(t *testing.T) {
 		{"linux_c_archive", build.ModeCArchive, linuxSpec, "libstrings.test.a"},
 		{"darwin_plugin", build.ModePlugin, darwinSpec, "strings.test.dylib"},
 		{"linux_plugin", build.ModePlugin, linuxSpec, "strings.test.so"},
+		{"windows_plugin", build.ModePlugin, winSpec, "strings.test.dll"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

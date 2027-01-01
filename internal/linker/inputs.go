@@ -422,7 +422,7 @@ func nonInputFlagArity(tok string) int {
 		"-exported_symbol", "-unexported_symbol", "-U",
 		"-init", "-fini", "-bundle_loader",
 		"-seg1addr", "-pagezero_size", "-stack_size",
-		"-max_default_common_align", "-object_path_lto", "-dependency_info",
+		"-max_default_common_align", "-lto_library", "-object_path_lto", "-dependency_info",
 		"-sdk_version", "-macos_version_min", "-ios_version_min",
 		"-macosx_version_min", "-iphoneos_version_min", "-simulator_version_min",
 		"-B", "-fuse-ld", "--ld-path":

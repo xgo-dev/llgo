@@ -1,6 +1,8 @@
 package linker
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -120,4 +122,51 @@ func TestPlanLinkDarwinLibLTO(t *testing.T) {
 			t.Fatalf("StripDebug must not emit -object_path_lto: %v", stripped.Args)
 		}
 	})
+}
+
+func TestResolveExternalInputsIgnoresDarwinLTOLibrary(t *testing.T) {
+	spec := &target.Spec{GOOS: "darwin", GOARCH: "arm64", Triple: "arm64-apple-macosx14.0.0"}
+	tmp := t.TempDir()
+	libLTO := filepath.Join(tmp, "libLTO.dylib")
+	if err := os.WriteFile(libLTO, []byte("fake-lto"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Plant a decoy matching "-l to_library" in LibDirs so we verify
+	// "-lto_library" is never misparsed as a "-l" library search flag.
+	decoy := filepath.Join(tmp, "libto_library.dylib")
+	if err := os.WriteFile(decoy, []byte("decoy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name  string
+		tools *toolchain.NativeToolchain
+	}{
+		{
+			name:  "direct_ld64",
+			tools: &toolchain.NativeToolchain{SDKPath: "/SDKs/MacOSX.sdk", Linker: "/usr/bin/ld", LibLTO: libLTO},
+		},
+		{
+			name:  "clang_driver",
+			tools: &toolchain.NativeToolchain{Clang: "/opt/homebrew/opt/llvm@23/bin/clang", LibLTO: libLTO},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			plan, err := PlanLink(Config{
+				Target:  spec,
+				Tools:   tc.tools,
+				Output:  filepath.Join(tmp, "app"),
+				Inputs:  []Input{{Path: "a.o", Kind: InputBitcode}},
+				LibDirs: []string{tmp},
+				LTOMode: LTOFull,
+			})
+			if err != nil {
+				t.Fatalf("PlanLink: %v", err)
+			}
+			if got := plan.ResolveExternalInputs(); len(got) != 0 {
+				t.Fatalf("ResolveExternalInputs() = %+v, want empty", got)
+			}
+		})
+	}
 }

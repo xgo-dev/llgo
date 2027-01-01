@@ -668,10 +668,14 @@ func testArtifactFileName(base string, mode build.BuildMode, spec *target.Spec) 
 			return "lib" + base + ".test.so"
 		}
 	case build.ModePlugin:
-		if spec != nil && spec.IsDarwin() {
+		switch {
+		case spec != nil && spec.IsDarwin():
 			return base + ".test.dylib"
+		case spec != nil && spec.IsWindows():
+			return base + ".test.dll"
+		default:
+			return base + ".test.so"
 		}
-		return base + ".test.so"
 	default:
 		name := base + ".test"
 		if spec != nil && spec.IsWindows() {
