@@ -81,6 +81,9 @@ func collectFileSigs(
 						if fs, exists := baseSigs[resolved]; exists {
 							fileSigs[resolved] = fs
 							knownSigs[resolved] = true
+						} else if fs, exists := builtinRuntimeAsmSig(resolved, wordSize); exists {
+							fileSigs[resolved] = fs
+							knownSigs[resolved] = true
 						}
 					}
 				}
@@ -88,6 +91,31 @@ func collectFileSigs(
 		}
 	}
 	return fileSigs, funcSyms
+}
+
+// builtinRuntimeAsmSig returns Go ABI0 signatures for standard runtime helpers
+// that third-party or stdlib Plan 9 assembly invokes directly via
+// `CALL runtime.<sym>(SB)` without a local Go declaration in the calling package.
+func builtinRuntimeAsmSig(sym string, wordSize int64) (p9ir.FuncSig, bool) {
+	switch sym {
+	case "runtime.memmove":
+		return toP9IRFuncSig(sym, FuncSig{
+			Params: []Slot{
+				{Name: "to", Kind: SlotPtr},
+				{Name: "from", Kind: SlotPtr},
+				{Name: "n", Kind: SlotUintptr},
+			},
+		}, wordSize), true
+	case "runtime.memclrNoHeapPointers":
+		return toP9IRFuncSig(sym, FuncSig{
+			Params: []Slot{
+				{Name: "ptr", Kind: SlotPtr},
+				{Name: "n", Kind: SlotUintptr},
+			},
+		}, wordSize), true
+	default:
+		return p9ir.FuncSig{}, false
+	}
 }
 
 func isWasmBytealgIndexByteFile(pkgPath string, spec *target.Spec, funcSyms, globalSyms []string) bool {

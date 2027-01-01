@@ -215,7 +215,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	var lazyUsers [][]ssa.ValueID
-	var nonBlockSelectArgs []ssa.ValueID
+	var selectArgs []ssa.ValueID
 	var contentEscArgs []ssa.ValueID
 	staticDeferNoSusp := facts != nil &&
 		!lookupFuncFacts(pkg, facts, opts.SpecFacts, fn.Sym()).MaySuspend() &&
@@ -423,18 +423,10 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				}
 
 			case goir.OpChanSelect:
-				if v.HasFlag(goir.FlagNonBlock) {
-					for ai := range v.NumArgs() {
-						arg := v.ArgID(ai)
-						mutated[arg] = true
-						nonBlockSelectArgs = append(nonBlockSelectArgs, arg)
-					}
-					continue
-				}
-				// Conservatively treat all blocking select case operands (send values, recv buffers) as escaping and mutated.
 				for ai := range v.NumArgs() {
-					escapes[v.ArgID(ai)] = true
-					mutated[v.ArgID(ai)] = true
+					arg := v.ArgID(ai)
+					mutated[arg] = true
+					selectArgs = append(selectArgs, arg)
 				}
 
 			case goir.OpAtomic:
@@ -575,11 +567,13 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	// aliased local root (including across OpTypeAssert, OpMakeIface, and
 	// multi-level loads through local pointer containers).
 	connectAliasedLoads(nVals, loadSites, storedIntoRoot, aliasFrom, addAlias)
-	// Non-blocking OpChanSelect (default: present) does not park sudogs or
-	// retain its case descriptor array, so the local cas0 struct may stay on
-	// the stack, while external pointers stored into it (e.g. send payloads)
-	// still escape.
-	for _, arg := range nonBlockSelectArgs {
+	// OpChanSelect (both non-blocking and blocking) does not retain its cas0
+	// descriptor array past runtime.selectgo: blocking selectgo copies every
+	// case's channel/value pointer into selectWaitState before suspending.
+	// Keep the local cas0 struct non-escaping (stack for non-blocking, Per-G
+	// LIFO dstack via FlagCrossSuspend for blocking) while external pointers
+	// stored into it (e.g. send payloads) still escape to the heap.
+	for _, arg := range selectArgs {
 		roots, sinkEsc := resolveStoreRoots(fn, arg)
 		if sinkEsc {
 			escapes[arg] = true

@@ -349,3 +349,137 @@ func TestOverlaySingleFileEditInvalidatesOnlyTouchedPackage(t *testing.T) {
 		t.Fatalf("dep overlay output = %q, want %q", got, "overlaid")
 	}
 }
+
+// TestE2E_Plan9Asm_RuntimeMemmove verifies that Plan 9 assembly functions
+// calling runtime.memmove(SB) and runtime.memclrNoHeapPointers(SB) via ABI0
+// outgoing stack slots (without local Go declarations) copy/clear exact bytes
+// while preserving spilled locals and return values (regression for #2555).
+func TestE2E_Plan9Asm_RuntimeMemmove(t *testing.T) {
+	t.Parallel()
+	spec, _ := requireNativeToolchain(t)
+	if spec.GOARCH != "arm64" && spec.GOARCH != "amd64" {
+		t.Skipf("plan9asm native test requires arm64 or amd64 host, got %s", spec.GOARCH)
+	}
+	drv := sharedTestDriver(t)
+
+	modDir := t.TempDir()
+	writeTestFile(t, modDir, "go.mod", "module example.com/asmmemmove\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "main.go", `package main
+
+import "unsafe"
+
+func copyAndZeroTail(dst, src unsafe.Pointer, copyLen, clearOff, clearLen, magic uintptr) uintptr
+
+func main() {
+	src := make([]byte, 160)
+	for i := range src {
+		src[i] = byte((i*7 + 3) & 0xff)
+	}
+	dst := make([]byte, 192)
+	for i := range dst {
+		dst[i] = 0xAA
+	}
+	gotMagic := copyAndZeroTail(
+		unsafe.Pointer(&dst[8]),
+		unsafe.Pointer(&src[0]),
+		152,
+		152,
+		16,
+		0x12345678,
+	)
+	ok := gotMagic == 0x12345678+152
+	for i := 0; i < 8; i++ {
+		if dst[i] != 0xAA {
+			ok = false
+		}
+	}
+	for i := 0; i < 152; i++ {
+		if dst[8+i] != src[i] {
+			ok = false
+		}
+	}
+	for i := 160; i < 176; i++ {
+		if dst[i] != 0 {
+			ok = false
+		}
+	}
+	for i := 176; i < len(dst); i++ {
+		if dst[i] != 0xAA {
+			ok = false
+		}
+	}
+	println("ok:", ok, "magic:", gotMagic)
+}
+`)
+	const midDot = "\u00b7"
+	writeTestFile(t, modDir, "memmove_arm64.s", strings.ReplaceAll(`#include "textflag.h"
+
+TEXT MIDDOTcopyAndZeroTail(SB), NOSPLIT, $64-56
+	MOVD dst+0(FP), R7
+	MOVD src+8(FP), R6
+	MOVD copyLen+16(FP), R4
+	MOVD magic+40(FP), R5
+	MOVD R7, 8(RSP)
+	MOVD R6, 16(RSP)
+	MOVD R4, 24(RSP)
+	MOVD R7, 32(RSP)
+	MOVD R4, 40(RSP)
+	MOVD R5, 48(RSP)
+	CALL runtimeMIDDOTmemmove(SB)
+	MOVD 32(RSP), R7
+	MOVD clearOff+24(FP), R2
+	ADD  R2, R7, R7
+	MOVD clearLen+32(FP), R3
+	MOVD R7, 8(RSP)
+	MOVD R3, 16(RSP)
+	CALL runtimeMIDDOTmemclrNoHeapPointers(SB)
+	MOVD 40(RSP), R4
+	MOVD 48(RSP), R5
+	ADD  R4, R5, R0
+	MOVD R0, ret+48(FP)
+	RET
+`, "MIDDOT", midDot))
+	writeTestFile(t, modDir, "memmove_amd64.s", strings.ReplaceAll(`#include "textflag.h"
+
+TEXT MIDDOTcopyAndZeroTail(SB), NOSPLIT, $56-56
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ copyLen+16(FP), CX
+	MOVQ magic+40(FP), BX
+	MOVQ DI, 0(SP)
+	MOVQ SI, 8(SP)
+	MOVQ CX, 16(SP)
+	MOVQ DI, 24(SP)
+	MOVQ CX, 32(SP)
+	MOVQ BX, 40(SP)
+	CALL runtimeMIDDOTmemmove(SB)
+	MOVQ 24(SP), DI
+	ADDQ clearOff+24(FP), DI
+	MOVQ clearLen+32(FP), CX
+	MOVQ DI, 0(SP)
+	MOVQ CX, 8(SP)
+	CALL runtimeMIDDOTmemclrNoHeapPointers(SB)
+	MOVQ 32(SP), CX
+	MOVQ 40(SP), BX
+	ADDQ CX, BX
+	MOVQ BX, ret+48(FP)
+	RET
+`, "MIDDOT", midDot))
+
+	cfg := build.Config{
+		Dir:        modDir,
+		OutputPath: filepath.Join(t.TempDir(), "asmmemmove"),
+		Target:     spec,
+		OptLevel:   build.OptO2,
+		GCProfile:  "precise",
+		CoroMode:   "stackless",
+	}
+	res, _, err := drv.BuildWithMetrics(context.Background(), cfg, ".")
+	if err != nil {
+		t.Fatalf("Plan9Asm runtime.memmove BuildWithMetrics failed: %v", err)
+	}
+	const want = "ok: true magic: 305420048"
+	if got := runNativeBinary(t, res.OutputPath); got != want {
+		t.Fatalf("Plan9Asm runtime.memmove output = %q, want %q", got, want)
+	}
+}

@@ -130,12 +130,15 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 
 	// Mirror returned integer registers that hold Go pointers into regArgs.Ptrs,
 	// because unmodified GOROOT reflect.Value.call reads regArgs.Ptrs[ireg] for
-	// every abiStepPointer return step.
-	for i := 0; i < len(regArgs.Ints); i++ {
-		if regArgs.ReturnIsPtr.Get(i) {
-			regArgs.Ptrs[i] = *(*unsafe.Pointer)(unsafe.Pointer(&regArgs.Ints[i]))
-		} else {
-			regArgs.Ptrs[i] = nil
+	// every abiStepPointer return step. Skip the loop completely when no return
+	// registers carry pointers.
+	if regArgs.ReturnIsPtr != (abi.IntArgRegBitmap{}) {
+		for i := 0; i < len(regArgs.Ints); i++ {
+			if regArgs.ReturnIsPtr.Get(i) {
+				regArgs.Ptrs[i] = *(*unsafe.Pointer)(unsafe.Pointer(&regArgs.Ints[i]))
+			} else {
+				regArgs.Ptrs[i] = nil
+			}
 		}
 	}
 }

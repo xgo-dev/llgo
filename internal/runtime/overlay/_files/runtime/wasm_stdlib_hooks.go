@@ -189,9 +189,7 @@ func wasmSyncProcUnpin() { rtSyncProcUnpin() }
 
 //go:linkname wasmTimeNow time.now
 func wasmTimeNow() (sec int64, nsec int32, mono int64) {
-	w := osWalltimeNs()
-	sec = w / 1_000_000_000
-	nsec = int32(w - sec*1_000_000_000)
+	sec, nsec = osWalltime()
 	return sec, nsec, osNanotime()
 }
 
@@ -287,10 +285,7 @@ func wasmSyscallClearenv(env map[string]int) { _ = env }
 
 //go:linkname wasmSyscallNow syscall.now
 func wasmSyscallNow() (sec int64, nsec int32) {
-	w := osWalltimeNs()
-	sec = w / 1_000_000_000
-	nsec = int32(w - sec*1_000_000_000)
-	return sec, nsec
+	return osWalltime()
 }
 
 //go:linkname wasmSyscallGetpagesize syscall.Getpagesize

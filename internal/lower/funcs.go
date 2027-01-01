@@ -258,6 +258,7 @@ type funcLowerer struct {
 	fusedMakeSlice    map[ssa.ValueID]bool
 	fusedAppendMake   map[ssa.ValueID]ssa.ValueID
 	nextGoWrap        int
+	itabCacheSeq      int
 	blockTLS          map[ssa.BlockID]ssa.ValueID
 	uintptrBaseOf     map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
 	slicePtrCache     map[ssa.ValueID]ssa.ValueID // slice LIR value -> canonical dominating data-ptr OpSelectN

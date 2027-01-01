@@ -36,16 +36,47 @@ func rtReflectFuncConvMismatch(t, v unsafe.Pointer) bool {
 // rtRecordReflectFuncLayout associates a reflect.funcLayout frametype pointer
 // with its exact *abi.FuncType descriptor so runtime.reflectcall never relies
 // on ambiguous display-name lookups across packages.
+// Hot reflect.funcLayout cache hits check the lock-free rtReflectSigCache
+// before taking rtReflectLayoutMu or writing rtReflectLayoutMap.
 func rtRecordReflectFuncLayout(frametype, ftyp unsafe.Pointer) {
 	if frametype == nil || ftyp == nil {
 		return
 	}
+	h := ((uintptr(frametype) >> 4) * 2654435761) & (rtReflectSigCacheSize - 1)
+	for probe := uintptr(0); probe < 8; probe++ {
+		e := &rtReflectSigCache[(h+probe)&(rtReflectSigCacheSize-1)]
+		var k unsafe.Pointer
+		if rtMultiM == 0 {
+			k = e.key
+		} else {
+			k = rtAtomicLoadPtr(&e.key)
+		}
+		if k == frametype {
+			if unsafe.Pointer(e.info.ftyp) == ftyp {
+				return
+			}
+			break
+		}
+		if k == nil {
+			break
+		}
+	}
+	rtRecordReflectFuncLayoutSlow(frametype, ftyp)
+}
+
+//go:noinline
+func rtRecordReflectFuncLayoutSlow(frametype, ftyp unsafe.Pointer) {
+	ft := (*rtABIFuncType)(ftyp)
 	rtReflectLayoutMu.lock()
 	if rtReflectLayoutMap == nil {
 		rtReflectLayoutMap = make(map[uintptr]*rtABIFuncType)
 	}
-	rtReflectLayoutMap[uintptr(frametype)] = (*rtABIFuncType)(ftyp)
+	key := uintptr(frametype)
+	if rtReflectLayoutMap[key] != ft {
+		rtReflectLayoutMap[key] = ft
+	}
 	rtReflectLayoutMu.unlock()
+	rtReflectSigCacheStore(frametype, ft)
 }
 
 func rtLookupReflectFuncLayout(frametype *_type) *rtABIFuncType {

@@ -221,15 +221,22 @@ func osSignalNanotime() int64 {
 }
 
 //go:nosplit
-func osWalltimeNs() int64 {
+func osWalltime() (sec int64, nsec int32) {
 	if rtDSimOn {
 		if ns, ok := dsimWalltimeNs(); ok {
-			return ns
+			s := ns / 1_000_000_000
+			return s, int32(ns - s*1_000_000_000)
 		}
 	}
 	var ts darwinTimespec
 	darwinClockGettime(darwinClockRealtime, &ts)
-	return ts.sec*1_000_000_000 + ts.nsec
+	return ts.sec, int32(ts.nsec)
+}
+
+//go:nosplit
+func osWalltimeNs() int64 {
+	sec, nsec := osWalltime()
+	return sec*1_000_000_000 + int64(nsec)
 }
 
 func osGetRandom(dst *byte, n uintptr) {
