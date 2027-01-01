@@ -330,7 +330,7 @@ func (s *RawSummary) Digest() [32]byte {
 			writeU64(uint64(v))
 		}
 	}
-	h.Write([]byte("llgo-goir-raw-summary-v21\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v22\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -358,6 +358,21 @@ func (s *RawSummary) Digest() [32]byte {
 				writeFuncSigTargets(r.GlobalFuncValSigs[sym])
 			}
 		}
+		if len(r.GlobalBoxedTypeRoots) == 0 {
+			writeU64(0)
+		} else {
+			syms := make([]string, 0, len(r.GlobalBoxedTypeRoots))
+			for sym := range r.GlobalBoxedTypeRoots {
+				syms = append(syms, sym)
+			}
+			slices.Sort(syms)
+			writeU64(uint64(len(syms)))
+			for _, sym := range syms {
+				writeStr(sym)
+				writeU32Set(r.GlobalBoxedTypeRoots[sym])
+			}
+		}
+		writeStrSliceMap(r.GlobalBoxedTypes)
 		writeU64(uint64(len(r.InitStmts)))
 		for i := range r.InitStmts {
 			st := &r.InitStmts[i]

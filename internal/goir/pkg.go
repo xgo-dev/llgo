@@ -54,16 +54,24 @@ const (
 	// GlobalRelocFuncAddr relocates directly to the code address of function Sym
 	// (e.g. a native //llgo:cdecl or //llgo:stdcall function pointer initializer).
 	GlobalRelocFuncAddr
+	// GlobalRelocTypeDesc relocates to the RTTI *abi.Type descriptor for TypeID
+	// (word 0 of a statically initialized empty interface value).
+	GlobalRelocTypeDesc
+	// GlobalRelocITab relocates to the RTTI *abi.ITab descriptor for
+	// (IfaceTypeID, TypeID) (word 0 of a statically initialized non-empty interface value).
+	GlobalRelocITab
 )
 
 // GlobalReloc records one static pointer relocation inside Global.data
-// (e.g., nested static tables, static Go function tables, or flash-resident
-// vector tables referencing handlers or global symbols without runtime init).
+// (e.g., nested static tables, static Go function tables, static interface boxes,
+// or flash-resident vector tables referencing handlers or global symbols without runtime init).
 type GlobalReloc struct {
-	Offset int64
-	Sym    string
-	Addend int64
-	Kind   GlobalRelocKind
+	Offset      int64
+	Sym         string
+	Addend      int64
+	Kind        GlobalRelocKind
+	TypeID      TypeID // Concrete type for GlobalRelocTypeDesc / GlobalRelocITab
+	IfaceTypeID TypeID // Interface type for GlobalRelocITab
 }
 
 // Global describes a package-level variable in Layer-1 GoIR.

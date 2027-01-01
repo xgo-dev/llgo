@@ -303,6 +303,26 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 		}
 	}
 
+	for gi := range p.NumGlobals() {
+		g := p.Global(gi)
+		for ri := range g.RelocsLen() {
+			rel := g.Reloc(ri)
+			switch rel.Kind {
+			case GlobalRelocTypeDesc:
+				if rel.TypeID != 0 && p.validTypeID(rel.TypeID) {
+					enqueue(rel.TypeID)
+				}
+			case GlobalRelocITab:
+				if rel.IfaceTypeID != 0 && p.validTypeID(rel.IfaceTypeID) {
+					enqueue(rel.IfaceTypeID)
+				}
+				if rel.TypeID != 0 && p.validTypeID(rel.TypeID) {
+					enqueue(rel.TypeID)
+				}
+			}
+		}
+	}
+
 	var methodEdges []MethodTypeEdge
 	var exportedMethodSigs []MethodFuncSig
 	for fi := range p.NumFuncs() {

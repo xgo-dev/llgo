@@ -428,7 +428,7 @@ func TestStaticdataElemCountInternalAndPreEncodedSliceAcrossTargets(t *testing.T
 				t.Fatalf("cgu.Verify(%s): %v", tc.name, err)
 			}
 			lgArr := findGlobal(cgu, arrG.Sym)
-			if lgArr == nil || lgArr.Linkage != lir.LinkInternal || lgArr.Vis != lir.VisHidden || lgArr.Const {
+			if lgArr == nil || lgArr.Linkage != lir.LinkPrivate || lgArr.Vis != lir.VisHidden || lgArr.Const {
 				t.Fatalf("backing array global mismatch: %+v", lgArr)
 			}
 			if gotSz := cgu.Type(lgArr.TypeID).Size(); gotSz != 6 {
@@ -450,5 +450,97 @@ func TestStaticdataElemCountInternalAndPreEncodedSliceAcrossTargets(t *testing.T
 	pkgNeg.AddGlobal(goir.Global{Sym: "example.com/neg.Bad", TypeID: u8T, ElemCount: -2})
 	if err := staticdata.Lower(pkgNeg, lir.NewCGU("example.com/neg", 8), staticdata.Options{}); err == nil {
 		t.Fatal("expected staticdata.Lower to reject negative ElemCount")
+	}
+}
+
+func TestStaticdataInternalPreEncodedStringAndSliceBoxes(t *testing.T) {
+	pkg := goir.NewPackage("example.com/ibox", 8, 8)
+	u8T := pkg.AddBasicType(goir.TypeUint8)
+	strT := pkg.AddBasicType(goir.TypeString)
+	slU8T := pkg.AddSliceType(u8T)
+
+	// Backing UTF-8 bytes for boxed errorString("send on closed channel").
+	const msg = "send on closed channel"
+	msgBytes := goir.Global{
+		Sym:       "example.com/ibox.$static.0",
+		TypeID:    u8T,
+		ElemCount: int64(len(msg)),
+		Const:     true,
+		Internal:  true,
+		Align:     1,
+	}
+	msgBytes.SetData([]byte(msg))
+	pkg.AddGlobal(msgBytes)
+
+	// Synthetic Internal boxed errorString holding pre-encoded 16B header + reloc.
+	hdrNonEmpty := make([]byte, 16)
+	binary.LittleEndian.PutUint64(hdrNonEmpty[8:16], uint64(len(msg)))
+	boxNonEmpty := goir.Global{
+		Sym:      "example.com/ibox.$static.1",
+		TypeID:   strT,
+		Const:    true,
+		Internal: true,
+		Align:    8,
+	}
+	boxNonEmpty.SetData(hdrNonEmpty)
+	boxNonEmpty.SetRelocs([]goir.GlobalReloc{{Offset: 0, Sym: msgBytes.Sym}})
+	pkg.AddGlobal(boxNonEmpty)
+
+	// Synthetic Internal boxed empty string holding 16 zero bytes and 0 relocs.
+	boxEmpty := goir.Global{
+		Sym:      "example.com/ibox.$static.2",
+		TypeID:   strT,
+		Const:    true,
+		Internal: true,
+		Align:    8,
+	}
+	boxEmpty.SetData(make([]byte, 16))
+	pkg.AddGlobal(boxEmpty)
+
+	// Synthetic Internal boxed nil slice holding 24 zero bytes and 0 relocs.
+	boxNilSlice := goir.Global{
+		Sym:      "example.com/ibox.$static.3",
+		TypeID:   slU8T,
+		Const:    true,
+		Internal: true,
+		Align:    8,
+	}
+	boxNilSlice.SetData(make([]byte, 24))
+	pkg.AddGlobal(boxNilSlice)
+	pkg.Freeze()
+
+	cgu := lir.NewCGU("example.com/ibox", 8)
+	if err := staticdata.Lower(pkg, cgu, staticdata.Options{}); err != nil {
+		t.Fatalf("staticdata.Lower: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	gNE := findGlobal(cgu, boxNonEmpty.Sym)
+	if gNE == nil || gNE.Linkage != lir.LinkPrivate || !gNE.Const || len(gNE.Data) != 16 || len(gNE.Relocs) != 1 || gNE.Relocs[0].Sym != msgBytes.Sym {
+		t.Fatalf("boxed non-empty errorString lowered wrongly: %+v", gNE)
+	}
+	if gotLen := binary.LittleEndian.Uint64(gNE.Data[8:16]); gotLen != uint64(len(msg)) {
+		t.Fatalf("boxed errorString len = %d, want %d", gotLen, len(msg))
+	}
+	if findGlobal(cgu, boxNonEmpty.Sym+"$strdata") != nil {
+		t.Fatal("Internal boxed string must not be re-wrapped by emitStringGlobal ($strdata)")
+	}
+
+	gEmp := findGlobal(cgu, boxEmpty.Sym)
+	if gEmp == nil || gEmp.Linkage != lir.LinkPrivate || len(gEmp.Data) != 16 || len(gEmp.Relocs) != 0 {
+		t.Fatalf("boxed empty string lowered wrongly: %+v", gEmp)
+	}
+	if !bytes.Equal(gEmp.Data, make([]byte, 16)) || findGlobal(cgu, boxEmpty.Sym+"$strdata") != nil {
+		t.Fatalf("boxed empty string must remain 16 zero bytes with no $strdata: %+v", gEmp)
+	}
+
+	gNilSl := findGlobal(cgu, boxNilSlice.Sym)
+	if gNilSl == nil || gNilSl.Linkage != lir.LinkPrivate || len(gNilSl.Data) != 24 || len(gNilSl.Relocs) != 0 {
+		t.Fatalf("boxed nil slice lowered wrongly: %+v", gNilSl)
+	}
+	if !bytes.Equal(gNilSl.Data, make([]byte, 24)) || findGlobal(cgu, boxNilSlice.Sym+"$slicedata") != nil {
+		t.Fatalf("boxed nil slice must remain 24 zero bytes with no $slicedata: %+v", gNilSl)
 	}
 }

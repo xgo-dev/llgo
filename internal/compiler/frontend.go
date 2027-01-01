@@ -125,7 +125,7 @@ func (r *CompileRequest) WithResolvedExports() *CompileRequest {
 	return &out
 }
 
-// ReuseParsedFiles transfers ownership of a matching entry parse to Local.
+// ReuseParsedFiles transfers ownership of a matching pre-parsed file set to Local.
 // Midway may rewrite these ASTs. Files still carries the authoritative sources.
 func (r *CompileRequest) ReuseParsedFiles(fset *token.FileSet, files []*parser.ParsedFile) {
 	if fset == nil || len(files) != len(r.Files) {

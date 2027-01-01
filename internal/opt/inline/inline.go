@@ -493,8 +493,17 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		}
 		callLine := int64(callVal.Loc().Line)
 		budget := budgetForSite(caller.Sym(), callLine, callee, loopDepth, crossPkg, isThinWrapperCall)
+		initColdSite := isInitCaller(pkg.PkgPath(), caller.Sym()) && loopDepth == 0
 		if opts.OptimizeSize {
-			budget = sizeInlineSiteBudget(caller, callVal, argOffset, callee, sizeInfo, crossPkg, localCallCount[callee.Sym()], loopDepth, budget, facts)
+			budget = sizeInlineSiteBudget(caller, callVal, argOffset, callee, sizeInfo, crossPkg, localCallCount[callee.Sym()], loopDepth, budget, initColdSite, facts)
+		} else if initColdSite {
+			sinfo, cached := localSizeInfoCache[callee.Sym()]
+			if !cached {
+				sinfo = analyzeSizeCallee(callee, facts)
+				localSizeInfoCache[callee.Sym()] = sinfo
+			}
+			budget = sizeInlineSiteBudget(caller, callVal, argOffset, callee, sinfo, crossPkg, localCallCount[callee.Sym()], loopDepth, budget, true, facts)
+			cost = sinfo.cost
 		}
 		if cost < 0 || cost > budget {
 			return false

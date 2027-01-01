@@ -1,6 +1,7 @@
 package dag
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -43,6 +44,10 @@ type parsedNodeFiles struct {
 }
 
 func (d *Driver) parseNodeGoFiles(node *packages.GraphNode, spec *target.Spec, overlay map[string][]byte) (*parsedNodeFiles, error) {
+	return d.parseNodeGoFilesCtx(context.Background(), node, spec, overlay)
+}
+
+func (d *Driver) parseNodeGoFilesCtx(ctx context.Context, node *packages.GraphNode, spec *target.Spec, overlay map[string][]byte) (*parsedNodeFiles, error) {
 	res := &parsedNodeFiles{
 		node:       node,
 		fset:       token.NewFileSet(),
@@ -56,6 +61,11 @@ func (d *Driver) parseNodeGoFiles(node *packages.GraphNode, spec *target.Spec, o
 		}
 	}
 	for _, gf := range node.GoFiles {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
+		}
 		srcBytes, err := readSourceBytes(gf, node, overlay)
 		if err != nil {
 			return res, fmt.Errorf("dag: read %s: %w", gf, err)

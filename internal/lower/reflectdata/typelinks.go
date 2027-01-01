@@ -268,6 +268,7 @@ func (e *emitter) recordExplicitRTTIAuxUses() {
 			}
 		}
 	}
+	e.forEachStaticIfaceRelocType(false, mark)
 }
 
 func (e *emitter) recordTypeForTypelinks(t goir.Type, sym, str string) {
@@ -704,6 +705,7 @@ func (e *emitter) initOptInjectedFilter() {
 			}
 		}
 	}
+	e.forEachStaticIfaceRelocType(false, mark)
 }
 
 func (e *emitter) isOptInjectedForeignNamed(t goir.Type) bool {

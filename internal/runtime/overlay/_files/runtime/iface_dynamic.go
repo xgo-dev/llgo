@@ -539,16 +539,9 @@ func rtLookupDynItabCtxByFunPtr(funPtr unsafe.Pointer) unsafe.Pointer {
 	return nil
 }
 
-// rtResolveReflectCallFn resolves a reflectcall fn pointer to its underlying
-// dynamic closure (*reflect.makeFuncImpl / *funcval) when invoked through
-// either an interface value's dynamic itab (`&itab.Fun[i]`) or a concrete
-// type's dynamic method table (`&ifn`).
-//
+//go:noinline
 //go:nosplit
-func rtResolveReflectCallFn(fn unsafe.Pointer) unsafe.Pointer {
-	if fn == nil {
-		return nil
-	}
+func rtResolveReflectCallFnSlow(fn unsafe.Pointer) unsafe.Pointer {
 	if rtAtomicLoadRelaxed32(&rtDynItabCount) != 0 {
 		if ctx := rtLookupDynItabCtxByFunPtr(fn); ctx != nil {
 			return ctx
@@ -561,6 +554,22 @@ func rtResolveReflectCallFn(fn unsafe.Pointer) unsafe.Pointer {
 		}
 	}
 	return fn
+}
+
+// rtResolveReflectCallFn resolves a reflectcall fn pointer to its underlying
+// dynamic closure (*reflect.makeFuncImpl / *funcval) when invoked through
+// either an interface value's dynamic itab (`&itab.Fun[i]`) or a concrete
+// type's dynamic method table (`&ifn`).
+//
+//go:nosplit
+func rtResolveReflectCallFn(fn unsafe.Pointer) unsafe.Pointer {
+	if fn == nil {
+		return nil
+	}
+	if (rtAtomicLoadRelaxed32(&rtDynItabCount) | rtAtomicLoadRelaxed32(&rtDynMethodCount)) == 0 {
+		return fn
+	}
+	return rtResolveReflectCallFnSlow(fn)
 }
 
 // gcScanDynIfaceRoots shades all runtime dynamic reflect-offset, dynamic method

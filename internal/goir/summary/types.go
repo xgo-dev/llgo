@@ -70,8 +70,16 @@ type ReachSummary struct {
 	// Go function values embedded in its static initializer so IPA activates
 	// their indirect-call signatures only when the global is reachable.
 	GlobalFuncValSigs map[string][]FuncSigTarget
-	InitPure          bool
-	InitStmts         []InitStmtSummary
+	// GlobalBoxedTypeRoots maps a statically initialized global symbol to root
+	// indices into RawSummary.BoxedTypeNodes for concrete types boxed inside
+	// its static initializer.
+	GlobalBoxedTypeRoots map[string][]uint32
+	// GlobalBoxedTypes maps a statically initialized global symbol to canonical
+	// type keys boxed inside its static initializer (for closed-world reflect
+	// visibility and method-table reachability).
+	GlobalBoxedTypes map[string][]string
+	InitPure         bool
+	InitStmts        []InitStmtSummary
 }
 
 // Clone returns a deep copy of r (or nil if r is nil).
@@ -89,6 +97,14 @@ func (r *ReachSummary) Clone() *ReachSummary {
 	out.GlobalFuncValSigs = maps.Clone(r.GlobalFuncValSigs)
 	for sym, fvts := range r.GlobalFuncValSigs {
 		out.GlobalFuncValSigs[sym] = slices.Clone(fvts)
+	}
+	out.GlobalBoxedTypeRoots = maps.Clone(r.GlobalBoxedTypeRoots)
+	for sym, roots := range r.GlobalBoxedTypeRoots {
+		out.GlobalBoxedTypeRoots[sym] = slices.Clone(roots)
+	}
+	out.GlobalBoxedTypes = maps.Clone(r.GlobalBoxedTypes)
+	for sym, types := range r.GlobalBoxedTypes {
+		out.GlobalBoxedTypes[sym] = slices.Clone(types)
 	}
 	out.InitStmts = slices.Clone(r.InitStmts)
 	for i, stmt := range r.InitStmts {

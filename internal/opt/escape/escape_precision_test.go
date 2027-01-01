@@ -38,10 +38,16 @@ func TestEscapeNonBlockSelectAndSendPayloadSoundness(t *testing.T) {
 	_, m4 := b0.AddMemOp(goir.OpChanSelect, m3.ID(), 0, 0, 0, nil, casUptr.ID(), c1.ID())
 	fb.Value(m4.ID()).SetFlags(goir.FlagNonBlock)
 
-	// Blocking select (no FlagNonBlock): cas0 descriptor must remain OpHeapAlloc.
+	// Blocking select (no FlagNonBlock): cas0 descriptor stays OpHeapAlloc
+	// tagged FlagCrossSuspend (eligible for Per-G LIFO dstack), while external
+	// send payload stored into it still truly escapes (no FlagCrossSuspend).
 	blockBuf, m5 := b0.AddMemOp(goir.OpHeapAlloc, m4.ID(), 0, 0, bufT, []goir.TypeID{ptrBuf})
 	blockBufID := blockBuf[0].Arg(0).ID()
-	_, _ = b0.AddMemOp(goir.OpChanSelect, m5.ID(), 0, 0, 0, nil, blockBuf[0].ID(), c1.ID())
+	blockPayload, m6 := b0.AddMemOp(goir.OpHeapAlloc, m5.ID(), 0, 0, i64, []goir.TypeID{ptrI64})
+	blockPayloadID := blockPayload[0].Arg(0).ID()
+	bValField := b0.AddOp(goir.OpFieldAddr, p.AddPointerType(ptrI64), ssa.NoValue, 1, 0, 0, blockBuf[0].ID())
+	_, m7 := b0.AddMemOp(goir.OpStore, m6.ID(), 0, 0, 0, nil, bValField.ID(), blockPayload[0].ID())
+	_, _ = b0.AddMemOp(goir.OpChanSelect, m7.ID(), 0, 0, 0, nil, blockBuf[0].ID(), c1.ID())
 	b0.Set(goir.Ret())
 	_ = p.AddFunc(fb)
 	p.Freeze()
@@ -57,8 +63,11 @@ func TestEscapeNonBlockSelectAndSendPayloadSoundness(t *testing.T) {
 	if got := fn.Value(payloadID).Op(); got != goir.OpHeapAlloc {
 		t.Fatalf("external send payload stored in non-blocking select = %s, want OpHeapAlloc", got)
 	}
-	if got := fn.Value(blockBufID).Op(); got != goir.OpHeapAlloc {
-		t.Fatalf("blocking select descriptor = %s, want OpHeapAlloc", got)
+	if v := fn.Value(blockBufID); v.Op() != goir.OpHeapAlloc || !v.HasFlag(goir.FlagCrossSuspend) {
+		t.Fatalf("blocking select descriptor = %s flags=%#x, want OpHeapAlloc|FlagCrossSuspend", v.Op(), v.Flags())
+	}
+	if v := fn.Value(blockPayloadID); v.Op() != goir.OpHeapAlloc || v.HasFlag(goir.FlagCrossSuspend) {
+		t.Fatalf("external send payload stored in blocking select = %s flags=%#x, want escaping OpHeapAlloc without FlagCrossSuspend", v.Op(), v.Flags())
 	}
 }
 

@@ -258,6 +258,7 @@ type funcLowerer struct {
 	fusedMakeSlice    map[ssa.ValueID]bool
 	fusedAppendMake   map[ssa.ValueID]ssa.ValueID
 	nextGoWrap        int
+	itabCacheSeq      int
 	blockTLS          map[ssa.BlockID]ssa.ValueID
 	uintptrBaseOf     map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
 	slicePtrCache     map[ssa.ValueID]ssa.ValueID // slice LIR value -> canonical dominating data-ptr OpSelectN
@@ -346,8 +347,8 @@ func (pl *pkgLowerer) lowerFunc(fn goir.Func) (int, *funcLowerMeta, error) {
 	if fn.IsWrapper() {
 		spec.Attr |= lir.AttrWrapper
 	}
-	if isHugeLoopFreeInit(pl.pkg.PkgPath(), fn) {
-		spec.Attr |= lir.AttrNoInline | lir.AttrOptNone | lir.AttrCold
+	if attr := hugeLoopFreeInitAttr(pl.pkg.PkgPath(), fn); attr != 0 {
+		spec.Attr |= attr
 	}
 	if fn.IsDefined() && isStartupFuncSym(pl.pkg.PkgPath(), fn.Sym()) {
 		spec.Section = lir.SectionAttr{Kind: 1}

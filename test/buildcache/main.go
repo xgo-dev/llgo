@@ -1,10 +1,10 @@
 //go:build llgo
 
-// Package main tests build cache functionality.
+// Package main exercises multi-package DAG build cache behavior.
 package main
 
 import (
-	"github.com/goplus/lib/c"
+	"fmt"
 
 	"github.com/xgo-dev/llgo/test/buildcache/dep1"
 	"github.com/xgo-dev/llgo/test/buildcache/dep2"
@@ -14,11 +14,8 @@ import (
 func main() {
 	verifyRecoverCache()
 
-	c.Printf(c.Str("dep1.Add(1,2) = %d\n"), dep1.Add(1, 2))
-	c.Printf(c.Str("dep2.Double(1,2) = %d\n"), dep2.Double(1, 2))
-	c.Printf(c.Str("dep3.Triple(1,2) = %d\n"), dep3.Triple(1, 2))
-	c.Printf(c.Str("Messages: %s, %s, %s\n"),
-		c.AllocaCStr(dep1.Msg()),
-		c.AllocaCStr(dep2.Msg()),
-		c.AllocaCStr(dep3.Msg()))
+	fmt.Printf("dep1.Add(1,2) = %d\n", dep1.Add(1, 2))
+	fmt.Printf("dep2.Double(1,2) = %d\n", dep2.Double(1, 2))
+	fmt.Printf("dep3.Triple(1,2) = %d\n", dep3.Triple(1, 2))
+	fmt.Printf("Messages: %s, %s, %s\n", dep1.Msg(), dep2.Msg(), dep3.Msg())
 }

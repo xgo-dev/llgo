@@ -536,8 +536,26 @@ func funcMaySuspendQuick(fn goir.Func, facts *ipa.ProgramFacts) bool {
 	return false
 }
 
-// sizeInlineSiteBudget returns the effective -Os/-Oz budget for a call site, or
-// -1 if the site must not be inlined for size discipline.
+// isInitCaller reports whether sym is a non-runtime package initialization
+// function (pkg.init, pkg.init#N, pkg.init.*). Cold init sites should not
+// inline non-tiny callees even when singleUsePrivate is true.
+func isInitCaller(pkgPath, sym string) bool {
+	if pkgPath == "" || pkgPath == "runtime" ||
+		strings.HasPrefix(pkgPath, "internal/runtime/") ||
+		strings.HasPrefix(pkgPath, "runtime/internal/") {
+		return false
+	}
+	if sym == pkgPath+".init" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(sym, pkgPath+".init"); ok && len(rest) > 0 {
+		return rest[0] == '#' || rest[0] == '.'
+	}
+	return false
+}
+
+// sizeInlineSiteBudget returns the effective -Os/-Oz (or cold-init) budget for
+// a call site, or -1 if the site must not be inlined for size discipline.
 func sizeInlineSiteBudget(
 	caller goir.Func,
 	callVal goir.Value,
@@ -548,10 +566,17 @@ func sizeInlineSiteBudget(
 	localCalls int,
 	loopDepth int,
 	baseBudget int32,
+	initColdSite bool,
 	facts *ipa.ProgramFacts,
 ) int32 {
 	if info.cost < 0 {
 		return -1
+	}
+	if initColdSite {
+		if info.maySuspend || info.hasColdOrAlloc || callee.HasLoops() {
+			return -1
+		}
+		return min(baseBudget, sizeSharedMaxCost)
 	}
 	singleUsePrivate := !crossPkg && !callee.IsExported() && localCalls == 1
 	// Compact straight-line interface wrappers (e.g. crypto/sha256.Sum256 /

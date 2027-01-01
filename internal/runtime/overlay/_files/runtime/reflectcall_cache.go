@@ -59,6 +59,33 @@ func rtReflectComputeDirectRegOnly(info *rtReflectSigInfo) bool {
 	return true
 }
 
+// rtReflectSigCacheStore eagerly inserts (frametype, ftyp) into the lock-free
+// rtReflectSigCache so subsequent reflect.funcLayout hits and the very first
+// runtime.reflectcall avoid rtReflectLayoutMu and map lookups.
+func rtReflectSigCacheStore(key unsafe.Pointer, ft *rtABIFuncType) {
+	rtSetOptionalHook(&gcHookScanReflectRoots, rtFuncVal0Ptr(gcScanReflectSigCacheImpl))
+	s := rtTypeName((*rtABIType)(key))
+	isMethod := rtStrHasPrefix(s, "methodargs(")
+	info := rtReflectPopulateFromFuncType(ft, isMethod)
+	info.directRegOnly = rtReflectComputeDirectRegOnly(&info)
+	h := ((uintptr(key) >> 4) * 2654435761) & (rtReflectSigCacheSize - 1)
+	rtReflectSigCacheLock.lock()
+	for probe := uintptr(0); probe < 8; probe++ {
+		e := &rtReflectSigCache[(h+probe)&(rtReflectSigCacheSize-1)]
+		if e.key == key {
+			rtReflectSigCacheLock.unlock()
+			return
+		}
+		if e.key == nil {
+			e.info = info
+			rtAtomicStorePtrWB(&e.key, key)
+			rtReflectSigCacheLock.unlock()
+			return
+		}
+	}
+	rtReflectSigCacheLock.unlock()
+}
+
 //go:noinline
 func rtReflectSigLookupSlow(key unsafe.Pointer, stackArgsType *_type) rtReflectSigInfo {
 	rtSetOptionalHook(&gcHookScanReflectRoots, rtFuncVal0Ptr(gcScanReflectSigCacheImpl))
@@ -74,7 +101,7 @@ func rtReflectSigLookupSlow(key unsafe.Pointer, stackArgsType *_type) rtReflectS
 		}
 		if e.key == nil {
 			e.info = info
-			rtAtomicStorePtr(&e.key, key)
+			rtAtomicStorePtrWB(&e.key, key)
 			rtReflectSigCacheLock.unlock()
 			return info
 		}

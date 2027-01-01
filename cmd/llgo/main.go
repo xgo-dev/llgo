@@ -177,8 +177,8 @@ func init() {
 		{
 			name:    "tool",
 			usage:   "llgo tool <tool> [args...]",
-			summary: "run specified llgo tool (compile, symbolize)",
-			long:    "Run an LLGo compiler tool (currently supported: compile, symbolize).",
+			summary: "run specified llgo tool (compile, reduce, symbolize)",
+			long:    "Run an LLGo compiler tool (currently supported: compile, reduce, symbolize).",
 			run:     runTool,
 		},
 		flashCommand(),
@@ -521,19 +521,7 @@ func runBuild(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer sess.Close()
-	res, err := sess.Build(context.Background(), patterns...)
-	if err != nil {
-		fmt.Fprintf(stderr, "llgo build: %v\n", err)
-		return 1
-	}
-	if fl.verbose {
-		printMetrics(stderr, drv.LastMetrics())
-	}
-	if _, err := finalizePostLinkArtifacts(res.OutputPath, cfg.Target, cfg, &fl, stderr, stdout, true); err != nil {
-		fmt.Fprintf(stderr, "llgo build: %v\n", err)
-		return 1
-	}
-	return 0
+	return executeBuildSession(context.Background(), drv, sess, cfg, &fl, patterns, stdout, stderr)
 }
 
 func buildRunExecCommand(execProg, binPath string, progArgs []string) (*exec.Cmd, error) {
@@ -621,6 +609,10 @@ func runExec(preWorkDir string, args []string, stdin io.Reader, stdout, stderr i
 			name = cfg.Target.Name
 		}
 		fmt.Fprintf(stderr, "llgo run: target %q does not define an emulator\n", name)
+		return 1
+	}
+	if err := validateHostRunTarget(cfg.Target, &fl); err != nil {
+		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
 	}
 	tmpDir, err := os.MkdirTemp("", "llgo-run-*")
