@@ -350,14 +350,13 @@ func TestWasmObservedResourceExceptions(t *testing.T) {
 		}
 	}
 	for _, tt := range []struct {
-		tc            testCase
-		timeout       time.Duration
-		nativeTimeout time.Duration
+		tc      testCase
+		timeout time.Duration
 	}{
-		{testCase{RelPath: "winbatch.go", Directive: "run"}, 6 * time.Minute, 0},
-		{testCase{RelPath: "fixedbugs/issue78081.go", Directive: "run"}, 6 * time.Minute, 0},
-		{testCase{RelPath: "fixedbugs/issue79186.go", Directive: "run"}, 4 * time.Minute, 90 * time.Second},
-		{testCase{RelPath: "fixedbugs/issue5162.go", Directive: "runoutput"}, 7 * time.Minute, 0},
+		{testCase{RelPath: "winbatch.go", Directive: "run"}, 6 * time.Minute},
+		{testCase{RelPath: "fixedbugs/issue78081.go", Directive: "run"}, 6 * time.Minute},
+		{testCase{RelPath: "fixedbugs/issue79186.go", Directive: "run"}, 4 * time.Minute},
+		{testCase{RelPath: "fixedbugs/issue5162.go", Directive: "runoutput"}, 7 * time.Minute},
 	} {
 		tc := tt.tc
 		timeout, _, match := cfg.MatchTimeout("go1.27.0", "js/wasm", tc)
@@ -371,15 +370,8 @@ func TestWasmObservedResourceExceptions(t *testing.T) {
 			t.Errorf("%s unexpectedly matched wasm not-applicable: %s", tc.RelPath, reason)
 		}
 		for _, platform := range []string{"linux/amd64", "darwin/arm64", "windows-msvc/arm64", "wasip1/wasm"} {
-			want := tt.nativeTimeout
-			if platform == "wasip1/wasm" {
-				want = 0
-				if tc.RelPath == "fixedbugs/issue78081.go" {
-					want = 6 * time.Minute
-				}
-			}
-			if timeout, _, match := cfg.MatchTimeout("go1.27.0", platform, tc); timeout != want || match != (want != 0) {
-				t.Errorf("timeout for %s/%s = %s, %v; want %s, %v", platform, tc.RelPath, timeout, match, want, want != 0)
+			if timeout, reason, match := cfg.MatchTimeout("go1.27.0", platform, tc); match || timeout != 0 {
+				t.Errorf("timeout for %s/%s = %s, %v (%s); want 0s, false", platform, tc.RelPath, timeout, match, reason)
 			}
 		}
 	}
@@ -393,23 +385,39 @@ func TestWasmObservedResourceExceptions(t *testing.T) {
 	}
 }
 
-func TestIssue16037Windows386Timeout(t *testing.T) {
-	cfg := loadXFailConfig(t, repoRoot(t), filepath.Join("test", "goroot", "xfail.yaml"))
-	tc := testCase{RelPath: "fixedbugs/issue16037_run.go", Directive: "run"}
-	for _, test := range []struct {
-		version  string
-		platform string
-		want     time.Duration
+func TestPrunedObsoleteTimeoutsUseDefaultBudget(t *testing.T) {
+	repo := repoRoot(t)
+	cfg := loadXFailConfig(t, repo, filepath.Join("test", "goroot", "xfail.yaml"))
+	pruned := []struct {
+		platforms []string
+		tc        testCase
 	}{
-		{"go1.26.7", "windows-msvc/386", 3 * time.Minute},
-		{"go1.27.0", "windows-msvc/386", 0},
-		{"go1.26.7", "windows-mingw/386", 3 * time.Minute},
-		{"go1.27.0", "windows-mingw/386", 0},
-		{"go1.26.7", "windows-msvc/amd64", 0},
-	} {
-		got, _, matched := cfg.MatchTimeout(test.version, test.platform, tc)
-		if got != test.want || matched != (test.want != 0) {
-			t.Errorf("%s/%s timeout = %s, matched=%v; want %s, matched=%v", test.version, test.platform, got, matched, test.want, test.want != 0)
+		{[]string{"darwin/amd64"}, testCase{RelPath: "recover.go", Directive: "run"}},
+		{[]string{"wasip1/wasm", "W32-WASI"}, testCase{RelPath: "cmplxdivide.go", Directive: "run"}},
+		{[]string{"wasip1/wasm", "W32-WASI"}, testCase{RelPath: "fixedbugs/issue78081.go", Directive: "run"}},
+		{[]string{"darwin/amd64", "linux/amd64", "windows-msvc/386", "windows-mingw/386"}, testCase{RelPath: "abi/uglyfib.go", Directive: "run"}},
+		{[]string{"darwin/arm64", "linux/amd64", "windows-msvc/amd64", "windows-mingw/amd64", "windows-msvc/arm64", "windows-mingw/arm64", "windows-msvc/386", "windows-mingw/386"}, testCase{RelPath: "fixedbugs/issue79186.go", Directive: "run"}},
+		{[]string{"darwin/arm64"}, testCase{RelPath: "fixedbugs/issue19658.go", Directive: "run"}},
+		{[]string{"windows-msvc/386", "windows-mingw/386"}, testCase{RelPath: "index0.go", Directive: "runoutput"}},
+		{[]string{"windows-msvc/386", "windows-mingw/386"}, testCase{RelPath: "fixedbugs/issue16037_run.go", Directive: "run"}},
+		{[]string{"windows-msvc/amd64", "windows-mingw/amd64", "windows-msvc/386", "windows-mingw/386", "windows-msvc/arm64", "windows-mingw/arm64"}, testCase{RelPath: "fixedbugs/issue25897a.go", Directive: "run"}},
+		{[]string{"windows-msvc/386", "windows-mingw/386"}, testCase{RelPath: "fixedbugs/issue30041.go", Directive: "run"}},
+		{[]string{"windows-msvc/386", "windows-mingw/386", "windows-msvc/amd64", "windows-mingw/amd64"}, testCase{RelPath: "fixedbugs/issue39541.go", Directive: "run"}},
+		{[]string{"linux/amd64"}, testCase{RelPath: "nosplit.go", Directive: "run"}},
+	}
+	for _, item := range pruned {
+		for _, version := range []string{"go1.26.7", "go1.27.0"} {
+			for _, platform := range item.platforms {
+				if match, reason := cfg.Match(version, platform, item.tc); match {
+					t.Errorf("%s unexpectedly matched xfail for %s/%s: %s", item.tc.RelPath, version, platform, reason)
+				}
+				if match, reason := cfg.MatchFlaky(version, platform, item.tc); match {
+					t.Errorf("%s unexpectedly matched flake for %s/%s: %s", item.tc.RelPath, version, platform, reason)
+				}
+				if timeout, reason, match := cfg.MatchTimeout(version, platform, item.tc); match || timeout != 0 {
+					t.Errorf("%s unexpectedly retained timeout %s for %s/%s: %s", item.tc.RelPath, timeout, version, platform, reason)
+				}
+			}
 		}
 	}
 }
@@ -435,56 +443,6 @@ func TestBoundedCaseEnv(t *testing.T) {
 	} {
 		if got := boundedCaseEnvFor(tt.goos, tt.goarch, tt.maxProcs, tt.tc, tt.initial); !reflect.DeepEqual(got, tt.want) {
 			t.Errorf("%s/%s p=%d %s: env=%v, want %v", tt.goos, tt.goarch, tt.maxProcs, tt.tc.RelPath, got, tt.want)
-		}
-	}
-}
-
-func TestWindows386StressRequiresSuccessWithTimeout(t *testing.T) {
-	repo := repoRoot(t)
-	cfg := loadXFailConfig(t, repo, filepath.Join("test", "goroot", "xfail.yaml"))
-	for _, tc := range []testCase{{RelPath: "index0.go", Directive: "runoutput"}, {RelPath: "fixedbugs/issue39541.go", Directive: "run"}} {
-		for _, version := range []string{"go1.26.7", "go1.27.0"} {
-			for _, platform := range []string{"windows-msvc/386", "windows-mingw/386"} {
-				if match, _ := cfg.MatchFlaky(version, platform, tc); match {
-					t.Errorf("%s still permits flaky failure for %s/%s", tc.RelPath, version, platform)
-				}
-				if match, _ := cfg.Match(version, platform, tc); match {
-					t.Errorf("%s still permits expected failure for %s/%s", tc.RelPath, version, platform)
-				}
-				if timeout, _, match := cfg.MatchTimeout(version, platform, tc); !match || timeout != 2*time.Minute {
-					t.Errorf("timeout for %s/%s/%s = %s, %v; want 2m0s, true", tc.RelPath, version, platform, timeout, match)
-				}
-			}
-		}
-	}
-}
-
-func TestWindows386UglyfibRequiresSuccessWithTimeout(t *testing.T) {
-	repo := repoRoot(t)
-	cfg := loadXFailConfig(t, repo, filepath.Join("test", "goroot", "xfail.yaml"))
-	tc := testCase{RelPath: "abi/uglyfib.go", Directive: "run"}
-	for _, platform := range []string{"windows-msvc/386", "windows-mingw/386"} {
-		if match, _ := cfg.MatchFlaky("go1.27.0", platform, tc); match {
-			t.Errorf("%s still permits flaky failure for %s", tc.RelPath, platform)
-		}
-		if timeout, _, match := cfg.MatchTimeout("go1.27.0", platform, tc); !match || timeout != 90*time.Second {
-			t.Errorf("timeout for %s/%s = %s, %v; want 1m30s, true", tc.RelPath, platform, timeout, match)
-		}
-	}
-}
-
-func TestWindowsIssue25897aUsesTimeoutWithoutFlakyAllowance(t *testing.T) {
-	repo := repoRoot(t)
-	cfg := loadXFailConfig(t, repo, filepath.Join("test", "goroot", "xfail.yaml"))
-	tc := testCase{RelPath: "fixedbugs/issue25897a.go", Directive: "run"}
-	for _, version := range []string{"go1.26.7", "go1.27.0"} {
-		for _, platform := range []string{"windows-msvc/386", "windows-mingw/386", "windows-msvc/amd64", "windows-mingw/amd64", "windows-msvc/arm64", "windows-mingw/arm64"} {
-			if match, _ := cfg.MatchFlaky(version, platform, tc); match {
-				t.Errorf("%s is still allowed to flake for %s/%s", tc.RelPath, version, platform)
-			}
-			if timeout, _, match := cfg.MatchTimeout(version, platform, tc); !match || timeout != 90*time.Second {
-				t.Errorf("timeout for %s/%s/%s = %s, %v; want 1m30s, true", tc.RelPath, version, platform, timeout, match)
-			}
 		}
 	}
 }
