@@ -48,6 +48,19 @@ func ldFlagsFromFileName(fileName string) string {
 	return strings.TrimPrefix(strings.TrimSuffix(fileName, ".a"), "lib")
 }
 
+// riscv32MarchFlag returns the effective -march value from target CFlags.
+// Inherited targets may list a generic -march first and a more specific
+// override later; clang uses the last occurrence, so honor the same rule.
+func riscv32MarchFlag(cflags []string) string {
+	march := ""
+	for _, f := range cflags {
+		if strings.HasPrefix(f, "-march=") {
+			march = strings.TrimPrefix(f, "-march=")
+		}
+	}
+	return march
+}
+
 func bareMetalClangTriple(triple, cpu string) string {
 	t := strings.TrimSpace(triple)
 	if strings.EqualFold(t, "xtensa") {
@@ -173,13 +186,7 @@ func ResolveBareMetalLibs(cfg EnvConfig, spec *target.Spec, opts BareMetalLibOpt
 	case "avr":
 		ccflags = append(ccflags, "-mdouble=64")
 	case "riscv32":
-		march := ""
-		for _, f := range spec.CFlags {
-			if strings.HasPrefix(f, "-march=") {
-				march = strings.TrimPrefix(f, "-march=")
-				break
-			}
-		}
+		march := riscv32MarchFlag(spec.CFlags)
 		if march == "" {
 			if triple == "riscv32-esp-elf" {
 				march = "rv32imc"

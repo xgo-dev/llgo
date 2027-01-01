@@ -167,3 +167,13 @@ func TestResolveArchiverForCCFallback(t *testing.T) {
 		}
 	})
 }
+
+func TestRiscv32MarchFlagLastWins(t *testing.T) {
+	if got := riscv32MarchFlag(nil); got != "" {
+		t.Fatalf(" nil = %q, want empty", got)
+	}
+	flags := []string{"-Werror", "-march=rv32imc", "-fno-pic", "-march=rv32imafc_zicsr_zifencei_zaamo"}
+	if got := riscv32MarchFlag(flags); got != "rv32imafc_zicsr_zifencei_zaamo" {
+		t.Fatalf("last -march = %q, want rv32imafc_zicsr_zifencei_zaamo", got)
+	}
+}
