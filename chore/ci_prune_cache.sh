@@ -19,8 +19,11 @@ if [[ ! -d "$CACHE_DIR" || ! -f "$MARK_FILE" ]]; then
   exit 0
 fi
 
+CACHE_DIR="${CACHE_DIR%/}"
 SIZE_MB="$(du -sm "$CACHE_DIR" | awk '{print $1}')"
 if [[ "${SIZE_MB:-0}" -gt "$MAX_MB" ]]; then
-  find "$CACHE_DIR" -type f ! -newer "$MARK_FILE" -delete
-  find "$CACHE_DIR" -mindepth 1 -type d -empty -delete
+  # Never shred extracted toolchains/sysroots under crosscompile/ whose
+  # tar-preserved file mtimes predate MARK_FILE and may leave dangling symlinks.
+  find "$CACHE_DIR" -type f ! -path "$CACHE_DIR/crosscompile/*" ! -newer "$MARK_FILE" -delete
+  find "$CACHE_DIR" -mindepth 1 -type d ! -path "$CACHE_DIR/crosscompile" ! -path "$CACHE_DIR/crosscompile/*" -empty -delete
 fi
