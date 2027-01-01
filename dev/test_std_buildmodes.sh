@@ -8,20 +8,36 @@ if [[ $# -eq 0 ]]; then
 fi
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+test_root="${root_dir}/test"
 test_pkgs=("$@")
+
 go_list() {
-	if [[ -n "${LLGO_TEST_MODFILE:-}" ]]; then
-		command go list "-modfile=${LLGO_TEST_MODFILE}" "$@"
-	else
-		command go list "$@"
-	fi
+	(
+		cd "${test_root}"
+		if [[ -n "${LLGO_TEST_MODFILE:-}" ]]; then
+			command go list "-modfile=${LLGO_TEST_MODFILE}" "$@"
+		else
+			command go list "$@"
+		fi
+	)
 }
+
+normalize_pkg_arg() {
+	local arg=$1
+	case "${arg}" in
+		./test/std/*) printf './std/%s\n' "${arg#./test/std/}" ;;
+		test/std/*) printf './std/%s\n' "${arg#test/std/}" ;;
+		*) printf '%s\n' "${arg}" ;;
+	esac
+}
+
 import_paths=()
 stems=()
 groups=()
 max_group=0
 for test_pkg in "${test_pkgs[@]}"; do
-	package_info="$(go_list -tags=llgo -f '{{.ImportPath}} {{.Dir}}' "${test_pkg}")"
+	norm_pkg="$(normalize_pkg_arg "${test_pkg}")"
+	package_info="$(go_list -tags=llgo -f '{{.ImportPath}} {{.Dir}}' "${norm_pkg}")"
 	read -r import_path package_dir <<<"${package_info}"
 	case "${import_path}" in
 		github.com/xgo-dev/llgo/test/std/*) ;;
@@ -45,9 +61,7 @@ for test_pkg in "${test_pkgs[@]}"; do
 	fi
 done
 
-# Keep the unique package in its own compiler invocation. Its generic use of
-# weak.Pointer can otherwise assign shared instantiations to libunique.test and
-# leave another output with unresolved weak.Pointer methods.
+# Keep the unique package in its own compiler invocation.
 for i in "${!import_paths[@]}"; do
 	if [[ "${import_paths[$i]}" == "github.com/xgo-dev/llgo/test/std/unique" ]]; then
 		max_group=$((max_group + 1))
@@ -61,21 +75,11 @@ if [[ "${llgo_cmd}" == */* && "${llgo_cmd}" != /* ]]; then
 fi
 runner_source="${root_dir}/dev/test_std_buildmodes/runner.c"
 
-runtime_libs=(-lpthread -lm -lresolv)
+runtime_libs=(-lpthread -lm)
 if [[ "$(uname -s)" == Darwin ]]; then
-	runtime_libs+=(-framework CoreFoundation -framework Security)
-fi
-for dependency in bdw-gc libffi; do
-  if pkg-config --exists "${dependency}"; then
-    while IFS= read -r flag; do
-      [[ -n "${flag}" ]] && runtime_libs+=("${flag}")
-    done < <(pkg-config --libs "${dependency}" | xargs -n1)
-  fi
-done
-if [[ "$(uname -s)" != Darwin ]] && pkg-config --exists libunwind; then
-  while IFS= read -r flag; do
-    [[ -n "${flag}" ]] && runtime_libs+=("${flag}")
-  done < <(pkg-config --libs libunwind | xargs -n1)
+	runtime_libs+=(-lresolv -framework CoreFoundation -framework Security)
+else
+	runtime_libs+=(-ldl)
 fi
 
 work_dir="$(mktemp -d "${root_dir}/.std-buildmodes.XXXXXX")"
@@ -94,12 +98,14 @@ for mode in c-shared c-archive; do
 		fi
 		echo "==> ${mode}: compile ${#group_imports[@]} test package(s)"
 		(
-			cd "${work_dir}"
+			cd "${test_root}"
 			if [[ -n "${LLGO_TEST_MODFILE:-}" ]]; then
 				"${llgo_cmd}" test -c -buildmode="${mode}" \
-					"-modfile=${LLGO_TEST_MODFILE}" "${group_imports[@]}"
+					"-modfile=${LLGO_TEST_MODFILE}" \
+					-o "${work_dir}/" "${group_imports[@]}"
 			else
-				"${llgo_cmd}" test -c -buildmode="${mode}" "${group_imports[@]}"
+				"${llgo_cmd}" test -c -buildmode="${mode}" \
+					-o "${work_dir}/" "${group_imports[@]}"
 			fi
 		)
 
@@ -107,14 +113,10 @@ for mode in c-shared c-archive; do
 			if [[ "${groups[$i]}" -ne "${group}" ]]; then
 				continue
 			fi
-			import_path="${import_paths[$i]}"
 			stem="${stems[$i]}"
 			runner_base="${work_dir}/runner-${i}"
 			echo "==> ${test_pkgs[$i]}: run ${mode}"
-			# Test-main packages keep the Go package identity "main". The
-			# output library is still named after its import path (for example,
-			# libtar.test), but its entry points are main.init and main.main.
-			runner_cflags=("-DGO_TEST_MAIN_PACKAGE=\"main\"")
+			runner_cflags=()
 			if [[ "${mode}" == c-shared ]]; then
 				runner_cflags+=("-DGO_C_SHARED=1")
 			fi
@@ -128,14 +130,14 @@ for mode in c-shared c-archive; do
 				else
 					library="${work_dir}/lib${stem}.so"
 				fi
-				clang++ "${runner_base}.o" -o "${runner_base}" \
-					-L"${work_dir}" "-l${stem}" "${runtime_libs[@]}"
+				clang "${runner_base}.o" -o "${runner_base}" \
+					-L"${work_dir}" "-l${stem}" "-Wl,-rpath,${work_dir}" "${runtime_libs[@]}"
 				LD_LIBRARY_PATH="${work_dir}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}" \
 					DYLD_LIBRARY_PATH="${work_dir}${DYLD_LIBRARY_PATH:+:${DYLD_LIBRARY_PATH}}" \
 					"${runner_base}" llgo-cshared-arg-one "llgo c-shared arg two"
 			else
 				library="${work_dir}/lib${stem}.a"
-				clang++ "${runner_base}.o" -o "${runner_base}" \
+				clang "${runner_base}.o" -o "${runner_base}" \
 					"${library}" "${runtime_libs[@]}"
 				"${runner_base}"
 			fi

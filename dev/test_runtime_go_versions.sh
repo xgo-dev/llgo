@@ -7,11 +7,11 @@ cd "${repo_root}"
 
 versions=("$@")
 if [[ ${#versions[@]} -eq 0 ]]; then
-	versions=(1.20 1.27)
+	versions=(1.26 1.27)
 fi
 
 for version in "${versions[@]}"; do
 	echo
-	echo "==== runtime module with Go ${version} ===="
+	echo "==== runtime with Go ${version} ===="
 	dev/test_runtime_go_version.sh "${version}"
 done

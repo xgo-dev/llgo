@@ -13,12 +13,12 @@ import (
 )
 
 // targetHasNoReturnTrap reports whether the runtime overlay's osExit/panic
-// path on spec is guaranteed never to return normally. Freestanding targets
-// (Wasm and bare-metal) use return-flag unwinding where panic traps return
-// normally with runtime.ehUnwindPtr set, so they must not mark trap decls
-// noreturn.
+// path on spec is guaranteed never to return normally. Targets using
+// return-flag unwinding (Wasm, bare-metal, non-amd64 Windows) return normally
+// from panic traps with runtime.ehUnwindPtr set, so they must not mark trap
+// decls noreturn.
 func targetHasNoReturnTrap(spec *target.Spec) bool {
-	if spec == nil || spec.IsFreestanding() {
+	if spec == nil || spec.UsesReturnFlagEH() {
 		return false
 	}
 	switch spec.GOOS {

@@ -71,6 +71,29 @@ func rtFuncValWaitIdlePPtr(fn func(*pState) *pState) unsafe.Pointer {
 }
 
 //go:nosplit
+//go:nowritebarrierrec
+func rtFuncValSelectReleasePtr(fn func(*selectWaitState, *mState)) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&fn))
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtRegisterSelectHooks() {
+	rtSetOptionalHook(&gcHookScanSelectRoots, rtFuncVal0Ptr(gcScanSelectRootsImpl))
+	rtSetOptionalHook(&gcHookSelectReleaseExtraOS, rtFuncValSelectReleasePtr(selectReleaseExtraOS))
+}
+
+//go:nosplit
+func rtInvokeSelectReleaseExtraOSHook(st *selectWaitState, mp *mState) {
+	fv := rtAtomicLoadPtr(&gcHookSelectReleaseExtraOS)
+	if fv == nil {
+		return
+	}
+	fn := *(*func(*selectWaitState, *mState))(unsafe.Pointer(&fv))
+	fn(st, mp)
+}
+
+//go:nosplit
 func rtRegisterMultiMHooks() {
 	if rtAtomicLoadPtr(&rtWorkerEntryPC) == nil {
 		fn := rtWorkerEntry

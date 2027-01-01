@@ -322,7 +322,7 @@ func TestRuntimeLayoutMatchesDevOverlayStructs(t *testing.T) {
 	}
 
 	// Add minimal stubs for opaque pointer-only types referenced by g/sudog.
-	stubFile, err := parser.ParseFile(fset, "stubs.go", "package runtime\ntype selectWaitState struct{}\ntype rtTimer struct{}\n", 0)
+	stubFile, err := parser.ParseFile(fset, "stubs.go", "package runtime\ntype rtNotInHeap struct{}\ntype selectWaitState struct{}\ntype rtTimer struct{}\n", 0)
 	if err != nil {
 		t.Fatal(err)
 	}

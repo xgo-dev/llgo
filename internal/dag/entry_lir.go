@@ -21,6 +21,7 @@ type entryMainOpts struct {
 	pclnLoadPolicy  uint32
 	workerStackSize uint64
 	noUnwind        bool
+	omitArgcArgv    bool
 	noGoSpawn       bool
 	useRuntimeTLS   bool
 	checkUncaughtEH bool
@@ -79,7 +80,8 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	}
 
 	isEmbedded := spec != nil && spec.IsBareMetal()
-	if !isEmbedded {
+	emitArgcArgv := !isEmbedded && !opts.omitArgcArgv
+	if emitArgcArgv {
 		cgu.Globals = append(cgu.Globals,
 			lir.Global{
 				Sym:     "__llgo_argc",
@@ -197,7 +199,7 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		declareVoidGoFunc(sym)
 	}
 	declareVoidGoFunc(mainSym)
-	wantCheckUncaughtEH := opts.checkUncaughtEH && spec != nil && spec.IsFreestanding()
+	wantCheckUncaughtEH := opts.checkUncaughtEH && spec != nil && spec.UsesReturnFlagEH()
 	if wantCheckUncaughtEH {
 		declared["runtime.ehCheckUncaught"] = true
 		cgu.AddFunc(lir.FuncSpec{
@@ -283,12 +285,18 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		blk.AddValue(lir.OpCall, tyVoid, 0, sym, args...)
 	}
 	if !isEmbedded {
-		pArgc := blk.AddValue(lir.OpParam, tyI32, 0, "")
-		pArgv := blk.AddValue(lir.OpParam, tyPtr, 1, "")
-		argcAddr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, "__llgo_argc")
-		blk.AddValue(lir.OpStore, tyVoid, 4, "", argcAddr.ID, pArgc.ID)
-		argvAddr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, "__llgo_argv")
-		blk.AddValue(lir.OpStore, tyVoid, addrSize, "", argvAddr.ID, pArgv.ID)
+		var pArgc, pArgv *lir.Value
+		needArgcArgvVals := emitArgcArgv || (initArgsEnvSym != "" && (spec == nil || !spec.IsWasm())) || (opts.goJSMode && spec != nil && spec.IsWasm())
+		if needArgcArgvVals {
+			pArgc = blk.AddValue(lir.OpParam, tyI32, 0, "")
+			pArgv = blk.AddValue(lir.OpParam, tyPtr, 1, "")
+		}
+		if emitArgcArgv {
+			argcAddr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, "__llgo_argc")
+			blk.AddValue(lir.OpStore, tyVoid, 4, "", argcAddr.ID, pArgc.ID)
+			argvAddr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, "__llgo_argv")
+			blk.AddValue(lir.OpStore, tyVoid, addrSize, "", argvAddr.ID, pArgv.ID)
+		}
 		if initArgsEnvSym != "" && (spec == nil || !spec.IsWasm()) {
 			pEnvp := blk.AddValue(lir.OpParam, tyPtr, 2, "")
 			callGo(initArgsEnvSym, pArgc.ID, pArgv.ID, pEnvp.ID)
@@ -337,6 +345,9 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	if opts.runMainSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
 		mainPtr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, mainSym)
 		callGo(opts.runMainSym, mainPtr.ID)
+		if wantCheckUncaughtEH {
+			callGo("runtime.ehCheckUncaught")
+		}
 	} else if opts.goJSMode && spec != nil && spec.IsWasm() {
 		mainPtr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, mainSym)
 		callGo("runtime.rtJSRunMain", mainPtr.ID)
@@ -401,7 +412,7 @@ func shouldUseMinimalDirectMain(
 	if prepared == nil || prepared.facts == nil || !prepared.facts.ClosedTypeDomain() || prepared.cguRequiresRuntime || hasGCRoots || hasPkgInits || hasNativeOrCgo || isGoJSWasmSpec(prepared.spec) {
 		return false
 	}
-	if cfg.Race || cfg.ASan || cfg.MSan || cfg.PthreadStackSize > 0 {
+	if cfg.SanitizerEnabled() || cfg.PthreadStackSize > 0 {
 		return false
 	}
 	if cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad != build.PCLNLoadLazy {
@@ -454,7 +465,7 @@ func loadL2RawSummary(l2 *l2Entry, diskCache *DiskCache) *goir.RawSummary {
 		return nil
 	}
 	if gpkg := l2.pkgSnapshot(); gpkg != nil {
-		if sum := gpkg.Summary(); sum != nil {
+		if sum := gpkg.SummaryView(); sum != nil {
 			return sum
 		}
 	}
@@ -505,6 +516,40 @@ func reachableSummariesHaveZeroRuntimeInit(prepared *preparedBuild, diskCache *D
 	return true
 }
 
+func isArgcArgvSym(sym string) bool {
+	return sym == "__llgo_argc" || sym == "__llgo_argv"
+}
+
+func reachableSummariesRefArgcArgv(prepared *preparedBuild, diskCache *DiskCache) bool {
+	for _, pkgPath := range prepared.reachableOrder {
+		sum := loadL2RawSummary(prepared.l2ByPkg[pkgPath], diskCache)
+		if sum == nil || sum.Reach == nil {
+			return true
+		}
+		if slices.ContainsFunc(sum.Reach.AsmRefs, isArgcArgvSym) {
+			return true
+		}
+		for _, refs := range sum.Reach.SymbolRefs {
+			if slices.ContainsFunc(refs, isArgcArgvSym) {
+				return true
+			}
+		}
+		for i := range sum.Reach.InitStmts {
+			if slices.ContainsFunc(sum.Reach.InitStmts[i].Refs, isArgcArgvSym) {
+				return true
+			}
+		}
+		for i := range sum.Funcs {
+			fs := &sum.Funcs[i]
+			if fs.Sym != "" && prepared.facts.Func(fs.Sym).Reachable() &&
+				(slices.ContainsFunc(fs.DataRefs, isArgcArgvSym) || slices.ContainsFunc(fs.DirectCalls, isArgcArgvSym)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func planExeEntryMain(
 	prepared *preparedBuild,
 	diskCache *DiskCache,
@@ -543,7 +588,10 @@ func planExeEntryMain(
 	}
 
 	if shouldUseMinimalDirectMain(prepared, diskCache, cfg, len(gcRootInits) > 0, len(pkgInits) > 0, hasNativeOrCgo) {
-		return nil, entryMainOpts{noUnwind: true}
+		return nil, entryMainOpts{
+			noUnwind:     true,
+			omitArgcArgv: !reachableSummariesRefArgcArgv(prepared, diskCache),
+		}
 	}
 
 	var initSyms []string
@@ -577,7 +625,7 @@ func planExeEntryMain(
 	if isGoJSWasmSpec(prepared.spec) {
 		opts.goJSMode = true
 	}
-	if prepared.spec != nil && prepared.spec.IsFreestanding() &&
+	if prepared.spec != nil && prepared.spec.UsesReturnFlagEH() &&
 		(prepared.facts == nil || !prepared.facts.ClosedTypeDomain() ||
 			prepared.facts.ProgramCaps().RuntimeInitFlags&(goir.UsesPanic|goir.UsesConcurrency) != 0) {
 		opts.checkUncaughtEH = true

@@ -511,7 +511,7 @@ func (fl *funcLowerer) emitToPackage() error {
 		bd.swCases = slices.Clone(blk.swCases)
 		bd.preds = make([]Edge, len(blk.preds))
 		for pi, pe := range blk.preds {
-			bd.preds[pi] = Edge{b: ssa.BlockID(pe.from), i: pe.succSlot}
+			bd.preds[pi] = Edge{b: ssa.BlockID(pe.from), i: int32(pe.succSlot)}
 		}
 		bd.succs = make([]Edge, len(blk.succs))
 		for si, succ := range blk.succs {
@@ -522,7 +522,7 @@ func (fl *funcLowerer) emitToPackage() error {
 					break
 				}
 			}
-			bd.succs[si] = Edge{b: ssa.BlockID(succ), i: predIdx}
+			bd.succs[si] = Edge{b: ssa.BlockID(succ), i: int32(predIdx)}
 		}
 	}
 

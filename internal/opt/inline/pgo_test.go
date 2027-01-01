@@ -2,10 +2,12 @@ package inline_test
 
 import (
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/opt"
 	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/target"
@@ -134,34 +136,43 @@ func TestPGOInliningBoostAndDiscipline(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Test both explicit Options.PGO and scoped BindPGO(spec, prof).
-	specA, err := target.Resolve("linux", "amd64", "")
+	// Verify explicit PGOInlineCostLimit helper.
+	if got := inline.PGOInlineCostLimit(nil, "example.com/pgoinl"); got != 0 {
+		t.Fatalf("PGOInlineCostLimit(nil) = %d, want 0", got)
+	}
+	if got := inline.PGOInlineCostLimit(prof, "example.com/pgoinl"); got != inline.DefaultHotMaxCost {
+		t.Fatalf("PGOInlineCostLimit(prof, hotPkg) = %d, want %d", got, inline.DefaultHotMaxCost)
+	}
+	if got := inline.PGOInlineCostLimit(prof, "example.com/other"); got != 0 {
+		t.Fatalf("PGOInlineCostLimit(prof, coldPkg) = %d, want 0", got)
+	}
+
+	// Test explicit Options.PGO through both inline.Run and opt.RunOn.
+	sharedSpec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	specB := *specA
 
 	for _, tc := range []struct {
 		name string
 		run  func(work *goir.Package) error
 	}{
 		{
-			name: "explicit_options_pgo",
+			name: "explicit_inline_options_pgo",
 			run: func(work *goir.Package) error {
 				return inline.Run(work, nil, inline.Options{
+					Target:  sharedSpec,
 					MaxCost: inline.DefaultMaxCost,
 					PGO:     prof,
 				})
 			},
 		},
 		{
-			name: "bound_target_spec_pgo",
+			name: "explicit_opt_options_pgo",
 			run: func(work *goir.Package) error {
-				unbind := inline.BindPGO(&specB, prof)
-				defer unbind()
-				return inline.Run(work, nil, inline.Options{
-					Target:  &specB,
-					MaxCost: inline.DefaultMaxCost,
+				return opt.RunOn(work, nil, opt.Options{
+					Target: sharedSpec,
+					PGO:    prof,
 				})
 			},
 		},
@@ -169,7 +180,7 @@ func TestPGOInliningBoostAndDiscipline(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			work := p.Derive()
 			if err := tc.run(work); err != nil {
-				t.Fatalf("inline.Run: %v", err)
+				t.Fatalf("run: %v", err)
 			}
 			if err := work.Verify(); err != nil {
 				t.Fatalf("work.Verify: %v", err)
@@ -197,16 +208,45 @@ func TestPGOInliningBoostAndDiscipline(t *testing.T) {
 		})
 	}
 
-	// After unbind, specB must no longer see the bound PGO profile.
-	workAfterUnbind := p.Derive()
-	if err := inline.Run(workAfterUnbind, nil, inline.Options{
-		Target:  &specB,
-		MaxCost: inline.DefaultMaxCost,
-	}); err != nil {
-		t.Fatal(err)
-	}
-	workAfterUnbind.Freeze()
-	if got := strings.Count(workAfterUnbind.Func("example.com/pgoinl.HotAndColdCaller").String(), "[example.com/pgoinl.Medium]"); got != 2 {
-		t.Fatalf("after unbind expected both Medium calls preserved, got %d", got)
-	}
+	// Concurrent actions sharing the exact same *target.Spec pointer with
+	// different explicit PGO profiles (hot vs nil) must never interfere or race.
+	t.Run("concurrent_shared_target_zero_global_state", func(t *testing.T) {
+		const workers = 16
+		errs := make([]error, workers)
+		counts := make([]int, workers)
+		var wg sync.WaitGroup
+		wg.Add(workers)
+		for w := range workers {
+			go func(idx int) {
+				defer wg.Done()
+				work := p.Derive()
+				var pgoArg *pgo.Profile
+				if idx%2 == 0 {
+					pgoArg = prof
+				}
+				if err := opt.RunOn(work, nil, opt.Options{
+					Target: sharedSpec,
+					PGO:    pgoArg,
+				}); err != nil {
+					errs[idx] = err
+					return
+				}
+				work.Freeze()
+				counts[idx] = strings.Count(work.Func("example.com/pgoinl.HotAndColdCaller").String(), "[example.com/pgoinl.Medium]")
+			}(w)
+		}
+		wg.Wait()
+		for w := range workers {
+			if errs[w] != nil {
+				t.Fatalf("worker %d failed: %v", w, errs[w])
+			}
+			want := 2
+			if w%2 == 0 {
+				want = 1
+			}
+			if counts[w] != want {
+				t.Fatalf("worker %d Medium call count = %d, want %d", w, counts[w], want)
+			}
+		}
+	})
 }

@@ -1,8 +1,6 @@
 package monitor
 
 import (
-	"encoding/binary"
-	"errors"
 	"sort"
 
 	"github.com/xgo-dev/llgo/internal/objpcln"
@@ -33,142 +31,60 @@ func (s *BinarySymbolizer) indexExternalPCLN(pclnData, binData []byte) error {
 	if err != nil {
 		return err
 	}
+	readAtVM := func(addr uint64) ([]byte, bool) {
+		if addr >= uint64(len(payloads)) {
+			return nil, false
+		}
+		return payloads[addr:], true
+	}
 	out := make([]pclnFunc, 0, len(entries))
 	for _, ent := range entries {
 		raw := payloads[ent.PayloadOffset : ent.PayloadOffset+ent.PayloadLen]
-		pf, err := decodePCLNPayload(ent.LinkedPC, ent.FnSize, raw)
-		if err != nil {
+		var (
+			pl   *objpcln.DecodedPayload
+			derr error
+		)
+		if ent.Flags&objpcln.FlagCompact != 0 {
+			pl, derr = objpcln.DecodeCompactPayload(uint64(ent.PayloadOffset), raw, ent.Flags, readAtVM)
+		} else {
+			pl, _, derr = objpcln.DecodePayload(raw)
+		}
+		if derr != nil {
 			continue
 		}
-		out = append(out, pf)
+		out = append(out, pclnFuncFromDecoded(ent.LinkedPC, ent.FnSize, pl))
 	}
 	s.pcln = out
 	return nil
 }
 
-func decodePCLNPayload(linkedPC uint64, fnSize uint32, raw []byte) (pclnFunc, error) {
-	p := 0
-	readU := func() (uint64, error) {
-		v, n := binary.Uvarint(raw[p:])
-		if n <= 0 {
-			return 0, errors.New("invalid uvarint")
-		}
-		p += n
-		return v, nil
-	}
-	readStr := func() (string, error) {
-		n, err := readU()
-		if err != nil {
-			return "", err
-		}
-		if n > uint64(len(raw)-p) {
-			return "", errors.New("string out of bounds")
-		}
-		s := string(raw[p : p+int(n)])
-		p += int(n)
-		return s, nil
-	}
-
-	goName, err := readStr()
-	if err != nil {
-		return pclnFunc{}, err
-	}
-	numFiles, err := readU()
-	if err != nil {
-		return pclnFunc{}, err
-	}
-	files := make([]string, numFiles)
-	for i := range files {
-		files[i], err = readStr()
-		if err != nil {
-			return pclnFunc{}, err
-		}
-	}
-	numLines, err := readU()
-	if err != nil {
-		return pclnFunc{}, err
-	}
-	lines := make([]pclnLine, 0, numLines)
-	var curPC uint32
-	for i := uint64(0); i < numLines; i++ {
-		delta, err := readU()
-		if err != nil {
-			return pclnFunc{}, err
-		}
-		fidx, err := readU()
-		if err != nil {
-			return pclnFunc{}, err
-		}
-		lineNum, err := readU()
-		if err != nil {
-			return pclnFunc{}, err
-		}
-		if i == 0 {
-			curPC = uint32(delta)
-		} else {
-			curPC += uint32(delta)
-		}
+func pclnFuncFromDecoded(linkedPC uint64, fnSize uint32, pl *objpcln.DecodedPayload) pclnFunc {
+	lines := make([]pclnLine, 0, len(pl.Lines))
+	for _, le := range pl.Lines {
 		fname := ""
-		if int(fidx) < len(files) {
-			fname = files[fidx]
+		if int(le.FileIdx) < len(pl.Files) {
+			fname = pl.Files[le.FileIdx]
 		}
 		lines = append(lines, pclnLine{
-			pcOff: curPC,
+			pcOff: le.PCOff,
 			file:  fname,
-			line:  int(lineNum),
+			line:  int(le.Line),
 		})
 	}
-	numInlNames, err := readU()
-	if err != nil {
-		return pclnFunc{}, err
-	}
-	inlNames := make([]string, numInlNames)
-	for i := range inlNames {
-		inlNames[i], err = readStr()
-		if err != nil {
-			return pclnFunc{}, err
-		}
-	}
-	numInlRanges, err := readU()
-	if err != nil {
-		return pclnFunc{}, err
-	}
-	inlines := make([]pclnInlRange, 0, numInlRanges)
-	for range numInlRanges {
-		startOff, err := readU()
-		if err != nil {
-			return pclnFunc{}, err
-		}
-		endOff, err := readU()
-		if err != nil {
-			return pclnFunc{}, err
-		}
-		nameIdx, err := readU()
-		if err != nil {
-			return pclnFunc{}, err
-		}
-		if _, err := readU(); err != nil { // callFileIdx
-			return pclnFunc{}, err
-		}
-		if _, err := readU(); err != nil { // callLine
-			return pclnFunc{}, err
-		}
-		if _, err := readU(); err != nil { // parentPlus1
-			return pclnFunc{}, err
-		}
+	inlines := make([]pclnInlRange, 0, len(pl.InlRanges))
+	for _, r := range pl.InlRanges {
 		name := ""
-		if int(nameIdx) < len(inlNames) {
-			name = inlNames[nameIdx]
+		if int(r.NameIdx) < len(pl.InlNames) {
+			name = pl.InlNames[r.NameIdx]
 		}
-		if endOff > startOff && name != "" {
+		if r.EndOff > r.StartOff && name != "" {
 			inlines = append(inlines, pclnInlRange{
-				startOff: uint32(startOff),
-				endOff:   uint32(endOff),
+				startOff: r.StartOff,
+				endOff:   r.EndOff,
 				name:     name,
 			})
 		}
 	}
-
 	end := linkedPC + uint64(fnSize)
 	if fnSize == 0 {
 		end = linkedPC + 1
@@ -176,10 +92,10 @@ func decodePCLNPayload(linkedPC uint64, fnSize uint32, raw []byte) (pclnFunc, er
 	return pclnFunc{
 		start:   linkedPC,
 		end:     end,
-		name:    goName,
+		name:    pl.GoName,
 		lines:   lines,
 		inlines: inlines,
-	}, nil
+	}
 }
 
 func (s *BinarySymbolizer) lookupPCLN(addr uint64) (Location, bool) {

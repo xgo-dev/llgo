@@ -23,7 +23,8 @@ func isWasmLikelyFuncSym(sym string) bool {
 	if sym == "" || strings.HasPrefix(sym, "rtti.") || strings.HasPrefix(sym, "itab.") ||
 		strings.HasPrefix(sym, "__llgo.") || strings.Contains(sym, "$funcval") ||
 		strings.Contains(sym, "$static.") || strings.Contains(sym, "$str.") ||
-		strings.Contains(sym, "$gc.") || strings.HasPrefix(sym, "wasi_snapshot_preview1.") ||
+		strings.Contains(sym, "$gc.") || strings.HasSuffix(sym, "$gcCoroNode") ||
+		strings.HasPrefix(sym, "wasi_snapshot_preview1.") ||
 		strings.HasPrefix(sym, gojsRawImportPrefix) || strings.HasPrefix(sym, "gojs.") {
 		return false
 	}
@@ -63,6 +64,12 @@ func finalizeWasmCGU(cgu *lir.CGU, pkg *goir.Package, facts *ipa.ProgramFacts, p
 	for _, fn := range cgu.Funcs {
 		if fn != nil && fn.Spec.Sym != "" {
 			existingFuncs[fn.Spec.Sym] = true
+		}
+	}
+	existingGlobals := make(map[string]bool, len(cgu.Globals))
+	for i := range cgu.Globals {
+		if sym := cgu.Globals[i].Sym; sym != "" {
+			existingGlobals[sym] = true
 		}
 	}
 
@@ -173,7 +180,7 @@ func finalizeWasmCGU(cgu *lir.CGU, pkg *goir.Package, facts *ipa.ProgramFacts, p
 	// with the exact Go function signature when known.
 	var extFuncs []string
 	for sym := range addrRefs {
-		if existingFuncs[sym] || pl.seenFuncs[sym] || pl.seenGlobals[sym] ||
+		if existingFuncs[sym] || existingGlobals[sym] || pl.seenFuncs[sym] || pl.seenGlobals[sym] ||
 			strings.HasPrefix(sym, "wasi_snapshot_preview1.") ||
 			strings.HasPrefix(sym, gojsRawImportPrefix) ||
 			strings.HasPrefix(sym, "gojs.") {

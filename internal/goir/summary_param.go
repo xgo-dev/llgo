@@ -243,46 +243,7 @@ func classifyLocalFuncVals(f Func) funcValClassification {
 	return out
 }
 
-func resolveLocalIfaceParam(v Value) (isParam bool, paramIdx int, viaTypeAssert bool) {
-	for v.Valid() {
-		switch v.Op() {
-		case OpConvert:
-			if v.NumArgs() == 1 && v.Type().Kind() == TypeInterface && v.Arg(0).Type().Kind() == TypeInterface {
-				v = v.Arg(0)
-				continue
-			}
-		case OpSelectN:
-			if !v.IsMemory() && v.AuxInt() == 0 && v.NumArgs() == 1 {
-				src := v.Arg(0)
-				if src.Op() == OpMakeIface {
-					v = src
-					continue
-				}
-				if src.Op() == OpTypeAssert && src.NumArgs() >= 1 {
-					viaTypeAssert = true
-					v = src.Arg(0)
-					continue
-				}
-			}
-		case OpTypeAssert:
-			if v.NumArgs() >= 1 {
-				viaTypeAssert = true
-				v = v.Arg(0)
-				continue
-			}
-		case OpParam:
-			idx := int(v.AuxInt())
-			if idx >= 0 && idx < 64 && v.Type().Kind() == TypeInterface {
-				return true, idx, viaTypeAssert
-			}
-			return false, -1, false
-		}
-		return false, -1, false
-	}
-	return false, -1, false
-}
-
-func appendCallParamArgs(p *Package, v Value, startArg int, edge *ParamCallEdge, ifaceMethodSets *map[string][]string) bool {
+func appendCallParamArgs(p *Package, f Func, v Value, startArg int, edge *ParamCallEdge, ifaceMethodSets *map[string][]string) bool {
 	hasTrackedArg := false
 	n := min(v.NumArgs(), startArg+64)
 	for ai := startArg; ai < n; ai++ {
@@ -303,75 +264,56 @@ func appendCallParamArgs(p *Package, v Value, startArg int, edge *ParamCallEdge,
 			case isParam:
 				edge.ForwardParams = append(edge.ForwardParams, ParamForward{CallerParam: uint8(pIdx), CalleeParam: pOut})
 			default:
-				// Zero-func-param closure factory return value (e.g. slices.Sorted(maps.Keys(m))).
-				if src := unwrapSimpleCopy(arg); src.Valid() && src.Op() == OpCall && src.SymName() != "" {
-					hasSubFuncArg := false
-					for sai := range src.NumArgs() {
-						sa := src.Arg(sai)
-						if !sa.IsMemory() && sa.Type().Kind() == TypeFunc {
-							hasSubFuncArg = true
-							break
-						}
-					}
-					if !hasSubFuncArg {
-						edge.StaticArgs = append(edge.StaticArgs, ParamStaticArg{
-							ParamIdx:     pOut,
-							TargetSym:    src.SymName(),
-							IsFactoryRet: true,
-						})
-					}
+				if _, fSym, _ := ResolveCallFuncArg(arg); fSym != "" {
+					edge.StaticArgs = append(edge.StaticArgs, ParamStaticArg{
+						ParamIdx:     pOut,
+						TargetSym:    fSym,
+						IsFactoryRet: true,
+					})
 				}
 			}
 			continue
 		}
-		if ak == TypeInterface && arg.Type().NumMethods() > 0 {
+		if ak == TypeInterface {
 			hasTrackedArg = true
-			iv := arg
-			for iv.Valid() {
-				if iv.Op() == OpSelectN && !iv.IsMemory() && iv.AuxInt() == 0 && iv.NumArgs() == 1 && iv.Arg(0).Op() == OpMakeIface {
-					iv = iv.Arg(0)
-					continue
-				}
-				if iv.Op() == OpConvert && iv.NumArgs() == 1 && iv.Arg(0).Type().Kind() == TypeInterface {
-					iv = iv.Arg(0)
-					continue
-				}
-				break
+			if ia, ok := resolveSingleIfaceArgVal(p, arg, ifaceMethodSets); ok {
+				ia.ParamIdx = pOut
+				edge.IfaceArgs = append(edge.IfaceArgs, ia)
+			} else if isP, pIdx, viaTA, viaSl, srcFP1 := resolveLocalIfaceParam(f, arg); isP && !viaTA {
+				edge.ForwardParams = append(edge.ForwardParams, ParamForward{
+					CallerParam:   uint8(pIdx),
+					CalleeParam:   pOut,
+					ViaSliceElem:  viaSl,
+					FieldIdxPlus1: srcFP1,
+				})
 			}
-			if !iv.Valid() {
-				continue
+			continue
+		}
+		if ak == TypeSlice && arg.Type().Elem().Kind() == TypeInterface {
+			hasTrackedArg = true
+			if ia, ok := resolveFreshIfaceSliceArg(p, f, v, arg, ifaceMethodSets); ok {
+				ia.ParamIdx = pOut
+				edge.IfaceArgs = append(edge.IfaceArgs, ia)
+			} else if pIdx, okP := resolveIfaceSliceParam(f, arg); okP {
+				edge.ForwardParams = append(edge.ForwardParams, ParamForward{
+					CallerParam: uint8(pIdx),
+					CalleeParam: pOut,
+				})
 			}
-			switch iv.Op() {
-			case OpConstNil, OpConstZero:
-				edge.IfaceArgs = append(edge.IfaceArgs, ParamIfaceArg{ParamIdx: pOut})
-			case OpParam:
-				if idx := int(iv.AuxInt()); idx >= 0 && idx < 64 {
-					edge.ForwardParams = append(edge.ForwardParams, ParamForward{CallerParam: uint8(idx), CalleeParam: pOut})
-				}
-			case OpMakeIface:
-				if p != nil && p.validTypeID(iv.AuxType()) {
-					srcT := p.Type(iv.AuxType())
-					if srcT.Kind() != TypeInterface {
-						if recv := srcT.String(); recv != "" {
-							edge.IfaceArgs = append(edge.IfaceArgs, ParamIfaceArg{ParamIdx: pOut, ConcreteRecv: recv})
-						}
-					} else {
-						if h, reqSlots := ifaceMethodSetHash(srcT); h != "" {
-							if ifaceMethodSets != nil {
-								if *ifaceMethodSets == nil {
-									*ifaceMethodSets = make(map[string][]string)
-								}
-								if _, exists := (*ifaceMethodSets)["#"+h]; !exists {
-									(*ifaceMethodSets)["#"+h] = reqSlots
-								}
-							}
-							edge.IfaceArgs = append(edge.IfaceArgs, ParamIfaceArg{ParamIdx: pOut, IfaceSetHash: h})
-						} else if iv.NumArgs() >= 1 {
-							if isP, pIdx, viaTA := resolveLocalIfaceParam(iv.Arg(0)); isP && !viaTA {
-								edge.ForwardParams = append(edge.ForwardParams, ParamForward{CallerParam: uint8(pIdx), CalleeParam: pOut})
-							}
-						}
-					}
+			continue
+		}
+		if ak == TypePointer && structHasIfaceField(arg.Type().Elem()) {
+			if fArgs, fFwds := ResolveLocalStructFieldIfaceArgs(p, f, v, arg, pOut, ifaceMethodSets); len(fArgs) > 0 || len(fFwds) > 0 {
+				hasTrackedArg = true
+				edge.IfaceArgs = append(edge.IfaceArgs, fArgs...)
+				edge.ForwardParams = append(edge.ForwardParams, fFwds...)
+			} else if arg.Op() == OpParam {
+				if idx := int(arg.AuxInt()); idx >= 0 && idx < 64 {
+					hasTrackedArg = true
+					edge.ForwardParams = append(edge.ForwardParams, ParamForward{
+						CallerParam: uint8(idx),
+						CalleeParam: pOut,
+					})
 				}
 			}
 		}
@@ -379,35 +321,35 @@ func appendCallParamArgs(p *Package, v Value, startArg int, edge *ParamCallEdge,
 	return hasTrackedArg
 }
 
-func buildParamCallEdge(p *Package, v Value, ifaceMethodSets *map[string][]string) (ParamCallEdge, bool) {
+func buildParamCallEdge(p *Package, f Func, v Value, ifaceMethodSets *map[string][]string) (ParamCallEdge, bool) {
 	callee := v.SymName()
 	if callee == "" {
 		return ParamCallEdge{}, false
 	}
 	edge := ParamCallEdge{Callee: callee}
-	hasArg := appendCallParamArgs(p, v, 0, &edge, ifaceMethodSets)
+	hasArg := appendCallParamArgs(p, f, v, 0, &edge, ifaceMethodSets)
 	return edge, hasArg
 }
 
-func buildIndirectParamCallEdge(p *Package, v Value, callee string, ifaceMethodSets *map[string][]string) (ParamCallEdge, bool) {
+func buildIndirectParamCallEdge(p *Package, f Func, v Value, callee string, ifaceMethodSets *map[string][]string) (ParamCallEdge, bool) {
 	if callee == "" || v.NumArgs() <= 1 {
 		return ParamCallEdge{}, false
 	}
 	edge := ParamCallEdge{Callee: callee}
-	hasArg := appendCallParamArgs(p, v, 1, &edge, ifaceMethodSets)
+	hasArg := appendCallParamArgs(p, f, v, 1, &edge, ifaceMethodSets)
 	return edge, hasArg
 }
 
-func buildCallEdgeAlways(p *Package, v Value, ifaceMethodSets *map[string][]string) ParamCallEdge {
+func buildCallEdgeAlways(p *Package, f Func, v Value, ifaceMethodSets *map[string][]string) ParamCallEdge {
 	edge := ParamCallEdge{Callee: v.SymName()}
-	appendCallParamArgs(p, v, 0, &edge, ifaceMethodSets)
+	appendCallParamArgs(p, f, v, 0, &edge, ifaceMethodSets)
 	return edge
 }
 
-func buildIndirectCallArgsEdge(p *Package, v Value, sigKey string, ifaceMethodSets *map[string][]string) ParamCallEdge {
+func buildIndirectCallArgsEdge(p *Package, f Func, v Value, sigKey string, ifaceMethodSets *map[string][]string) ParamCallEdge {
 	edge := ParamCallEdge{Callee: sigKey}
 	if v.NumArgs() > 1 {
-		appendCallParamArgs(p, v, 1, &edge, ifaceMethodSets)
+		appendCallParamArgs(p, f, v, 1, &edge, ifaceMethodSets)
 	}
 	return edge
 }
@@ -424,7 +366,7 @@ func isUnexportedPkgGlobal(pkgPath, sym string) bool {
 }
 
 func isPkgInitSym(pkgPath, sym string) bool {
-	return sym == pkgPath+".init" || strings.HasPrefix(sym, pkgPath+".init#")
+	return sym == pkgPath+".init" || strings.HasPrefix(sym, pkgPath+".init#") || strings.HasPrefix(sym, pkgPath+".init$p")
 }
 
 // refinePkgParamAndFactories runs package-level structural closure-factory and

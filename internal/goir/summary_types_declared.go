@@ -1,6 +1,7 @@
 package goir
 
 import (
+	"cmp"
 	gotypes "go/types"
 	"slices"
 	"strconv"
@@ -242,6 +243,18 @@ func (b *pkgBuilder) augmentDeclaredTypeChildren(raw *RawSummary) bool {
 		}
 		s[child] = struct{}{}
 	}
+	embedSets := make(map[string]map[string]struct{})
+	addEmbed := func(parent, child string) {
+		if parent == "" || child == "" || parent == child {
+			return
+		}
+		s := embedSets[parent]
+		if s == nil {
+			s = make(map[string]struct{}, 2)
+			embedSets[parent] = s
+		}
+		s[child] = struct{}{}
+	}
 
 	visited := make(map[gotypes.Type]bool)
 	var worklist []gotypes.Type
@@ -278,6 +291,7 @@ func (b *pkgBuilder) augmentDeclaredTypeChildren(raw *RawSummary) bool {
 		enqueue(named)
 	}
 
+	var unexpFieldEdges []MethodTypeEdge
 	for head := 0; head < len(worklist); head++ {
 		t := worklist[head]
 		pk := encode(t, nil)
@@ -307,8 +321,63 @@ func (b *pkgBuilder) augmentDeclaredTypeChildren(raw *RawSummary) bool {
 		case *gotypes.Chan:
 			visitChild(x.Elem())
 		case *gotypes.Struct:
+			var boxableSet, unexpSet map[string]struct{}
 			for i := range x.NumFields() {
-				visitChild(x.Field(i).Type())
+				f := x.Field(i)
+				ft := f.Type()
+				visitChild(ft)
+				ck := encode(ft, nil)
+				if f.Embedded() {
+					if ck != "" {
+						addEmbed(pk, ck)
+					}
+					if iface, ok := ft.Underlying().(*gotypes.Interface); ok && iface.NumMethods() > 0 {
+						for mi := range iface.NumMethods() {
+							m := iface.Method(mi)
+							if !m.Exported() {
+								continue
+							}
+							if sig, ok := m.Type().(*gotypes.Signature); ok {
+								if ms := b.canonicalGoTypesFuncSigKey(sig); ms != "" {
+									raw.ExportedMethodSigs = append(raw.ExportedMethodSigs, MethodFuncSig{
+										Receiver:     pk,
+										NoRecvSigKey: ms,
+									})
+								}
+							}
+						}
+					}
+				}
+				if ck == "" || ck == pk {
+					continue
+				}
+				if !f.Embedded() && f.Name() != "" && !f.Exported() {
+					if unexpSet == nil {
+						unexpSet = make(map[string]struct{})
+					}
+					unexpSet[ck] = struct{}{}
+				} else {
+					if boxableSet == nil {
+						boxableSet = make(map[string]struct{})
+					}
+					boxableSet[ck] = struct{}{}
+				}
+			}
+			if len(unexpSet) > 0 {
+				var unexpOnly []string
+				for ck := range unexpSet {
+					if _, also := boxableSet[ck]; !also {
+						unexpOnly = append(unexpOnly, ck)
+					}
+				}
+				if len(unexpOnly) > 0 {
+					slices.Sort(unexpOnly)
+					unexpFieldEdges = append(unexpFieldEdges, MethodTypeEdge{
+						Receiver:  pk,
+						MethodKey: "unexpfield:",
+						Types:     unexpOnly,
+					})
+				}
 			}
 		case *gotypes.Interface:
 			for i := range x.NumMethods() {
@@ -328,26 +397,70 @@ func (b *pkgBuilder) augmentDeclaredTypeChildren(raw *RawSummary) bool {
 		}
 	}
 
-	if len(childSets) == 0 {
+	if len(childSets) == 0 && len(embedSets) == 0 {
 		return false
 	}
-	if raw.TypeChildren == nil {
-		raw.TypeChildren = make(map[string][]string, len(childSets))
-	}
 	changed := false
-	for pk, cset := range childSets {
-		if existing := raw.TypeChildren[pk]; len(existing) > 0 {
-			for _, c := range existing {
-				cset[c] = struct{}{}
+	if len(childSets) > 0 {
+		if raw.TypeChildren == nil {
+			raw.TypeChildren = make(map[string][]string, len(childSets))
+		}
+		for pk, cset := range childSets {
+			if existing := raw.TypeChildren[pk]; len(existing) > 0 {
+				for _, c := range existing {
+					cset[c] = struct{}{}
+				}
+			}
+			merged := sortedKeys(cset)
+			if !slices.Equal(raw.TypeChildren[pk], merged) {
+				raw.TypeChildren[pk] = merged
+				changed = true
 			}
 		}
-		merged := sortedKeys(cset)
-		if !slices.Equal(raw.TypeChildren[pk], merged) {
-			raw.TypeChildren[pk] = merged
-			changed = true
+	}
+	if len(embedSets) > 0 {
+		if raw.EmbeddedFields == nil {
+			raw.EmbeddedFields = make(map[string][]string, len(embedSets))
+		}
+		for pk, eset := range embedSets {
+			if existing := raw.EmbeddedFields[pk]; len(existing) > 0 {
+				for _, c := range existing {
+					eset[c] = struct{}{}
+				}
+			}
+			merged := sortedKeys(eset)
+			if !slices.Equal(raw.EmbeddedFields[pk], merged) {
+				raw.EmbeddedFields[pk] = merged
+				changed = true
+			}
 		}
 	}
+	if len(unexpFieldEdges) > 0 {
+		raw.MethodTypeChildren = append(raw.MethodTypeChildren, unexpFieldEdges...)
+		slices.SortFunc(raw.MethodTypeChildren, func(a, b MethodTypeEdge) int {
+			return cmp.Or(
+				cmp.Compare(a.Receiver, b.Receiver),
+				cmp.Compare(a.MethodKey, b.MethodKey),
+				slices.Compare(a.Types, b.Types),
+			)
+		})
+		raw.MethodTypeChildren = slices.CompactFunc(raw.MethodTypeChildren, func(a, b MethodTypeEdge) bool {
+			return a.Receiver == b.Receiver && a.MethodKey == b.MethodKey && slices.Equal(a.Types, b.Types)
+		})
+		changed = true
+	}
 	return changed
+}
+
+func (b *pkgBuilder) canonicalGoTypesFuncSigKey(sig *gotypes.Signature) string {
+	if sig == nil {
+		return ""
+	}
+	tid := b.types.lower(sig)
+	if tid == 0 || !b.pkg.validTypeID(tid) {
+		return ""
+	}
+	return CanonicalFuncSigKey(b.pkg.Type(tid))
 }
 
 func isHostLayoutStruct(st *gotypes.Struct) bool {

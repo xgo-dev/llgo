@@ -121,4 +121,6 @@ _globals_start = ALIGN(_data_start, 4);
 _globals_end = ALIGN(_end, 4);
 _heapStart = _end;
 _heapEnd = ORIGIN(dram_seg) + LENGTH(dram_seg);
+PROVIDE(__heap_start = _heapStart);
+PROVIDE(__heap_end = _heapEnd);
 _stack_top = __stack;

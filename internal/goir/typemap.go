@@ -331,6 +331,9 @@ func (m *TypeMapper) mapTypeRec(want Type, crossPkg bool, memo map[TypeID]TypeID
 		} else {
 			id = m.pkg.AddStructType(want.Name(), fields)
 		}
+		if want.IsNotInHeap() && !m.pkg.Type(id).IsNotInHeap() {
+			m.pkg.MarkTypeNotInHeap(id)
+		}
 		m.Sync()
 		return cache(id)
 	}

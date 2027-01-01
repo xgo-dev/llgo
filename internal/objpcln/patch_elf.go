@@ -273,15 +273,17 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, erro
 
 	var (
 		batch        CompactBatch
-		graph        *compactStringGraph
 		strSymCount  uint32
+		poolSymCount uint32
 		extraSecSyms []int
 	)
 	if len(sortedFuncs) > 0 {
 		batch = EncodeCompactBatch(sortedFuncs)
-		graph = buildCompactStringGraph(batch, false)
-		if len(graph.RawStrings) > 0 {
+		if batch.Pool != nil && batch.Pool.Root != "" {
 			strSymCount = 1
+		}
+		if batch.Pool != nil && len(batch.Pool.Bytes) > 0 {
+			poolSymCount = 1
 		}
 		hasSecLocalSym := make(map[int]bool)
 		for i := 1; i < insertAt; i++ {
@@ -309,7 +311,8 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, erro
 		}
 	}
 
-	newLocalCount := uint32(len(sortedFuncs)) + strSymCount + uint32(len(extraSecSyms))
+	auxLocalCount := strSymCount + poolSymCount
+	newLocalCount := uint32(len(sortedFuncs)) + auxLocalCount + uint32(len(extraSecSyms))
 	symMap := make([]uint32, origSymCount)
 	nextLocal := uint32(1)
 	nextGlobal := uint32(keptLocalCount) + newLocalCount
@@ -414,16 +417,11 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, erro
 		return uint32(keptLocalCount + slot)
 	}
 
-	var rawOffs []uint32
 	var strSecSymIdx uint32
+	var poolSecSymIdx uint32
+	nextAuxSlot := 0
 	if strSymCount > 0 {
-		var strBuf bytes.Buffer
-		rawOffs = make([]uint32, len(graph.RawStrings))
-		for i, s := range graph.RawStrings {
-			rawOffs[i] = uint32(strBuf.Len())
-			strBuf.WriteString(s)
-			strBuf.WriteByte(0)
-		}
+		strData := append([]byte(batch.Pool.Root), 0)
 		strFlags := elf.SHF_ALLOC
 		var strEntSz uint64
 		if useRela {
@@ -433,9 +431,28 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, erro
 		strSecIdx := len(newSecs)
 		newSecs = append(newSecs, secEntry{
 			name: ".rodata.llgo_pcln_str", typ: elf.SHT_PROGBITS,
-			flags: strFlags, addralign: 1, entsize: strEntSz, data: strBuf.Bytes(),
+			flags: strFlags, addralign: 1, entsize: strEntSz, data: strData,
 		})
-		strSecSymIdx = writeLocalSecSym(0, strSecIdx)
+		strSecSymIdx = writeLocalSecSym(nextAuxSlot, strSecIdx)
+		nextAuxSlot++
+	}
+	if poolSymCount > 0 {
+		poolSecIdx := len(newSecs)
+		newSecs = append(newSecs, secEntry{
+			name: ".rodata.llgo_pcln_pool", typ: elf.SHT_PROGBITS,
+			flags: elf.SHF_ALLOC, addralign: 1, data: slices.Clone(batch.Pool.Bytes),
+		})
+		poolSecSymIdx = writeLocalSecSym(nextAuxSlot, poolSecIdx)
+		nextAuxSlot++
+		if strSymCount > 0 {
+			poolRelData := make([]byte, int(relEntSz))
+			writeELFRelocAddend(is64, bo, useRela, poolRelData, 0, strSecSymIdx, pcRel32Type, 0)
+			newSecs = append(newSecs, secEntry{
+				name: relPrefix + "rodata.llgo_pcln_pool", typ: relType,
+				flags: elf.SHF_INFO_LINK, link: uint32(newSymtabIdx),
+				info: uint32(poolSecIdx), addralign: ptrSize, entsize: relEntSz, data: poolRelData,
+			})
+		}
 	}
 
 	secLocalSym := make(map[int]uint32)
@@ -451,7 +468,7 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, erro
 		}
 	}
 	for k, secIdx := range extraSecSyms {
-		secLocalSym[secIdx] = writeLocalSecSym(int(strSymCount)+k, secIdx)
+		secLocalSym[secIdx] = writeLocalSecSym(int(auxLocalCount)+k, secIdx)
 	}
 
 	var pclnAddrSigSyms []uint32
@@ -471,31 +488,17 @@ func PatchELF(rawObj []byte, funcs []*FuncRecord, stripDWARF bool) ([]byte, erro
 		}
 
 		payBytes := slices.Clone(cp.Bytes)
-		tgts := graph.Targets[i]
-		if !useRela {
-			for ri, rel := range cp.Relocs {
-				bo.PutUint32(payBytes[rel.Offset:rel.Offset+4], rawOffs[tgts[ri].Idx])
-			}
-		}
-
 		rodataIdx := len(newSecs)
 		newSecs = append(newSecs, secEntry{
 			name: fmt.Sprintf(".rodata.llgo_pcln.%d", i), typ: elf.SHT_PROGBITS,
 			flags: elf.SHF_ALLOC | grpFlag, addralign: 1, data: payBytes,
 		})
-		paySymIdx := writeLocalSecSym(int(strSymCount)+len(extraSecSyms)+i, rodataIdx)
+		paySymIdx := writeLocalSecSym(int(auxLocalCount)+len(extraSecSyms)+i, rodataIdx)
 
 		rodataRelIdx := 0
-		if len(cp.Relocs) > 0 {
-			roRelData := make([]byte, int(relEntSz)*len(cp.Relocs))
-			for ri, rel := range cp.Relocs {
-				var addend int64
-				if useRela {
-					addend = int64(rawOffs[tgts[ri].Idx])
-				}
-				off := uint64(ri) * relEntSz
-				writeELFRelocAddend(is64, bo, useRela, roRelData[off:off+relEntSz], uint64(rel.Offset), strSecSymIdx, pcRel32Type, addend)
-			}
+		if cp.HasPoolRel {
+			roRelData := make([]byte, int(relEntSz))
+			writeELFRelocAddend(is64, bo, useRela, roRelData, 1, poolSecSymIdx, pcRel32Type, 0)
 			rodataRelIdx = len(newSecs)
 			newSecs = append(newSecs, secEntry{
 				name: fmt.Sprintf("%srodata.llgo_pcln.%d", relPrefix, i), typ: relType,

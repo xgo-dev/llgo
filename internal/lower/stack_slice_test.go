@@ -60,7 +60,7 @@ type Mixed struct {
 
 var sinkInt int
 var escPtrs []*int
-var SafepointHook func()
+var SafepointHook = func() { _ = new(int) }
 
 //go:noinline
 func consumeAny(args ...any) int {
@@ -327,7 +327,7 @@ func Touch() {
 func TestPointerBearingStackSliceCoroSuspension(t *testing.T) {
 	const src = `package coroslice
 
-var SafepointHook func()
+var SafepointHook = func() { _ = new(int) }
 
 //go:noinline
 func consumePtrs(xs []*int) int {

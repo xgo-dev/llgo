@@ -11,8 +11,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-
-	"github.com/xgo-dev/llgo/internal/crosscompile/compile/rtlib"
 )
 
 func repoRootDir(t *testing.T) string {
@@ -22,11 +20,6 @@ func repoRootDir(t *testing.T) string {
 		t.Fatal(err)
 	}
 	return abs
-}
-
-func repoTargetsDir(t *testing.T) string {
-	t.Helper()
-	return filepath.Join(repoRootDir(t), "targets")
 }
 
 // safeTempDir returns a temporary directory whose path never contains subtest
@@ -97,38 +90,6 @@ func writeFakeESPClangFixture(t *testing.T, root string) string {
 		}
 	}
 	return clangRoot
-}
-
-// writeVendoredRTFixture mirrors the repo-vendored rtlib sources into root so
-// a fake LLGO root resolves them exactly like a real checkout.
-func writeVendoredRTFixture(t *testing.T, root string) {
-	t.Helper()
-	for _, rel := range []string{
-		rtlib.EspAtomicRiscv32RelPath,
-		"internal/crosscompile/rtlib/divdi3_riscv32.c",
-	} {
-		rel = filepath.FromSlash(rel)
-		data, err := os.ReadFile(filepath.Join(repoRootDir(t), rel))
-		if err != nil {
-			t.Fatal(err)
-		}
-		dst := filepath.Join(root, rel)
-		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(dst, data, 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
-}
-
-func writeFakeWasiSDKDir(t *testing.T, root string) string {
-	t.Helper()
-	dir := filepath.Join(root, "crosscompile", "wasi-libc")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return dir
 }
 
 func createTestTarGz(t *testing.T, files map[string]string) string {

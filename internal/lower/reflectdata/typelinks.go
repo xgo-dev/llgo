@@ -3,6 +3,7 @@ package reflectdata
 import (
 	"cmp"
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -41,7 +42,7 @@ func (e *emitter) recordEmittedTypeSym(sym, str string) {
 }
 
 func isTypelinkCompositeKind(t goir.Type) bool {
-	if !t.Valid() || t.Name() != "" {
+	if !t.Valid() || t.Name() != "" || isUnambiguousInternalAuxType(t) {
 		return false
 	}
 	switch t.Kind() {
@@ -54,6 +55,39 @@ func isTypelinkCompositeKind(t goir.Type) bool {
 	default:
 		return false
 	}
+}
+
+func isRuntimeOwnedPredeclaredType(t goir.Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	if isPredeclaredBasicType(t) || t.Name() == "error" {
+		return true
+	}
+	return t.Name() == "" && t.Kind() == goir.TypeInterface && t.NumMethods() == 0
+}
+
+func isForeignNonGenericNamed(t goir.Type, pkgPath string) bool {
+	if !t.Valid() {
+		return false
+	}
+	name := t.Name()
+	if name == "" || strings.ContainsRune(name, '[') {
+		return false
+	}
+	declPkg := typeDeclPkgPath(t)
+	return declPkg != "" && declPkg != pkgPath
+}
+
+func isForeignNonGenericMethodOwner(t goir.Type, pkgPath string) bool {
+	if !t.Valid() {
+		return false
+	}
+	base := t
+	if base.Kind() == goir.TypePointer && base.Name() == "" {
+		base = base.Elem()
+	}
+	return isForeignNonGenericNamed(base, pkgPath) && typeDeclPkgPath(base) != "runtime"
 }
 
 // inSummaryTypeChildren reports whether composite key tk is indexed as a parent
@@ -147,18 +181,141 @@ func isZeroChildUnnamedComposite(t goir.Type) bool {
 	}
 }
 
+// isMinimalOnlyAuxType reports whether t should emit only a minimal GC-only
+// descriptor (no $fields, no Eq/Hash, no *T, no $typelinks). Unambiguous
+// compiler-only aux types ($deferState/$deferNode*/empty-name fields) always
+// qualify; synthetic-shape unnamed structs (struct{r0...}, struct{cap0...})
+// qualify unless explicitly referenced by a real RTTI operation (OpMakeIface /
+// OpTypeAssert / OpMap* / OpPanic / field of a real type) under DemandDriven or
+// direct non-demand OpMakeIface/OpTypeAssert.
+func (e *emitter) isMinimalOnlyAuxType(t goir.Type) bool {
+	if isUnambiguousInternalAuxType(t) {
+		return true
+	}
+	if !isInternalAuxType(t) {
+		return false
+	}
+	if e.useDemandDriven() {
+		return false
+	}
+	return !e.explicitRTTIAuxUsed[t.ID()]
+}
+
+func (e *emitter) recordExplicitRTTIAuxUses() {
+	if e.useDemandDriven() {
+		return
+	}
+	var mark func(t goir.Type)
+	seen := make(map[goir.TypeID]bool)
+	mark = func(t goir.Type) {
+		if !isDataType(t) || seen[t.ID()] {
+			return
+		}
+		seen[t.ID()] = true
+		if isInternalAuxType(t) && !isUnambiguousInternalAuxType(t) {
+			if e.explicitRTTIAuxUsed == nil {
+				e.explicitRTTIAuxUsed = make(map[goir.TypeID]bool)
+			}
+			e.explicitRTTIAuxUsed[t.ID()] = true
+		}
+		switch t.Kind() {
+		case goir.TypePointer, goir.TypeSlice, goir.TypeArray, goir.TypeChan, goir.TypeVector:
+			mark(t.Elem())
+		case goir.TypeMap:
+			mark(t.Key())
+			mark(t.Elem())
+		case goir.TypeStruct:
+			for i := range t.NumFields() {
+				mark(t.FieldType(i))
+			}
+		case goir.TypeInterface:
+			for i := range t.NumMethods() {
+				mark(t.MethodSig(i))
+			}
+		case goir.TypeFunc:
+			for i := range t.NumParams() {
+				mark(t.Param(i))
+			}
+			for i := range t.NumResults() {
+				mark(t.Result(i))
+			}
+		}
+	}
+	nTypes := uint64(e.pkg.NumTypes())
+	for fi := range e.pkg.NumFuncs() {
+		fn := e.pkg.FuncAt(fi)
+		if !fn.Valid() || !fn.IsDefined() {
+			continue
+		}
+		for bi := range fn.NumBlocks() {
+			blk := fn.BlockAt(bi)
+			for vi := range blk.NumValues() {
+				v := blk.Value(vi)
+				switch v.Op() {
+				case goir.OpMakeIface, goir.OpTypeAssert:
+					if tid := v.AuxType(); tid != 0 && uint64(tid) < nTypes {
+						mark(e.pkg.Type(tid))
+					}
+					mark(unwrapTupleElem0(v.Type()))
+					if v.NumArgs() >= 1 {
+						mark(v.Arg(0).Type())
+					}
+				case goir.OpPanic:
+					if v.NumArgs() >= 1 {
+						mark(v.Arg(0).Type())
+					}
+				}
+			}
+		}
+	}
+	e.forEachStaticIfaceRelocType(false, mark)
+}
+
 func (e *emitter) recordTypeForTypelinks(t goir.Type, sym, str string) {
 	if e.opts.SkipTypelinks || sym == "" {
 		return
 	}
-	if e.isOptInjectedForeignNamed(t) {
+	if e.isMinimalOnlyAuxType(t) || e.isOptInjectedForeignNamed(t) {
+		return
+	}
+	pkgPath := e.pkg.PkgPath()
+	// Predeclared basic types (including unsafe.Pointer), predeclared error,
+	// and empty interface{} are owned exclusively by runtime so they are not
+	// duplicated in every package's $typelinks table.
+	if isRuntimeOwnedPredeclaredType(t) {
+		if e.opts.OpenWorldTypelinks && pkgPath == "runtime" {
+			e.recordEmittedTypeSym(sym, str)
+		}
+		return
+	}
+	if e.opts.OpenWorldTypelinks && e.typelinkOwned != nil && !e.typelinkOwned[t.ID()] {
+		return
+	}
+	// Non-generic named types are owned exclusively by their declaring package.
+	// Generic instantiations (containing '[') may appear only in downstream
+	// packages and are registered where emitted.
+	if name := t.Name(); name != "" {
+		if isForeignNonGenericNamed(t, pkgPath) {
+			return
+		}
+		if e.opts.OpenWorldTypelinks {
+			e.recordEmittedTypeSym(sym, str)
+			return
+		}
+		if t.Kind() == goir.TypeFunc && (e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(t)) {
+			e.recordEmittedTypeSym(sym, str)
+		}
 		return
 	}
 	if e.opts.OpenWorldTypelinks {
-		e.recordEmittedTypeSym(sym, str)
-		return
-	}
-	if t.Kind() == goir.TypeFunc && t.Name() != "" && (e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(t)) {
+		// Deduplicate method-bearing *T pointers to non-generic foreign named
+		// types: T's declaring package already emits and registers *T.
+		if t.Kind() == goir.TypePointer {
+			if elem := t.Elem(); isForeignNonGenericNamed(elem, pkgPath) && typeDeclPkgPath(elem) != "runtime" &&
+				(len(e.concreteMethodsFor(t)) > 0 || e.foreignHasDeclMethod[elem.Name()]) {
+				return
+			}
+		}
 		e.recordEmittedTypeSym(sym, str)
 		return
 	}
@@ -179,10 +336,20 @@ func (e *emitter) recordTypeForTypelinks(t goir.Type, sym, str string) {
 }
 
 func (e *emitter) recordSyntheticElemTypelink(elem goir.Type, sym, str string) {
-	if e.opts.SkipTypelinks || sym == "" {
+	if e.opts.SkipTypelinks || sym == "" || e.isMinimalOnlyAuxType(elem) {
 		return
 	}
-	if e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(elem) {
+	if e.opts.OpenWorldTypelinks {
+		if e.typelinkOwned != nil && !e.typelinkOwned[elem.ID()] {
+			return
+		}
+		if isForeignNonGenericNamed(elem, e.pkg.PkgPath()) && typeDeclPkgPath(elem) != "runtime" {
+			return
+		}
+		e.recordEmittedTypeSym(sym, str)
+		return
+	}
+	if e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(elem) {
 		e.recordEmittedTypeSym(sym, str)
 	}
 }
@@ -538,6 +705,7 @@ func (e *emitter) initOptInjectedFilter() {
 			}
 		}
 	}
+	e.forEachStaticIfaceRelocType(false, mark)
 }
 
 func (e *emitter) isOptInjectedForeignNamed(t goir.Type) bool {

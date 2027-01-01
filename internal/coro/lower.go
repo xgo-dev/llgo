@@ -56,7 +56,7 @@ func lowerIntoImpl(work *goir.Package, facts *ipa.ProgramFacts, opts Options) er
 		// suspending defer followed by another defer on unwind, desugar
 		// OpDeferPush/OpDeferRun into $deferState + LIFO drain before splitting.
 		if fn.HasFeature(goir.FeatHasDefer) {
-			if rpo := fn.DomTree().RPO(); len(rpo) > 0 {
+			if rpo := fn.DomTreeWithCache(opts.Cache).RPO(); len(rpo) > 0 {
 				preScan := scanFuncSuspendInfoWithLocal(work, fn, rpo, facts, localMaySusp)
 				if len(preScan.sites) == 0 && !needsUnwindSuspendDesugar(fn, preScan) {
 					continue
@@ -127,6 +127,11 @@ func lowerPreparedFunc(
 			return fmt.Errorf("coro: dstack %s: %w", fn.Sym(), err)
 		} else if dchanged {
 			fn = dfn
+			if goir.VerifyEnabled() {
+				if err := VerifyDStackFunc(work, fn, nil); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -155,9 +160,10 @@ func lowerPreparedFunc(
 	if *helpers == nil {
 		*helpers = newCoroHelpers(work)
 	}
+	useSingleBody := allowSingleBody && applySingleBodyLayout(work, baseOccupied, fn, plan, opts)
 	_, framePtrTID, slotTIDs := (*helpers).buildFrameStructType(fn, plan)
 
-	if allowSingleBody && applySingleBodyLayout(work, baseOccupied, fn, plan, opts) {
+	if useSingleBody {
 		if err := lowerSingleBodyFunc(work, fn, plan, *helpers, framePtrTID, slotTIDs, baseOccupied); err != nil {
 			return fmt.Errorf("coro: lower single-body %s: %w", fn.Sym(), err)
 		}
@@ -181,6 +187,11 @@ func lowerPreparedFunc(
 	}
 
 	work.SetCoroFrameMeta(fn.Sym(), plan.layout.toGoIRMeta(fn.Sym()))
+	if goir.VerifyEnabled() {
+		if err := VerifyLoweredCoroRoots(work, fn.Sym(), plan.layout); err != nil {
+			return err
+		}
+	}
 	if opts.Layouts != nil {
 		opts.Layouts[fn.Sym()] = plan.layout
 	}

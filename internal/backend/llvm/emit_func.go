@@ -8,28 +8,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
-type funcState struct {
-	fn               *lir.Func
-	cabiPlan         *cabi.Plan
-	cabiCallPlans    map[int]*cabi.Plan
-	cabiAllocas      []cabiAlloca
-	cabiArrayElems   map[int][]string
-	invokeSplitLabel map[int]string
-	invokeSplitNorm  map[int]int
-	curBlockIdx      int
-	valExpr          []string
-	isInlineVal      []bool
-	isHoistedAlloca  []bool
-	isInvokeCtrl     []bool
-	lpadRawName      []string
-	hoistedAllocas   []*lir.Value
-	tlsGlobals       map[string]bool
-	hasEH            bool
-	personality      string
-	tmpCounter       int
-	dbg              *funcDebugState
-}
-
 func (e *emitter) emitFunc(fn *lir.Func) error {
 	cabiPlan, err := e.cabiPlanForFunc(fn)
 	if err != nil {
@@ -81,7 +59,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		}
 		e.out.WriteString(retTy)
 		e.out.WriteByte(' ')
-		e.out.WriteString(quoteSym(fn.Spec.Sym))
+		e.writeQuoteSym(fn.Spec.Sym)
 		e.out.WriteByte('(')
 		if cabiPlan != nil {
 			e.emitCABIParamList(cabiPlan, false)
@@ -91,7 +69,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		e.out.WriteByte(')')
 		if attrID >= 0 {
 			e.out.WriteString(" #")
-			e.out.WriteString(strconv.Itoa(attrID))
+			e.out.WriteInt(int64(attrID))
 		}
 		e.out.WriteByte('\n')
 		return nil
@@ -135,7 +113,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	}
 	e.out.WriteString(retTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(quoteSym(fn.Spec.Sym))
+	e.writeQuoteSym(fn.Spec.Sym)
 	e.out.WriteByte('(')
 	if cabiPlan != nil {
 		e.emitCABIParamList(cabiPlan, true)
@@ -146,11 +124,11 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 
 	if attrID >= 0 {
 		e.out.WriteString(" #")
-		e.out.WriteString(strconv.Itoa(attrID))
+		e.out.WriteInt(int64(attrID))
 	}
 	if sec := e.funcSection(fn.Spec.Section); sec != "" {
 		e.out.WriteString(" section \"")
-		e.out.WriteString(escapeLLVMString(sec))
+		e.writeEscapedLLVMString(sec)
 		e.out.WriteByte('"')
 	}
 	if e.rt.isCOFF && needsCOFFComdat(fn.Spec.Linkage) {
@@ -161,11 +139,11 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		e.out.WriteString(" personality ")
 		e.out.WriteString(e.funcPtrType())
 		e.out.WriteByte(' ')
-		e.out.WriteString(quoteSym(fs.personality))
+		e.writeQuoteSym(fs.personality)
 	}
 	if fs.dbg != nil {
 		e.out.WriteString(" !dbg !")
-		e.out.WriteString(strconv.Itoa(fs.dbg.spID))
+		e.out.WriteInt(int64(fs.dbg.spID))
 	}
 	e.out.WriteString(" {\n")
 	if e.emitPCLNBoundsOverrideBody(fs) {
@@ -174,13 +152,14 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	}
 
 	// Emit basic blocks.
-	bid := fn.EntryBlock()
 	for bi := 0; bi < fn.NumBlocks(); bi++ {
-		b := fn.Block(bid)
-		if err := e.emitBlock(fs, bi, b); err != nil {
+		if err := e.emitBlock(fs, bi, lir.BlockID(bi)); err != nil {
 			return err
 		}
-		bid++
+	}
+	if fs.unnamed && fs.emittedSlot != fs.totalSlots {
+		return fmt.Errorf("llvm: %s unnamed SSA slot mismatch: emitted %d != planned %d",
+			fn.Spec.Sym, fs.emittedSlot, fs.totalSlots)
 	}
 
 	e.out.WriteString("}\n")
@@ -207,7 +186,7 @@ func (e *emitter) emitFuncParamList(sig lir.FuncSig, withNames bool) error {
 		}
 		if withNames {
 			e.out.WriteString(" %p")
-			e.out.WriteString(strconv.Itoa(i))
+			e.out.WriteInt(int64(i))
 		}
 		emitted++
 	}
@@ -223,151 +202,118 @@ func (e *emitter) emitFuncParamList(sig lir.FuncSig, withNames bool) error {
 func (e *emitter) prepareFuncState(fn *lir.Func, cabiPlan *cabi.Plan) (*funcState, error) {
 	nVals := fn.NumValues()
 	fs := &funcState{
-		fn:              fn,
-		cabiPlan:        cabiPlan,
-		valExpr:         make([]string, nVals),
-		isInlineVal:     make([]bool, nVals),
-		isHoistedAlloca: make([]bool, nVals),
-		isInvokeCtrl:    make([]bool, nVals),
-		lpadRawName:     make([]string, nVals),
+		fn:       fn,
+		cabiPlan: cabiPlan,
+		valKind:  make([]uint8, nVals),
+		unnamed:  e.unnamedSSA,
 	}
 	e.prepareCABIFuncHeader(fs)
-	for i := range e.cgu.Globals {
-		if e.cgu.Globals[i].TLSModel != lir.TLSNone {
-			if fs.tlsGlobals == nil {
-				fs.tlsGlobals = make(map[string]bool, 4)
-			}
-			fs.tlsGlobals[e.cgu.Globals[i].Sym] = true
-		}
-	}
 
-	bid := fn.EntryBlock()
+	var valBuf lir.Value
 	for bi := 0; bi < fn.NumBlocks(); bi++ {
-		b := fn.Block(bid)
-		if b.Kind() == lir.BlockInvoke {
+		bid := lir.BlockID(bi)
+		if fn.BlockKind(bid) == lir.BlockInvoke {
 			fs.hasEH = true
-			if b.NumControls() > 0 {
-				ctrl := fn.Value(b.Control(0))
-				fs.isInvokeCtrl[int(ctrl.ID)] = true
+			if fn.BlockNumControls(bid) > 0 {
+				ctrlID := fn.BlockControl(bid, 0)
+				fs.valKind[int(ctrlID)] |= vfInvokeCtrl
 			}
 		}
-		for vi := 0; vi < b.NumValues(); vi++ {
-			v := fn.Value(b.ValueID(vi))
-			idx := int(v.ID)
-			switch v.Op {
+		nBVals := fn.BlockNumValues(bid)
+		for vi := 0; vi < nBVals; vi++ {
+			vid := fn.BlockValueID(bid, vi)
+			idx := int(vid)
+			op := fn.ValOp(vid)
+			switch op {
 			case lir.OpPhi:
-				if v.NumArgs() == 0 {
-					fs.valExpr[idx] = "poison"
-					fs.isInlineVal[idx] = true
-				} else {
-					fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
+				if fn.NumValueArgs(vid) == 0 {
+					fs.valKind[idx] |= vkInlinePoison | vfSkipEmit
 				}
 			case lir.OpParam:
+				pIdx := int(fn.ValAuxInt(vid))
 				if fs.cabiPlan != nil {
-					pIdx := int(v.AuxInt)
 					pp, ok := fs.cabiPlan.ParamForLIRIndex(pIdx)
 					if !ok {
-						return nil, fmt.Errorf("llvm: %s %s OpParam index %d out of range", fn.Spec.Sym, v, pIdx)
+						return nil, fmt.Errorf("llvm: %s %s OpParam index %d out of range", fn.Spec.Sym, vid, pIdx)
 					}
 					switch pp.Kind {
 					case cabi.PassIgnore:
-						fs.valExpr[idx] = formatZeroVal(v.Type().Kind())
+						fs.valKind[idx] |= vkInlineZero | vfSkipEmit
 					case cabi.PassDirect:
-						fs.valExpr[idx] = "%p" + strconv.Itoa(pp.LLVMStart)
+						fs.valKind[idx] |= vkInlineParam | vfSkipEmit
 					case cabi.PassByVal, cabi.PassIndirect:
 						if pp.IsLIRPtr {
-							fs.valExpr[idx] = "%p" + strconv.Itoa(pp.LLVMStart)
+							fs.valKind[idx] |= vkInlineParam | vfSkipEmit
 						} else {
-							fs.valExpr[idx] = "%cabi.param." + strconv.Itoa(pIdx)
+							fs.setCABIValExpr(vid, "%cabi.param."+strconv.Itoa(pIdx))
+							fs.valKind[idx] |= vfSkipEmit
 						}
 					case cabi.PassCoerce:
 						if pp.IsLIRPtr {
-							fs.valExpr[idx] = "%cabi.parg." + strconv.Itoa(pIdx)
+							fs.setCABIValExpr(vid, "%cabi.parg."+strconv.Itoa(pIdx))
 						} else {
-							fs.valExpr[idx] = "%cabi.param." + strconv.Itoa(pIdx)
+							fs.setCABIValExpr(vid, "%cabi.param."+strconv.Itoa(pIdx))
 						}
+						fs.valKind[idx] |= vfSkipEmit
 					}
 				} else {
-					pIdx := int(v.AuxInt)
-					if e.omitZeroSizedGoParam(fn.Spec.Sig.CallConv, fn.Spec.Sig.Params, pIdx, v.TypeID) {
-						fs.valExpr[idx] = formatZeroVal(v.Type().Kind())
+					if e.omitZeroSizedGoParam(fn.Spec.Sig.CallConv, fn.Spec.Sig.Params, pIdx, fn.ValTypeID(vid)) {
+						fs.valKind[idx] |= vkInlineZero | vfSkipEmit
 					} else {
-						fs.valExpr[idx] = "%p" + strconv.FormatInt(v.AuxInt, 10)
+						fs.valKind[idx] |= vkInlineParam | vfSkipEmit
 					}
 				}
-				fs.isInlineVal[idx] = true
 			case lir.OpConstInt:
-				lit, err := formatConstInt(v.Type().Kind(), v.AuxInt)
-				if err != nil {
-					return nil, fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
+				k := fn.ValType(vid).Kind()
+				if k < lir.PhysI1 || k > lir.PhysI64 {
+					return nil, fmt.Errorf("llvm: %s %s: OpConstInt invalid non-integer type %s", fn.Spec.Sym, vid, k)
 				}
-				fs.valExpr[idx] = lit
-				fs.isInlineVal[idx] = true
+				fs.valKind[idx] |= vkInlineConstInt | vfSkipEmit
 			case lir.OpConstFloat:
-				lit, err := formatConstFloat(v.Type().Kind(), v.AuxInt)
-				if err != nil {
-					return nil, fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
+				k := fn.ValType(vid).Kind()
+				if k != lir.PhysF32 && k != lir.PhysF64 {
+					return nil, fmt.Errorf("llvm: %s %s: OpConstFloat invalid non-float type %s", fn.Spec.Sym, vid, k)
 				}
-				fs.valExpr[idx] = lit
-				fs.isInlineVal[idx] = true
-			case lir.OpConstNull:
-				fs.valExpr[idx] = formatZeroVal(v.Type().Kind())
-				fs.isInlineVal[idx] = true
-			case lir.OpConstZero:
-				fs.valExpr[idx] = formatZeroVal(v.Type().Kind())
-				fs.isInlineVal[idx] = true
+				fs.valKind[idx] |= vkInlineConstFloat | vfSkipEmit
+			case lir.OpConstNull, lir.OpConstZero:
+				fs.valKind[idx] |= vkInlineZero | vfSkipEmit
 			case lir.OpUndef:
-				fs.valExpr[idx] = "undef"
-				fs.isInlineVal[idx] = true
+				fs.valKind[idx] |= vkInlineUndef | vfSkipEmit
 			case lir.OpSymAddr:
-				if v.AuxSym == "" {
-					return nil, fmt.Errorf("llvm: %s %s OpSymAddr has empty symbol", fn.Spec.Sym, v)
+				sym := fn.ValAuxSym(vid)
+				if sym == "" {
+					return nil, fmt.Errorf("llvm: %s %s OpSymAddr has empty symbol", fn.Spec.Sym, vid)
 				}
-				e.refExtGlobals[v.AuxSym] = true
-				if fs.tlsGlobals[v.AuxSym] {
-					// Materialize thread-local global addresses via @llvm.threadlocal.address.p0
-					// as a hoisted SSA value so LLVM CSEs and keeps the TLS base pointer in a
-					// register across calls instead of rematerializing _tlv_get_addr on Darwin.
-					fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
+				e.refExtGlobals[sym] = true
+				if e.tlsGlobals[sym] {
 					break
 				}
-				expr := e.symDataPtrExpr(v.AuxSym)
-				if v.AuxInt != 0 {
-					expr = fmt.Sprintf("getelementptr (i8, ptr %s, %s %d)", expr, e.rt.addrIntType, v.AuxInt)
-				}
-				fs.valExpr[idx] = expr
-				fs.isInlineVal[idx] = true
+				fs.valKind[idx] |= vkInlineSymAddr | vfSkipEmit
 			case lir.OpStackAlloc:
-				fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
-				if v.NumArgs() == 0 {
-					fs.isHoistedAlloca[idx] = true
-					fs.hoistedAllocas = append(fs.hoistedAllocas, v)
+				if fn.NumValueArgs(vid) == 0 {
+					fs.valKind[idx] |= vfHoistedAlloca
+					fs.hoistedAllocas = append(fs.hoistedAllocas, vid)
 				}
 			case lir.OpLandingPad:
 				fs.hasEH = true
-				if v.AuxSym != "" && fs.personality == "" {
-					fs.personality = v.AuxSym
+				if sym := fn.ValAuxSym(vid); sym != "" && fs.personality == "" {
+					fs.personality = sym
 				}
-				fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
-				if v.Type().Kind() == lir.PhysPtr {
+				if fn.ValType(vid).Kind() == lir.PhysPtr {
+					if fs.lpadRawName == nil {
+						fs.lpadRawName = make(map[int]string, 2)
+					}
 					fs.lpadRawName[idx] = fmt.Sprintf("%%v%d.lp", idx)
 				}
 			case lir.OpResume:
 				fs.hasEH = true
 			case lir.OpCall, lir.OpCallIndirect:
-				if v.Type().Kind() != lir.PhysVoid {
-					fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
-				}
-				if err := e.prepareCABICallValue(fs, bi, b, v); err != nil {
+				fn.FillValue(vid, &valBuf)
+				if err := e.prepareCABICallValue(fs, bi, bid, &valBuf); err != nil {
 					return nil, err
-				}
-			default:
-				if v.Type().Kind() != lir.PhysVoid {
-					fs.valExpr[idx] = fmt.Sprintf("%%v%d", idx)
 				}
 			}
 		}
-		bid++
 	}
 
 	if fs.hasEH && fs.personality == "" {
@@ -376,38 +322,50 @@ func (e *emitter) prepareFuncState(fn *lir.Func, cabiPlan *cabi.Plan) (*funcStat
 	if err := e.prepareFuncDebug(fs); err != nil {
 		return nil, err
 	}
+	if fs.dbg != nil && len(fs.dbg.paramHomes) > 0 {
+		// Allocate sparse override table only when -O0 -g param homed reloads
+		// (emit_debug_loc.go) actively read/write fs.valExpr[id].
+		fs.valExpr = make([]string, nVals)
+	}
+	if fs.unnamed {
+		e.assignUnnamedSlots(fs)
+	}
 	return fs, nil
 }
 
-func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
+func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
+	fn := fs.fn
 	fs.curBlockIdx = bi
-	e.out.WriteString(blockLabel(bi))
-	e.out.WriteString(":\n")
+	e.writeBlockDef(fs, bi)
+
+	nBVals := fn.BlockNumValues(bid)
+	var curVal lir.Value
 
 	// 1. Emit all OpPhi instructions strictly at block start.
-	var phiVals []*lir.Value
-	for vi := 0; vi < b.NumValues(); vi++ {
-		v := fs.fn.Value(b.ValueID(vi))
-		if v.Op != lir.OpPhi || fs.isInlineVal[int(v.ID)] {
+	var phiVals []lir.ValueID
+	for vi := 0; vi < nBVals; vi++ {
+		vid := fn.BlockValueID(bid, vi)
+		if fn.ValOp(vid) != lir.OpPhi || fs.isSkipEmitVal(vid) {
 			continue
 		}
-		if err := e.emitPhi(fs, b, v); err != nil {
+		if err := e.emitPhi(fs, bid, vid); err != nil {
 			return err
 		}
 		if fs.dbg != nil {
-			phiVals = append(phiVals, v)
+			phiVals = append(phiVals, vid)
 		}
 	}
-	for _, pv := range phiVals {
-		if err := e.emitPostDefDebug(fs, pv); err != nil {
+	for _, pvid := range phiVals {
+		fn.FillValue(pvid, &curVal)
+		if err := e.emitPostDefDebug(fs, &curVal); err != nil {
 			return err
 		}
 	}
 
 	// 2. Emit hoisted static stack allocations, C ABI entry unmarshaling, and debug prologue.
 	if bi == 0 {
-		for _, alloc := range fs.hoistedAllocas {
-			e.emitStackAlloc(fs, alloc)
+		for _, allocID := range fs.hoistedAllocas {
+			e.emitStackAlloc(fs, allocID)
 		}
 		e.emitCABIAllocas(fs)
 		e.emitDebugAllocas(fs)
@@ -427,28 +385,34 @@ func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
 
 	// 3. Emit remaining instructions in block order.
 	terminated := false
-	for vi := 0; vi < b.NumValues(); vi++ {
-		v := fs.fn.Value(b.ValueID(vi))
-		idx := int(v.ID)
-		if v.Op == lir.OpPhi || fs.isInlineVal[idx] || fs.isHoistedAlloca[idx] || fs.isInvokeCtrl[idx] {
+	for vi := 0; vi < nBVals; vi++ {
+		vid := fn.BlockValueID(bid, vi)
+		op := fn.ValOp(vid)
+		if op == lir.OpPhi || fs.isSkipEmitVal(vid) || fs.isHoistedAllocaVal(vid) || fs.isInvokeCtrlVal(vid) {
 			continue
 		}
-		locID := e.debugLocForValue(fs, v)
+		fn.FillValue(vid, &curVal)
+		locID := -1
+		if fs.dbg != nil {
+			locID = e.debugLocForValue(fs, &curVal)
+		}
 		var restore func()
-		if fs.dbg != nil && len(fs.dbg.paramHomes) > 0 && v.NumArgs() > 0 {
-			argIDs := make([]int, v.NumArgs())
-			for ai := 0; ai < v.NumArgs(); ai++ {
-				argIDs[ai] = int(v.ArgID(ai))
+		if fs.dbg != nil && len(fs.dbg.paramHomes) > 0 {
+			if nArgs := fn.NumValueArgs(vid); nArgs > 0 {
+				argIDs := make([]int, nArgs)
+				for ai := 0; ai < nArgs; ai++ {
+					argIDs[ai] = int(fn.ValueArg(vid, ai))
+				}
+				restore = e.reloadHomedParamArgs(fs, argIDs, locID)
 			}
-			restore = e.reloadHomedParamArgs(fs, argIDs, locID)
 		}
 		var term bool
 		err := e.emitWithDbgLoc(locID, func() error {
-			if v.Op == lir.OpSymAddr {
-				return e.emitTLSSymAddr(fs, v)
+			if curVal.Op == lir.OpSymAddr {
+				return e.emitTLSSymAddr(fs, &curVal)
 			}
 			var ierr error
-			term, ierr = e.emitInst(fs, v)
+			term, ierr = e.emitInst(fs, &curVal)
 			return ierr
 		})
 		if restore != nil {
@@ -457,8 +421,8 @@ func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
 		if err != nil {
 			return err
 		}
-		if !term {
-			if err := e.emitPostDefDebug(fs, v); err != nil {
+		if !term && fs.dbg != nil {
+			if err := e.emitPostDefDebug(fs, &curVal); err != nil {
 				return err
 			}
 		}
@@ -470,29 +434,31 @@ func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
 
 	// 4. Emit block terminator unless already terminated (e.g. OpResume).
 	if !terminated {
-		termLoc := e.debugLocForBlock(fs, b)
+		termLoc := -1
 		if fs.dbg != nil {
+			termLoc = e.debugLocForBlock(fs, fn.Block(bid))
 			e.emitPhiParamReloadsForBlock(fs, bi, termLoc)
 		}
 		var restore func()
 		if fs.dbg != nil && len(fs.dbg.paramHomes) > 0 {
 			var argIDs []int
-			if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
-				cv := fs.fn.Value(b.Control(0))
-				argIDs = make([]int, cv.NumArgs())
-				for ai := 0; ai < cv.NumArgs(); ai++ {
-					argIDs[ai] = int(cv.ArgID(ai))
+			if fn.BlockKind(bid) == lir.BlockInvoke && fn.BlockNumControls(bid) > 0 {
+				ctrlID := fn.BlockControl(bid, 0)
+				nArgs := fn.NumValueArgs(ctrlID)
+				argIDs = make([]int, nArgs)
+				for ai := 0; ai < nArgs; ai++ {
+					argIDs[ai] = int(fn.ValueArg(ctrlID, ai))
 				}
-			} else if b.NumControls() > 0 {
-				argIDs = make([]int, b.NumControls())
-				for ci := 0; ci < b.NumControls(); ci++ {
-					argIDs[ci] = int(b.Control(ci))
+			} else if nCtrl := fn.BlockNumControls(bid); nCtrl > 0 {
+				argIDs = make([]int, nCtrl)
+				for ci := 0; ci < nCtrl; ci++ {
+					argIDs[ci] = int(fn.BlockControl(bid, ci))
 				}
 			}
 			restore = e.reloadHomedParamArgs(fs, argIDs, termLoc)
 		}
 		err := e.emitWithDbgLoc(termLoc, func() error {
-			return e.emitTerminator(fs, b)
+			return e.emitTerminator(fs, bid)
 		})
 		if restore != nil {
 			restore()
@@ -504,36 +470,41 @@ func (e *emitter) emitBlock(fs *funcState, bi int, b *lir.Block) error {
 	return nil
 }
 
-func (e *emitter) emitPhi(fs *funcState, b *lir.Block, v *lir.Value) error {
-	tyStr, err := e.llvmType(v.TypeID)
+func (e *emitter) emitPhi(fs *funcState, bid lir.BlockID, vid lir.ValueID) error {
+	fn := fs.fn
+	tyStr, err := e.llvmType(fn.ValTypeID(vid))
 	if err != nil {
 		return err
 	}
 	e.out.WriteString("  ")
-	e.out.WriteString(fs.valExpr[int(v.ID)])
+	e.writeValDef(fs, vid)
 	e.out.WriteString(" = phi ")
 	e.out.WriteString(tyStr)
 	e.out.WriteByte(' ')
-	for k := 0; k < v.NumArgs(); k++ {
+	nArgs := fn.NumValueArgs(vid)
+	for k := 0; k < nArgs; k++ {
 		if k > 0 {
 			e.out.WriteString(", ")
 		}
-		arg := v.Arg(k)
-		pred := int(b.Pred(k))
-		argExpr := fs.valExpr[int(arg.ID)]
-		if fs.dbg != nil && len(fs.dbg.phiReloadName) > 0 {
-			key := (uint64(uint32(pred)) << 32) | uint64(uint32(arg.ID))
-			if name, ok := fs.dbg.phiReloadName[key]; ok {
-				argExpr = name
-			}
-		}
+		argID := fn.ValueArg(vid, k)
+		pred := int(fn.BlockPred(bid, k))
 		e.out.WriteString("[ ")
-		e.out.WriteString(argExpr)
-		e.out.WriteString(", %")
+		reloaded := ""
+		if fs.dbg != nil && len(fs.dbg.phiReloadName) > 0 {
+			key := (uint64(uint32(pred)) << 32) | uint64(uint32(argID))
+			reloaded = fs.dbg.phiReloadName[key]
+		}
+		if reloaded != "" {
+			e.out.WriteString(reloaded)
+		} else {
+			e.writeVal(fs, argID)
+		}
+		e.out.WriteString(", ")
 		if split := fs.invokeSplitLabel[pred]; split != "" && fs.invokeSplitNorm[pred] == fs.curBlockIdx {
+			e.out.WriteByte('%')
 			e.out.WriteString(split)
 		} else {
-			e.out.WriteString(blockLabel(pred))
+			e.writeBlockRef(fs, pred)
 		}
 		e.out.WriteString(" ]")
 	}
@@ -541,10 +512,13 @@ func (e *emitter) emitPhi(fs *funcState, b *lir.Block, v *lir.Value) error {
 	return nil
 }
 
-func (e *emitter) emitStackAlloc(fs *funcState, v *lir.Value) {
-	align := DecodeAlignFlag(v.Flags)
+func (e *emitter) emitStackAlloc(fs *funcState, vid lir.ValueID) {
+	fn := fs.fn
+	flags := fn.ValFlags(vid)
+	auxInt := fn.ValAuxInt(vid)
+	align := DecodeAlignFlag(flags)
 	if align == 0 {
-		size := v.AuxInt
+		size := auxInt
 		switch {
 		case e.rt.isWasm && size >= 8:
 			// Wasm32 has 4-byte addresses but 8-byte Go words. Lowering
@@ -561,49 +535,54 @@ func (e *emitter) emitStackAlloc(fs *funcState, v *lir.Value) {
 		}
 	}
 	e.out.WriteString("  ")
-	e.out.WriteString(fs.valExpr[int(v.ID)])
+	e.writeValDef(fs, vid)
 	e.out.WriteString(" = alloca ")
-	if v.NumArgs() == 1 {
-		arg := v.Arg(0)
-		argTy, _ := e.llvmType(arg.TypeID)
+	if fn.NumValueArgs(vid) == 1 {
+		argID := fn.ValueArg(vid, 0)
+		argTy, _ := e.llvmType(fn.ValTypeID(argID))
 		e.out.WriteString("i8, ")
 		e.out.WriteString(argTy)
 		e.out.WriteByte(' ')
-		e.out.WriteString(fs.valExpr[int(arg.ID)])
-	} else if v.AuxInt > 0 {
+		e.writeVal(fs, argID)
+	} else if auxInt > 0 {
 		e.out.WriteByte('[')
-		e.out.WriteString(strconv.FormatInt(v.AuxInt, 10))
+		e.out.WriteInt(auxInt)
 		e.out.WriteString(" x i8]")
 	} else {
 		e.out.WriteString("i8")
 	}
 	e.out.WriteString(", align ")
-	e.out.WriteString(strconv.FormatInt(align, 10))
+	e.out.WriteInt(align)
 	e.out.WriteByte('\n')
 }
-func (e *emitter) emitTerminator(fs *funcState, b *lir.Block) error {
-	switch b.Kind() {
+
+func (e *emitter) emitTerminator(fs *funcState, bid lir.BlockID) error {
+	fn := fs.fn
+	switch fn.BlockKind(bid) {
 	case lir.BlockPlain:
-		e.out.WriteString("  br label %")
-		e.out.WriteString(blockLabel(int(b.Succ(0))))
+		e.out.WriteString("  br label ")
+		e.writeBlockRef(fs, int(fn.BlockSucc(bid, 0)))
 		e.out.WriteByte('\n')
 		return nil
 
 	case lir.BlockIf:
-		cond := fs.fn.Value(b.Control(0))
-		condExpr := fs.valExpr[int(cond.ID)]
-		likely := cond.Flags&FlagLikely != 0
-		unlikely := cond.Flags&FlagUnlikely != 0
-		isExpect := cond.Op == lir.OpLLVMIntrinsic && cond.AuxSym == "llvm.expect.i1"
-		if isExpect && cond.NumArgs() == 2 {
-			if wantV := cond.Arg(1); wantV.Op == lir.OpConstInt {
-				likely, unlikely = wantV.AuxInt != 0, wantV.AuxInt == 0
+		condID := fn.BlockControl(bid, 0)
+		condFlags := fn.ValFlags(condID)
+		likely := condFlags&FlagLikely != 0
+		unlikely := condFlags&FlagUnlikely != 0
+		isExpect := fn.ValOp(condID) == lir.OpLLVMIntrinsic && fn.ValAuxSym(condID) == "llvm.expect.i1"
+		if isExpect && fn.NumValueArgs(condID) == 2 {
+			wantID := fn.ValueArg(condID, 1)
+			if fn.ValOp(wantID) == lir.OpConstInt {
+				wantInt := fn.ValAuxInt(wantID)
+				likely, unlikely = wantInt != 0, wantInt == 0
 			}
 		}
+		var expTmp string
 		if likely != unlikely && !isExpect {
 			const expectSym = "llvm.expect.i1"
 			e.registerIntrinsic(expectSym, "i1", []string{"i1", "i1"}, nil)
-			expTmp := fs.nextTmp("expect")
+			expTmp = fs.nextTmp("expect")
 			want := "false"
 			if likely {
 				want = "true"
@@ -611,100 +590,107 @@ func (e *emitter) emitTerminator(fs *funcState, b *lir.Block) error {
 			e.out.WriteString("  ")
 			e.out.WriteString(expTmp)
 			e.out.WriteString(" = call i1 ")
-			e.out.WriteString(quoteSym(expectSym))
+			e.writeQuoteSym(expectSym)
 			e.out.WriteString("(i1 ")
-			e.out.WriteString(condExpr)
+			e.writeVal(fs, condID)
 			e.out.WriteString(", i1 ")
 			e.out.WriteString(want)
 			e.out.WriteString(")\n")
-			condExpr = expTmp
 		}
 		e.out.WriteString("  br i1 ")
-		e.out.WriteString(condExpr)
-		e.out.WriteString(", label %")
-		e.out.WriteString(blockLabel(int(b.Succ(0))))
-		e.out.WriteString(", label %")
-		e.out.WriteString(blockLabel(int(b.Succ(1))))
+		if expTmp != "" {
+			e.out.WriteString(expTmp)
+		} else {
+			e.writeVal(fs, condID)
+		}
+		e.out.WriteString(", label ")
+		e.writeBlockRef(fs, int(fn.BlockSucc(bid, 0)))
+		e.out.WriteString(", label ")
+		e.writeBlockRef(fs, int(fn.BlockSucc(bid, 1)))
 		if likely != unlikely {
 			e.out.WriteString(", !prof !")
-			e.out.WriteString(strconv.Itoa(e.internBranchWeightsMD(likely)))
+			e.out.WriteInt(int64(e.internBranchWeightsMD(likely)))
 		}
 		e.out.WriteByte('\n')
 		return nil
 
 	case lir.BlockSwitch:
-		tag := fs.fn.Value(b.Control(0))
-		tagTy, err := e.llvmType(tag.TypeID)
+		tagID := fn.BlockControl(bid, 0)
+		tagTyID := fn.ValTypeID(tagID)
+		tagTy, err := e.llvmType(tagTyID)
 		if err != nil {
 			return err
 		}
+		tagKind := fn.ValType(tagID).Kind()
 		e.out.WriteString("  switch ")
 		e.out.WriteString(tagTy)
 		e.out.WriteByte(' ')
-		e.out.WriteString(fs.valExpr[int(tag.ID)])
-		e.out.WriteString(", label %")
-		e.out.WriteString(blockLabel(int(b.Succ(0))))
+		e.writeVal(fs, tagID)
+		e.out.WriteString(", label ")
+		e.writeBlockRef(fs, int(fn.BlockSucc(bid, 0)))
 		e.out.WriteString(" [\n")
-		for i := 0; i < b.NumSwitchCases(); i++ {
-			lit, err := formatConstInt(tag.Type().Kind(), b.SwitchCase(i))
-			if err != nil {
-				return err
+		nCases := fn.BlockNumSwitchCases(bid)
+		for i := 0; i < nCases; i++ {
+			if tagKind < lir.PhysI1 || tagKind > lir.PhysI64 {
+				return fmt.Errorf("llvm: %s switch tag non-integer type %s", fn.Spec.Sym, tagKind)
 			}
 			e.out.WriteString("    ")
 			e.out.WriteString(tagTy)
 			e.out.WriteByte(' ')
-			e.out.WriteString(lit)
-			e.out.WriteString(", label %")
-			e.out.WriteString(blockLabel(int(b.Succ(1 + i))))
+			e.writeConstIntVal(tagKind, fn.BlockSwitchCase(bid, i))
+			e.out.WriteString(", label ")
+			e.writeBlockRef(fs, int(fn.BlockSucc(bid, 1+i)))
 			e.out.WriteByte('\n')
 		}
 		e.out.WriteString("  ]\n")
 		return nil
 
 	case lir.BlockInvoke:
-		callVal := fs.fn.Value(b.Control(0))
-		normBlk := int(b.Succ(0))
-		unwBlk := int(b.Succ(1))
+		ctrlID := fn.BlockControl(bid, 0)
+		var callVal lir.Value
+		fn.FillValue(ctrlID, &callVal)
+		normBlk := int(fn.BlockSucc(bid, 0))
+		unwBlk := int(fn.BlockSucc(bid, 1))
 		switch callVal.Op {
 		case lir.OpCall:
-			return e.emitCall(fs, callVal, true, normBlk, unwBlk)
+			return e.emitCall(fs, &callVal, true, normBlk, unwBlk)
 		case lir.OpCallIndirect:
-			return e.emitCallIndirect(fs, callVal, true, normBlk, unwBlk)
+			return e.emitCallIndirect(fs, &callVal, true, normBlk, unwBlk)
 		default:
-			return fmt.Errorf("llvm: %s BlockInvoke unexpected control op %d", fs.fn.Spec.Sym, callVal.Op)
+			return fmt.Errorf("llvm: %s BlockInvoke unexpected control op %d", fn.Spec.Sym, callVal.Op)
 		}
 
 	case lir.BlockRet:
 		if fs.cabiPlan != nil {
-			return e.emitCABIRet(fs, b)
+			return e.emitCABIRet(fs, bid)
 		}
-		n := b.NumControls()
+		n := fn.BlockNumControls(bid)
 		switch n {
 		case 0:
 			e.out.WriteString("  ret void\n")
 			return nil
 		case 1:
-			rv := fs.fn.Value(b.Control(0))
-			rTy, err := e.llvmType(rv.TypeID)
+			rvID := fn.BlockControl(bid, 0)
+			rTy, err := e.llvmType(fn.ValTypeID(rvID))
 			if err != nil {
 				return err
 			}
 			e.out.WriteString("  ret ")
 			e.out.WriteString(rTy)
 			e.out.WriteByte(' ')
-			e.out.WriteString(fs.valExpr[int(rv.ID)])
+			e.writeVal(fs, rvID)
 			e.out.WriteByte('\n')
 			return nil
 		default:
-			retTy, err := e.funcReturnType(fs.fn.Spec.Sig)
+			retTy, err := e.funcReturnType(fn.Spec.Sig)
 			if err != nil {
 				return err
 			}
 			plan := e.cgu.PlanGoResultTuple(fs.fn.Spec.Sig.Results)
 			agg := "poison"
 			for i := 0; i < n; i++ {
-				rv := fs.fn.Value(b.Control(i))
-				rTy, err := e.llvmType(rv.TypeID)
+				rvID := fn.BlockControl(bid, i)
+				rTy, err := e.llvmType(fn.ValTypeID(rvID))
 				if err != nil {
 					return err
 				}
@@ -722,9 +708,9 @@ func (e *emitter) emitTerminator(fs *funcState, b *lir.Block) error {
 				e.out.WriteString(", ")
 				e.out.WriteString(rTy)
 				e.out.WriteByte(' ')
-				e.out.WriteString(fs.valExpr[int(rv.ID)])
+				e.writeVal(fs, rvID)
 				e.out.WriteString(", ")
-				e.out.WriteString(strconv.Itoa(idx))
+				e.out.WriteInt(int64(idx))
 				e.out.WriteByte('\n')
 				agg = next
 			}
@@ -741,6 +727,6 @@ func (e *emitter) emitTerminator(fs *funcState, b *lir.Block) error {
 		return nil
 
 	default:
-		return fmt.Errorf("llvm: %s unsupported BlockKind %s", fs.fn.Spec.Sym, b.Kind())
+		return fmt.Errorf("llvm: %s unsupported BlockKind %s", fn.Spec.Sym, fn.BlockKind(bid))
 	}
 }

@@ -30,9 +30,22 @@ func printMetrics(w io.Writer, m *dag.BuildMetrics) {
 		fmt.Fprintf(w, "llgo: compiler_execs=%d compiler_sent=%d compiler_received=%d compiler_spawn=%s\n", stats.Processes.Load(), stats.BytesSent.Load(), stats.BytesReceived.Load(), time.Duration(stats.SpawnNanos.Load()))
 	}
 	d := m.StageDurations
+	var cacheSuffix strings.Builder
+	if m.SysrootHits > 0 {
+		fmt.Fprintf(&cacheSuffix, " sysroot_hits=%d", m.SysrootHits)
+	}
+	if m.RemoteHits > 0 {
+		fmt.Fprintf(&cacheSuffix, " remote_hits=%d", m.RemoteHits)
+	}
+	if m.RemotePuts > 0 {
+		fmt.Fprintf(&cacheSuffix, " remote_puts=%d", m.RemotePuts)
+	}
+	if m.RemoteErrors > 0 {
+		fmt.Fprintf(&cacheSuffix, " remote_errors=%d", m.RemoteErrors)
+	}
 	fmt.Fprintf(
 		w,
-		"llgo: plan_cache_hit=%v dep_summaries_decoded=%d pkgs_loaded=%d pkgs_stage2=%d spec_rewrites=%d spec_pruned=%d cgus_rebuilt=%d cgus_cache_hit=%d relinked=%v size=%d total=%s (load=%s spec=%s cgo=%s stage1=%s stage2=%s ipa=%s codegen_overhead=%s midend=%s lower=%s asm=%s llvm=%s link=%s)\n",
+		"llgo: plan_cache_hit=%v dep_summaries_decoded=%d pkgs_loaded=%d pkgs_stage2=%d spec_rewrites=%d spec_pruned=%d cgus_rebuilt=%d cgus_cache_hit=%d relinked=%v size=%d total=%s (load=%s spec=%s cgo=%s stage1=%s stage2=%s ipa=%s codegen_overhead=%s midend=%s lower=%s asm=%s llvm=%s link=%s)%s\n",
 		m.PlanCacheHit,
 		m.DepSummariesDecoded,
 		m.PackagesLoaded,
@@ -56,6 +69,7 @@ func printMetrics(w io.Writer, m *dag.BuildMetrics) {
 		d.Plan9Asm,
 		d.LLVM,
 		d.Link,
+		cacheSuffix.String(),
 	)
 }
 
@@ -163,8 +177,8 @@ func init() {
 		{
 			name:    "tool",
 			usage:   "llgo tool <tool> [args...]",
-			summary: "run specified llgo tool (compile, symbolize)",
-			long:    "Run an LLGo compiler tool (currently supported: compile, symbolize).",
+			summary: "run specified llgo tool (compile, reduce, symbolize)",
+			long:    "Run an LLGo compiler tool (currently supported: compile, reduce, symbolize).",
 			run:     runTool,
 		},
 		flashCommand(),
@@ -214,6 +228,7 @@ func init() {
 				bindCleanFlags(fs, &fl)
 			},
 		},
+		cacheCommand(),
 		{
 			name:    "bug",
 			usage:   "llgo bug [-C dir] [-n]",
@@ -506,19 +521,7 @@ func runBuild(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer sess.Close()
-	res, err := sess.Build(context.Background(), patterns...)
-	if err != nil {
-		fmt.Fprintf(stderr, "llgo build: %v\n", err)
-		return 1
-	}
-	if fl.verbose {
-		printMetrics(stderr, drv.LastMetrics())
-	}
-	if _, err := finalizePostLinkArtifacts(res.OutputPath, cfg.Target, cfg, &fl, stderr, stdout, true); err != nil {
-		fmt.Fprintf(stderr, "llgo build: %v\n", err)
-		return 1
-	}
-	return 0
+	return executeBuildSession(context.Background(), drv, sess, cfg, &fl, patterns, stdout, stderr)
 }
 
 func buildRunExecCommand(execProg, binPath string, progArgs []string) (*exec.Cmd, error) {
@@ -608,6 +611,10 @@ func runExec(preWorkDir string, args []string, stdin io.Reader, stdout, stderr i
 		fmt.Fprintf(stderr, "llgo run: target %q does not define an emulator\n", name)
 		return 1
 	}
+	if err := validateHostRunTarget(cfg.Target, &fl); err != nil {
+		fmt.Fprintf(stderr, "llgo run: %v\n", err)
+		return 1
+	}
 	tmpDir, err := os.MkdirTemp("", "llgo-run-*")
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
@@ -681,7 +688,7 @@ func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	if len(patterns) == 0 {
 		patterns = []string{"."}
 	}
-	drv, err := newDriverForCompilerMode(&cfg, fileEnv, wd, fl.compilerMode, nil)
+	drv, err := newDriverForIRConfig(&cfg, fileEnv, wd, fl.compilerMode)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1

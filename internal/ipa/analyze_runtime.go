@@ -443,6 +443,7 @@ var rtEHSyms = []string{
 	"runtime.checkSliceBounds",
 	"runtime.panicBoundsCode",
 	"runtime.panicdivide",
+	"runtime.panicoverflow",
 	"runtime.panicshift",
 	"runtime.panicSliceConvert",
 	"runtime.panicunsafeslicelen",
@@ -481,6 +482,7 @@ var rtChanSelectSyms = []string{
 
 var rtCoroSyms = []string{
 	"runtime.coroAllocFrame",
+	"runtime.coroAllocFrameDesc",
 	"runtime.coroFreeFrame",
 	"runtime.coroSuspend",
 	"runtime.rtFreeCoroChain",

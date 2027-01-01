@@ -278,9 +278,10 @@ func TestSingleBodyEnsureFrameAndNamedResultDeferLowering(t *testing.T) {
 	if wd == nil {
 		t.Fatal("missing lowered WideDefer")
 	}
-	// 3 yield calls + 1 desugared $deferUnwind call = 4 suspend sites.
-	if got := countCallSym(wd, "__llgo.coro.ensureFrame"); got != 4 {
-		t.Fatalf("WideDefer __llgo.coro.ensureFrame calls = %d, want 4", got)
+	// 3 yield calls + 1 desugared $deferUnwind call = 4 suspend sites routed
+	// through 1 shared O(S+V) saveBuf hub (__llgo.coro.ensureFrame called once).
+	if got := countCallSym(wd, "__llgo.coro.ensureFrame"); got != 1 {
+		t.Fatalf("WideDefer __llgo.coro.ensureFrame calls = %d, want 1", got)
 	}
 	if got := countCallSym(wd, "runtime.rtWrapAddNamedResult"); got != 1 {
 		t.Fatalf("WideDefer runtime.rtWrapAddNamedResult calls = %d, want 1", got)

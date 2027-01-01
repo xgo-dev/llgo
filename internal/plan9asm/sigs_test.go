@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/p9ir"
 )
@@ -298,5 +300,119 @@ func TestIsWasmBytealgIndexByteFile_PreservesExtraDefs(t *testing.T) {
 	if isWasmBytealgIndexByteFile("internal/bytealg", wasmSpec,
 		[]string{"internal/bytealg.IndexByte"}, []string{"internal/bytealg.extraTable"}) {
 		t.Fatal("must not replace wasm assembly file containing GLOBL/DATA symbol")
+	}
+}
+
+func TestCompileBuiltinRuntimeMemmoveAndMemclr(t *testing.T) {
+	copySig := FuncSig{
+		Params: []Slot{
+			{Name: "dst", Kind: SlotPtr, Offset: 0, HasOffset: true},
+			{Name: "src", Kind: SlotPtr, Offset: 8, HasOffset: true},
+			{Name: "n", Kind: SlotUintptr, Offset: 16, HasOffset: true},
+		},
+	}
+
+	arm64Src := strings.ReplaceAll(`#include "textflag.h"
+
+TEXT <DOT>copyAndClear(SB), NOSPLIT, $56-24
+	MOVD dst+0(FP), R7
+	MOVD src+8(FP), R6
+	MOVD n+16(FP), R4
+	MOVD R7, 8(RSP)
+	MOVD R6, 16(RSP)
+	MOVD R4, 24(RSP)
+	CALL runtime<DOT>memmove(SB)
+	MOVD dst+0(FP), R7
+	MOVD n+16(FP), R4
+	MOVD R7, 8(RSP)
+	MOVD R4, 16(RSP)
+	CALL runtime<DOT>memclrNoHeapPointers(SB)
+	RET
+`, "<DOT>", "\u00b7")
+
+	amd64Src := strings.ReplaceAll(`#include "textflag.h"
+
+TEXT <DOT>copyAndClear(SB), NOSPLIT, $56-24
+	MOVQ dst+0(FP), DI
+	MOVQ src+8(FP), SI
+	MOVQ n+16(FP), CX
+	MOVQ DI, 0(SP)
+	MOVQ SI, 8(SP)
+	MOVQ CX, 16(SP)
+	CALL runtime<DOT>memmove(SB)
+	MOVQ dst+0(FP), DI
+	MOVQ n+16(FP), CX
+	MOVQ DI, 0(SP)
+	MOVQ CX, 8(SP)
+	CALL runtime<DOT>memclrNoHeapPointers(SB)
+	RET
+`, "<DOT>", "\u00b7")
+
+	cases := []struct {
+		name   string
+		goos   string
+		goarch string
+		file   string
+		src    string
+	}{
+		{"darwin_arm64", "darwin", "arm64", "copy_arm64.s", arm64Src},
+		{"linux_arm64", "linux", "arm64", "copy_arm64.s", arm64Src},
+		{"darwin_amd64", "darwin", "amd64", "copy_amd64.s", amd64Src},
+		{"linux_amd64", "linux", "amd64", "copy_amd64.s", amd64Src},
+	}
+
+	be, err := llvm.New(llvm.Config{})
+	if err != nil {
+		t.Fatalf("llvm.New: %v", err)
+	}
+	defer be.Close()
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, err := target.Resolve(tc.goos, tc.goarch, "")
+			if err != nil {
+				t.Fatalf("target.Resolve(%s/%s): %v", tc.goos, tc.goarch, err)
+			}
+			unit, err := Compile(Config{
+				PkgPath: "example.com/s2repro",
+				Target:  spec,
+				Sigs:    map[string]FuncSig{"example.com/s2repro.copyAndClear": copySig},
+			}, []SourceFile{{Name: tc.file, Data: []byte(tc.src)}})
+			if err != nil {
+				t.Fatalf("Compile(%s): %v", tc.name, err)
+			}
+			ir := unit.Files[0].IR
+			for _, want := range []string{
+				`call void @"runtime.memmove"(ptr `,
+				`declare void @"runtime.memmove"(ptr, ptr, i64)`,
+				`call void @"runtime.memclrNoHeapPointers"(ptr `,
+				`declare void @"runtime.memclrNoHeapPointers"(ptr, i64)`,
+			} {
+				if !strings.Contains(ir, want) {
+					t.Fatalf("%s IR missing %q:\n%s", tc.name, want, ir)
+				}
+			}
+			for _, forbid := range []string{
+				`call void @"runtime.memmove"()`,
+				`call void @"runtime.memclrNoHeapPointers"()`,
+			} {
+				if strings.Contains(ir, forbid) {
+					t.Fatalf("%s IR emitted 0-arg call %q:\n%s", tc.name, forbid, ir)
+				}
+			}
+			if be.ClangPath() != "" {
+				out, err := be.CompileIR(ir, backend.Options{
+					Target:     spec,
+					OptLevel:   backend.OptO2,
+					EmitObject: true,
+				})
+				if err != nil {
+					t.Fatalf("CompileIR(%s): %v\nIR:\n%s", tc.name, err, ir)
+				}
+				if len(out.Object) == 0 {
+					t.Fatalf("CompileIR(%s) produced empty object", tc.name)
+				}
+			}
+		})
 	}
 }

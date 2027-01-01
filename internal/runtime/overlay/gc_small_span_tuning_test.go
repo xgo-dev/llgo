@@ -157,7 +157,7 @@ func TestGCCompactSmallSpanTuning(t *testing.T) {
 			for _, want := range []struct{ file, needle string }{
 				{"gc_heap.go", "gcIdleSmall4K"},
 				{"gc_heap.go", "gcShouldTrimIdleSpans"},
-				{"gc_mcache.go", "gcIdleSmall4KCount"},
+				{"gc_sweep_conc.go", "gcIdleSmall4KCount"},
 				{"gc_sweep.go", "gcIdleSmall4KCount"},
 				{"gc_sweep.go", "gcDrainIdleSpanList(&gcIdleSmall4K)"},
 				{"gc_memlimit.go", "gcIdleSmall4KCount"},

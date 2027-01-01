@@ -92,6 +92,12 @@ func preserveMostTargetForColdCall(v *lir.Value) (preserveMostTarget, bool) {
 			thunkSym:  "__llgo.pm.coroAllocFrame",
 			noUnwind:  true,
 		}, true
+	case "runtime.coroAllocFrameDesc":
+		return preserveMostTarget{
+			targetSym: "runtime.coroAllocFrameDesc",
+			thunkSym:  "__llgo.pm.coroAllocFrameDesc",
+			noUnwind:  true,
+		}, true
 	case "runtime.assertI2TCheck":
 		return preserveMostTarget{
 			targetSym: "runtime.assertI2TCheck",
@@ -234,10 +240,10 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 					Results:  slices.Clone(goSig.Results),
 					Variadic: goSig.Variadic,
 				}
-				v.AuxSym = tgt.thunkSym
+				v.SetAuxSym(tgt.thunkSym)
 				fn.SetCallSig(v.ID, pmSig)
 				v.AddFlags(lir.FlagCold)
-				v.Flags &^= lir.FlagTail
+				v.ClearFlags(lir.FlagTail)
 			}
 		}
 	}

@@ -26,6 +26,21 @@ func inferInlineNonBlocking(pa *PackageAnalysis, flags *ResolvedFlags, preambleD
 			exportedSyms[ef.ExportName] = true
 		}
 	}
+	proven := inferInlineNonBlockingUnit(pa.Preamble.RawPreamble, pa.Preamble, exportedSyms, preambleDefined, probedPreprocessed)
+	for name := range proven {
+		if fn := pa.Preamble.Funcs[name]; fn != nil && fn.HasBody {
+			fn.InferredNonBlocking = true
+		}
+		if fn := pa.Funcs[name]; fn != nil && fn.HasBody {
+			fn.InferredNonBlocking = true
+		}
+	}
+}
+
+func inferInlineNonBlockingUnit(rawPreamble string, decls *PreambleDecls, exportedSyms, preambleDefined map[string]bool, probedPreprocessed string) map[string]bool {
+	if decls == nil || len(preambleDefined) == 0 {
+		return nil
+	}
 
 	var headerSrc, analysisSrc string
 	var isPreprocessed bool
@@ -40,24 +55,24 @@ func inferInlineNonBlocking(pa *PackageAnalysis, flags *ResolvedFlags, preambleD
 	weakSyms := make(map[string]bool)
 	nonConstMacros := make(map[string]bool)
 	if isPreprocessed {
-		if scanWeakPragmas(probedPreprocessed, weakSyms) || scanWeakPragmas(pa.Preamble.RawPreamble, weakSyms) {
-			return
+		if scanWeakPragmas(probedPreprocessed, weakSyms) || scanWeakPragmas(rawPreamble, weakSyms) {
+			return nil
 		}
 	} else {
-		analysisSrc = pa.Preamble.RawPreamble
-		rawPP := scanRawPreproc(analysisSrc, pa.Preamble.Consts, weakSyms, nonConstMacros)
+		analysisSrc = rawPreamble
+		rawPP := scanRawPreproc(analysisSrc, decls.Consts, weakSyms, nonConstMacros)
 		if rawPP.hasConditional || rawPP.hasUnsafeInclude || rawPP.hasGlobalWeakPragma {
-			return
+			return nil
 		}
 		for macro := range nonConstMacros {
 			if isCTypeKeywordOrQual(macro) || isCStmtKeyword(macro) {
-				return
+				return nil
 			}
 		}
 	}
 
-	knownTypedefs := make(map[string]bool, len(pa.Preamble.Typedefs))
-	for name := range pa.Preamble.Typedefs {
+	knownTypedefs := make(map[string]bool, len(decls.Typedefs))
+	for name := range decls.Typedefs {
 		knownTypedefs[name] = true
 	}
 	funcPtrTypedefs := make(map[string]bool)
@@ -67,7 +82,7 @@ func inferInlineNonBlocking(pa *PackageAnalysis, flags *ResolvedFlags, preambleD
 
 	unit, ok := parseInferUnit(analysisSrc, knownTypedefs, funcPtrTypedefs)
 	if !ok {
-		return
+		return nil
 	}
 
 	candidates := make(map[string][]string)
@@ -85,7 +100,7 @@ func inferInlineNonBlocking(pa *PackageAnalysis, flags *ResolvedFlags, preambleD
 		}
 	}
 	if len(candidates) == 0 {
-		return
+		return nil
 	}
 
 	// Monotone least fixed point over the preamble call graph. Any direct or
@@ -119,15 +134,7 @@ func inferInlineNonBlocking(pa *PackageAnalysis, flags *ResolvedFlags, preambleD
 			break
 		}
 	}
-
-	for name := range proven {
-		if fn := pa.Preamble.Funcs[name]; fn != nil && fn.HasBody {
-			fn.InferredNonBlocking = true
-		}
-		if fn := pa.Funcs[name]; fn != nil && fn.HasBody {
-			fn.InferredNonBlocking = true
-		}
-	}
+	return proven
 }
 
 func hasCxxCompileFlags(flags *ResolvedFlags) bool {

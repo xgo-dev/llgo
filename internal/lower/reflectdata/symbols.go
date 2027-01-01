@@ -211,12 +211,122 @@ func isCoroFrameType(t goir.Type) bool {
 	return false
 }
 
-func isInternalCoroAuxType(t goir.Type) bool {
+func matchIndexedFieldPrefix(t goir.Type, prefix string) bool {
+	n := t.NumFields()
+	if n == 0 {
+		return false
+	}
+	for i := range n {
+		name := t.Field(i).Name
+		if !strings.HasPrefix(name, prefix) || len(name) == len(prefix) {
+			return false
+		}
+		v, err := strconv.Atoi(name[len(prefix):])
+		if err != nil || v != i {
+			return false
+		}
+	}
+	return true
+}
+
+func matchTrailingNumberedPrefix(t goir.Type, start int, prefix string) bool {
+	n := t.NumFields()
+	for i := start; i < n; i++ {
+		name := t.Field(i).Name
+		if !strings.HasPrefix(name, prefix) || len(name) == len(prefix) {
+			return false
+		}
+		for j := len(prefix); j < len(name); j++ {
+			if name[j] < '0' || name[j] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// isUnambiguousInternalAuxStruct reports whether t is a compiler-synthesized
+// auxiliary struct whose identity cannot appear in valid Go source code
+// (coroutine $deferState/$deferNode* structs or anonymous empty-name GC-only
+// structs).
+func isUnambiguousInternalAuxStruct(t goir.Type) bool {
 	if !t.Valid() || t.Kind() != goir.TypeStruct {
 		return false
 	}
-	name := t.Name()
-	return strings.HasSuffix(name, "$deferState") || strings.Contains(name, "$deferNode")
+	if name := t.Name(); name != "" {
+		return strings.HasSuffix(name, "$deferState") || strings.Contains(name, "$deferNode")
+	}
+	if t.HasHostLayout() {
+		return false
+	}
+	for i := range t.NumFields() {
+		f := t.Field(i)
+		if !f.Embedded && f.Name == "" {
+			return true
+		}
+	}
+	return false
+}
+
+// isSyntheticShapeStruct reports whether t has the exact unnamed struct layout
+// of a compiler-synthesized internal aggregate (multi-return tuple struct
+// struct{r0...}, closure capture env struct{cap0...}, defer wrapper env
+// struct{a0...}, bound-method env struct{recv}, or select/map-iter buffer).
+// Because goir.Package.AddStructType normalizes unexported field PkgPath to
+// pkgPath, callers pair this with RTTI-use tracking so an explicitly boxed
+// user struct that happens to reuse those field names still gets full RTTI.
+func isSyntheticShapeStruct(t goir.Type) bool {
+	if !t.Valid() || t.Kind() != goir.TypeStruct || t.Name() != "" || t.HasHostLayout() {
+		return false
+	}
+	n := t.NumFields()
+	if n == 0 {
+		return false
+	}
+	for i := range n {
+		f := t.Field(i)
+		if f.Embedded || f.Tag != "" {
+			return false
+		}
+	}
+	if matchIndexedFieldPrefix(t, "r") || matchIndexedFieldPrefix(t, "cap") || matchIndexedFieldPrefix(t, "a") {
+		return true
+	}
+	if n == 1 && t.Field(0).Name == "recv" {
+		return true
+	}
+	if n == 4 && t.Field(0).Name == "dir" && t.Field(1).Name == "typ" &&
+		t.Field(2).Name == "ch" && t.Field(3).Name == "val" {
+		return true
+	}
+	if n >= 1 && t.Field(0).Name == "cases" && matchTrailingNumberedPrefix(t, 1, "val") {
+		return true
+	}
+	if n == 13 && t.Field(0).Name == "key" && t.Field(1).Name == "elem" &&
+		t.Field(2).Name == "typ" && t.Field(3).Name == "m" &&
+		t.Field(12).Name == "started" {
+		return true
+	}
+	return false
+}
+
+func isInternalAuxStruct(t goir.Type) bool {
+	return isUnambiguousInternalAuxStruct(t) || isSyntheticShapeStruct(t)
+}
+
+func isInternalAuxPtr(t goir.Type) bool {
+	return t.Valid() && t.Kind() == goir.TypePointer && t.Name() == "" && isInternalAuxStruct(t.Elem())
+}
+
+func isInternalAuxType(t goir.Type) bool {
+	return isInternalAuxStruct(t) || isInternalAuxPtr(t)
+}
+
+func isUnambiguousInternalAuxType(t goir.Type) bool {
+	if isUnambiguousInternalAuxStruct(t) {
+		return true
+	}
+	return t.Valid() && t.Kind() == goir.TypePointer && t.Name() == "" && isUnambiguousInternalAuxStruct(t.Elem())
 }
 
 func isDataType(t goir.Type) bool {

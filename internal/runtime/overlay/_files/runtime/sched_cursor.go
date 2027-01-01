@@ -498,6 +498,7 @@ var (
 	rtStepGResumePC          uintptr
 	rtLeafYieldResumePC      uintptr
 	rtLeafSemaResumePC       uintptr
+	rtLeafNotifyResumePC     uintptr
 	rtLeafSelectResumePC     uintptr
 	rtLeafSleepResumePC      uintptr
 	rtCoroSwitchWaitResumePC uintptr

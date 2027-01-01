@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +19,31 @@ import (
 	"github.com/xgo-dev/llgo/internal/opt"
 	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/pgo"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
+
+const maxPooledSSACacheCap = 65536
+
+var ssaCachePool = sync.Pool{
+	New: func() any { return new(ssa.Cache) },
+}
+
+func acquireSSACache() *ssa.Cache {
+	c := ssaCachePool.Get().(*ssa.Cache)
+	c.Reset()
+	return c
+}
+
+func releaseSSACache(c *ssa.Cache) {
+	if c == nil || c.Oversized(maxPooledSSACacheCap) {
+		return
+	}
+	c.Reset()
+	ssaCachePool.Put(c)
+}
 
 // LowerOptions contains only semantic options. In particular, SSA scratch
 // arenas are local to the compiler executing the operation.
@@ -78,11 +101,109 @@ type FactsEncoding struct {
 	encode     func() ([]byte, error)
 	digestOnce sync.Once
 	digest     [sha256.Size]byte
+
+	fileMu     sync.Mutex
+	filePath   string
+	fileDigest [sha256.Size]byte
+	fileOwned  bool
+	fileReady  bool
+	fileErr    error
 }
 
 // NewFactsEncoding defers serialization until the first transport or recording.
 func NewFactsEncoding(facts *ipa.ProgramFacts) *FactsEncoding {
 	return &FactsEncoding{source: facts, encode: sync.OnceValues(facts.MarshalBinary)}
+}
+
+// NewFactsEncodingWithFile binds an existing immutable on-disk plan artifact
+// (such as a DiskCache plan hit) so subprocess actions read the shared file
+// directly instead of re-encoding and piping ProgramFacts for every package.
+func NewFactsEncodingWithFile(facts *ipa.ProgramFacts, path string, digest [sha256.Size]byte) *FactsEncoding {
+	fe := &FactsEncoding{
+		source:     facts,
+		filePath:   path,
+		fileDigest: digest,
+		fileReady:  path != "",
+	}
+	fe.encode = sync.OnceValues(func() ([]byte, error) {
+		if path != "" {
+			if data, err := os.ReadFile(path); err == nil && sha256.Sum256(data) == digest {
+				return data, nil
+			}
+		}
+		return facts.MarshalBinary()
+	})
+	return fe
+}
+
+// Close removes any temporary shared facts file created by this build.
+// Borrowed cache files (from NewFactsEncodingWithFile) are never removed.
+func (f *FactsEncoding) Close() error {
+	if f == nil {
+		return nil
+	}
+	f.fileMu.Lock()
+	path := f.filePath
+	owned := f.fileOwned
+	if owned {
+		f.filePath = ""
+		f.fileOwned = false
+		f.fileReady = false
+	}
+	f.fileMu.Unlock()
+	if owned && path != "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// FactsFile materializes (at most once per build) a shared immutable file
+// containing the serialized ProgramFacts and returns its path and SHA-256
+// digest for zero-copy subprocess transport. Returns empty path when no shared
+// FactsEncoding is attached to r.
+func (r *CodegenRequest) FactsFile() (string, [sha256.Size]byte, error) {
+	c := r.FactsEncoding
+	if c == nil || c.source != r.Facts {
+		return "", [sha256.Size]byte{}, nil
+	}
+	c.fileMu.Lock()
+	defer c.fileMu.Unlock()
+	if c.fileReady {
+		return c.filePath, c.fileDigest, c.fileErr
+	}
+	data, digest, err := r.FactsSnapshot()
+	if err != nil {
+		c.fileErr = err
+		c.fileReady = true
+		return "", [sha256.Size]byte{}, err
+	}
+	f, err := os.CreateTemp("", "llgo-facts-*")
+	if err != nil {
+		c.fileErr = err
+		c.fileReady = true
+		return "", [sha256.Size]byte{}, err
+	}
+	path := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		c.fileErr = err
+		c.fileReady = true
+		return "", [sha256.Size]byte{}, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		c.fileErr = err
+		c.fileReady = true
+		return "", [sha256.Size]byte{}, err
+	}
+	c.filePath = path
+	c.fileDigest = digest
+	c.fileOwned = true
+	c.fileReady = true
+	return path, digest, nil
 }
 
 // EncodedFacts returns read-only plan bytes for transport or recording.
@@ -156,20 +277,16 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 	work := r.Package.Derive()
 	path := work.PkgPath()
 	o := r.Options
-	// PGO bindings are keyed by target pointer. Scope the binding to this
-	// action so local calls can run concurrently and replay and exec do not
-	// rely on the driver's in-memory registry.
-	if o.PGO != nil {
-		spec := *o.Target
-		o.Target = &spec
-		defer BindPGO(o.Target, o.PGO.WithIndexes())()
-	}
+	ssaCache := acquireSSACache()
+	defer releaseSSACache(ssaCache)
 	opts := opt.Options{
 		Target:        o.Target,
+		Cache:         ssaCache,
 		DisableInline: o.DisableInline || o.DisableOpt,
 		OptimizeSize:  o.OptimizeSize,
 		FastO0:        o.FastO0,
 		Race:          o.Race,
+		PGO:           o.PGO.WithIndexes(),
 	}
 	lookup := bodyLookup{source: r.Bodies, blocked: o.BlockedInlinePkgs}
 	if r.Bodies != nil && !opts.DisableInline {
@@ -179,15 +296,27 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 		}
 	}
 	if err := opt.RunOn(work, r.Facts, opts); err != nil {
+		lookup.clear()
 		return nil, fmt.Errorf("stage 4 opt %s: %w", path, err)
 	}
-	if lookup.err != nil {
-		return nil, lookup.err
+	lookupErr := lookup.err
+	lookup.clear()
+	opts.ReadBody = nil
+	opts.ReadRuntimeBody = nil
+	if lookupErr != nil {
+		return nil, lookupErr
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := coro.LowerInto(work, r.Facts, coro.Options{Mode: o.CoroMode, OptimizeSize: o.OptimizeSize, DisableDStack: o.DisableDStack}); err != nil {
+	ssaCache.Reset()
+	if err := coro.LowerInto(work, r.Facts, coro.Options{
+		Mode:          o.CoroMode,
+		Cache:         ssaCache,
+		OptimizeSize:  o.OptimizeSize,
+		DisableOpt:    o.DisableOpt || o.FastO0,
+		DisableDStack: o.DisableDStack,
+	}); err != nil {
 		return nil, fmt.Errorf("stage 5 coro %s: %w", path, err)
 	}
 	if err := work.VerifyAndFreeze(); err != nil {
@@ -197,8 +326,9 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ssaCache.Reset()
 	unit, err := lower.Run(work, r.Facts, lower.Options{
-		Target: o.Target, GoVersion: o.GoVersion, GCCaps: o.GCCaps, DebugInfo: o.DebugInfo,
+		Target: o.Target, GoVersion: o.GoVersion, GCCaps: o.GCCaps, Cache: ssaCache, DebugInfo: o.DebugInfo,
 		LineTablesOnly: o.LineTablesOnly, StringOverrides: o.StringOverrides,
 		HideInternalSymbols: o.HideInternalSymbols, InlineRuntimeHooks: o.InlineRuntimeHooks,
 		DisableInline: o.DisableInline, DisableOpt: o.DisableOpt,
@@ -206,6 +336,7 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 		SaturatingFloatToInt:            o.SaturatingFloatToInt,
 		DisableSingleThreadCCallElision: o.DisableSingleThreadCCallElision,
 	})
+	work = nil
 	if err != nil {
 		return nil, fmt.Errorf("stage 6 lower %s: %w", path, err)
 	}
@@ -251,6 +382,14 @@ type bodyLookup struct {
 	mu      sync.Mutex
 	loaded  map[string]*goir.Package
 	err     error
+}
+
+func (b *bodyLookup) clear() {
+	b.mu.Lock()
+	b.loaded = nil
+	b.source = nil
+	b.blocked = nil
+	b.mu.Unlock()
 }
 
 func (b *bodyLookup) readRuntime(sym string) (goir.Func, bool) {
@@ -302,14 +441,13 @@ func (b *bodyLookup) readFrom(p, sym string) (goir.Func, bool) {
 // Their implementation stays with the passes that consume or produce them.
 type CoroMode = coro.Mode
 
-const CoroStackless = coro.ModeStackless
+const (
+	CoroStackless = coro.ModeStackless
+	CoroNone      = coro.ModeNone
+)
 
-func BindPGO(spec *target.Spec, prof *pgo.Profile) func() {
-	return inline.BindPGO(spec, prof)
-}
-
-func PGOInlineCostLimit(spec *target.Spec, pkgPath string) int32 {
-	return inline.PGOInlineCostLimit(spec, pkgPath)
+func PGOInlineCostLimit(prof *pgo.Profile, pkgPath string) int32 {
+	return inline.PGOInlineCostLimit(prof, pkgPath)
 }
 
 func TargetSupportsSwiftSelfTLS(spec *target.Spec) bool {
@@ -328,21 +466,12 @@ func GCRootRegisterSym(path string) string   { return lower.GCRootRegisterSym(pa
 func TypelinkRegisterSym(path string) string { return lower.TypelinkRegisterSym(path) }
 
 func ParseCoroMode(explicit string, spec *target.Spec) (coro.Mode, error) {
-	m := strings.ToLower(strings.TrimSpace(explicit))
-	if m == "" && spec != nil {
-		m = strings.ToLower(strings.TrimSpace(spec.Scheduler))
+	mode, err := rtcontract.ResolveSchedMode(spec, explicit)
+	if err != nil {
+		return coro.ModeStackless, err
 	}
-	if m == "" && spec != nil && spec.IsBareMetal() {
-		return coro.ModeNone, nil
-	}
-	switch m {
-	case "", "stackless", "cooperative", "tasks", "cores":
+	if mode.NeedsCoroSplit() {
 		return coro.ModeStackless, nil
-	case "none", "single":
-		return coro.ModeNone, nil
-	case "stackful", "pthread":
-		return coro.ModeStackless, fmt.Errorf("coroutine mode %q is not yet implemented by the runtime (supported: stackless, none)", m)
-	default:
-		return coro.ModeStackless, fmt.Errorf("unsupported coro mode %q", m)
 	}
+	return coro.ModeNone, nil
 }

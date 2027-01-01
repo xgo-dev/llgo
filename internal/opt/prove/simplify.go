@@ -555,3 +555,179 @@ func rebuildFuncWithoutChecks(
 
 	rw.Finish(pkg, nil, "")
 }
+
+func typeIntRange(t goir.Type) (intRange, bool) {
+	if !t.Valid() {
+		return intRange{}, false
+	}
+	switch t.Kind() {
+	case goir.TypeInt8:
+		return intRange{math.MinInt8, math.MaxInt8}, true
+	case goir.TypeInt16:
+		return intRange{math.MinInt16, math.MaxInt16}, true
+	case goir.TypeInt32:
+		return intRange{math.MinInt32, math.MaxInt32}, true
+	case goir.TypeInt64:
+		return intRange{math.MinInt64, math.MaxInt64}, true
+	case goir.TypeInt:
+		if t.Size() == 4 {
+			return intRange{math.MinInt32, math.MaxInt32}, true
+		}
+		return intRange{math.MinInt64, math.MaxInt64}, true
+	case goir.TypeUint8:
+		return intRange{0, math.MaxUint8}, true
+	case goir.TypeUint16:
+		return intRange{0, math.MaxUint16}, true
+	case goir.TypeUint32:
+		return intRange{0, math.MaxUint32}, true
+	case goir.TypeUint64, goir.TypeUint, goir.TypeUintptr:
+		if t.Size() == 4 {
+			return intRange{0, math.MaxUint32}, true
+		}
+		// 64-bit unsigned types exceed signed MaxInt64; do not fabricate a
+		// signed upper bound. Unsigned bounds live in typeUintRange / ubounds.
+		return intRange{}, false
+	}
+	return intRange{}, false
+}
+
+func typeUintRange(t goir.Type) (uintRange, bool) {
+	if !t.Valid() {
+		return uintRange{}, false
+	}
+	switch t.Kind() {
+	case goir.TypeUint8:
+		return uintRange{0, math.MaxUint8}, true
+	case goir.TypeUint16:
+		return uintRange{0, math.MaxUint16}, true
+	case goir.TypeUint32:
+		return uintRange{0, math.MaxUint32}, true
+	case goir.TypeUint64, goir.TypeUint, goir.TypeUintptr:
+		if t.Size() == 4 {
+			return uintRange{0, math.MaxUint32}, true
+		}
+		return uintRange{0, math.MaxUint64}, true
+	}
+	return uintRange{}, false
+}
+
+func unsignedConstVal(t goir.Type, raw int64) uint64 {
+	switch t.Kind() {
+	case goir.TypeUint8:
+		return uint64(uint8(raw))
+	case goir.TypeUint16:
+		return uint64(uint16(raw))
+	case goir.TypeUint32:
+		return uint64(uint32(raw))
+	case goir.TypeUint64, goir.TypeUint, goir.TypeUintptr:
+		if t.Size() == 4 {
+			return uint64(uint32(raw))
+		}
+		return uint64(raw)
+	default:
+		return uint64(raw)
+	}
+}
+
+func isUnsignedKind(k goir.TypeKind) bool {
+	switch k {
+	case goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64, goir.TypeUint, goir.TypeUintptr:
+		return true
+	}
+	return false
+}
+
+func isSignedIntKind(k goir.TypeKind) bool {
+	switch k {
+	case goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64, goir.TypeInt:
+		return true
+	}
+	return false
+}
+
+func maxSignedForType(t goir.Type) int64 {
+	if r, ok := typeIntRange(t); ok {
+		return r.max
+	}
+	return math.MaxInt64
+}
+
+func minSignedForType(t goir.Type) int64 {
+	if r, ok := typeIntRange(t); ok {
+		return r.min
+	}
+	return math.MinInt64
+}
+
+func scanInterestingProveOps(fn goir.Func, rpo []ssa.BlockID) (interesting, hasCheckOrIndex bool) {
+	for _, bid := range rpo {
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			switch fn.Value(b.ValueID(vi)).Op() {
+			case goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
+				goir.OpIndexAddr, goir.OpStringIndex:
+				return true, true
+			case goir.OpLoad, goir.OpStore, goir.OpIfaceCall, goir.OpCallIndirect:
+				interesting = true
+			}
+		}
+	}
+	return interesting, false
+}
+
+// hasSignedRelConflict reports whether tightening v to [newMin, newMax]
+// contradicts any recorded signed relational edge incident on v (such as
+// len(s) <= cap(s) on a dead branch `if len(s) >= 10 { if cap(s) <= 5 {} }`).
+func (ft *factsTable) hasSignedRelConflict(v ssa.ValueID, newMin, newMax int64) bool {
+	for _, idx := range ft.outRels[v] {
+		e := ft.rels[idx]
+		if e.unsigned {
+			continue
+		}
+		if rb, ok := ft.getRange(e.b); ok && rb.min <= rb.max {
+			if (e.strict && newMin >= rb.max) || (!e.strict && newMin > rb.max) {
+				return true
+			}
+		}
+	}
+	for _, idx := range ft.inRels[v] {
+		e := ft.rels[idx]
+		if e.unsigned {
+			continue
+		}
+		if ra, ok := ft.getRange(e.a); ok && ra.min <= ra.max {
+			if (e.strict && ra.min >= newMax) || (!e.strict && ra.min > newMax) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasUintRelConflict reports whether tightening v to unsigned [newMin, newMax]
+// contradicts any recorded unsigned relational edge incident on v.
+func (ft *factsTable) hasUintRelConflict(v ssa.ValueID, newMin, newMax uint64) bool {
+	for _, idx := range ft.outRels[v] {
+		e := ft.rels[idx]
+		if !e.unsigned {
+			continue
+		}
+		if ub, ok := ft.getUintRange(e.b); ok && ub.min <= ub.max {
+			if (e.strict && newMin >= ub.max) || (!e.strict && newMin > ub.max) {
+				return true
+			}
+		}
+	}
+	for _, idx := range ft.inRels[v] {
+		e := ft.rels[idx]
+		if !e.unsigned {
+			continue
+		}
+		if ua, ok := ft.getUintRange(e.a); ok && ua.min <= ua.max {
+			if (e.strict && ua.min >= newMax) || (!e.strict && ua.min > newMax) {
+				return true
+			}
+		}
+	}
+	return false
+}

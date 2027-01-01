@@ -8,6 +8,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -21,11 +22,12 @@ const (
 	// runs first.
 	cpuWeightMask          int64 = (1 << 36) - 1
 	cpuAffinityMask        int64 = (1 << 12) - 1
-	cpuPrioExec            int64 = 9 << 48
-	cpuPrioLink            int64 = 8 << 48
-	cpuPrioFrontExport     int64 = 7 << 48
+	cpuPrioExec            int64 = 10 << 48
+	cpuPrioLink            int64 = 9 << 48
+	cpuPrioFrontExport     int64 = 8 << 48
 	cpuPrioFront           int64 = cpuPrioFrontExport
-	cpuPrioFrontGoIR       int64 = 6 << 48
+	cpuPrioFrontGoIR       int64 = 7 << 48
+	cpuPrioFrontPreParse   int64 = 6 << 48
 	cpuPrioCriticalCodegen int64 = 5 << 48
 	cpuPrioMidEnd          int64 = 4 << 48
 	cpuPrioHeavyCodegen    int64 = 3 << 48
@@ -338,6 +340,7 @@ func (d *Driver) startDecoupledFrontPkg(
 	cfg build.Config,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
+	pgoProf *pgo.Profile,
 	diskCache *DiskCache,
 	diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte,
@@ -412,7 +415,7 @@ func (d *Driver) startDecoupledFrontPkg(
 		}
 
 		builtL1, builtL2, pkgDiags, timings, err := d.compileStage12PackageWithHook(
-			ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+			ctx, cfg, spec, goTC, pgoProf, diskCache, diskWriter, effectiveOverlay, ovIdx,
 			pkgNode, pkgPath, srcDigest, l2Key, srcBytes, depLookup, preParsed, trace, curLane, hook,
 		)
 		if err != nil {
@@ -451,6 +454,7 @@ func (d *Driver) getOrCompileFrontPkg(
 	cfg build.Config,
 	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
+	pgoProf *pgo.Profile,
 	diskCache *DiskCache,
 	diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte,
@@ -468,6 +472,35 @@ func (d *Driver) getOrCompileFrontPkg(
 	if l1, l2, hit := d.lookupCachedFrontPkg(cfg, diskCache, pkgPath, srcDigest, l1Key, l2Key, srcBytes); hit {
 		return l1, l2, nil, stage12Timings{}, false, nil
 	}
+	return d.compileFrontPkgAfterMiss(
+		ctx, cfg, spec, goTC, pgoProf, diskCache, diskWriter, effectiveOverlay, ovIdx,
+		pkgNode, pkgPath, srcDigest, l1Key, l2Key, srcBytes, depLookup, preParsed,
+		cpuSem, estBytes, trace,
+	)
+}
+
+// compileFrontPkgAfterMiss compiles a package after the caller has already
+// observed a cache miss in lookupCachedFrontPkg, avoiding duplicate lookups.
+func (d *Driver) compileFrontPkgAfterMiss(
+	ctx context.Context,
+	cfg build.Config,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	pgoProf *pgo.Profile,
+	diskCache *DiskCache,
+	diskWriter *asyncDiskWriter,
+	effectiveOverlay map[string][]byte,
+	ovIdx *overlayIndex,
+	pkgNode *packages.GraphNode,
+	pkgPath string,
+	srcDigest, l1Key, l2Key [32]byte,
+	srcBytes int64,
+	depLookup depExportLookup,
+	preParsed *parsedNodeFiles,
+	cpuSem *prioritySem,
+	estBytes int64,
+	trace *traceRecorder,
+) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, bool, error) {
 	useMemCache := d.usesDriverMemCache(cfg, diskCache)
 
 	compileOnce := func() frontFlightResult {
@@ -487,7 +520,7 @@ func (d *Driver) getOrCompileFrontPkg(
 		}
 		lane := trace.acquireLane()
 		builtL1, builtL2, pkgDiags, timings, err := d.compileStage12Package(
-			ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+			ctx, cfg, spec, goTC, pgoProf, diskCache, diskWriter, effectiveOverlay, ovIdx,
 			pkgNode, pkgPath, srcDigest, l2Key, srcBytes, depLookup, preParsed, trace, lane,
 		)
 		trace.releaseLane(lane)

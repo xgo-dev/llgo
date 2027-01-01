@@ -156,7 +156,7 @@ func helperValue() int { return 42 }
 		t.Fatalf("missing entry L1/L2 entries for %q", prep.entryPkgPath)
 	}
 	freshL1, freshL2, freshDiags, _, err := drv.compileStage12Package(
-		ctx, cfg, prep.spec, prep.goTC, nil, nil, prep.effectiveOverlay, prep.overlayIndex,
+		ctx, cfg, prep.spec, prep.goTC, prep.pgoProfile, nil, nil, prep.effectiveOverlay, prep.overlayIndex,
 		prep.entryNode, prep.entryPkgPath, entryL2.srcDigest, entryL2.l2Key, entryL2.srcBytes,
 		prep.depExportLookupFor(prep.entryPkgPath), nil, nil, 0,
 	)

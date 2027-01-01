@@ -72,7 +72,9 @@ func isEffHeapAllocSym(sym string) bool {
 }
 
 func isEffCoroAllocSym(sym string) bool {
-	return sym == "runtime.coroAllocFrame" || sym == "runtime.coroPoolAlloc"
+	return sym == "runtime.coroAllocFrame" || sym == "runtime.coroAllocFrameDesc" ||
+		sym == "__llgo.pm.coroAllocFrame" || sym == "__llgo.pm.coroAllocFrameDesc" ||
+		sym == "runtime.coroPoolAlloc"
 }
 
 func isEffCoroSuspSym(sym string) bool { return sym == "runtime.coroSuspend" }

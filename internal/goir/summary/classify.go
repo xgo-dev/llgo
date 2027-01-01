@@ -217,9 +217,12 @@ func IsReflectInternalMethodImpl(sym string) bool {
 }
 
 // IsReflectMethodLookupSlot reports whether an OpIfaceCall bare slot key
-// invokes reflect.Type.Method / MethodByName / Methods dynamically.
+// invokes reflect.Type or reflect.Value Method / MethodByName / Methods
+// dynamically (including through type aliases such as `type V = reflect.Value`).
 func IsReflectMethodLookupSlot(bareSlot string) bool {
-	if !strings.Contains(bareSlot, "reflect.Method") {
+	if !strings.Contains(bareSlot, "reflect.Method") &&
+		!strings.Contains(bareSlot, "reflect.Value") &&
+		!strings.Contains(bareSlot, "reflectlite.Value") {
 		return false
 	}
 	return strings.HasPrefix(bareSlot, "Method(") ||

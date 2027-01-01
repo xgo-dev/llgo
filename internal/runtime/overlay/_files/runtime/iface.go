@@ -17,6 +17,7 @@ const (
 	abiTFlagNamed         uint8 = 1 << 2
 	abiTFlagRegularMemory uint8 = 1 << 3
 	abiTFlagDirectIface   uint8 = 1 << 5
+	abiTFlagNotInHeap     uint8 = 1 << 7
 
 	abiKindInvalid    uint8 = 0
 	abiKindFloat32    uint8 = 13
@@ -276,25 +277,42 @@ func assertI2TCheck(wantRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer) b
 		(actual.kind&abiKindMask) == (want.kind&abiKindMask) && rtTypeName(actual) == rtTypeName(want))
 }
 
-const itabCacheSize = 256 // power of two
-
 type itabCacheEntry struct {
 	inter unsafe.Pointer // Atomic *rtABIInterfaceType (write-once publish for lock-free reads)
 	typ   *rtABIType
 	tab   unsafe.Pointer // nil caches confirmed negative assertion
 }
 
+type itabOverflowNode struct {
+	inter *rtABIInterfaceType
+	typ   *rtABIType
+	tab   unsafe.Pointer
+	next  *itabOverflowNode
+}
+
 var (
-	itabCacheLock rtMutex
-	itabCache     [itabCacheSize]itabCacheEntry
+	itabCacheLock    rtMutex
+	itabCache        [itabCacheSize]itabCacheEntry
+	itabOverflowHead unsafe.Pointer // *itabOverflowNode, atomically published on itabCache overflow
 )
 
 //go:nosplit
 func itabCacheSlot(wantInter *rtABIInterfaceType, actual *rtABIType) uintptr {
 	a := uintptr(unsafe.Pointer(wantInter)) >> 4
 	b := uintptr(unsafe.Pointer(actual)) >> 4
-	h := a*2654435761 ^ b
-	return (h ^ (h >> 10)) & (itabCacheSize - 1)
+	h := a*2654435761 ^ b*2246822519
+	return (h ^ (h >> 12)) & (itabCacheSize - 1)
+}
+
+//go:noinline
+//go:nosplit
+func itabCacheOverflowLookup(wantInter *rtABIInterfaceType, actual *rtABIType) (unsafe.Pointer, bool) {
+	for cur := (*itabOverflowNode)(rtAtomicLoadPtr(&itabOverflowHead)); cur != nil; cur = cur.next {
+		if cur.inter == wantInter && cur.typ == actual {
+			return cur.tab, true
+		}
+	}
+	return nil, false
 }
 
 //go:nosplit
@@ -316,11 +334,31 @@ func itabCacheLookup(wantInter *rtABIInterfaceType, actual *rtABIType) (unsafe.P
 			return e.tab, true
 		}
 	}
-	return nil, false
+	return itabCacheOverflowLookup(wantInter, actual)
 }
 
-//go:nosplit
-func itabCacheStore(wantInter *rtABIInterfaceType, actual *rtABIType, tab unsafe.Pointer) {
+//go:noinline
+func itabCacheOverflowStore(wantInter *rtABIInterfaceType, actual *rtABIType, tab unsafe.Pointer) unsafe.Pointer {
+	// Allocate outside itabCacheLock so itabCacheLock never nests with gcHeapLock.
+	node := (*itabOverflowNode)(rtAllocZeroed(unsafe.Sizeof(itabOverflowNode{})))
+	itabCacheLock.lock()
+	for cur := (*itabOverflowNode)(itabOverflowHead); cur != nil; cur = cur.next {
+		if cur.inter == wantInter && cur.typ == actual {
+			res := cur.tab
+			itabCacheLock.unlock()
+			return res
+		}
+	}
+	node.inter = wantInter
+	node.typ = actual
+	node.tab = tab
+	node.next = (*itabOverflowNode)(itabOverflowHead)
+	rtAtomicStorePtrWB(&itabOverflowHead, unsafe.Pointer(node))
+	itabCacheLock.unlock()
+	return tab
+}
+
+func itabCacheStore(wantInter *rtABIInterfaceType, actual *rtABIType, tab unsafe.Pointer) unsafe.Pointer {
 	h := itabCacheSlot(wantInter, actual)
 	wantPtr := unsafe.Pointer(wantInter)
 	itabCacheLock.lock()
@@ -332,17 +370,26 @@ func itabCacheStore(wantInter *rtABIInterfaceType, actual *rtABIType, tab unsafe
 			if rtMultiM == 0 {
 				e.inter = wantPtr
 			} else {
-				rtAtomicStorePtr(&e.inter, wantPtr)
+				rtAtomicStorePtrWB(&e.inter, wantPtr)
 			}
 			itabCacheLock.unlock()
-			return
+			return tab
 		}
 		if e.inter == wantPtr && e.typ == actual {
+			res := e.tab
 			itabCacheLock.unlock()
-			return
+			return res
+		}
+	}
+	for cur := (*itabOverflowNode)(itabOverflowHead); cur != nil; cur = cur.next {
+		if cur.inter == wantInter && cur.typ == actual {
+			res := cur.tab
+			itabCacheLock.unlock()
+			return res
 		}
 	}
 	itabCacheLock.unlock()
+	return itabCacheOverflowStore(wantInter, actual, tab)
 }
 
 func stripConcreteRecvSigStr(cmStr, imStr string) bool {
@@ -532,8 +579,7 @@ func assertI2ITab(wantInterRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer
 		}
 		rtRegisterDynItab(outRaw, need)
 	}
-	itabCacheStore(wantInter, actual, outRaw)
-	return outRaw
+	return itabCacheStore(wantInter, actual, outRaw)
 }
 
 func rtMissingMethod(wantInter *rtABIInterfaceType, actual *rtABIType) string {
@@ -659,6 +705,14 @@ func rtPanicWrap(recvRTTI unsafe.Pointer, methPtr *byte, methLen int) {
 		prefix = pkg + "." + short
 	}
 	gopanic(plainError("value method " + prefix + "." + meth + " called using nil *" + short + " pointer"))
+}
+
+// rtCheckReflectNotInHeap rejects reflection-driven Go-heap allocations of
+// NotInHeap types (internal/runtime/sys.NotInHeap / runtime/cgo.Incomplete).
+func rtCheckReflectNotInHeap(t *rtABIType, op string) {
+	if t != nil && (t.tflag&abiTFlagNotInHeap) != 0 {
+		gopanic(plainError("reflect: " + op + " of type that may not be allocated in heap"))
+	}
 }
 
 // PanicNilError happens when code calls panic(nil) (Go 1.21+).

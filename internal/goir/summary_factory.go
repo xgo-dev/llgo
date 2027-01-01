@@ -29,6 +29,12 @@ func analyzePkgClosureFactories(
 		if _, ok := fnBySym[c1Sym]; !ok {
 			continue
 		}
+		if mc.Op() == OpFuncAddr {
+			if fIdx, okF := fsIdx[f.Sym()]; okF {
+				raw.Funcs[fIdx].FactoryClosureSym = c1Sym
+			}
+			continue
+		}
 		hasFuncParam := false
 		for pi := range min(sig.NumParams(), 64) {
 			if sig.Param(pi).Kind() == TypeFunc {
@@ -339,7 +345,7 @@ func singleReturnedClosure(f Func) (Value, bool) {
 			continue
 		}
 		rv := unwrapSimpleCopy(f.Value(blk.Control(0)))
-		if !rv.Valid() || rv.Op() != OpMakeClosure {
+		if !rv.Valid() || (rv.Op() != OpMakeClosure && rv.Op() != OpFuncAddr) {
 			return Value{}, false
 		}
 		if !found {

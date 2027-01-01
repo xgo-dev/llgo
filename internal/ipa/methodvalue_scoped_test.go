@@ -193,10 +193,12 @@ func main() {
 }
 
 // TestReflectTypeMethodFuncSoundnessAndInterfacePrecision verifies:
-//  1. (*reflect.rtype).Method / MethodByName exposes concrete method expressions
-//     (direct RecvSigKey and promoted embedded-struct signatures), conservatively
-//     marking those indirect signatures MaySuspend=true while rejecting basic
-//     receivers like string.
+//  1. (*reflect.rtype).Method / MethodByName wires exact concrete exported
+//     methods (direct and transitively promoted through embedded fields) into
+//     the indirect-call signature partition instead of blindly poisoning all
+//     visible types: suspending direct/promoted/embedded-interface methods stay
+//     MaySuspend=true, while pure direct/promoted methods, unmethoded visible
+//     structs sharing the same tail signature, and basic receivers stay false.
 //  2. Programs that call only reflect.Value.Interface() (pulling in
 //     makeMethodValue without ever calling Value.Method / MethodByName /
 //     Methods or rtype.Method*) keep visible method signatures closed.
@@ -206,31 +208,93 @@ func TestReflectTypeMethodFuncSoundnessAndInterfacePrecision(t *testing.T) {
 
 import "reflect"
 
-type Inner struct{ V int }
+var gate chan int
+
+type PureInner struct{ V int }
 
 //go:noinline
-func (i Inner) Get() int { return i.V }
+func (i PureInner) Get() int { return i.V }
 
-type Outer struct {
-	Inner
+type PureOuter struct {
+	PureInner
 }
 
-var innerExprHook func(Inner) int
-var outerExprHook func(Outer) int
+type SuspInner struct{ V int }
+
+//go:noinline
+func (i SuspInner) Get() int {
+	if gate != nil {
+		return <-gate
+	}
+	return i.V
+}
+
+type SuspOuter struct {
+	SuspInner
+}
+
+type Getter interface {
+	Get() int
+}
+
+type IfaceOuter struct {
+	Getter
+}
+
+type Plain struct{ V int }
+
+var pureInnerHook func(PureInner) int
+var pureOuterHook func(PureOuter) int
+var suspInnerHook func(SuspInner) int
+var suspOuterHook func(SuspOuter) int
+var ifaceOuterHook func(IfaceOuter) int
+var plainHook func(Plain) int
 var strHook func(string) int
 
 //go:noinline
-func CallInnerExpr(x Inner) int {
-	if innerExprHook != nil {
-		return innerExprHook(x)
+func CallPureInnerExpr(x PureInner) int {
+	if pureInnerHook != nil {
+		return pureInnerHook(x)
 	}
 	return x.V
 }
 
 //go:noinline
-func CallOuterExpr(x Outer) int {
-	if outerExprHook != nil {
-		return outerExprHook(x)
+func CallPureOuterExpr(x PureOuter) int {
+	if pureOuterHook != nil {
+		return pureOuterHook(x)
+	}
+	return x.V
+}
+
+//go:noinline
+func CallSuspInnerExpr(x SuspInner) int {
+	if suspInnerHook != nil {
+		return suspInnerHook(x)
+	}
+	return x.V
+}
+
+//go:noinline
+func CallSuspOuterExpr(x SuspOuter) int {
+	if suspOuterHook != nil {
+		return suspOuterHook(x)
+	}
+	return x.V
+}
+
+//go:noinline
+func CallIfaceOuterExpr(x IfaceOuter) int {
+	if ifaceOuterHook != nil {
+		return ifaceOuterHook(x)
+	}
+	return 0
+}
+
+//go:noinline
+func CallPlainExpr(x Plain) int {
+	if plainHook != nil {
+		return plainHook(x)
 	}
 	return x.V
 }
@@ -246,13 +310,23 @@ func CallStrHook(s string) int {
 //go:noinline
 func RunTypeMethod() {
 	_ = reflect.ValueOf("hello")
-	m := reflect.TypeOf(Outer{}).Method(0)
-	_ = m.Func.Interface()
-	innerExprHook = func(x Inner) int { return x.V + 1 }
-	outerExprHook = func(x Outer) int { return x.V + 2 }
+	_ = reflect.ValueOf(Plain{V: 1})
+	_ = reflect.TypeOf(PureOuter{}).Method(0).Func.Interface()
+	_ = reflect.TypeOf(SuspOuter{}).Method(0).Func.Interface()
+	_ = reflect.TypeOf(IfaceOuter{}).Method(0).Func.Interface()
+	pureInnerHook = func(x PureInner) int { return x.V + 1 }
+	pureOuterHook = func(x PureOuter) int { return x.V + 2 }
+	suspInnerHook = func(x SuspInner) int { return x.V + 3 }
+	suspOuterHook = func(x SuspOuter) int { return x.V + 4 }
+	ifaceOuterHook = func(x IfaceOuter) int { return 5 }
+	plainHook = func(x Plain) int { return x.V + 6 }
 	strHook = func(s string) int { return len(s) + 1 }
-	_ = CallInnerExpr(Inner{V: 1})
-	_ = CallOuterExpr(Outer{Inner: Inner{V: 2}})
+	_ = CallPureInnerExpr(PureInner{V: 1})
+	_ = CallPureOuterExpr(PureOuter{PureInner: PureInner{V: 2}})
+	_ = CallSuspInnerExpr(SuspInner{V: 3})
+	_ = CallSuspOuterExpr(SuspOuter{SuspInner: SuspInner{V: 4}})
+	_ = CallIfaceOuterExpr(IfaceOuter{Getter: SuspInner{V: 5}})
+	_ = CallPlainExpr(Plain{V: 6})
 	_ = CallStrHook("abc")
 }
 `
@@ -274,8 +348,15 @@ func main() {
 			{path: "main", scope: directive.ScopeUser, src: mainSrc},
 		})
 		loweredApp := suite.lowerPkg(t, "example.com/app")
-		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallInnerExpr", true)
-		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallOuterExpr", true)
+		// Soundness: direct suspending, promoted suspending, and embedded interface.
+		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallSuspInnerExpr", true)
+		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallSuspOuterExpr", true)
+		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallIfaceOuterExpr", true)
+		// Precision: concrete pure direct/promoted methods, unmethoded visible
+		// struct sharing tailSig, and basic receiver stay MaySuspend=false.
+		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallPureInnerExpr", false)
+		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallPureOuterExpr", false)
+		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallPlainExpr", false)
 		suite.assertMaySuspend(t, loweredApp, "example.com/app.CallStrHook", false)
 	})
 

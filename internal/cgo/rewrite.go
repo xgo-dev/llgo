@@ -56,18 +56,19 @@ type LinkBinding struct {
 	IsVar                  bool
 }
 
-// Result is the complete Stage 1.5 output for one package.
+// Result is the complete CGo analysis and rewrite output for one package.
 type Result struct {
-	Mode             Mode
-	Flags            *ResolvedFlags
-	Analysis         *PackageAnalysis
-	RewrittenFiles   []GeneratedFile
-	GeneratedGoFile  *GeneratedFile
-	ExportHeader     *GeneratedFile
-	CompanionCSource *GeneratedFile
-	Bindings         []LinkBinding
-	CgoHash          [32]byte
-	Diagnostics      []diag.Diagnostic
+	Mode              Mode
+	Flags             *ResolvedFlags
+	Analysis          *PackageAnalysis
+	RewrittenFiles    []GeneratedFile
+	GeneratedGoFile   *GeneratedFile
+	ExportHeader      *GeneratedFile
+	CompanionCSource  *GeneratedFile
+	CompanionCSources []GeneratedFile
+	Bindings          []LinkBinding
+	CgoHash           [32]byte
+	Diagnostics       []diag.Diagnostic
 }
 
 // Process classifies a package's CGo usage, resolves #cgo flags, analyzes
@@ -151,10 +152,9 @@ func Process(ctx context.Context, files []*parser.ParsedFile, opts Options) (*Re
 	if len(analysis.Exports) > 0 {
 		res.ExportHeader = &GeneratedFile{Filename: "_cgo_export.h", Content: emitExportHeader(opts.Target, analysis)}
 	}
-	cSrc := emitCompanionCSource(analysis, res.ExportHeader != nil)
-	cSrc = appendMacroCompanionC(cSrc, analysis, res.ExportHeader != nil)
-	if len(cSrc) > 0 {
-		res.CompanionCSource = &GeneratedFile{Filename: "_llgo_cgo_preamble.c", Content: cSrc}
+	if compUnits := emitCompanionCSources(analysis, res.ExportHeader != nil); len(compUnits) > 0 {
+		res.CompanionCSources = compUnits
+		res.CompanionCSource = &compUnits[0]
 	}
 	res.CgoHash = computeCgoHash(opts.PkgPath, opts.Target, res)
 	return res, nil
@@ -215,7 +215,7 @@ func rewriteGoFile(pf *parser.ParsedFile, origFset *token.FileSet, rawSrc []byte
 				}
 			case *ast.SelectorExpr:
 				if id, ok := x.X.(*ast.Ident); ok && id.Name == "C" {
-					return rewriteCSymbol(x.Sel.Name, x.Pos(), inCall, arity, analysis, spec), false
+					return rewriteCSymbol(pf.Filename, x.Sel.Name, x.Pos(), inCall, arity, analysis, spec), false
 				}
 			}
 			return e, true
@@ -318,7 +318,7 @@ func addImport(file *ast.File, alias, path string) {
 	file.Imports = append([]*ast.ImportSpec{spec}, file.Imports...)
 }
 
-func rewriteCSymbol(name string, pos token.Pos, inCall bool, arity int, pa *PackageAnalysis, spec *target.Spec) ast.Expr {
+func rewriteCSymbol(filename, name string, pos token.Pos, inCall bool, arity int, pa *PackageAnalysis, spec *target.Spec) ast.Expr {
 	id := func(s string) *ast.Ident { return &ast.Ident{NamePos: pos, Name: s} }
 	switch name {
 	case "CString", "CBytes", "GoString", "GoStringN", "GoBytes":
@@ -351,6 +351,17 @@ func rewriteCSymbol(name string, pos token.Pos, inCall bool, arity int, pa *Pack
 			Fun:    id("_Cmacro_" + name),
 			Lparen: pos,
 			Rparen: pos,
+		}
+	}
+	if scopedKey := pa.scopedStaticKey(filename, name); scopedKey != "" {
+		if fn, ok := pa.Funcs[scopedKey]; ok {
+			if !inCall {
+				return id("_Cfpvar_fp_" + scopedKey)
+			}
+			if arity == 2 || (arity == 1 && fn.IsVoid) {
+				return id("_Cfunc_" + scopedKey + "_errno")
+			}
+			return id("_Cfunc_" + scopedKey)
 		}
 	}
 	if fn, ok := pa.Funcs[name]; ok {
@@ -420,6 +431,13 @@ func computeCgoHash(pkgPath string, spec *target.Spec, res *Result) [32]byte {
 		if pair.gf != nil {
 			writeStr(pair.tag+":name", pair.gf.Filename)
 			writeBytes(pair.tag+":content", pair.gf.Content)
+		}
+	}
+	if len(res.CompanionCSources) > 1 {
+		for i, gf := range res.CompanionCSources {
+			pfx := fmt.Sprintf("comp_c:%d", i)
+			writeStr(pfx+":name", gf.Filename)
+			writeBytes(pfx+":content", gf.Content)
 		}
 	}
 	var out [32]byte

@@ -331,6 +331,21 @@ func TestHasPanicOnFaultRoundTripAndSliceHash(t *testing.T) {
 	if dec.ComputeSliceHash(dep, salt) != withFault.ComputeSliceHash(dep, salt) {
 		t.Fatalf("decoded SliceHash mismatch for HasPanicOnFault=true")
 	}
+
+	lazy, err := UnmarshalProgramFactsLazy(bin)
+	if err != nil {
+		t.Fatalf("UnmarshalProgramFactsLazy: %v", err)
+	}
+	if len(lazy.detailRaw) == 0 {
+		t.Fatal("expected UnmarshalProgramFactsLazy to retain detailRaw before ensureDetails")
+	}
+	_ = lazy.Func("dep.F")
+	if lazy.detailRaw != nil {
+		t.Fatal("expected ensureDetails/decodeDetails to release detailRaw")
+	}
+	if lazy.EstimatedBytes() != dec.EstimatedBytes() {
+		t.Fatalf("EstimatedBytes mismatch after lazy decode: got %d, want %d", lazy.EstimatedBytes(), dec.EstimatedBytes())
+	}
 }
 
 func TestIsPureStdIntrinsicAndParseMethodSymParity(t *testing.T) {

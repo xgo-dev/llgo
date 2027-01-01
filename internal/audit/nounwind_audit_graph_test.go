@@ -493,6 +493,7 @@ func isVerifiedNonPanicIndirectCall(callerSym, targetName string) bool {
 		"runtime.rtInvokeDriveConcCycleHook",
 		"runtime.rtInvokeChainCommitMultiMHook",
 		"runtime.rtInvokeLockedMParkWaitFlagHook",
+		"runtime.rtInvokeSelectReleaseExtraOSHook",
 		"runtime.rtInvokeWaitForIdlePHook",
 		"runtime.rtSynctestOnNewG",
 		"runtime.rtSynctestOnExitG",

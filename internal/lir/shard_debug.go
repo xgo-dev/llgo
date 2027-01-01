@@ -128,10 +128,23 @@ func filterShardDebugFromPlan(
 	srcCGU *CGU,
 	sc *CGU,
 	subprogIdxs []int,
+	globalIdxs []int,
 	tr *typeRemapper,
 ) *DebugInfo {
+	return filterShardDebugFromPlanWithMove(srcCGU, sc, subprogIdxs, globalIdxs, tr, false, nil)
+}
+
+func filterShardDebugFromPlanWithMove(
+	srcCGU *CGU,
+	sc *CGU,
+	subprogIdxs []int,
+	globalIdxs []int,
+	tr *typeRemapper,
+	move bool,
+	replicatedSym map[string]bool,
+) *DebugInfo {
 	src := srcCGU.Debug
-	if len(subprogIdxs) == 0 {
+	if len(subprogIdxs) == 0 && len(globalIdxs) == 0 {
 		// Clear any locations on decl-only funcs in data shards.
 		sc.SrcFiles = nil
 		sc.srcFileIndex = nil
@@ -143,30 +156,62 @@ func filterShardDebugFromPlan(
 	out.UnitName = sc.ID
 	out.Files = nil
 	out.Types = nil
+	if len(globalIdxs) > 0 {
+		out.Globals = make([]DebugGlobal, 0, len(globalIdxs))
+	} else {
+		out.Globals = nil
+	}
 	out.Subprograms = make([]DebugSubprogram, 0, len(subprogIdxs))
 	dr := newDebugTableRemapper(srcCGU, &sc.SrcFiles, &sc.srcFileIndex, &sc.DebugTypes, false)
 
+	for _, gIdx := range globalIdxs {
+		dg := src.Globals[gIdx]
+		dg.TypeID = tr.remap(dg.TypeID)
+		dg.DebugType = dr.mapDebugType(dg.DebugType)
+		dg.Loc = dr.mapLoc(dg.Loc)
+		out.Globals = append(out.Globals, dg)
+	}
+
 	for _, spIdx := range subprogIdxs {
 		sp := &src.Subprograms[spIdx]
+		ownedMove := move && sp.IsDefined && !replicatedSym[sp.Sym]
 		cp := *sp
 		cp.Loc = dr.mapLoc(sp.Loc)
 		cp.RetDebugType = dr.mapDebugType(sp.RetDebugType)
 		if len(sp.Vars) > 0 {
-			cp.Vars = make([]DebugVar, len(sp.Vars))
-			for vi, dv := range sp.Vars {
-				dv.TypeID = tr.remap(dv.TypeID)
-				dv.DebugType = dr.mapDebugType(dv.DebugType)
-				dv.Loc = dr.mapLoc(dv.Loc)
-				cp.Vars[vi] = dv
+			if ownedMove {
+				for vi := range cp.Vars {
+					cp.Vars[vi].TypeID = tr.remap(cp.Vars[vi].TypeID)
+					cp.Vars[vi].DebugType = dr.mapDebugType(cp.Vars[vi].DebugType)
+					cp.Vars[vi].Loc = dr.mapLoc(cp.Vars[vi].Loc)
+				}
+			} else {
+				cp.Vars = make([]DebugVar, len(sp.Vars))
+				for vi, dv := range sp.Vars {
+					dv.TypeID = tr.remap(dv.TypeID)
+					dv.DebugType = dr.mapDebugType(dv.DebugType)
+					dv.Loc = dr.mapLoc(dv.Loc)
+					cp.Vars[vi] = dv
+				}
 			}
 		}
 		if len(sp.InlSites) > 0 {
-			cp.InlSites = make([]DebugInlSite, len(sp.InlSites))
-			for ii, inl := range sp.InlSites {
-				inl.CalleeLoc = dr.mapLoc(inl.CalleeLoc)
-				inl.CallLoc = dr.mapLoc(inl.CallLoc)
-				cp.InlSites[ii] = inl
+			if ownedMove {
+				for ii := range cp.InlSites {
+					cp.InlSites[ii].CalleeLoc = dr.mapLoc(cp.InlSites[ii].CalleeLoc)
+					cp.InlSites[ii].CallLoc = dr.mapLoc(cp.InlSites[ii].CallLoc)
+				}
+			} else {
+				cp.InlSites = make([]DebugInlSite, len(sp.InlSites))
+				for ii, inl := range sp.InlSites {
+					inl.CalleeLoc = dr.mapLoc(inl.CalleeLoc)
+					inl.CallLoc = dr.mapLoc(inl.CallLoc)
+					cp.InlSites[ii] = inl
+				}
 			}
+		}
+		if ownedMove {
+			*sp = DebugSubprogram{}
 		}
 		out.Subprograms = append(out.Subprograms, cp)
 	}
@@ -175,7 +220,7 @@ func filterShardDebugFromPlan(
 	// on functions retained in this shard so every FileIdx matches out.Files.
 	for _, fn := range sc.Funcs {
 		for vi := range fn.values {
-			fn.values[vi].Loc = dr.mapLoc(fn.values[vi].Loc)
+			fn.values[vi].loc = dr.mapLoc(fn.values[vi].loc)
 		}
 		for bi := range fn.blocks {
 			fn.blocks[bi].termLoc = dr.mapLoc(fn.blocks[bi].termLoc)
@@ -238,6 +283,33 @@ func planShardDebugSubprograms(
 	return out, nil
 }
 
+func buildDebugGlobalIndex(srcCGU *CGU) map[string]int {
+	if srcCGU.Debug == nil || len(srcCGU.Debug.Globals) == 0 {
+		return nil
+	}
+	idxBySym := make(map[string]int, len(srcCGU.Debug.Globals))
+	for i := range srcCGU.Debug.Globals {
+		idxBySym[srcCGU.Debug.Globals[i].Sym] = i
+	}
+	return idxBySym
+}
+
+func planShardDebugGlobals(srcCGU *CGU, debugGlobalIdxBySym map[string]int, ownedGlobalIndices []int) []int {
+	if len(debugGlobalIdxBySym) == 0 || len(ownedGlobalIndices) == 0 {
+		return nil
+	}
+	var out []int
+	for _, gi := range ownedGlobalIndices {
+		if dgIdx, ok := debugGlobalIdxBySym[srcCGU.Globals[gi].Sym]; ok {
+			out = append(out, dgIdx)
+		}
+	}
+	if len(out) > 1 {
+		slices.Sort(out)
+	}
+	return out
+}
+
 // compactShardSrcFiles remaps Value.Loc / Block.termLoc FileIdx entries when
 // sharding a CGU without finalized DebugInfo.
 func compactShardSrcFiles(srcCGU, sc *CGU) {
@@ -264,7 +336,7 @@ func compactShardSrcFiles(srcCGU, sc *CGU) {
 	}
 	for _, fn := range sc.Funcs {
 		for vi := range fn.values {
-			fn.values[vi].Loc = mapLoc(fn.values[vi].Loc)
+			fn.values[vi].loc = mapLoc(fn.values[vi].loc)
 		}
 		for bi := range fn.blocks {
 			fn.blocks[bi].termLoc = mapLoc(fn.blocks[bi].termLoc)

@@ -21,7 +21,7 @@ func TestLinuxSignalSafeTimespecAndPprofAudit(t *testing.T) {
 	tsFuncs := []string{
 		"runtime.osNanotime",
 		"runtime.osSignalNanotime",
-		"runtime.osWalltimeNs",
+		"runtime.osWalltime",
 		"runtime.osSleepNs",
 		"runtime.osFutexWait",
 	}
@@ -270,8 +270,8 @@ func TestLinuxSignalSafeTimespecAndPprofAudit(t *testing.T) {
 						t.Errorf("linux/%s LLVM IR %s calls %s", tc.goarch, sym, bad)
 					}
 				}
-				if sym == "runtime.osNanotime" || sym == "runtime.osSignalNanotime" || sym == "runtime.osWalltimeNs" {
-					if strings.Contains(body, "ret i64 0\n") {
+				if sym == "runtime.osNanotime" || sym == "runtime.osSignalNanotime" || sym == "runtime.osWalltime" {
+					if strings.Contains(body, "ret i64 0\n") || strings.Contains(body, "ret { i64, i32 } zeroinitializer\n") {
 						t.Errorf("linux/%s LLVM IR %s folded return value to 0 (possible readonly misannotation):\n%s",
 							tc.goarch, sym, body)
 					}

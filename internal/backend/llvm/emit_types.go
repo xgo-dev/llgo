@@ -7,6 +7,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/target"
 )
 
 func (e *emitter) llvmType(id lir.TypeID) (string, error) {
@@ -258,19 +259,31 @@ func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 // function containing a stack-visible call or synchronously trapping op
 // (matching valueNeedsLineTableDebugLoc), or lacking a normal return,
 // requires nooutline; pure leaf functions remain eligible for outlining.
+func isDarwinArm64Target(spec *target.Spec, rt resolvedTarget) bool {
+	if spec == nil || !spec.IsDarwin() {
+		return false
+	}
+	return strings.EqualFold(spec.GOARCH, "arm64") ||
+		spec.Caps().Has(target.CapAArch64) ||
+		strings.HasPrefix(strings.ToLower(rt.triple), "arm64") ||
+		strings.HasPrefix(strings.ToLower(rt.triple), "aarch64")
+}
+
 func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind bool) bool {
 	if fn == nil {
 		return false
 	}
-	async := asyncUnwind || fn.Spec.HasAttr(lir.AttrUWTableAsync)
+	async := asyncUnwind || fn.Spec.HasAttr(lir.AttrUWTableAsync) || fn.Spec.HasAttr(lir.AttrUWTableSync)
 	hasRet := false
+	var valBuf lir.Value
 	for bi := range fn.NumBlocks() {
-		b := fn.BlockAt(bi)
-		if b.Kind() == lir.BlockRet {
+		bid := lir.BlockID(bi)
+		if fn.BlockKind(bid) == lir.BlockRet {
 			hasRet = true
 		}
-		for vi := range b.NumValues() {
-			if valueNeedsLineTableDebugLoc(b.Value(vi), async) {
+		for vi := range fn.BlockNumValues(bid) {
+			fn.FillValue(fn.BlockValueID(bid, vi), &valBuf)
+			if valueNeedsLineTableDebugLoc(&valBuf, async) {
 				return true
 			}
 		}
@@ -313,10 +326,17 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 	// can walk through runtime helpers during panic/recover and backtracing.
 	// Functions carrying AttrUWTableAsync (SetPanicOnFault) emit uwtable(async)
 	// so unwind tables remain accurate at arbitrary faulting instructions.
-	if isDef && e.opts.Target != nil {
-		if (spec.HasAttr(lir.AttrUWTableAsync) || e.opts.AsyncUnwind) && (e.opts.Target.UsesDwarfEH() || e.opts.Target.IsWindows()) {
+	// On Darwin ARM64 with shrink-wrapping disabled (or explicit AttrUWTableSync),
+	// emit uwtable(sync) instead of uwtable(async) so Apple Mach-O compact unwind
+	// does not fall back to DWARF __eh_frame on epilogue CFI.
+	if isDef && e.opts.Target != nil && (e.opts.Target.UsesDwarfEH() || e.opts.Target.IsWindows()) {
+		darwinArm64Sync := isDarwinArm64Target(e.opts.Target, e.rt) &&
+			(spec.HasAttr(lir.AttrUWTableSync) || e.opts.DisableShrinkWrap)
+		if !darwinArm64Sync && (spec.HasAttr(lir.AttrUWTableAsync) || e.opts.AsyncUnwind) {
 			attrs = append(attrs, "uwtable(async)")
-		} else if e.opts.Target.IsWindows() || (!spec.HasAttr(lir.AttrNoUnwind) && e.opts.Target.UsesDwarfEH()) {
+		} else if spec.HasAttr(lir.AttrUWTableSync) ||
+			(darwinArm64Sync && (spec.HasAttr(lir.AttrUWTableAsync) || e.opts.AsyncUnwind)) ||
+			e.opts.Target.IsWindows() || (!spec.HasAttr(lir.AttrNoUnwind) && e.opts.Target.UsesDwarfEH()) {
 			attrs = append(attrs, "uwtable(sync)")
 		}
 	}

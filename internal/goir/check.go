@@ -34,14 +34,36 @@ func (p *Package) Verify() error {
 				ptrSz = p.wordSize
 			}
 			for ri, rel := range g.relocs {
-				if rel.Sym == "" {
-					return fmt.Errorf("goir: global %q reloc[%d] has empty target sym", g.Sym, ri)
-				}
-				if rel.Kind != GlobalRelocAddr && rel.Kind != GlobalRelocFuncVal && rel.Kind != GlobalRelocFuncAddr {
+				switch rel.Kind {
+				case GlobalRelocAddr, GlobalRelocFuncVal, GlobalRelocFuncAddr:
+					if rel.Sym == "" {
+						return fmt.Errorf("goir: global %q reloc[%d] has empty target sym", g.Sym, ri)
+					}
+					if rel.TypeID != 0 || rel.IfaceTypeID != 0 {
+						return fmt.Errorf("goir: global %q reloc[%d] symbol reloc has unexpected TypeID/IfaceTypeID", g.Sym, ri)
+					}
+					if (rel.Kind == GlobalRelocFuncVal || rel.Kind == GlobalRelocFuncAddr) && rel.Addend != 0 {
+						return fmt.Errorf("goir: global %q reloc[%d] func reloc has non-zero addend %d", g.Sym, ri, rel.Addend)
+					}
+				case GlobalRelocTypeDesc:
+					if rel.Sym != "" || rel.Addend != 0 || rel.IfaceTypeID != 0 {
+						return fmt.Errorf("goir: global %q reloc[%d] invalid type descriptor reloc", g.Sym, ri)
+					}
+					if !p.validGlobalType(uint64(rel.TypeID)) || p.Type(rel.TypeID).Kind() == TypeInterface {
+						return fmt.Errorf("goir: global %q reloc[%d] invalid concrete TypeID %d", g.Sym, ri, rel.TypeID)
+					}
+				case GlobalRelocITab:
+					if rel.Sym != "" || rel.Addend != 0 {
+						return fmt.Errorf("goir: global %q reloc[%d] invalid itab reloc", g.Sym, ri)
+					}
+					if !p.validGlobalType(uint64(rel.TypeID)) || p.Type(rel.TypeID).Kind() == TypeInterface {
+						return fmt.Errorf("goir: global %q reloc[%d] invalid concrete TypeID %d", g.Sym, ri, rel.TypeID)
+					}
+					if !p.validGlobalType(uint64(rel.IfaceTypeID)) || p.Type(rel.IfaceTypeID).Kind() != TypeInterface || p.Type(rel.IfaceTypeID).NumMethods() == 0 {
+						return fmt.Errorf("goir: global %q reloc[%d] invalid interface TypeID %d", g.Sym, ri, rel.IfaceTypeID)
+					}
+				default:
 					return fmt.Errorf("goir: global %q reloc[%d] has invalid kind %d", g.Sym, ri, rel.Kind)
-				}
-				if (rel.Kind == GlobalRelocFuncVal || rel.Kind == GlobalRelocFuncAddr) && rel.Addend != 0 {
-					return fmt.Errorf("goir: global %q reloc[%d] func reloc has non-zero addend %d", g.Sym, ri, rel.Addend)
 				}
 				if int64(len(g.data)) < ptrSz || rel.Offset < 0 || rel.Offset > int64(len(g.data))-ptrSz {
 					return fmt.Errorf("goir: global %q reloc[%d] offset %d out of bounds [0,%d)", g.Sym, ri, rel.Offset, len(g.data))
@@ -256,18 +278,18 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 
 		// Verify exact bidirectional Edge cross-links (cmd/compile/internal/ssa/check.go).
 		for i, pe := range b.preds {
-			if uint64(pe.b) >= uint64(len(r.blocks)) || pe.i < 0 || pe.i >= len(r.blocks[pe.b].succs) {
+			if uint64(pe.b) >= uint64(len(r.blocks)) || pe.i < 0 || int(pe.i) >= len(r.blocks[pe.b].succs) {
 				return fmt.Errorf("goir: %s %s pred[%d] edge %s out of range", f.Sym(), bid, i, pe)
 			}
-			if se := r.blocks[pe.b].succs[pe.i]; se.b != bid || se.i != i {
+			if se := r.blocks[pe.b].succs[pe.i]; se.b != bid || int(se.i) != i {
 				return fmt.Errorf("goir: %s %s pred/succ not crosslinked (%d:%s vs %d:%s)", f.Sym(), bid, i, pe, se.i, se.b)
 			}
 		}
 		for i, se := range b.succs {
-			if uint64(se.b) >= uint64(len(r.blocks)) || se.i < 0 || se.i >= len(r.blocks[se.b].preds) {
+			if uint64(se.b) >= uint64(len(r.blocks)) || se.i < 0 || int(se.i) >= len(r.blocks[se.b].preds) {
 				return fmt.Errorf("goir: %s %s succ[%d] edge %s out of range", f.Sym(), bid, i, se)
 			}
-			if pe := r.blocks[se.b].preds[se.i]; pe.b != bid || pe.i != i {
+			if pe := r.blocks[se.b].preds[se.i]; pe.b != bid || int(pe.i) != i {
 				return fmt.Errorf("goir: %s %s succ/pred not crosslinked (%d:%s vs %d:%s)", f.Sym(), bid, i, se, pe.i, pe.b)
 			}
 		}
@@ -436,7 +458,7 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 	// passes do not retain a permanent *ssa.DomTree on their funcData record.
 	var dt *ssa.DomTree
 	if f.rec.committed {
-		dt = f.rec.domCache.Load()
+		dt = f.rec.cachedDomTree()
 	}
 	if dt == nil {
 		if domCache != nil {

@@ -97,7 +97,7 @@ func (e *emitter) emitSIMD(fs *funcState, v *lir.Value) error {
 			return err
 		}
 		fmt.Fprintf(&e.out, "  %s = extractelement %s %s, %s %s\n",
-			fs.valExpr[int(v.ID)], vecTy, fs.valExpr[int(vec.ID)], idxTy, fs.valExpr[int(idx.ID)])
+			e.valDefString(fs, v.ID), vecTy, e.valExprString(fs, vec.ID), idxTy, e.valExprString(fs, idx.ID))
 		return nil
 	case SIMDInsert:
 		if v.NumArgs() != 3 {
@@ -119,7 +119,7 @@ func (e *emitter) emitSIMD(fs *funcState, v *lir.Value) error {
 			return err
 		}
 		fmt.Fprintf(&e.out, "  %s = insertelement %s %s, %s %s, %s %s\n",
-			fs.valExpr[int(v.ID)], vecTy, fs.valExpr[int(vec.ID)], elemTy, fs.valExpr[int(elem.ID)], idxTy, fs.valExpr[int(idx.ID)])
+			e.valDefString(fs, v.ID), vecTy, e.valExprString(fs, vec.ID), elemTy, e.valExprString(fs, elem.ID), idxTy, e.valExprString(fs, idx.ID))
 		return nil
 	case SIMDSplat:
 		if v.NumArgs() != 1 || v.Type().Kind() != lir.PhysVec {
@@ -137,9 +137,9 @@ func (e *emitter) emitSIMD(fs *funcState, v *lir.Value) error {
 		nLanes := v.Type().ArrayLen()
 		insTmp := fs.nextTmp("splat")
 		fmt.Fprintf(&e.out, "  %s = insertelement %s poison, %s %s, i32 0\n",
-			insTmp, vecTy, elemTy, fs.valExpr[int(elem.ID)])
+			insTmp, vecTy, elemTy, e.valExprString(fs, elem.ID))
 		fmt.Fprintf(&e.out, "  %s = shufflevector %s %s, %s poison, <%d x i32> zeroinitializer\n",
-			fs.valExpr[int(v.ID)], vecTy, insTmp, vecTy, nLanes)
+			e.valDefString(fs, v.ID), vecTy, insTmp, vecTy, nLanes)
 		return nil
 	default:
 		return fmt.Errorf("llvm: %s %s unknown SIMDOp %d", fs.fn.Spec.Sym, v, v.AuxInt)
@@ -164,15 +164,15 @@ func (e *emitter) emitSIMDShuffle(fs *funcState, v *lir.Value) error {
 		return fmt.Errorf("llvm: %s %s SIMDShuffle mask len %d != result lanes %d", fs.fn.Spec.Sym, v, len(parts), nLanes)
 	}
 	e.out.WriteString("  ")
-	e.out.WriteString(fs.valExpr[int(v.ID)])
+	e.writeValDef(fs, v.ID)
 	e.out.WriteString(" = shufflevector ")
 	e.out.WriteString(srcTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(fs.valExpr[int(a.ID)])
+	e.writeVal(fs, a.ID)
 	e.out.WriteString(", ")
 	e.out.WriteString(srcTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(fs.valExpr[int(b.ID)])
+	e.writeVal(fs, b.ID)
 	e.out.WriteString(fmt.Sprintf(", <%d x i32> <", nLanes))
 	for i, p := range parts {
 		if i > 0 {
@@ -231,7 +231,7 @@ func (e *emitter) emitSIMDConstIntVec(fs *funcState, v *lir.Value) error {
 		lit.WriteString(formatted)
 	}
 	lit.WriteByte('>')
-	fmt.Fprintf(&e.out, "  %s = bitcast %s %s to %s\n", fs.valExpr[int(v.ID)], vecTy, lit.String(), vecTy)
+	fmt.Fprintf(&e.out, "  %s = bitcast %s %s to %s\n", e.valDefString(fs, v.ID), vecTy, lit.String(), vecTy)
 	return nil
 }
 
@@ -250,23 +250,24 @@ func (e *emitter) emitSIMDMaskToBits(fs *funcState, v *lir.Value) error {
 	}
 	nLanes := int(src.Type().ArrayLen())
 	retBits := int(v.Type().Size() * 8)
-	cmpTmp := fs.nextTmp("m2b.cmp")
+	var cmpTmp string
 	if src.Type().Elem().Kind() == lir.PhysI1 {
-		cmpTmp = fs.valExpr[int(src.ID)]
+		cmpTmp = e.valExprString(fs, src.ID)
 	} else {
-		fmt.Fprintf(&e.out, "  %s = icmp slt %s %s, zeroinitializer\n", cmpTmp, srcTy, fs.valExpr[int(src.ID)])
+		cmpTmp = fs.nextTmp("m2b.cmp")
+		fmt.Fprintf(&e.out, "  %s = icmp slt %s %s, zeroinitializer\n", cmpTmp, srcTy, e.valExprString(fs, src.ID))
 	}
 	bitTy := fmt.Sprintf("i%d", nLanes)
 	if nLanes == retBits {
-		fmt.Fprintf(&e.out, "  %s = bitcast <%d x i1> %s to %s\n", fs.valExpr[int(v.ID)], nLanes, cmpTmp, retTy)
+		fmt.Fprintf(&e.out, "  %s = bitcast <%d x i1> %s to %s\n", e.valDefString(fs, v.ID), nLanes, cmpTmp, retTy)
 		return nil
 	}
 	rawTmp := fs.nextTmp("m2b.raw")
 	fmt.Fprintf(&e.out, "  %s = bitcast <%d x i1> %s to %s\n", rawTmp, nLanes, cmpTmp, bitTy)
 	if nLanes < retBits {
-		fmt.Fprintf(&e.out, "  %s = zext %s %s to %s\n", fs.valExpr[int(v.ID)], bitTy, rawTmp, retTy)
+		fmt.Fprintf(&e.out, "  %s = zext %s %s to %s\n", e.valDefString(fs, v.ID), bitTy, rawTmp, retTy)
 	} else {
-		fmt.Fprintf(&e.out, "  %s = trunc %s %s to %s\n", fs.valExpr[int(v.ID)], bitTy, rawTmp, retTy)
+		fmt.Fprintf(&e.out, "  %s = trunc %s %s to %s\n", e.valDefString(fs, v.ID), bitTy, rawTmp, retTy)
 	}
 	return nil
 }
@@ -287,7 +288,7 @@ func (e *emitter) emitSIMDMaskFromBits(fs *funcState, v *lir.Value) error {
 	nLanes := int(v.Type().ArrayLen())
 	srcBits := int(src.Type().Size() * 8)
 	bitTy := fmt.Sprintf("i%d", nLanes)
-	bitsVal := fs.valExpr[int(src.ID)]
+	bitsVal := e.valExprString(fs, src.ID)
 	if srcBits > nLanes {
 		tTmp := fs.nextTmp("b2m.tr")
 		fmt.Fprintf(&e.out, "  %s = trunc %s %s to %s\n", tTmp, srcTy, bitsVal, bitTy)
@@ -298,12 +299,12 @@ func (e *emitter) emitSIMDMaskFromBits(fs *funcState, v *lir.Value) error {
 		bitsVal = zTmp
 	}
 	if v.Type().Elem().Kind() == lir.PhysI1 {
-		fmt.Fprintf(&e.out, "  %s = bitcast %s %s to <%d x i1>\n", fs.valExpr[int(v.ID)], bitTy, bitsVal, nLanes)
+		fmt.Fprintf(&e.out, "  %s = bitcast %s %s to <%d x i1>\n", e.valDefString(fs, v.ID), bitTy, bitsVal, nLanes)
 		return nil
 	}
 	bvTmp := fs.nextTmp("b2m.bv")
 	fmt.Fprintf(&e.out, "  %s = bitcast %s %s to <%d x i1>\n", bvTmp, bitTy, bitsVal, nLanes)
-	fmt.Fprintf(&e.out, "  %s = sext <%d x i1> %s to %s\n", fs.valExpr[int(v.ID)], nLanes, bvTmp, dstTy)
+	fmt.Fprintf(&e.out, "  %s = sext <%d x i1> %s to %s\n", e.valDefString(fs, v.ID), nLanes, bvTmp, dstTy)
 	return nil
 }
 
@@ -327,8 +328,8 @@ func (e *emitter) emitSIMDMaskedLoad(fs *funcState, v *lir.Value) error {
 	e.registerIntrinsic(sym, vecTy, []string{"ptr", maskTy, vecTy}, nil)
 	align := validAlign(0, DecodeAlignFlag(v.Flags), v.Type().Elem().Align())
 	fmt.Fprintf(&e.out, "  %s = call %s %s(ptr align %d %s, %s %s, %s %s)\n",
-		fs.valExpr[int(v.ID)], vecTy, quoteSym(sym), align,
-		fs.valExpr[int(v.Arg(0).ID)], maskTy, fs.valExpr[int(v.Arg(1).ID)], vecTy, fs.valExpr[int(v.Arg(2).ID)])
+		e.valDefString(fs, v.ID), vecTy, quoteSym(sym), align,
+		e.valExprString(fs, v.ArgID(0)), maskTy, e.valExprString(fs, v.ArgID(1)), vecTy, e.valExprString(fs, v.ArgID(2)))
 	return nil
 }
 
@@ -353,8 +354,8 @@ func (e *emitter) emitSIMDMaskedStore(fs *funcState, v *lir.Value) error {
 	e.registerIntrinsic(sym, "void", []string{vecTy, "ptr", maskTy}, nil)
 	align := validAlign(0, DecodeAlignFlag(v.Flags), val.Type().Elem().Align())
 	fmt.Fprintf(&e.out, "  call void %s(%s %s, ptr align %d %s, %s %s)\n",
-		quoteSym(sym), vecTy, fs.valExpr[int(val.ID)], align,
-		fs.valExpr[int(v.Arg(1).ID)], maskTy, fs.valExpr[int(v.Arg(2).ID)])
+		quoteSym(sym), vecTy, e.valExprString(fs, val.ID), align,
+		e.valExprString(fs, v.ArgID(1)), maskTy, e.valExprString(fs, v.ArgID(2)))
 	return nil
 }
 
@@ -377,8 +378,8 @@ func (e *emitter) emitSIMDMaskedExpandLoad(fs *funcState, v *lir.Value) error {
 	sym := "llvm.masked.expandload." + suf
 	e.registerIntrinsic(sym, vecTy, []string{"ptr", maskTy, vecTy}, nil)
 	fmt.Fprintf(&e.out, "  %s = call %s %s(ptr %s, %s %s, %s %s)\n",
-		fs.valExpr[int(v.ID)], vecTy, quoteSym(sym),
-		fs.valExpr[int(v.Arg(0).ID)], maskTy, fs.valExpr[int(v.Arg(1).ID)], vecTy, fs.valExpr[int(v.Arg(2).ID)])
+		e.valDefString(fs, v.ID), vecTy, quoteSym(sym),
+		e.valExprString(fs, v.ArgID(0)), maskTy, e.valExprString(fs, v.ArgID(1)), vecTy, e.valExprString(fs, v.ArgID(2)))
 	return nil
 }
 
@@ -401,8 +402,8 @@ func (e *emitter) emitSIMDCompress(fs *funcState, v *lir.Value) error {
 	sym := "llvm.experimental.vector.compress." + suf
 	e.registerIntrinsic(sym, vecTy, []string{vecTy, maskTy, vecTy}, nil)
 	fmt.Fprintf(&e.out, "  %s = call %s %s(%s %s, %s %s, %s %s)\n",
-		fs.valExpr[int(v.ID)], vecTy, quoteSym(sym),
-		vecTy, fs.valExpr[int(v.Arg(0).ID)], maskTy, fs.valExpr[int(v.Arg(1).ID)], vecTy, fs.valExpr[int(v.Arg(2).ID)])
+		e.valDefString(fs, v.ID), vecTy, quoteSym(sym),
+		vecTy, e.valExprString(fs, v.ArgID(0)), maskTy, e.valExprString(fs, v.ArgID(1)), vecTy, e.valExprString(fs, v.ArgID(2)))
 	return nil
 }
 
@@ -426,7 +427,7 @@ func (e *emitter) emitSIMDReduce(fs *funcState, v *lir.Value, kind string) error
 	sym := "llvm.vector.reduce." + kind + "." + suf
 	e.registerIntrinsic(sym, retTy, []string{srcTy}, nil)
 	fmt.Fprintf(&e.out, "  %s = call %s %s(%s %s)\n",
-		fs.valExpr[int(v.ID)], retTy, quoteSym(sym), srcTy, fs.valExpr[int(src.ID)])
+		e.valDefString(fs, v.ID), retTy, quoteSym(sym), srcTy, e.valExprString(fs, src.ID))
 	return nil
 }
 
@@ -449,7 +450,7 @@ func (e *emitter) emitSIMDClmul(fs *funcState, v *lir.Value) error {
 	}
 	e.registerIntrinsic("llvm.clmul.i128", "i128", []string{"i128", "i128"}, nil)
 
-	selI32 := fs.valExpr[int(sel.ID)]
+	selI32 := e.valExprString(fs, sel.ID)
 	if selTy != "i32" {
 		tmp := fs.nextTmp("clm.sel")
 		if sel.Type().Size() < 4 {
@@ -466,6 +467,8 @@ func (e *emitter) emitSIMDClmul(fs *funcState, v *lir.Value) error {
 	fmt.Fprintf(&e.out, "  %s = lshr i32 %s, 4\n", yShr, selI32)
 	fmt.Fprintf(&e.out, "  %s = and i32 %s, 1\n", yIdx, yShr)
 
+	xExpr := e.valExprString(fs, x.ID)
+	yExpr := e.valExprString(fs, y.ID)
 	curVec := "undef"
 	for base := 0; base < nLanes; base += 2 {
 		xl := xIdx
@@ -481,22 +484,24 @@ func (e *emitter) emitSIMDClmul(fs *funcState, v *lir.Value) error {
 		a128 := fs.nextTmp("clm.a128")
 		b128 := fs.nextTmp("clm.b128")
 		prod := fs.nextTmp("clm.prod")
-		fmt.Fprintf(&e.out, "  %s = extractelement %s %s, i32 %s\n", ax, vecTy, fs.valExpr[int(x.ID)], xl)
-		fmt.Fprintf(&e.out, "  %s = extractelement %s %s, i32 %s\n", by, vecTy, fs.valExpr[int(y.ID)], yl)
+		fmt.Fprintf(&e.out, "  %s = extractelement %s %s, i32 %s\n", ax, vecTy, xExpr, xl)
+		fmt.Fprintf(&e.out, "  %s = extractelement %s %s, i32 %s\n", by, vecTy, yExpr, yl)
 		fmt.Fprintf(&e.out, "  %s = zext i64 %s to i128\n", a128, ax)
 		fmt.Fprintf(&e.out, "  %s = zext i64 %s to i128\n", b128, by)
 		fmt.Fprintf(&e.out, "  %s = call i128 @llvm.clmul.i128(i128 %s, i128 %s)\n", prod, a128, b128)
 		if nLanes == 2 {
-			fmt.Fprintf(&e.out, "  %s = bitcast i128 %s to <2 x i64>\n", fs.valExpr[int(v.ID)], prod)
+			fmt.Fprintf(&e.out, "  %s = bitcast i128 %s to <2 x i64>\n", e.valDefString(fs, v.ID), prod)
 			return nil
 		}
 		pair := fs.nextTmp("clm.pair")
 		lo := fs.nextTmp("clm.lo")
 		hi := fs.nextTmp("clm.hi")
 		ins0 := fs.nextTmp("clm.ins0")
-		ins1 := fs.nextTmp("clm.ins1")
+		var ins1 string
 		if base+2 == nLanes {
-			ins1 = fs.valExpr[int(v.ID)]
+			ins1 = e.valDefString(fs, v.ID)
+		} else {
+			ins1 = fs.nextTmp("clm.ins1")
 		}
 		fmt.Fprintf(&e.out, "  %s = bitcast i128 %s to <2 x i64>\n", pair, prod)
 		fmt.Fprintf(&e.out, "  %s = extractelement <2 x i64> %s, i32 0\n", lo, pair)
@@ -532,7 +537,7 @@ func (e *emitter) emitSIMDExtractSubvec(fs *funcState, v *lir.Value) error {
 	sym := fmt.Sprintf("llvm.vector.extract.%s.%s", dstSuf, srcSuf)
 	e.registerIntrinsic(sym, dstTy, []string{srcTy, "i64"}, []bool{false, true})
 	fmt.Fprintf(&e.out, "  %s = call %s %s(%s %s, i64 %s)\n",
-		fs.valExpr[int(v.ID)], dstTy, quoteSym(sym), srcTy, fs.valExpr[int(src.ID)], fs.valExpr[int(v.Arg(1).ID)])
+		e.valDefString(fs, v.ID), dstTy, quoteSym(sym), srcTy, e.valExprString(fs, src.ID), e.valExprString(fs, v.ArgID(1)))
 	return nil
 }
 
@@ -560,7 +565,7 @@ func (e *emitter) emitSIMDInsertSubvec(fs *funcState, v *lir.Value) error {
 	sym := fmt.Sprintf("llvm.vector.insert.%s.%s", dstSuf, subSuf)
 	e.registerIntrinsic(sym, dstTy, []string{dstTy, subTy, "i64"}, []bool{false, false, true})
 	fmt.Fprintf(&e.out, "  %s = call %s %s(%s %s, %s %s, i64 %s)\n",
-		fs.valExpr[int(v.ID)], dstTy, quoteSym(sym),
-		dstTy, fs.valExpr[int(dst.ID)], subTy, fs.valExpr[int(sub.ID)], fs.valExpr[int(v.Arg(2).ID)])
+		e.valDefString(fs, v.ID), dstTy, quoteSym(sym),
+		dstTy, e.valExprString(fs, dst.ID), subTy, e.valExprString(fs, sub.ID), e.valExprString(fs, v.ArgID(2)))
 	return nil
 }

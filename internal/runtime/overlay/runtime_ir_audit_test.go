@@ -555,8 +555,10 @@ func auditGate7SourceInvariantsAST(t *testing.T, label string, idx *rtASTIndex) 
 	}
 
 	// 7e. Darwin syscall wrappers and cgocallbackEnter must delegate to
-	// exitsyscall() rather than open-coding a partial CAS(InC->Go) fast path,
-	// and exitsyscall() must check STW, retired P, and clear activePanic.
+	// exitsyscall() rather than open-coding a partial CAS(InC->Go) fast path.
+	// exitsyscall() must check STW, delegate STW to exitsyscallSlow (never
+	// calling gcSTWPark directly after InC/DetachedSTW), and clear activePanic,
+	// while exitsyscallSlow handles retired P via rtEnsurePForGo/rtNumProcs.
 	for _, fnName := range []string{"darwinSyscallN", "darwinX509Syscall", "cgocallbackEnter"} {
 		info, ok := idx.byName[fnName]
 		if !ok || info.decl.Body == nil {
@@ -586,14 +588,19 @@ func auditGate7SourceInvariantsAST(t *testing.T, label string, idx *rtASTIndex) 
 		}
 	}
 	if info, ok := idx.byName["exitsyscall"]; ok && info.decl.Body != nil {
-		var sawSTW, sawNumProcs, clearsPanic bool
+		var sawSTW, sawCollector, sawSlow, sawSTWPark, clearsPanic bool
 		ast.Inspect(info.decl.Body, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.Ident:
-				if x.Name == "gcSTWRequested" {
+				switch x.Name {
+				case "gcSTWRequested":
 					sawSTW = true
-				} else if x.Name == "rtNumProcs" {
-					sawNumProcs = true
+				case "gcCollectorM":
+					sawCollector = true
+				case "exitsyscallSlow":
+					sawSlow = true
+				case "gcSTWPark":
+					sawSTWPark = true
 				}
 			case *ast.AssignStmt:
 				if len(x.Lhs) == 1 && len(x.Rhs) == 1 {
@@ -606,9 +613,41 @@ func auditGate7SourceInvariantsAST(t *testing.T, label string, idx *rtASTIndex) 
 			}
 			return true
 		})
-		if !sawSTW || !sawNumProcs || !clearsPanic {
-			t.Errorf("[Gate 7e] %s: exitsyscall (%s) must check STW (%v), retired P (%v), and clear activePanic (%v)",
-				label, info.file, sawSTW, sawNumProcs, clearsPanic)
+		if !sawSTW || !sawCollector || !sawSlow || sawSTWPark || !clearsPanic {
+			t.Errorf("[Gate 7e] %s: exitsyscall (%s) must check STW (%v) + gcCollectorM (%v), delegate to exitsyscallSlow (%v) without calling gcSTWPark (%v), and clear activePanic (%v)",
+				label, info.file, sawSTW, sawCollector, sawSlow, sawSTWPark, clearsPanic)
+		}
+	}
+	if info, ok := idx.byName["exitsyscallSlow"]; ok && info.decl.Body != nil {
+		var sawEnsureP, sawSTWPark, sawGuard bool
+		ast.Inspect(info.decl.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				switch id.Name {
+				case "rtEnsurePForGo":
+					sawEnsureP = true
+				case "gcSTWPark":
+					sawSTWPark = true
+				case "rtExitsyscallShouldParkSTW", "gcCollectorM":
+					sawGuard = true
+				}
+			}
+			return true
+		})
+		if !sawEnsureP || sawSTWPark || !sawGuard {
+			t.Errorf("[Gate 7e] %s: exitsyscallSlow (%s) must call rtEnsurePForGo (%v), guard STW park against gcCollectorM (%v), and must not call gcSTWPark (%v)",
+				label, info.file, sawEnsureP, sawGuard, sawSTWPark)
+		}
+	}
+	if info, ok := idx.byName["rtEnsurePForGo"]; ok && info.decl.Body != nil {
+		var sawNumProcs bool
+		ast.Inspect(info.decl.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok && id.Name == "rtNumProcs" {
+				sawNumProcs = true
+			}
+			return true
+		})
+		if !sawNumProcs {
+			t.Errorf("[Gate 7e] %s: rtEnsurePForGo (%s) must check retired P via rtNumProcs", label, info.file)
 		}
 	}
 }

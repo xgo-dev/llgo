@@ -114,6 +114,8 @@ type typeRecord struct {
 	callConv   directive.CallConv // Valid for TypeFunc (Go | Cdecl | Stdcall)
 	variadic   bool
 	hasPtrs    bool
+	hasAnyPtr  bool
+	notInHeap  bool
 	elemID     TypeID // Pointer / Array / Slice / Map value / Chan / Vector
 	keyID      TypeID // Map key type
 	arrayLen   int64  // Array or Vector lane count
@@ -153,6 +155,7 @@ func (t Type) CallConv() directive.CallConv { return t.rec().callConv }
 func (t Type) IsNativeFunc() bool           { return t.rec().kind == TypeFunc && t.rec().callConv.IsNative() }
 func (t Type) IsVariadic() bool             { return t.rec().variadic }
 func (t Type) HasPointers() bool            { return t.rec().hasPtrs }
+func (t Type) IsNotInHeap() bool            { return t.Valid() && t.rec().notInHeap }
 func (t Type) IsEmptyInterface() bool {
 	return t.rec().kind == TypeInterface && len(t.rec().methods) == 0
 }
@@ -289,11 +292,12 @@ func (p *Package) AddBasicType(kind TypeKind) TypeID {
 	}
 	id := TypeID(len(p.types))
 	p.types = append(p.types, typeRecord{
-		id:      id,
-		kind:    kind,
-		size:    size,
-		align:   align,
-		hasPtrs: hasPtrs,
+		id:        id,
+		kind:      kind,
+		size:      size,
+		align:     align,
+		hasPtrs:   hasPtrs,
+		hasAnyPtr: hasPtrs,
 	})
 	return id
 }
@@ -366,13 +370,15 @@ func (p *Package) AddArrayType(elem TypeID, length int64) TypeID {
 	}
 	id := TypeID(len(p.types))
 	p.types = append(p.types, typeRecord{
-		id:       id,
-		kind:     TypeArray,
-		size:     size,
-		align:    align,
-		arrayLen: length,
-		hasPtrs:  length > 0 && et.hasPtrs,
-		elemID:   elem,
+		id:        id,
+		kind:      TypeArray,
+		size:      size,
+		align:     align,
+		arrayLen:  length,
+		hasPtrs:   length > 0 && et.hasPtrs,
+		hasAnyPtr: length > 0 && et.hasAnyPtr,
+		notInHeap: et.notInHeap,
+		elemID:    elem,
 	})
 	return id
 }
@@ -429,16 +435,16 @@ func (p *Package) declareAnonType() TypeID {
 	return id
 }
 
-func (p *Package) requireIncompleteNamed(id TypeID) string {
+func (p *Package) requireIncompleteNamed(id TypeID) (string, bool) {
 	p.requireMutable()
 	if !p.validTypeID(id) || !p.types[id].incomplete {
 		panic("goir: Complete*Type requires an incomplete TypeID created by DeclareNamedType")
 	}
-	return p.types[id].name
+	return p.types[id].name, p.types[id].notInHeap
 }
 
 func (p *Package) CompleteBasicType(id TypeID, kind TypeKind) {
-	name := p.requireIncompleteNamed(id)
+	name, prevNIH := p.requireIncompleteNamed(id)
 	ws, _ := p.layoutWidths()
 	ma := p.maxAlign()
 	var size, align int64
@@ -468,47 +474,19 @@ func (p *Package) CompleteBasicType(id TypeID, kind TypeKind) {
 		panic("goir: CompleteBasicType accepts only basic primitive TypeKinds")
 	}
 	p.types[id] = typeRecord{
-		id:      id,
-		kind:    kind,
-		name:    name,
-		size:    size,
-		align:   align,
-		hasPtrs: hasPtrs,
-	}
-}
-
-func (p *Package) CompletePointerType(id TypeID, elem TypeID) {
-	name := p.requireIncompleteNamed(id)
-	p.validateDataTypeID(elem, true, "CompletePointerType")
-	ws, _ := p.layoutWidths()
-	p.types[id] = typeRecord{
-		id:      id,
-		kind:    TypePointer,
-		name:    name,
-		size:    ws,
-		align:   p.ptrAlign(),
-		hasPtrs: true,
-		elemID:  elem,
-	}
-}
-
-func (p *Package) CompleteSliceType(id TypeID, elem TypeID) {
-	name := p.requireIncompleteNamed(id)
-	p.validateDataTypeID(elem, true, "CompleteSliceType")
-	ws, _ := p.layoutWidths()
-	p.types[id] = typeRecord{
-		id:      id,
-		kind:    TypeSlice,
-		name:    name,
-		size:    3 * ws,
-		align:   p.ptrAlign(),
-		hasPtrs: true,
-		elemID:  elem,
+		id:        id,
+		kind:      kind,
+		name:      name,
+		size:      size,
+		align:     align,
+		hasPtrs:   hasPtrs,
+		hasAnyPtr: hasPtrs,
+		notInHeap: prevNIH,
 	}
 }
 
 func (p *Package) CompleteArrayType(id TypeID, elem TypeID, length int64) {
-	name := p.requireIncompleteNamed(id)
+	name, prevNIH := p.requireIncompleteNamed(id)
 	if length < 0 {
 		panic("goir: CompleteArrayType length must be non-negative")
 	}
@@ -523,20 +501,22 @@ func (p *Package) CompleteArrayType(id TypeID, elem TypeID, length int64) {
 		size = et.size * length
 	}
 	p.types[id] = typeRecord{
-		id:       id,
-		kind:     TypeArray,
-		name:     name,
-		size:     size,
-		align:    align,
-		arrayLen: length,
-		hasPtrs:  length > 0 && et.hasPtrs,
-		elemID:   elem,
+		id:        id,
+		kind:      TypeArray,
+		name:      name,
+		size:      size,
+		align:     align,
+		arrayLen:  length,
+		hasPtrs:   length > 0 && et.hasPtrs,
+		hasAnyPtr: length > 0 && et.hasAnyPtr,
+		notInHeap: prevNIH || et.notInHeap,
+		elemID:    elem,
 	}
 }
 
 // CompleteVectorType completes a forward-declared named SIMD vector type.
 func (p *Package) CompleteVectorType(id TypeID, elem TypeID, length int64, minAlign int64) {
-	name := p.requireIncompleteNamed(id)
+	name, _ := p.requireIncompleteNamed(id)
 	if length <= 0 {
 		panic("goir: CompleteVectorType length must be positive")
 	}
@@ -558,63 +538,65 @@ func (p *Package) CompleteVectorType(id TypeID, elem TypeID, length int64, minAl
 }
 
 func (p *Package) CompleteMapType(id TypeID, key, elem TypeID) {
-	name := p.requireIncompleteNamed(id)
+	name, _ := p.requireIncompleteNamed(id)
 	p.validateDataTypeID(key, true, "CompleteMapType key")
 	p.validateDataTypeID(elem, true, "CompleteMapType elem")
 	ws, _ := p.layoutWidths()
 	p.types[id] = typeRecord{
-		id:      id,
-		kind:    TypeMap,
-		name:    name,
-		size:    ws,
-		align:   p.ptrAlign(),
-		hasPtrs: true,
-		keyID:   key,
-		elemID:  elem,
+		id:        id,
+		kind:      TypeMap,
+		name:      name,
+		size:      ws,
+		align:     p.ptrAlign(),
+		hasPtrs:   true,
+		hasAnyPtr: true,
+		keyID:     key,
+		elemID:    elem,
 	}
 }
 
 func (p *Package) CompleteChanType(id TypeID, elem TypeID, dir uint8) {
-	name := p.requireIncompleteNamed(id)
+	name, _ := p.requireIncompleteNamed(id)
 	p.validateDataTypeID(elem, true, "CompleteChanType elem")
 	if dir < 1 || dir > 3 {
 		panic("goir: CompleteChanType dir must be 1 (Recv), 2 (Send), or 3 (Both)")
 	}
 	ws, _ := p.layoutWidths()
 	p.types[id] = typeRecord{
-		id:      id,
-		kind:    TypeChan,
-		name:    name,
-		size:    ws,
-		align:   p.ptrAlign(),
-		hasPtrs: true,
-		elemID:  elem,
-		chanDir: dir,
+		id:        id,
+		kind:      TypeChan,
+		name:      name,
+		size:      ws,
+		align:     p.ptrAlign(),
+		hasPtrs:   true,
+		hasAnyPtr: true,
+		elemID:    elem,
+		chanDir:   dir,
 	}
 }
 
 func (p *Package) CompleteFuncType(id TypeID, params, results []TypeID, cc directive.CallConv, variadic bool) {
-	name := p.requireIncompleteNamed(id)
+	name, _ := p.requireIncompleteNamed(id)
 	p.types[id] = p.buildFuncRecord(id, name, params, results, cc, variadic)
 }
 
 func (p *Package) CompleteStructType(id TypeID, fields []FieldDesc) {
-	name := p.requireIncompleteNamed(id)
-	p.types[id] = p.buildStructRecord(id, name, 1, fields)
+	name, prevNIH := p.requireIncompleteNamed(id)
+	p.types[id] = p.buildStructRecord(id, name, 1, fields, prevNIH)
 }
 
 func (p *Package) CompleteAlignedStructType(id TypeID, minAlign int64, fields []FieldDesc) {
-	name := p.requireIncompleteNamed(id)
-	p.types[id] = p.buildStructRecord(id, name, minAlign, fields)
+	name, prevNIH := p.requireIncompleteNamed(id)
+	p.types[id] = p.buildStructRecord(id, name, minAlign, fields, prevNIH)
 }
 
 func (p *Package) CompleteHostStructType(id TypeID, size, align int64, fields []FieldDesc) {
-	name := p.requireIncompleteNamed(id)
-	p.types[id] = p.buildHostStructRecord(id, name, size, align, fields)
+	name, prevNIH := p.requireIncompleteNamed(id)
+	p.types[id] = p.buildHostStructRecord(id, name, size, align, fields, prevNIH)
 }
 
 func (p *Package) CompleteInterfaceType(id TypeID, methods []MethodDesc) {
-	name := p.requireIncompleteNamed(id)
+	name, _ := p.requireIncompleteNamed(id)
 	p.types[id] = p.buildInterfaceRecord(id, name, methods)
 }
 
@@ -674,7 +656,8 @@ func typesIdenticalSeen(a, b Type, seen *typePairSeen) bool {
 		return false
 	}
 	if ar.kind != br.kind || ar.size != br.size || ar.align != br.align ||
-		ar.hostLayout != br.hostLayout || ar.callConv != br.callConv ||
+		ar.hostLayout != br.hostLayout || ar.notInHeap != br.notInHeap ||
+		ar.hasPtrs != br.hasPtrs || ar.hasAnyPtr != br.hasAnyPtr || ar.callConv != br.callConv ||
 		ar.variadic != br.variadic || ar.arrayLen != br.arrayLen ||
 		ar.chanDir != br.chanDir || ar.name != br.name {
 		return false

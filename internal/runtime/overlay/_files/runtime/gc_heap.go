@@ -23,11 +23,6 @@ const (
 	gcCompactSmallSpanMaxClass = 13
 	gcIdleLargeBucketShift     = 14 // 16 KiB granularity for large idle buckets
 
-	// 512 direct-mapped entries cover the ESP SRAM/PSRAM address windows
-	// while keeping static .bss small; a cache collision falls through to the
-	// span directory search, so this is only a lookup-speed tradeoff.
-	gcPageCacheSize = 512
-
 	gcSpanSmall uint8 = 0
 	gcSpanLarge uint8 = 1
 
@@ -72,6 +67,7 @@ var gcZeroBase gcZeroSentinel
 // gcSpan describes one contiguous small-object or large-object page run.
 // Always passed by pointer (exceeds 64-byte scalar aggregate limit).
 type gcSpan struct {
+	_         rtNotInHeap
 	base      unsafe.Pointer
 	bumpCur   unsafe.Pointer
 	bumpEnd   unsafe.Pointer
@@ -95,6 +91,7 @@ type gcSpan struct {
 	idleCycles uint8
 	scavenged  uint8
 	active     uint32
+	sweepGen   uint32
 
 	partPrev    *gcSpan
 	partNext    *gcSpan
@@ -105,6 +102,8 @@ type gcSpan struct {
 
 	allocBits [gcBitmapWords]uint64
 	markBits  [gcBitmapWords]uint64
+	heapBits  *uint64        // Inline tail pointer bitmap for small ns==0 spans (1 bit/word)
+	elemType  unsafe.Pointer // *rtABIType for large ns==0 spans (nil = untyped word scan)
 }
 
 // gcSpanRange is one sorted interval entry in the unmanaged span directory.
@@ -119,9 +118,10 @@ var (
 
 	// Partially-free swept small spans per [class][noscan] (protected by gcHeapLock).
 	gcPartialSpans [gcNumSizeClasses][2]*gcSpan
-	// All active small spans and all active large spans (protected by gcHeapLock).
-	gcSmallSpans *gcSpan
-	gcLargeSpans *gcSpan
+	// All active small spans (per parity and bin) and large spans (per parity),
+	// indexed by gcSweepCurIdx(gcSweepGen) for swept and gcSweepOldIdx for unswept.
+	gcSmallAll [2][gcNumBins]*gcSpan
+	gcLargeAll [2]*gcSpan
 
 	// Empty small-span recycle lists (protected by gcHeapLock).
 	gcIdleSmall4K       *gcSpan
@@ -401,7 +401,7 @@ func gcFindSpan(addr uintptr) *gcSpan {
 			}
 		}
 	}
-	if rtAtomicLoadPtr(&gcMarkNewSpans) != nil {
+	if rtAtomicLoadRelaxed32(&gcMarkNewSpanCount) != 0 {
 		return gcFindNewMarkSpan(addr, slot)
 	}
 	return nil
@@ -508,6 +508,17 @@ func gcPopPartialSpan(cls int, ns uint8) *gcSpan {
 
 // --- Bounded Idle Large-Span Pool (protected by gcHeapLock or STW) ---
 
+// gcShouldTrimIdleSpans reports whether GC sweep/maintenance should age and
+// trim idle spans. Native heaps have full OS reclaim; compact bare-metal heaps
+// have a coalescing page free list behind osFreePages, so trimming returns
+// pages for reuse by any later span size.
+//
+//go:nosplit
+//go:nosplit
+func gcShouldTrimIdleSpans() bool {
+	return gcIsNativeOS() || gcCompactSmallSpanBytes != 0
+}
+
 //go:nosplit
 func gcIdleLargeBucket(spanBytes uintptr) int {
 	if spanBytes <= gcMaxSmallSize || spanBytes > gcNativeIdleLargeMaxSpan || (spanBytes&(gcSmallSpan16K-1)) != 0 {
@@ -559,13 +570,8 @@ func gcPopIdleLargeLocked(spanBytes uintptr) *gcSpan {
 //go:nowritebarrierrec
 func gcReleaseLargeSpan(sp *gcSpan) {
 	rtAtomicStore32(&sp.active, 0)
-	sp.nalloc = 0
-	sp.allocBits[0] = 0
-	sp.markBits[0] = 0
-	sp.dead = 0
-	sp.dirty = 1
-	sp.idleCycles = 0
-	sp.scavenged = 0
+	sp.nalloc, sp.allocBits[0], sp.markBits[0], sp.elemType = 0, 0, 0, nil
+	sp.dead, sp.dirty, sp.idleCycles, sp.scavenged = 0, 1, 0, 0
 	if gcIdleLargeBucket(sp.spanBytes) < 0 {
 		gcQueueDeadSpan(sp)
 		return
@@ -614,70 +620,41 @@ func gcTrimIdleLargeLocked(warmBudget, agedFloor uint64, scavOut *gcSpan, scavCo
 	return warmBudget, agedFloor, scavOut, scavCount
 }
 
-// gcShouldTrimIdleSpans reports whether GC sweep/maintenance should age and
-// trim idle spans. Native heaps have full OS reclaim; compact bare-metal heaps
-// have a coalescing page free list behind osFreePages, so trimming returns
-// pages for reuse by any later span size.
-//
-//go:nosplit
-func gcShouldTrimIdleSpans() bool {
-	return gcIsNativeOS() || gcCompactSmallSpanBytes != 0
-}
-
-//go:nosplit
-func gcIdleWarmBudget() uint64 {
-	pct := gcEffectivePercent()
-	var budget uint64
-	if pct > 0 {
-		const maxU64 = ^uint64(0)
-		p := uint64(pct)
-		if gcLiveBytes > maxU64/p {
-			budget = gcIdleWarmMaxBytes
-		} else {
-			budget = (gcLiveBytes * p) / 100
-		}
-	} else {
-		budget = gcLiveBytes >> 1
-	}
-	minWarm, maxWarm := gcIdleWarmMinBytes, gcIdleWarmMaxBytes
-	if gcCompactSmallSpanBytes != 0 {
-		minWarm, maxWarm = gcIdleWarmMinFreestanding, gcIdleWarmMaxFreestanding
-	}
-	if budget < minWarm {
-		budget = minWarm
-	}
-	if budget > maxWarm {
-		budget = maxWarm
-	}
-	return gcMemLimitClampIdleBudgetLocked(budget)
-}
-
 // --- Large Allocation (OS page mapping, zeroing & index cleanup strictly unlocked) ---
 
 //go:nosplit
 //go:nowritebarrierrec
-func gcActivateLargeSpanLocked(sp *gcSpan, reqSize, spanBytes uintptr, ns uint8) {
+func gcActivateLargeSpanLocked(sp *gcSpan, reqSize, spanBytes uintptr, ns uint8, elemType unsafe.Pointer) {
+	sg := rtAtomicLoad32(&gcSweepGen)
 	sp.spanBytes, sp.elemSize, sp.reqSize = spanBytes, spanBytes, reqSize
 	sp.nelems, sp.nalloc, sp.freeCur, sp.bitmapW = 1, 1, 0, 1
 	sp.kind, sp.class, sp.noscan = gcSpanLarge, 0, ns
-	sp.dead, sp.dirty, sp.idleCycles, sp.scavenged = 0, 0, 0, 0
+	sp.dead, sp.dirty, sp.idleCycles, sp.scavenged, sp.heapBits, sp.elemType = 0, 0, 0, 0, nil, nil
+	if ns == 0 {
+		sp.elemType = elemType
+	}
+	rtAtomicStore32(&sp.sweepGen, sg)
 	var mark uint64
 	if rtAtomicLoad32(&gcPhase) == gcPhaseMark {
 		mark = 1
+		rtAtomicXadd64(&gcCycleMarkedBytes, int64(spanBytes))
 	}
 	rtAtomicStore64(&sp.markBits[0], mark)
 	rtAtomicStore64(&sp.allocBits[0], 1)
 	rtAtomicStore32(&sp.active, 1)
-	gcLinkSpan(&gcLargeSpans, sp)
+	gcLinkSpan(&gcLargeAll[gcSweepCurIdx(sg)], sp)
 	gcLiveSpans++
 }
 
 //go:nosplit
 //go:nowritebarrierrec
-func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8, needZero bool) (unsafe.Pointer, bool) {
+func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8, needZero bool, elemType unsafe.Pointer) (unsafe.Pointer, bool) {
 	spanBytes, ok := gcAlignPage(reqSize)
 	if !ok {
 		rtOOM()
+	}
+	if gcHasPendingSweepWork() {
+		gcAssistSweepForLarge(spanBytes)
 	}
 	// Reuse exact-size idle large spans unlocked; zero dirty memory outside gcHeapLock.
 	var recycled *gcSpan
@@ -686,7 +663,7 @@ func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8, needZero bool) (unsafe.
 		gcHeapLock.lock()
 		if sp := gcPopIdleLargeLocked(spanBytes); sp != nil {
 			dirty = sp.dirty != 0
-			gcActivateLargeSpanLocked(sp, reqSize, spanBytes, ns)
+			gcActivateLargeSpanLocked(sp, reqSize, spanBytes, ns, elemType)
 			recycled = sp
 		}
 		gcHeapLock.unlock()
@@ -725,7 +702,7 @@ func gcAllocLarge(mp *mState, reqSize uintptr, ns uint8, needZero bool) (unsafe.
 	sp.base = raw
 	sp.start = uintptr(raw)
 	sp.limit = sp.start + spanBytes
-	gcActivateLargeSpanLocked(sp, reqSize, spanBytes, ns)
+	gcActivateLargeSpanLocked(sp, reqSize, spanBytes, ns, elemType)
 	if inMark {
 		gcRegisterNewSpanDuringMarkLocked(sp)
 	} else {

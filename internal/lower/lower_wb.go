@@ -189,28 +189,16 @@ func isStartupFuncSym(pkgPath, sym string) bool {
 	}
 	return sym == pkgPath+".init" ||
 		strings.HasPrefix(sym, pkgPath+".init#") ||
+		strings.HasPrefix(sym, pkgPath+".init$p") ||
 		strings.HasPrefix(sym, pkgPath+".$mapinit.")
 }
 
 func (fl *funcLowerer) isCurGoBlockInLoop() bool {
-	if !fl.goLoopBlocksReady {
-		fl.goLoopBlocksReady = true
-		n := fl.goFn.NumBlocks()
-		if n > 1 {
-			for _, lp := range fl.goFn.DomTree().Loops(fl.goFn) {
-				if fl.goLoopBlocks == nil {
-					fl.goLoopBlocks = make([]bool, n)
-				}
-				for _, b := range lp.Blocks {
-					if int(b) < n {
-						fl.goLoopBlocks[b] = true
-					}
-				}
-			}
-		}
+	if !fl.goLoopInfoReady {
+		fl.goLoopInfoReady = true
+		fl.goLoopInfo = fl.goFn.LoopInfoWithCache(fl.pl.opts.Cache)
 	}
-	bi := int(fl.curGoBlk)
-	return bi >= 0 && bi < len(fl.goLoopBlocks) && fl.goLoopBlocks[bi]
+	return fl.goLoopInfo.IsInLoop(fl.curGoBlk)
 }
 
 func (fl *funcLowerer) skipInlineRangeWBGuard() bool {
@@ -225,7 +213,7 @@ func (fl *funcLowerer) skipInlineRangeWBGuard() bool {
 	}
 	sym := fl.lirFn.Spec.Sym
 	return strings.HasSuffix(sym, ".init") || strings.Contains(sym, ".init#") ||
-		fl.isResumeUnwindFn
+		strings.Contains(sym, ".init$p") || fl.isResumeUnwindFn
 }
 
 // emitGuardedRangeWBStore wraps pre-Yuasa + store/memmove + post-Dijkstra

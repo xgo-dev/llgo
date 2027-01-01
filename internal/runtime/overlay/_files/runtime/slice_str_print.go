@@ -147,6 +147,10 @@ func panicdivide() {
 	rtRuntimeErrorPanic("integer divide by zero")
 }
 
+func panicoverflow() {
+	rtRuntimeErrorPanic("integer overflow")
+}
+
 func panicshift() {
 	rtRuntimeErrorPanic("negative shift amount")
 }
@@ -202,10 +206,13 @@ func makeslice(elemRTTI unsafe.Pointer, length, capacity int) unsafe.Pointer {
 		}
 		rtRuntimeErrorPanic("makeslice: cap out of range")
 	}
+	if !noscan && elemRTTI != nil {
+		return gcAlloc(elemSz*uintptr(capacity), elemRTTI)
+	}
 	return gcAllocObject(elemSz*uintptr(capacity), noscan)
 }
 
-func growsliceImpl(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int, noscan bool) unsafe.Pointer {
+func growsliceImpl(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, elemRTTI unsafe.Pointer, outCap *int, noscan bool) unsafe.Pointer {
 	if oldLen < 0 || oldCap < 0 || addLen < 0 {
 		rtRuntimeErrorPanic("growslice: len out of range")
 	}
@@ -261,7 +268,11 @@ func growsliceImpl(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize u
 			memclrNoHeapPointers(unsafe.Add(newPtr, oldBytes), totalBytes-oldBytes)
 		}
 	} else {
-		newPtr = gcAllocObject(totalBytes, noscan)
+		if !noscan && elemRTTI != nil {
+			newPtr = gcAlloc(totalBytes, elemRTTI)
+		} else {
+			newPtr = gcAllocObject(totalBytes, noscan)
+		}
 		if oldPtr != nil && oldLen > 0 {
 			memmove(newPtr, oldPtr, elemSize*uintptr(oldLen))
 		}
@@ -287,12 +298,17 @@ func makeByteNoZero(n int) []byte {
 	return unsafe.Slice((*byte)(p), int(c))[:n]
 }
 
-func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int) unsafe.Pointer {
-	return growsliceImpl(oldPtr, oldLen, oldCap, addLen, elemSize, outCap, false)
+func growslice(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemRTTI unsafe.Pointer, outCap *int) unsafe.Pointer {
+	elemSize, noscan := uintptr(1), false
+	if elemRTTI != nil {
+		rt := (*rtABIType)(elemRTTI)
+		elemSize, noscan = rt.size, rt.ptrBytes == 0
+	}
+	return growsliceImpl(oldPtr, oldLen, oldCap, addLen, elemSize, elemRTTI, outCap, noscan)
 }
 
 func growsliceNoScan(oldPtr unsafe.Pointer, oldLen, oldCap, addLen int, elemSize uintptr, outCap *int) unsafe.Pointer {
-	return growsliceImpl(oldPtr, oldLen, oldCap, addLen, elemSize, outCap, true)
+	return growsliceImpl(oldPtr, oldLen, oldCap, addLen, elemSize, nil, outCap, true)
 }
 
 func slicecopy(dstPtr unsafe.Pointer, dstLen int, srcPtr unsafe.Pointer, srcLen int, elemSize uintptr) int {
@@ -708,11 +724,7 @@ func printhex(v uint64) {
 func printpointer(p unsafe.Pointer) { printhex(uint64(uintptr(p))) }
 
 func printslice(p unsafe.Pointer, length, capacity int) {
-	const (
-		lbr   = "["
-		slash = "/"
-		rbr   = "]"
-	)
+	const lbr, slash, rbr = "[", "/", "]"
 	printWriteBytes(unsafe.Pointer(unsafe.StringData(lbr)), 1)
 	printint(int64(length))
 	printWriteBytes(unsafe.Pointer(unsafe.StringData(slash)), 1)
@@ -722,11 +734,7 @@ func printslice(p unsafe.Pointer, length, capacity int) {
 }
 
 func printeface(typ, data unsafe.Pointer) {
-	const (
-		lp    = "("
-		comma = ","
-		rp    = ")"
-	)
+	const lp, comma, rp = "(", ",", ")"
 	printWriteBytes(unsafe.Pointer(unsafe.StringData(lp)), 1)
 	printpointer(typ)
 	printWriteBytes(unsafe.Pointer(unsafe.StringData(comma)), 1)

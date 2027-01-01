@@ -4,14 +4,14 @@ package runtime
 
 import "unsafe"
 
-// Lock-free unmanaged grey work buffer pool, per-M write-barrier pointer
-// buffers, atomic object mark-bit helpers, and concurrent-mark new-span
-// registration for multi-core tri-color GC marking.
+// Lock-free unmanaged grey work buffer pool backed by a 2-level dynamically
+// growable OS-page slab directory (supporting >500M simultaneous grey entries
+// with zero fixed-cap overflow), atomic mark-bit helpers, and oblet-chunked
+// concurrent object scanning.
 //
-// All package globals carry the `gc` prefix so lower's isGCTrackedGlobal
-// excludes unmanaged OS-page metadata from strong root scanning. All helpers
-// are //go:nosplit, division-free, and zero-Go-heap-allocation so write
-// barriers never recurse or nest runtime mutexes.
+// All package globals carry the `gc` prefix and are classified unmanaged in
+// runtimeGCRootRegistry. All helpers are //go:nosplit, division-free, and
+// zero-Go-heap-allocation so write barriers never recurse or nest mutexes.
 
 const (
 	// gcWorkBuf holds 254 grey (span, slot) entries (~4 KiB on 64-bit, 4 per 16 KiB slab).
@@ -19,14 +19,22 @@ const (
 	gcWorkSlabShift = 2
 	gcWorkSlabMask  = (1 << gcWorkSlabShift) - 1
 	gcWorkSlabBufs  = 1 << gcWorkSlabShift
-	gcWorkMaxSlabs  = 256 // Up to 1024 workbufs (260,096 simultaneous grey entries)
-	gcWorkWarmSlabs = 8   // Retain up to 8 slabs (128 KiB) warm across cycles
-	gcWorkInitSlabs = 4   // Pre-allocate 4 slabs (16 workbufs) ahead of STW1
-	// Bloom filter on (addr >> gcPageCacheShift) for spans mapped during
-	// concurrent marking; false positives only cost a linear new-span scan.
-	gcNewSpanBloomWords = 128
-	gcNewSpanBloomBits  = gcNewSpanBloomWords * 64
-	gcNewSpanBloomMask  = gcNewSpanBloomBits - 1
+
+	// 2-level unmanaged slab directory: L1[256] -> 16 KiB L2 pages of slab ptrs.
+	// On 64-bit: 256 * 2048 = 524,288 slabs = 2,097,152 workbufs (532M+ entries).
+	gcWorkPtrShift  uint = uint(2 + (^uintptr(0) >> 63)) // 3 on 64-bit, 2 on 32-bit
+	gcWorkL2Shift   uint = 14 - gcWorkPtrShift           // 11 on 64-bit (2048/page), 12 on 32-bit (4096/page)
+	gcWorkL2Entries      = 1 << gcWorkL2Shift
+	gcWorkL2Mask         = gcWorkL2Entries - 1
+	gcWorkMaxSlabs       = gcWorkL1Cap * gcWorkL2Entries
+
+	gcWorkWarmSlabs = 16 // Retain up to 16 slabs (256 KiB) warm across cycles
+	gcWorkInitSlabs = 16 // Pre-allocate 16 slabs (64 workbufs, 16,256 entries) ahead of STW1
+
+	// Large-object oblet chunking: 32 KiB (4096 pointers on 64-bit) per chunk so
+	// huge pointer arrays/slices scan in parallel and never stall STW2.
+	gcObletShift = 15
+	gcObletBytes = uintptr(1) << gcObletShift
 )
 
 type gcWorkBuf struct {
@@ -44,20 +52,13 @@ var (
 	gcWorkFullCnt      uint32
 	gcMarkOverflowFlag uint32
 
-	// Unmanaged slab directory for gcWorkBuf (2 KiB static BSS on 64-bit).
+	// 2-level unmanaged slab directory for gcWorkBuf (2 KiB static BSS on 64-bit).
 	gcWorkSlabLock  rtMutex
-	gcWorkSlabs     [gcWorkMaxSlabs]unsafe.Pointer
+	gcWorkSlabDir   [gcWorkL1Cap]unsafe.Pointer
 	gcWorkSlabCount uint32
-
-	// Newly mapped OS spans created while gcSpanIdx is frozen during concurrent mark.
-	gcMarkNewSpans     unsafe.Pointer              // *gcSpan (atomic; linked via gcSpan.newMarkNext)
-	gcMarkNewSpanCount uint32                      // Atomic count of spans queued on gcMarkNewSpans
-	gcNewSpanMinAddr   uint64                      // Atomic min start addr across gcMarkNewSpans
-	gcNewSpanMaxAddr   uint64                      // Atomic max limit addr across gcMarkNewSpans
-	gcNewSpanBloom     [gcNewSpanBloomWords]uint64 // atomic bloom filter on (addr >> gcPageCacheShift)
 )
 
-// --- Atomic mark-bit & span-lookup helpers ---
+// --- Atomic mark-bit helpers ---
 
 // gcTryMarkBit atomically sets sp.markBits for slot and reports whether this
 // caller transitioned the object from White (0) to marked (1).
@@ -88,18 +89,11 @@ func gcSetSingleBitAtomic(bits *[gcBitmapWords]uint64, slot uint16) {
 	rtAtomicOr64(p, bit)
 }
 
-// --- New-span registration while gcSpanIdx is frozen during concurrent mark ---
+// --- Lock-free gcWorkBuf pool (2-level dynamic slab directory) ---
 
 //go:nosplit
-func gcNewSpanBloomWord(idx uintptr) *uint64 {
-	return (*uint64)(unsafe.Add(unsafe.Pointer(&gcNewSpanBloom[0]), (idx&(gcNewSpanBloomWords-1))*unsafe.Sizeof(uint64(0))))
-}
-
-//go:nosplit
-func gcNewSpanBloomHas(addr uintptr) bool {
-	p := (addr >> gcPageCacheShift) & gcNewSpanBloomMask
-	w := rtAtomicLoadRelaxed64(gcNewSpanBloomWord(p >> 6))
-	return (w & (uint64(1) << uint64(p&63))) != 0
+func gcWorkL1Slot(l1 uintptr) *unsafe.Pointer {
+	return (*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(&gcWorkSlabDir[0]), l1*unsafe.Sizeof(unsafe.Pointer(nil))))
 }
 
 // gcExpandHeapBoundsLocked monotonically widens [gcHeapMinAddr, gcHeapMaxAddr)
@@ -151,163 +145,14 @@ func gcScanRootEntries(base unsafe.Pointer, count uintptr) {
 	}
 }
 
-// gcRegisterNewSpanDuringMarkLocked publishes a freshly mapped OS span without
-// mutating gcSpanIdx while concurrent mark workers read gcSpanIdx lock-free.
-// Caller holds gcHeapLock.
-//
-//go:nosplit
-//go:nowritebarrierrec
-func gcRegisterNewSpanDuringMarkLocked(sp *gcSpan) {
-	sp.registered = 0
-	sp.dead = 0
-	gcExpandHeapBoundsLocked(sp.start, sp.limit)
-	s64, l64 := uint64(sp.start), uint64(sp.limit)
-	if curMin := rtAtomicLoad64(&gcNewSpanMinAddr); curMin == 0 || s64 < curMin {
-		rtAtomicStore64(&gcNewSpanMinAddr, s64)
-	}
-	if curMax := rtAtomicLoad64(&gcNewSpanMaxAddr); l64 > curMax {
-		rtAtomicStore64(&gcNewSpanMaxAddr, l64)
-	}
-	firstP := sp.start >> gcPageCacheShift
-	lastP := (sp.limit - 1) >> gcPageCacheShift
-	if lastP-firstP >= gcNewSpanBloomBits {
-		for i := uintptr(0); i < gcNewSpanBloomWords; i++ {
-			rtAtomicStore64(gcNewSpanBloomWord(i), ^uint64(0))
-		}
-	} else {
-		for p := firstP; p <= lastP; p++ {
-			b := p & gcNewSpanBloomMask
-			rtAtomicOr64(gcNewSpanBloomWord(b>>6), uint64(1)<<uint64(b&63))
-		}
-	}
-	sp.newMarkNext = (*gcSpan)(rtAtomicLoadPtr(&gcMarkNewSpans))
-	rtAtomicXadd32(&gcMarkNewSpanCount, 1)
-	rtAtomicFence()
-	rtAtomicStorePtr(&gcMarkNewSpans, unsafe.Pointer(sp))
-	if lastP-firstP < 64 {
-		for p := firstP; p <= lastP; p++ {
-			rtAtomicStoreRelaxedPtr(&gcPageCache[p&(gcPageCacheSize-1)], unsafe.Pointer(sp))
-		}
-	}
-}
-
-// gcFindNewMarkSpan resolves an address belonging to a span mapped during the
-// active concurrent mark window, gated by min/max bounds and the bloom filter.
-//
-//go:noinline
-//go:nosplit
-func gcFindNewMarkSpan(addr uintptr, cacheSlot uintptr) *gcSpan {
-	minAddr := rtAtomicLoad64(&gcNewSpanMinAddr)
-	maxAddr := rtAtomicLoad64(&gcNewSpanMaxAddr)
-	a64 := uint64(addr)
-	if minAddr == 0 || a64 < minAddr || a64 >= maxAddr || !gcNewSpanBloomHas(addr) {
-		return nil
-	}
-	for sp := (*gcSpan)(rtAtomicLoadPtr(&gcMarkNewSpans)); sp != nil; sp = sp.newMarkNext {
-		if addr >= sp.start && addr < sp.limit {
-			rtAtomicStoreRelaxedPtr(&gcPageCache[cacheSlot], unsafe.Pointer(sp))
-			return sp
-		}
-	}
-	return nil
-}
-
-// gcMergeNewSpansSTW folds all spans mapped during concurrent marking into the
-// sorted gcSpanIdx array during STW2. Any replaced gcSpanIdx OS buffer is
-// returned so the caller calls osFreePages strictly outside STW.
-//
-//go:nosplit
-//go:nowritebarrierrec
-func gcMergeNewSpansSTW() (oldBuf unsafe.Pointer, oldBytes uintptr) {
-	head := (*gcSpan)(rtAtomicLoadPtr(&gcMarkNewSpans))
-	if head == nil {
-		return nil, 0
-	}
-	var count uintptr
-	for sp := head; sp != nil; sp = sp.newMarkNext {
-		count++
-	}
-	if gcSpanIdxPtr == nil {
-		gcSpanIdxPtr = &gcSpanIdxBoot[0]
-		gcSpanIdxCap = uintptr(len(gcSpanIdxBoot))
-	}
-	if gcSpanIdxLen+count > gcSpanIdxCap {
-		entrySz := unsafe.Sizeof(gcSpanRange{})
-		newCap := gcSpanIdxCap
-		if newCap == 0 {
-			newCap = uintptr(len(gcSpanIdxBoot))
-		}
-		for newCap < gcSpanIdxLen+count {
-			nextCap := newCap << 1
-			if nextCap <= newCap {
-				rtOOM()
-			}
-			newCap = nextCap
-		}
-		reqBytes, mulOK := gcMulNoOverflow(newCap, entrySz)
-		if !mulOK {
-			rtOOM()
-		}
-		newBytes, ok := gcAlignPage(reqBytes)
-		if !ok {
-			rtOOM()
-		}
-		newBuf := osAllocPages(newBytes)
-		if newBuf == nil {
-			rtOOM()
-		}
-		if gcSpanIdxLen > 0 {
-			memmove(newBuf, unsafe.Pointer(gcSpanIdxPtr), gcSpanIdxLen*entrySz)
-		}
-		if gcSpanIdxOSB > 0 {
-			oldBuf = unsafe.Pointer(gcSpanIdxPtr)
-			oldBytes = gcSpanIdxOSB
-		}
-		gcSpanIdxPtr = (*gcSpanRange)(newBuf)
-		actualCap := newCap
-		for {
-			nextCap := actualCap << 1
-			if nextCap <= actualCap {
-				break
-			}
-			nextBytes, fitOK := gcMulNoOverflow(nextCap, entrySz)
-			if !fitOK || nextBytes > newBytes {
-				break
-			}
-			actualCap = nextCap
-		}
-		gcSpanIdxCap = actualCap
-		gcSpanIdxOSB = newBytes
-		if uint64(oldBytes) <= gcOSHeapBytes {
-			gcOSHeapBytes -= uint64(oldBytes)
-		} else {
-			gcOSHeapBytes = 0
-		}
-		gcOSHeapBytes += uint64(newBytes)
-	}
-	rtAtomicStorePtr(&gcMarkNewSpans, nil)
-	rtAtomicStore32(&gcMarkNewSpanCount, 0)
-	rtAtomicStore64(&gcNewSpanMinAddr, 0)
-	rtAtomicStore64(&gcNewSpanMaxAddr, 0)
-	for i := uintptr(0); i < gcNewSpanBloomWords; i++ {
-		rtAtomicStore64(gcNewSpanBloomWord(i), 0)
-	}
-	for sp := head; sp != nil; {
-		next := sp.newMarkNext
-		sp.newMarkNext = nil
-		gcRegisterSpanLocked(sp)
-		sp = next
-	}
-	return oldBuf, oldBytes
-}
-
-// --- Lock-free gcWorkBuf pool ---
-
 //go:nosplit
 func gcWorkBufByIdx(idx uint32) *gcWorkBuf {
 	slabIdx := uintptr(idx >> gcWorkSlabShift)
 	inSlab := uintptr(idx & gcWorkSlabMask)
-	slab := rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(&gcWorkSlabs[0]), slabIdx*unsafe.Sizeof(unsafe.Pointer(nil)))))
+	l1 := slabIdx >> uint(gcWorkL2Shift)
+	l2 := slabIdx & gcWorkL2Mask
+	dirPage := rtAtomicLoadPtr(gcWorkL1Slot(l1))
+	slab := rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Add(dirPage, l2*unsafe.Sizeof(unsafe.Pointer(nil)))))
 	return (*gcWorkBuf)(unsafe.Add(slab, inSlab*unsafe.Sizeof(gcWorkBuf{})))
 }
 
@@ -350,36 +195,56 @@ func gcWorkPopFree() *gcWorkBuf {
 //go:noinline
 //go:nosplit
 func gcWorkAllocSlab() *gcWorkBuf {
-	if rtAtomicLoadRelaxed32(&gcWorkSlabCount) >= gcWorkMaxSlabs {
-		return nil
-	}
 	raw := osAllocPages(gcSmallSpan16K)
 	if raw == nil {
 		return nil
 	}
-	gcWorkSlabLock.lock()
-	slabIdx := rtAtomicLoadRelaxed32(&gcWorkSlabCount)
-	if slabIdx >= gcWorkMaxSlabs {
+	for {
+		gcWorkSlabLock.lock()
+		slabIdx := rtAtomicLoadRelaxed32(&gcWorkSlabCount)
+		l1 := uintptr(slabIdx) >> uint(gcWorkL2Shift)
+		if l1 >= gcWorkL1Cap {
+			gcWorkSlabLock.unlock()
+			osFreePages(raw, gcSmallSpan16K)
+			return nil
+		}
+		dirPage := rtAtomicLoadPtr(gcWorkL1Slot(l1))
+		if dirPage == nil {
+			gcWorkSlabLock.unlock()
+			newDir := osAllocPages(gcSmallSpan16K)
+			if newDir == nil {
+				osFreePages(raw, gcSmallSpan16K)
+				return nil
+			}
+			memclrNoHeapPointers(newDir, gcSmallSpan16K)
+			gcWorkSlabLock.lock()
+			if rtAtomicLoadPtr(gcWorkL1Slot(l1)) == nil {
+				rtAtomicStorePtr(gcWorkL1Slot(l1), newDir)
+				gcWorkSlabLock.unlock()
+			} else {
+				gcWorkSlabLock.unlock()
+				osFreePages(newDir, gcSmallSpan16K)
+			}
+			continue
+		}
+		l2 := uintptr(slabIdx) & gcWorkL2Mask
+		stride := unsafe.Sizeof(gcWorkBuf{})
+		baseIdx := slabIdx << gcWorkSlabShift
+		for j := uint32(0); j < gcWorkSlabBufs; j++ {
+			b := (*gcWorkBuf)(unsafe.Add(raw, uintptr(j)*stride))
+			b.poolIdx = baseIdx + j
+			b.stackNxt = 0
+			b.count = 0
+		}
+		rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Add(dirPage, l2*unsafe.Sizeof(unsafe.Pointer(nil)))), raw)
+		rtAtomicStore32(&gcWorkSlabCount, slabIdx+1)
 		gcWorkSlabLock.unlock()
-		osFreePages(raw, gcSmallSpan16K)
-		return nil
-	}
-	stride := unsafe.Sizeof(gcWorkBuf{})
-	baseIdx := slabIdx << gcWorkSlabShift
-	for j := uint32(0); j < gcWorkSlabBufs; j++ {
-		b := (*gcWorkBuf)(unsafe.Add(raw, uintptr(j)*stride))
-		b.poolIdx = baseIdx + j
-		b.stackNxt = 0
-		b.count = 0
-	}
-	rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(&gcWorkSlabs[0]), uintptr(slabIdx)*unsafe.Sizeof(unsafe.Pointer(nil)))), raw)
-	rtAtomicStore32(&gcWorkSlabCount, slabIdx+1)
-	gcWorkSlabLock.unlock()
 
-	for j := uint32(1); j < gcWorkSlabBufs; j++ {
-		gcWorkPushFree((*gcWorkBuf)(unsafe.Add(raw, uintptr(j)*stride)))
+		for j := uint32(1); j < gcWorkSlabBufs; j++ {
+			gcWorkPushFree((*gcWorkBuf)(unsafe.Add(raw, uintptr(j)*stride)))
+		}
+		return (*gcWorkBuf)(raw)
 	}
-	return (*gcWorkBuf)(raw)
 }
 
 //go:nosplit
@@ -444,11 +309,11 @@ func gcWorkPopGlobal() *gcWorkBuf {
 
 //go:nosplit
 //go:nowritebarrierrec
-func gcWorkPushLocal(mp *mState, sp *gcSpan, slot uint16) {
+func gcWorkPushLocal(mp *mState, sp *gcSpan, slot uint32) {
 	if mp != nil {
 		buf := (*gcWorkBuf)(mp.gcWorkBuf)
 		if buf != nil && buf.count < gcWorkBufCap {
-			*gcWorkEntryAt(buf, buf.count) = gcMarkEntry{sp: sp, slot: uint32(slot)}
+			*gcWorkEntryAt(buf, buf.count) = gcMarkEntry{sp: sp, slot: slot}
 			buf.count++
 			return
 		}
@@ -461,7 +326,7 @@ func gcWorkPushLocal(mp *mState, sp *gcSpan, slot uint16) {
 			rtAtomicStore32(&gcMarkOverflowFlag, 1)
 			return
 		}
-		*gcWorkEntryAt(nb, 0) = gcMarkEntry{sp: sp, slot: uint32(slot)}
+		*gcWorkEntryAt(nb, 0) = gcMarkEntry{sp: sp, slot: slot}
 		nb.count = 1
 		mp.gcWorkBuf = unsafe.Pointer(nb)
 		return
@@ -471,7 +336,7 @@ func gcWorkPushLocal(mp *mState, sp *gcSpan, slot uint16) {
 		rtAtomicStore32(&gcMarkOverflowFlag, 1)
 		return
 	}
-	*gcWorkEntryAt(nb, 0) = gcMarkEntry{sp: sp, slot: uint32(slot)}
+	*gcWorkEntryAt(nb, 0) = gcMarkEntry{sp: sp, slot: slot}
 	nb.count = 1
 	gcWorkPushFull(nb)
 }
@@ -529,7 +394,7 @@ func gcWorkSeedFromMarkStackSTW() {
 			}
 			cur.count = 0
 		}
-		*gcWorkEntryAt(cur, cur.count) = gcMarkEntry{sp: sp, slot: uint32(slot)}
+		*gcWorkEntryAt(cur, cur.count) = gcMarkEntry{sp: sp, slot: slot}
 		cur.count++
 		capLim := uint32(gcWorkBufCap)
 		if seededBufs < 16 {
@@ -559,7 +424,7 @@ func gcWorkDrainAllToMarkStackSTW() {
 		}
 		for i := uint32(0); i < buf.count; i++ {
 			e := gcWorkEntryAt(buf, i)
-			gcMarkPush(e.sp, uint16(e.slot))
+			gcMarkPush(e.sp, e.slot)
 		}
 		gcWorkPutEmpty(buf)
 	}
@@ -571,16 +436,17 @@ func gcWorkDrainAllToMarkStackSTW() {
 		mp.gcWorkBuf = nil
 		for i := uint32(0); i < buf.count; i++ {
 			e := gcWorkEntryAt(buf, i)
-			gcMarkPush(e.sp, uint16(e.slot))
+			gcMarkPush(e.sp, e.slot)
 		}
 		gcWorkPutEmpty(buf)
 	}
 	rtAtomicStore32(&gcWorkFullCnt, 0)
 }
 
-// gcWorkTrimSlabsSTW detaches excess workbuf slabs above gcWorkWarmSlabs during
-// STW2 and rebuilds gcWorkFreeTop over the kept warm slabs. Detached slabs are
-// returned as a linked list via their first pointer word for unlocked osFreePages.
+// gcWorkTrimSlabsSTW detaches excess workbuf slabs above gcWorkWarmSlabs and
+// any extra L2 directory pages during STW2, rebuilding gcWorkFreeTop over the
+// kept warm slabs. Detached 16 KiB pages are chained via their first word for
+// unlocked osFreePages outside STW.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -591,7 +457,13 @@ func gcWorkTrimSlabsSTW() unsafe.Pointer {
 	}
 	var detachHead unsafe.Pointer
 	for i := uint32(gcWorkWarmSlabs); i < n; i++ {
-		slot := (*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(&gcWorkSlabs[0]), uintptr(i)*unsafe.Sizeof(unsafe.Pointer(nil))))
+		l1 := uintptr(i) >> uint(gcWorkL2Shift)
+		l2 := uintptr(i) & gcWorkL2Mask
+		dirPage := rtAtomicLoadPtr(gcWorkL1Slot(l1))
+		if dirPage == nil {
+			continue
+		}
+		slot := (*unsafe.Pointer)(unsafe.Add(dirPage, l2*unsafe.Sizeof(unsafe.Pointer(nil))))
 		raw := rtAtomicLoadPtr(slot)
 		rtAtomicStorePtr(slot, nil)
 		if raw != nil {
@@ -599,13 +471,26 @@ func gcWorkTrimSlabsSTW() unsafe.Pointer {
 			detachHead = raw
 		}
 	}
+	maxL1 := (uintptr(n - 1)) >> uint(gcWorkL2Shift)
+	for l1 := uintptr(1); l1 <= maxL1 && l1 < gcWorkL1Cap; l1++ {
+		dirPage := rtAtomicLoadPtr(gcWorkL1Slot(l1))
+		if dirPage != nil {
+			rtAtomicStorePtr(gcWorkL1Slot(l1), nil)
+			*(*unsafe.Pointer)(dirPage) = detachHead
+			detachHead = dirPage
+		}
+	}
 	rtAtomicStore32(&gcWorkSlabCount, gcWorkWarmSlabs)
 	rtAtomicStore64(&gcWorkFullTop, 0)
 	rtAtomicStore64(&gcWorkFreeTop, 0)
 	rtAtomicStore32(&gcWorkFullCnt, 0)
+	dir0 := rtAtomicLoadPtr(gcWorkL1Slot(0))
+	if dir0 == nil {
+		return detachHead
+	}
 	stride := unsafe.Sizeof(gcWorkBuf{})
 	for s := uint32(0); s < gcWorkWarmSlabs; s++ {
-		raw := rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Add(unsafe.Pointer(&gcWorkSlabs[0]), uintptr(s)*unsafe.Sizeof(unsafe.Pointer(nil)))))
+		raw := rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Add(dir0, uintptr(s)*unsafe.Sizeof(unsafe.Pointer(nil)))))
 		if raw == nil {
 			continue
 		}
@@ -631,27 +516,12 @@ func gcWorkFreeDetachedSlabs(head unsafe.Pointer) {
 	}
 }
 
-// gcMarkScanOne scans one grey heap object concurrently, loading each aligned
-// pointer word atomically and shading non-nil targets via lock-free gcMarkShadeOne.
+// gcMarkScanOne scans one grey heap object (or one 32 KiB oblet of a large
+// scan object) concurrently through the unified precise/untyped heap scanner.
 //
 //go:nosplit
-func gcMarkScanOne(mp *mState, sp *gcSpan, slot uint16) uintptr {
-	if sp.noscan != 0 {
-		return 0
-	}
-	base := unsafe.Add(sp.base, uintptr(slot)*sp.elemSize)
-	scanSize := sp.elemSize
-	if sp.kind == gcSpanLarge && sp.reqSize > 0 && sp.reqSize < scanSize {
-		scanSize = sp.reqSize
-	}
-	const ptrSz = unsafe.Sizeof(unsafe.Pointer(nil))
-	for off := uintptr(0); off+ptrSz <= scanSize; off += ptrSz {
-		p := rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Add(base, off)))
-		if p != nil {
-			gcMarkShadeOne(mp, p)
-		}
-	}
-	return scanSize
+func gcMarkScanOne(mp *mState, sp *gcSpan, slot uint32, markedOut *uint64) uintptr {
+	return gcScanSpanObject(mp, sp, slot, true, markedOut)
 }
 
 // gcFlushAllTLABs flushes all local counters, rolls back every M's unused TLAB

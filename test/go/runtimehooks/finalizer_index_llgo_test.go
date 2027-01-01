@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-func measureFinInPlaceUpdateOps(n int) time.Duration {
+func measureFinInPlaceUpdateOps(n int) (wall, cpu time.Duration) {
 	objs := make([]*finIndexBox, n)
 	for i := range objs {
 		objs[i] = &finIndexBox{id: i}
@@ -18,6 +18,7 @@ func measureFinInPlaceUpdateOps(n int) time.Duration {
 	fn2 := func(*finIndexBox) {}
 
 	start := time.Now()
+	cpuStart, hasCPU := processCPUTime()
 	for i := 0; i < n; i++ {
 		runtime.SetFinalizer(objs[i], fn1)
 	}
@@ -27,33 +28,45 @@ func measureFinInPlaceUpdateOps(n int) time.Duration {
 	for i := 0; i < n; i++ {
 		runtime.SetFinalizer(objs[i], nil)
 	}
-	dur := time.Since(start)
+	wall = time.Since(start)
+	if hasCPU {
+		if cpuEnd, ok := processCPUTime(); ok && cpuEnd >= cpuStart {
+			cpu = cpuEnd - cpuStart
+		} else {
+			cpu = wall
+		}
+	} else {
+		cpu = wall
+	}
 	runtime.KeepAlive(objs)
-	return dur
+	return wall, cpu
 }
 
 func TestFinalizerHashIndexLLGoInPlaceUpdateAndInteriorBase(t *testing.T) {
 	// 1. Direct in-place SetFinalizer overwrite scaling (O(1) hash lookup + update).
-	// Retry up to 3 samples so a single transient host preemption or GC pause on
-	// a busy CI runner does not flake while genuine O(N^2) regressions still fail.
-	_ = measureFinInPlaceUpdateOps(1024)
-	var d10k, d40k time.Duration
+	// Measure process CPU time on Unix (falling back to wall time elsewhere) so
+	// cgroup CFS throttling under parallel CI load does not distort the 4x ratio
+	// while genuine O(N^2) regressions still fail both the ratio and 2s wall cap.
+	_, _ = measureFinInPlaceUpdateOps(1024)
+	var w10k, w40k, c10k, c40k time.Duration
 	var ratio float64
 	passed := false
 	for attempt := 0; attempt < 3; attempt++ {
 		runtime.GC()
-		d10k = measureFinInPlaceUpdateOps(10_000)
+		w10k, c10k = measureFinInPlaceUpdateOps(10_000)
 		runtime.GC()
-		d40k = measureFinInPlaceUpdateOps(40_000)
-		ratio = float64(d40k) / float64(max(d10k, time.Millisecond))
-		t.Logf("LLGo in-place SetFinalizer update scaling (attempt %d): N=10k %v, N=40k %v, ratio=%.2fx", attempt+1, d10k, d40k, ratio)
-		if d40k <= 2*time.Second && d40k <= 10*d10k+25*time.Millisecond {
+		w40k, c40k = measureFinInPlaceUpdateOps(40_000)
+		ratio = float64(c40k) / float64(max(c10k, time.Millisecond))
+		t.Logf("LLGo in-place SetFinalizer update scaling (attempt %d): N=10k cpu=%v (wall=%v), N=40k cpu=%v (wall=%v), cpuRatio=%.2fx",
+			attempt+1, c10k, w10k, c40k, w40k, ratio)
+		if w40k <= 2*time.Second && c40k <= 10*c10k+25*time.Millisecond {
 			passed = true
 			break
 		}
 	}
 	if !passed {
-		t.Fatalf("non-linear in-place update scaling: N=10k=%v, N=40k=%v (ratio=%.2fx)", d10k, d40k, ratio)
+		t.Fatalf("non-linear in-place update scaling: N=10k cpu=%v (wall=%v), N=40k cpu=%v (wall=%v) (cpuRatio=%.2fx)",
+			c10k, w10k, c40k, w40k, ratio)
 	}
 
 	// 2. Direct in-place replacement runs only the replacement callback, and

@@ -31,6 +31,7 @@ type cachedNativeProbe struct {
 	Linker              string           `json:"linker"`
 	SDKPath             string           `json:"sdk_path"`
 	EspClang            string           `json:"esp_clang"`
+	LibLTO              string           `json:"lib_lto,omitempty"`
 	BinDir              string           `json:"bin_dir,omitempty"`
 	AnchorClangMajor    string           `json:"anchor_clang_major,omitempty"`
 	AnchorIsApple       bool             `json:"anchor_is_apple,omitempty"`
@@ -40,7 +41,7 @@ type cachedNativeProbe struct {
 	RejectedLinkers     []cachedToolStat `json:"rejected_linkers,omitempty"`
 }
 
-const nativeProbeCacheVersion = 5
+const nativeProbeCacheVersion = 6
 
 var supportedLLVMMajors = []string{"23", "22", "21", "20", "19"}
 
@@ -134,6 +135,7 @@ func loadCachedNativeProbe(path string, useClangAnchor bool, spec *target.Spec) 
 		Linker:      rec.Linker,
 		SDKPath:     rec.SDKPath,
 		EspClang:    rec.EspClang,
+		LibLTO:      rec.LibLTO,
 	}
 	nt.fingerprint = fingerprintNativeToolchain(nt, spec)
 	return nt, true
@@ -144,7 +146,7 @@ func saveCachedNativeProbe(path string, nt *NativeToolchain, binDir, anchorClang
 		return
 	}
 	var stats []cachedToolStat
-	for _, p := range []string{nt.LLVMConfig, nt.Clang, nt.ClangXX, nt.Linker, nt.SDKPath, nt.EspClang} {
+	for _, p := range []string{nt.LLVMConfig, nt.Clang, nt.ClangXX, nt.Linker, nt.SDKPath, nt.EspClang, nt.LibLTO} {
 		if p == "" {
 			continue
 		}
@@ -175,6 +177,7 @@ func saveCachedNativeProbe(path string, nt *NativeToolchain, binDir, anchorClang
 		Linker:              nt.Linker,
 		SDKPath:             nt.SDKPath,
 		EspClang:            nt.EspClang,
+		LibLTO:              nt.LibLTO,
 		BinDir:              binDir,
 		AnchorClangMajor:    anchorClangMajor,
 		AnchorIsApple:       anchorIsApple,
@@ -346,6 +349,7 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 	}
 	sdkPath := findSDKPath(opts.Target)
 	espClang := findEspClang(opts.Target)
+	libLTO := findDarwinLibLTO(binDir, clang, opts.Target)
 
 	nt := &NativeToolchain{
 		LLVMConfig:  llvmConfig,
@@ -355,6 +359,7 @@ func ResolveNative(opts NativeOptions) (*NativeToolchain, error) {
 		Linker:      linker,
 		SDKPath:     sdkPath,
 		EspClang:    espClang,
+		LibLTO:      libLTO,
 	}
 	nt.fingerprint = fingerprintNativeToolchain(nt, opts.Target)
 	saveCachedNativeProbe(cachePath, nt, binDir, anchorClangMajor, anchorIsApple, rejectedLLVMConfigs, rejectedClangXXs, rejectedLinkers)
@@ -491,6 +496,40 @@ func findEspClang(spec *target.Spec) string {
 	for _, name := range []string{"xtensa-esp-elf-clang", "esp-clang"} {
 		if p, err := exec.LookPath(name); err == nil {
 			return p
+		}
+	}
+	return ""
+}
+
+func findDarwinLibLTO(binDir, clang string, spec *target.Spec) string {
+	if (spec != nil && !spec.IsDarwin()) || (spec == nil && runtime.GOOS != "darwin") {
+		return ""
+	}
+	var dirs []string
+	addDir := func(d string) {
+		if d == "" {
+			return
+		}
+		for _, existing := range dirs {
+			if existing == d {
+				return
+			}
+		}
+		dirs = append(dirs, d)
+	}
+	if binDir != "" {
+		addDir(binDir)
+	}
+	if clang != "" {
+		addDir(filepath.Dir(clang))
+		if resolved, err := filepath.EvalSymlinks(clang); err == nil && resolved != "" {
+			addDir(filepath.Dir(resolved))
+		}
+	}
+	for _, d := range dirs {
+		cand := filepath.Join(filepath.Dir(d), "lib", "libLTO.dylib")
+		if st, err := os.Stat(cand); err == nil && !st.IsDir() {
+			return cand
 		}
 	}
 	return ""
@@ -655,6 +694,9 @@ func fingerprintNativeToolchain(nt *NativeToolchain, spec *target.Spec) [32]byte
 	writeHashField(h, "linker", nt.Linker)
 	writeHashField(h, "sdk", nt.SDKPath)
 	writeHashField(h, "esp_clang", nt.EspClang)
+	if nt.LibLTO != "" {
+		writeHashField(h, "lib_lto", nt.LibLTO)
+	}
 	if spec != nil {
 		writeHashField(h, "target_triple", spec.Triple)
 		writeHashField(h, "target_goos", spec.GOOS)

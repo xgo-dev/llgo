@@ -24,8 +24,8 @@ import (
 )
 
 const (
-	driverConfigRevision     = "llgo-driver-v55"
-	diskFrontendCacheVersion = 27
+	driverConfigRevision     = "llgo-driver-v57"
+	diskFrontendCacheVersion = 29
 )
 
 func writeLenStr(w io.Writer, s string) {
@@ -78,8 +78,20 @@ func (d *Driver) computeNodeSourceDigestWithIndex(
 	buildTags []string,
 	ovIdx *overlayIndex,
 ) ([32]byte, int64, error) {
+	return d.computeNodeSourceDigestWithEnv(node, pkgPath, spec, goTC, buildTags, ovIdx, nil)
+}
+
+func (d *Driver) computeNodeSourceDigestWithEnv(
+	node *packages.GraphNode,
+	pkgPath string,
+	spec *target.Spec,
+	goTC *toolchain.GoToolchain,
+	buildTags []string,
+	ovIdx *overlayIndex,
+	srcEnv *sourceDigestEnv,
+) ([32]byte, int64, error) {
 	h := sha256.New()
-	writeLenStr(h, "llgo-pkg-src-v2")
+	writeLenStr(h, "llgo-pkg-src-v3")
 	writeLenStr(h, pkgPath)
 	writeLenStr(h, node.GoVersion)
 	goMinor := 0
@@ -106,10 +118,13 @@ func (d *Driver) computeNodeSourceDigestWithIndex(
 		writeLenStr(h, tag)
 	}
 
-	for _, envKey := range []string{"CGO_ENABLED", "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS", "PKG_CONFIG", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR"} {
-		writeLenStr(h, envKey)
-		writeLenStr(h, os.Getenv(envKey))
+	var cgoEnvDigest [32]byte
+	if srcEnv != nil {
+		cgoEnvDigest = srcEnv.cgoEnvDigest
+	} else {
+		cgoEnvDigest = captureCGoEnvDigest()
 	}
+	h.Write(cgoEnvDigest[:])
 
 	hashFileList := func(paths []string) (int64, error) {
 		sorted := slices.Clone(paths)
@@ -148,8 +163,9 @@ func (d *Driver) computeNodeSourceDigestWithIndex(
 		return [32]byte{}, 0, err
 	}
 
-	// Collect all sibling native/header/asm files in node.Dir (plus node metadata
-	// and virtual overlay entries) so editing any local .h/.c/.s invalidates L1/L2.
+	// Collect all sibling native/header files in node.Dir (plus node metadata
+	// and virtual overlay entries) so editing any local .h/.c/.S invalidates
+	// L1/L2 without re-hashing Plan 9 .s files already covered by node.AsmFiles.
 	siblings := collectSiblingNativeFilesWithIndex(node, ovIdx)
 	if _, err := hashFileList(siblings); err != nil {
 		return [32]byte{}, 0, err
@@ -181,8 +197,12 @@ func (d *Driver) computeNodeSourceDigestWithIndex(
 }
 
 func isSiblingNativeExt(name string) bool {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx", ".s", ".m", ".mm", ".asm":
+	ext := filepath.Ext(name)
+	if ext == ".S" {
+		return true
+	}
+	switch strings.ToLower(ext) {
+	case ".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx", ".m", ".mm", ".asm":
 		return true
 	default:
 		return false
@@ -194,7 +214,7 @@ func collectSiblingNativeFiles(node *packages.GraphNode, overlay map[string][]by
 }
 
 func collectSiblingNativeFilesWithIndex(node *packages.GraphNode, ovIdx *overlayIndex) []string {
-	seen := make(map[string]struct{}, len(node.HeaderFiles)+len(node.NativeFiles)+len(node.AsmFiles))
+	seen := make(map[string]struct{}, len(node.HeaderFiles)+len(node.NativeFiles))
 	add := func(p string) {
 		if p == "" {
 			return
@@ -205,9 +225,6 @@ func collectSiblingNativeFilesWithIndex(node *packages.GraphNode, ovIdx *overlay
 		add(p)
 	}
 	for _, p := range node.NativeFiles {
-		add(p)
-	}
-	for _, p := range node.AsmFiles {
 		add(p)
 	}
 	if node.Dir != "" {
@@ -539,40 +556,67 @@ func loadDiskL2ExportIR(dc *DiskCache, l2Key [32]byte) (*goir.Package, bool) {
 	return pkg, true
 }
 
-func saveDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) bool {
+func encodeDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) (raw []byte, alreadyOnDisk bool) {
 	if dc == nil || pkg == nil {
-		return false
+		return nil, false
 	}
 	key := deriveDiskKey("llgo-disk-l2exp-v1", l2Key)
 	if dc.Has(key) {
-		return true
+		return nil, true
 	}
 	inlineSyms := pkg.SummaryInlineSyms(pkg.PkgPath() == "runtime")
 	raw, err := goir.EncodeExportedBodies(pkg, inlineSyms)
 	if err != nil || len(raw) == 0 {
-		return false
+		return nil, false
 	}
-	_, err = dc.PutBytes(key, raw)
-	return err == nil
+	return raw, false
+}
+
+func saveDiskL2ExportIRBytes(dc *DiskCache, l2Key [32]byte, raw []byte) (saved bool, diskReadable bool) {
+	if dc == nil || len(raw) == 0 {
+		return false, false
+	}
+	key := deriveDiskKey("llgo-disk-l2exp-v1", l2Key)
+	if dc.Has(key) {
+		return true, true
+	}
+	if _, err := dc.PutBytes(key, raw); err != nil {
+		return false, false
+	}
+	return true, dc.Has(key)
+}
+
+func saveDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) bool {
+	raw, already := encodeDiskL2ExportIR(dc, l2Key, pkg)
+	if already {
+		return true
+	}
+	saved, _ := saveDiskL2ExportIRBytes(dc, l2Key, raw)
+	return saved
 }
 
 func loadDiskPlan(dc *DiskCache, planKey [32]byte) (*ipa.ProgramFacts, bool) {
+	facts, _, ok := loadDiskPlanWithRef(dc, planKey)
+	return facts, ok
+}
+
+func loadDiskPlanWithRef(dc *DiskCache, planKey [32]byte) (*ipa.ProgramFacts, ArtifactRef, bool) {
 	if dc == nil {
-		return nil, false
+		return nil, ArtifactRef{}, false
 	}
 	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-plan-v2", planKey))
 	if err != nil || !hit {
-		return nil, false
+		return nil, ArtifactRef{}, false
 	}
 	raw, err := os.ReadFile(ref.Path)
 	if err != nil {
-		return nil, false
+		return nil, ArtifactRef{}, false
 	}
 	facts, err := ipa.UnmarshalProgramFactsLazy(raw)
 	if err != nil {
-		return nil, false
+		return nil, ArtifactRef{}, false
 	}
-	return facts, true
+	return facts, ref, true
 }
 
 func saveDiskPlan(dc *DiskCache, planKey [32]byte, result *compiler.AnalyzeResult) {
@@ -590,6 +634,9 @@ func shardManifestConfig(pkgCfg [32]byte, opts lir.ShardOptions) [32]byte {
 	for _, v := range []int{opts.TargetShardWeight, opts.SoloFuncWeight, opts.MaxShards, opts.MinFuncsToShard, opts.FixedBuckets, opts.MinDataShardWeight} {
 		writeU64(h, uint64(v))
 	}
+	if opts.MaxShardWeight != 0 {
+		writeU64(h, uint64(opts.MaxShardWeight))
+	}
 	var out [32]byte
 	h.Sum(out[:0])
 	return out
@@ -597,7 +644,7 @@ func shardManifestConfig(pkgCfg [32]byte, opts lir.ShardOptions) [32]byte {
 
 func computePreAsmKey(l2Key [32]byte, sigs map[string]plan9asm.FuncSig, goAsmH string, aliases map[string]string) [32]byte {
 	h := sha256.New()
-	writeLenStr(h, "llgo-pre-asm-v5")
+	writeLenStr(h, "llgo-pre-asm-v6")
 	h.Write(l2Key[:])
 	writeLenStr(h, goAsmH)
 	writeU64(h, uint64(len(aliases)))

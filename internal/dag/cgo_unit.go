@@ -1,7 +1,6 @@
 package dag
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
@@ -11,7 +10,6 @@ import (
 	goparser "go/parser"
 	"go/token"
 	gotypes "go/types"
-	"io"
 	"maps"
 	"os"
 	"os/exec"
@@ -197,7 +195,9 @@ func (d *Driver) runStage15CGo(
 		}
 		saveCachedCgoCXXFlags(dc, meta.cgoHash, meta.cxxFlags)
 	}
-	if cgoRes.CompanionCSource != nil {
+	if len(cgoRes.CompanionCSources) > 0 {
+		meta.companionC = encodeCompanionCUnits(cgoRes.CompanionCSources)
+	} else if cgoRes.CompanionCSource != nil {
 		meta.companionC = slices.Clone(cgoRes.CompanionCSource.Content)
 	}
 	if cgoRes.ExportHeader != nil {
@@ -510,85 +510,6 @@ func (s *gorootSessionImporter) Import(path string) (*gotypes.Package, error) {
 		return nil, fmt.Errorf("dag: GOROOT package %q not found", path)
 	}
 	return p, nil
-}
-
-func (d *Driver) getOrBuildCgoPreambleObject(
-	ctx context.Context,
-	diskCache *DiskCache,
-	spec *target.Spec,
-	native *toolchain.NativeToolchain,
-	pkgPath string,
-	cm *cgoPkgMeta,
-	trimPath bool,
-	disableShrinkWrap bool,
-	forceNoLTO bool,
-) (ArtifactRef, error) {
-	clangPath, err := d.resolveClangPath(native)
-	if err != nil {
-		return ArtifactRef{}, err
-	}
-
-	key := mixNativeShrinkWrapAndNoLTO(computeCgoPreambleCacheKey(clangPath, spec, native, pkgPath, cm, trimPath), disableShrinkWrap, forceNoLTO)
-
-	if diskCache == nil {
-		diskCache = d.diskCache
-	}
-	ref, _, err := diskCache.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
-		extra := make([]string, 0, len(cm.cppFlags)+len(cm.cFlags)+10)
-		extra = append(extra, "-I", workDir)
-		if cm.pkgDir != "" {
-			extra = append(extra, "-I", cm.pkgDir)
-		}
-		extra = append(extra, d.clangFilePrefixMapFlags(trimPath, pkgPath, workDir, cm.pkgDir)...)
-		if len(cm.exportHeader) > 0 {
-			if err := os.WriteFile(filepath.Join(workDir, "_cgo_export.h"), cm.exportHeader, 0o644); err != nil {
-				return fmt.Errorf("dag: write _cgo_export.h: %w", err)
-			}
-		}
-		extra = append(extra, cm.cppFlags...)
-		extra = append(extra, cm.cFlags...)
-		extra = append(extra, nativeDisableShrinkWrapFlags("cgo_preamble.c", disableShrinkWrap, forceNoLTO)...)
-		return compileCgoSourceToObject(ctx, clangPath, spec, native, cm.companionC, extra, workDir, out)
-	})
-	return ref, err
-}
-
-func compileCgoSourceToObject(
-	ctx context.Context,
-	clangPath string,
-	spec *target.Spec,
-	native *toolchain.NativeToolchain,
-	cSource []byte,
-	extraFlags []string,
-	workDir string,
-	out io.Writer,
-) error {
-	srcPath := filepath.Join(workDir, "cgo_preamble.c")
-	objPath := filepath.Join(workDir, "cgo_preamble.o")
-	if err := os.WriteFile(srcPath, cSource, 0o644); err != nil {
-		return fmt.Errorf("dag: write cgo C preamble: %w", err)
-	}
-	args := buildCgoPreambleClangArgs(spec, native, srcPath, objPath, extraFlags)
-
-	cmd := exec.CommandContext(ctx, clangPath, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return fmt.Errorf("dag: compile cgo preamble (%s) failed: %w\n%s", clangPath, err, msg)
-		}
-		return fmt.Errorf("dag: compile cgo preamble (%s) failed: %w", clangPath, err)
-	}
-	f, err := os.Open(objPath)
-	if err != nil {
-		return fmt.Errorf("dag: open compiled cgo object: %w", err)
-	}
-	defer f.Close()
-	if _, err := io.Copy(out, f); err != nil {
-		return fmt.Errorf("dag: stream compiled cgo object: %w", err)
-	}
-	return nil
 }
 
 func splitCgoLDFlags(flags []string) (frameworks, libDirs, libs, extra []string) {

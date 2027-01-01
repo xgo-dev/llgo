@@ -87,7 +87,7 @@ func TestReflectMakeFuncTrampolinesAllTargets(t *testing.T) {
 			spec: &target.Spec{GOOS: "linux", GOARCH: "386", Triple: "i686-unknown-linux-gnu"},
 			file: "asm_386.s",
 			wantSub: []string{
-				`define { i32, i32 } @"reflect.makeFuncStub"()`,
+				`define { i32, i32, i32 } @"reflect.makeFuncStub"()`,
 				`getelementptr i8, ptr %ra, i32 4`,
 				`@"runtime.rtReflectMakeFuncCall"`,
 			},

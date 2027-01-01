@@ -14,34 +14,6 @@ import (
 )
 
 func TestGCFlagsParsingAndOptOverride(t *testing.T) {
-	if !gcFlagsDisableOpt([]string{"all=-N -l"}) {
-		t.Fatal("expected all=-N -l to disable opt")
-	}
-	if !gcFlagsDisableOpt([]string{"-l"}) {
-		t.Fatal("expected -l (level 1) to disable opt")
-	}
-	if !gcFlagsDisableOpt([]string{"./...=-l=1"}) {
-		t.Fatal("expected ./...=-l=1 to disable opt")
-	}
-	if !gcFlagsDisableOpt([]string{"-N=1"}) {
-		t.Fatal("expected -N=1 to disable opt")
-	}
-	if gcFlagsDisableOpt([]string{"all=-l=0"}) {
-		t.Fatal("expected all=-l=0 (gc default: inlining on) NOT to disable opt")
-	}
-	if gcFlagsDisableOpt([]string{"-l -l"}) {
-		t.Fatal("expected -l -l (level 2: inlining on) NOT to disable opt")
-	}
-	if gcFlagsDisableOpt([]string{"-l -l=0"}) {
-		t.Fatal("expected -l -l=0 override NOT to disable opt")
-	}
-	if gcFlagsDisableOpt([]string{"-N=0"}) {
-		t.Fatal("expected -N=0 NOT to disable opt")
-	}
-	if gcFlagsDisableOpt([]string{"-d=converthash=qy", "-l=4", "", `invalid "quote`}) {
-		t.Fatal("expected -d=converthash=qy and -l=4 not to disable opt")
-	}
-
 	var fl cliFlags
 	fl.opt.set(build.OptO2, true)
 	if got := fl.optLevel(); got != build.OptO2 {

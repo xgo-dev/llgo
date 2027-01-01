@@ -1,5 +1,7 @@
 package C
 
+import _ "unsafe"
+
 type DebugPair struct {
 	Left  int32
 	Right int32
@@ -7,8 +9,10 @@ type DebugPair struct {
 
 var DebugSink int32
 
+//go:linkname XhandleHardFault C.handleHardFault
 func XhandleHardFault() {}
 
+//go:linkname XhandleInterrupt C.handleInterrupt
 func XhandleInterrupt() {}
 
 //go:noinline
@@ -16,6 +20,7 @@ func debugStep(value int32) int32 {
 	return value*2 + 1
 }
 
+//go:linkname Reset_Handler C.Reset_Handler
 func Reset_Handler() {
 	seed := int32(7)
 	pair := DebugPair{Left: seed, Right: seed + 1}

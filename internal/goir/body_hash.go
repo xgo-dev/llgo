@@ -353,6 +353,8 @@ func (fbh *funcBodyHasher) hashTypeBody(id TypeID, active []TypeID, expandNamed 
 	tu8(uint8(r.callConv))
 	tbool(r.variadic)
 	tbool(r.hasPtrs)
+	tbool(r.hasAnyPtr)
+	tbool(r.notInHeap)
 	tu64(uint64(r.arrayLen))
 	tu8(r.chanDir)
 	switch r.kind {

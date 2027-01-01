@@ -427,7 +427,7 @@ func TestPlanLinkWindowsWasmEmbeddedArchive(t *testing.T) {
 	if err != nil || espDriver.Tool != "/opt/esp/bin/esp-clang" {
 		t.Fatalf("PlanLink xtensa clang driver unexpected: tool=%q err=%v", espDriver.Tool, err)
 	}
-	assertContainsAll(t, espDriver.Args, "--target=xtensa-esp-elf", "-mcpu=esp32", "-mllvm", "-mattr=+bool,+clamps")
+	assertContainsAll(t, espDriver.Args, "--target=xtensa-esp32-elf", "-mcpu=esp32", "-mllvm", "-mattr=+bool,+clamps")
 	if slices.Contains(espDriver.Args, "--target=xtensa") {
 		t.Fatalf("xtensa clang driver must not receive bare --target=xtensa: %v", espDriver.Args)
 	}

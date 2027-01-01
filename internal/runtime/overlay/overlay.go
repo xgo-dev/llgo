@@ -28,6 +28,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -224,7 +225,7 @@ type Config struct {
 	Freestanding      bool     // Force freestanding zero-dependency runtime (auto-true for wasm/embedded)
 	GCProfile         string   // Optional GC profile ("none", "compact", "precise"); defaults to Target.GC
 	Scheduler         string   // Optional scheduler mode ("none", "stackless", "cooperative"); defaults to Target.Scheduler
-	Sanitizer         bool     // True for -asan/-race builds (selects pthread_create workers on Linux)
+	Sanitizer         bool     // True for -asan/-race/-msan builds (selects pthread_create workers on Linux)
 	DisableMemProfile bool     // True when closed-world IPA proves MemProfile is unreachable (selects llgo_mprof_pruned)
 	BuildTags         []string // Optional user build tags (normalized; protected target/runtime tags are ignored)
 }
@@ -241,12 +242,12 @@ func (c Config) CacheKey() string {
 		b.WriteByte('|')
 	}
 	var (
-		goos, goarch, triple, wasmProvider string
-		ptrSize                            int64
-		bareMetal, wasm, emscripten        bool
-		freestanding                       = c.Freestanding
-		gcProfile                          = strings.ToLower(strings.TrimSpace(c.GCProfile))
-		scheduler                          = strings.ToLower(strings.TrimSpace(c.Scheduler))
+		goos, goarch, triple, wasmProvider          string
+		ptrSize                                     int64
+		bareMetal, bareMetalStdio, wasm, emscripten bool
+		freestanding                                = c.Freestanding
+		gcProfile                                   = strings.ToLower(strings.TrimSpace(c.GCProfile))
+		scheduler                                   = strings.ToLower(strings.TrimSpace(c.Scheduler))
 	)
 	if c.Target != nil {
 		goos = c.Target.GOOS
@@ -255,14 +256,22 @@ func (c Config) CacheKey() string {
 		wasmProvider = c.Target.WasmProvider
 		ptrSize = c.Target.PtrSize()
 		bareMetal = c.Target.IsBareMetal()
+		bareMetalStdio = isBareMetalStdioSpec(c.Target)
 		wasm = c.Target.IsWasm()
 		emscripten = isEmscriptenWasmSpec(c.Target)
 		freestanding = isFreestandingConfig(c)
-		if gcProfile == "" {
-			gcProfile = strings.ToLower(strings.TrimSpace(c.Target.GC))
-		}
-		if scheduler == "" {
-			scheduler = strings.ToLower(strings.TrimSpace(c.Target.Scheduler))
+		if rtCap, err := rtcontract.ResolveRuntimeCapability(c.Target, c.GCProfile, c.Scheduler); err == nil {
+			gcProfile = rtCap.GCName
+			scheduler = rtCap.SchedName
+		} else {
+			if gcProfile == "" {
+				gcProfile = strings.ToLower(strings.TrimSpace(c.Target.GC))
+			}
+			if scheduler == "" {
+				scheduler = strings.ToLower(strings.TrimSpace(c.Target.Scheduler))
+			}
+			gcProfile = "invalid:" + gcProfile
+			scheduler = "invalid:" + scheduler
 		}
 	}
 	writeField(goos)
@@ -271,6 +280,7 @@ func (c Config) CacheKey() string {
 	writeField(wasmProvider)
 	writeField(strconv.FormatInt(ptrSize, 10))
 	writeField(strconv.FormatBool(bareMetal))
+	writeField(strconv.FormatBool(bareMetalStdio))
 	writeField(strconv.FormatBool(wasm))
 	writeField(strconv.FormatBool(emscripten))
 	writeField(c.GOROOT)
@@ -314,6 +324,7 @@ var protectedRuntimeTags = map[string]bool{
 	"cgo":               true,
 	"embedded":          true,
 	"baremetal":         true,
+	"baremetal_stdio":   true,
 	"freestanding":      true,
 	"32bit":             true,
 	"64bit":             true,
@@ -423,15 +434,11 @@ func resolvePackageSet(pkgPath string, cfg Config, needHash bool) (*PackageSet, 
 	if isPlatform && goMinor < po.MinGoMinor {
 		return nil, fmt.Errorf("overlay: platform package %q requires Go 1.%d+", pkgPath, po.MinGoMinor)
 	}
+	rtCap, err := rtcontract.ResolveRuntimeCapability(cfg.Target, cfg.GCProfile, cfg.Scheduler)
+	if err != nil {
+		return nil, fmt.Errorf("overlay: %w", err)
+	}
 	freestanding := isFreestandingConfig(cfg)
-	gcProfile := strings.ToLower(strings.TrimSpace(cfg.GCProfile))
-	if gcProfile == "" {
-		gcProfile = strings.ToLower(strings.TrimSpace(cfg.Target.GC))
-	}
-	scheduler := strings.ToLower(strings.TrimSpace(cfg.Scheduler))
-	if scheduler == "" {
-		scheduler = strings.ToLower(strings.TrimSpace(cfg.Target.Scheduler))
-	}
 
 	var embedDir string
 	switch pkgPath {
@@ -460,7 +467,7 @@ func resolvePackageSet(pkgPath string, cfg Config, needHash bool) (*PackageSet, 
 	})
 
 	buildTags := NormalizeBuildTags(cfg.BuildTags)
-	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, gcProfile, scheduler, cfg.Sanitizer, cfg.DisableMemProfile, buildTags)
+	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, rtCap, cfg.Sanitizer, cfg.DisableMemProfile, buildTags)
 
 	ps := &PackageSet{
 		ImportPath:        pkgPath,
@@ -468,8 +475,8 @@ func resolvePackageSet(pkgPath string, cfg Config, needHash bool) (*PackageSet, 
 		GoVersion:         goVer,
 		GoMinor:           goMinor,
 		Freestanding:      freestanding,
-		GCProfile:         gcProfile,
-		Scheduler:         scheduler,
+		GCProfile:         rtCap.GCName,
+		Scheduler:         rtCap.SchedName,
 		Sanitizer:         cfg.Sanitizer,
 		DisableMemProfile: cfg.DisableMemProfile,
 		BuildTags:         buildTags,
@@ -618,6 +625,23 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 	return ov, nil
 }
 
+// addBareMetalGOOSOverlay synthesizes internal/goos/llgo_overlay_zgoos_none.go
+// from GOROOT's zgoos_wasip1.go when targeting bare-metal (effective GOOS="none")
+// so unmodified stdlib packages referencing internal/goos compile cleanly across
+// all Go 1.24+ versions without GOROOT source patches.
+func addBareMetalGOOSOverlay(ov map[string][]byte, goroot string) {
+	goosDir := filepath.Join(goroot, "src", "internal", "goos")
+	raw, err := os.ReadFile(filepath.Join(goosDir, "zgoos_wasip1.go"))
+	if err != nil {
+		return
+	}
+	src := string(stripLeadingBuildTag(raw))
+	src = strings.ReplaceAll(src, "`wasip1`", "`none`")
+	src = strings.ReplaceAll(src, `"wasip1"`, `"none"`)
+	src = strings.ReplaceAll(src, "= 1", "= 0")
+	ov[filepath.Join(goosDir, "llgo_overlay_zgoos_none.go")] = []byte(src)
+}
+
 func isFreestandingConfig(cfg Config) bool {
 	if cfg.Freestanding {
 		return true
@@ -717,10 +741,19 @@ func isEmscriptenWasmSpec(spec *target.Spec) bool {
 		spec.PtrSize() == 8
 }
 
-func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string, sanitizer, disableMemProfile bool, buildTags []string) func(string) bool {
+func isBareMetalStdioSpec(spec *target.Spec) bool {
+	if spec == nil || !spec.IsBareMetal() {
+		return false
+	}
+	return slices.Contains(spec.BuildTags, "llgo.baremetal.stdio") ||
+		slices.Contains(spec.BuildTags, "esp")
+}
+
+func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, rtCap rtcontract.RuntimeCapability, sanitizer, disableMemProfile bool, buildTags []string) func(string) bool {
 	isWasm := spec.IsWasm()
 	isEmscripten := isEmscriptenWasmSpec(spec)
 	isEmbedded := spec.IsBareMetal()
+	isBareMetalStdio := isBareMetalStdioSpec(spec)
 	isAVR := strings.EqualFold(spec.GOARCH, "avr") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Triple)), "avr")
 	isESP := slices.Contains(spec.BuildTags, "esp")
 	// Bare-metal builds compile with GOOS=none even when a legacy board JSON
@@ -729,8 +762,6 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 	if isEmbedded {
 		goos = "none"
 	}
-	isNoGC := isEmbedded && (gcProfile == "none" || gcProfile == "nogc" || gcProfile == "bump" || gcProfile == "leaking")
-	isSchedNone := isNoGC && (scheduler == "none" || scheduler == "single")
 	var userTags map[string]bool
 	if len(buildTags) > 0 {
 		userTags = make(map[string]bool, len(buildTags))
@@ -768,12 +799,18 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 			return isESP
 		case "embedded", "baremetal":
 			return isEmbedded
+		case "baremetal_stdio":
+			return isBareMetalStdio
 		case "freestanding":
 			return freestanding
 		case "gc_nogc":
-			return isNoGC
+			return rtCap.OverlayNoGC
 		case "sched_none":
-			return isSchedNone
+			return rtCap.OverlaySchedNone
+		case "sched_coop":
+			return rtCap.SchedMode == rtcontract.SchedCooperative
+		case "sched_m":
+			return rtCap.SchedMode == rtcontract.SchedMultiM
 		case "llgo_sanitizer":
 			return sanitizer
 		case "llgo_mprof_pruned":

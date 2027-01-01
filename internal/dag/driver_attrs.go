@@ -87,6 +87,9 @@ func (d *Driver) prepareProgramSummaries(
 	if err != nil {
 		return nil, nil, metrics, err
 	}
+	if diskCache != d.diskCache {
+		defer diskCache.Close()
+	}
 	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
 	defer diskWriter.Close()
 	sched := d.newSessionScheduler(cfg.Jobs)
@@ -98,9 +101,6 @@ func (d *Driver) prepareProgramSummaries(
 
 	summaries, err := d.loadPreparedSummaries(ctx, cfg, prep, diskCache, sched.maxWorkers)
 	if err != nil {
-		if prep.pgoUnbind != nil {
-			prep.pgoUnbind()
-		}
 		return nil, nil, metrics, err
 	}
 	return prep, summaries, metrics, nil
@@ -119,9 +119,6 @@ func (d *Driver) InspectPackageAttrs(
 	if err != nil {
 		return nil, "", metrics, err
 	}
-	if prep.pgoUnbind != nil {
-		defer prep.pgoUnbind()
-	}
 	report := ipa.ExplainFuncAttrs(summaries, prep.planOpts)
 	metrics.StageDurations.Total = time.Since(totalStart)
 	return report, prep.entryPkgPath, metrics, nil
@@ -139,9 +136,6 @@ func (d *Driver) InspectProgramDiag(
 	prep, summaries, metrics, err := d.prepareProgramSummaries(ctx, cfg, patterns...)
 	if err != nil {
 		return nil, "", metrics, err
-	}
-	if prep.pgoUnbind != nil {
-		defer prep.pgoUnbind()
 	}
 	diag := ipa.ExplainProgram(summaries, prep.planOpts)
 	metrics.StageDurations.Total = time.Since(totalStart)
@@ -290,11 +284,14 @@ func buildPackageRawSummary(
 	if gpkg == nil {
 		return nil
 	}
+	if node == nil || len(node.AsmFiles) == 0 {
+		return gpkg.SummaryView()
+	}
 	rawSum := gpkg.Summary()
 	if rawSum == nil {
 		return nil
 	}
-	if node != nil && len(node.AsmFiles) > 0 && rawSum.Reach != nil {
+	if rawSum.Reach != nil {
 		rawSum.Reach.AsmRefs = extractNodeAsmRefs(pkgPath, node, overlay, asmSymAliases)
 		if pkgPath == "reflect" {
 			attachReflectAsmStubEdges(rawSum)

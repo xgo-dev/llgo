@@ -323,3 +323,87 @@ func TestDynamicGODEBUGLiveEnvUpdates(t *testing.T) {
 		}
 	}
 }
+
+type staticErrString string
+
+func (e staticErrString) Error() string { return string(e) }
+
+type staticBoxPayload struct {
+	Msg  string
+	Nums []int
+	Ptr  *int
+}
+
+type staticStructOfInner struct {
+	B byte
+	F float64
+	P *byte
+}
+
+var (
+	staticBoxAnchor = 1234
+	staticErrClosed = error(staticErrString("send on closed channel"))
+	staticErrEmpty  = error(staticErrString(""))
+	staticAnyTable  = []any{
+		"hello static",
+		"",
+		[]int(nil),
+		[]int{},
+		[]int{7, 8},
+		staticBoxPayload{
+			Msg:  "payload",
+			Nums: []int{9, 10},
+			Ptr:  &staticBoxAnchor,
+		},
+	}
+)
+
+func TestStaticBoxedInterfaceStringsSlicesAndStructOf(t *testing.T) {
+	if got := staticErrClosed.Error(); got != "send on closed channel" {
+		t.Fatalf("staticErrClosed.Error() = %q, want %q", got, "send on closed channel")
+	}
+	if got := staticErrEmpty.Error(); got != "" {
+		t.Fatalf("staticErrEmpty.Error() = %q, want empty string", got)
+	}
+	if got, ok := staticAnyTable[0].(string); !ok || got != "hello static" {
+		t.Fatalf("staticAnyTable[0] = (%q, %v), want %q", got, ok, "hello static")
+	}
+	if got, ok := staticAnyTable[1].(string); !ok || got != "" {
+		t.Fatalf("staticAnyTable[1] = (%q, %v), want empty string", got, ok)
+	}
+	if got, ok := staticAnyTable[2].([]int); !ok || got != nil || len(got) != 0 {
+		t.Fatalf("staticAnyTable[2] = (%#v, %v), want nil []int", got, ok)
+	}
+	if got, ok := staticAnyTable[3].([]int); !ok || got == nil || len(got) != 0 {
+		t.Fatalf("staticAnyTable[3] = (%#v, %v), want non-nil empty []int", got, ok)
+	}
+	if got, ok := staticAnyTable[4].([]int); !ok || len(got) != 2 || got[0] != 7 || got[1] != 8 {
+		t.Fatalf("staticAnyTable[4] = (%#v, %v), want []int{7, 8}", got, ok)
+	}
+	if got, ok := staticAnyTable[5].(staticBoxPayload); !ok || got.Msg != "payload" ||
+		len(got.Nums) != 2 || got.Nums[0] != 9 || got.Nums[1] != 10 || got.Ptr != &staticBoxAnchor || *got.Ptr != 1234 {
+		t.Fatalf("staticAnyTable[5] = (%#v, %v), want payload with anchor ptr", got, ok)
+	}
+
+	// Verify static []any literal boxing unnamed structs propagates TypeChildren
+	// to nested named field-bearing structs so reflect.StructOf retains fields.
+	for _, value := range []any{
+		struct{ A int }{},
+		struct{ B string }{},
+		struct{ C *byte }{},
+		struct {
+			Inner staticStructOfInner
+			Tail  byte
+		}{},
+	} {
+		want := reflect.TypeOf(value)
+		fields := make([]reflect.StructField, want.NumField())
+		for i := range fields {
+			fields[i] = want.Field(i)
+		}
+		got := reflect.StructOf(fields)
+		if got.Size() != want.Size() || got.Align() != want.Align() {
+			t.Fatalf("%s: StructOf size/align=%d/%d, want %d/%d", want, got.Size(), got.Align(), want.Size(), want.Align())
+		}
+	}
+}

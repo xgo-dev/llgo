@@ -15,7 +15,7 @@ import (
 
 // The last byte versions the complete format, including the shared IR tables.
 // A change to the shared encoding must update both package and export versions.
-var packageIRMagic = [8]byte{'L', 'L', 'G', 'O', 'P', 'K', 'G', 3}
+var packageIRMagic = [8]byte{'L', 'L', 'G', 'O', 'P', 'K', 'G', 4}
 
 // EncodePackage serializes a frozen Stage 2 package for independent code
 // generation. It preserves arena IDs and all definitions, including bodyless
@@ -50,9 +50,14 @@ func EncodeImport(p *Package) ([]byte, error) {
 	return enc.Bytes()
 }
 
-// EncodedImport returns read-only bytes shared by consumers of this frozen
-// package. Keeping them on the package lets the driver retire full GoIR and
-// its encoding together when it switches to the selective export snapshot.
+// maxCachedImportBytes bounds the size of serialized import bytes retained on
+// a frozen Package so long-lived driver caches do not pin multi-megabyte
+// duplicate byte slices alongside decoded GoIR.
+const maxCachedImportBytes = 256 << 10
+
+// EncodedImport returns read-only bytes for this frozen package. Compact
+// snapshots (<= maxCachedImportBytes) are shared across concurrent consumers;
+// larger packages are encoded on demand to avoid permanent cache bloat.
 // A nil package represents an unavailable body and has an empty encoding.
 func (p *Package) EncodedImport() ([]byte, error) {
 	if p == nil {
@@ -61,10 +66,40 @@ func (p *Package) EncodedImport() ([]byte, error) {
 	if !p.IsFrozen() {
 		return nil, errors.New("goir: cannot encode mutable import")
 	}
-	p.importOnce.Do(func() {
-		p.importBytes, p.importErr = EncodeImport(p)
-	})
-	return p.importBytes, p.importErr
+	p.importMu.Lock()
+	if p.importCached {
+		data, err := p.importBytes, p.importErr
+		p.importMu.Unlock()
+		return data, err
+	}
+	if p.importUncacheable {
+		p.importMu.Unlock()
+		return EncodeImport(p)
+	}
+	data, err := EncodeImport(p)
+	if err == nil {
+		if len(data) <= maxCachedImportBytes {
+			p.importBytes = data
+			p.importCached = true
+		} else {
+			p.importUncacheable = true
+		}
+	}
+	p.importMu.Unlock()
+	return data, err
+}
+
+// ClearEncodedImport releases any cached EncodedImport bytes retained on p so
+// long-lived package caches drop serialized copies once a build finishes.
+func (p *Package) ClearEncodedImport() {
+	if p == nil {
+		return
+	}
+	p.importMu.Lock()
+	p.importBytes = nil
+	p.importCached = false
+	p.importErr = nil
+	p.importMu.Unlock()
 }
 
 func DecodeImport(data []byte) (*Package, error) {
@@ -131,6 +166,12 @@ func encodePackage(p *Package) ([]byte, error) {
 			enc.WriteString(r.Sym)
 			enc.WriteVarint(r.Addend)
 			enc.WriteUint8(byte(r.Kind))
+			if r.Kind == GlobalRelocTypeDesc || r.Kind == GlobalRelocITab {
+				enc.WriteUvarint(uint64(r.TypeID))
+			}
+			if r.Kind == GlobalRelocITab {
+				enc.WriteUvarint(uint64(r.IfaceTypeID))
+			}
 		}
 	}
 	enc.WriteUvarint(uint64(len(p.initSyms)))
@@ -325,15 +366,30 @@ func (p *Package) decodeGlobal(d *bincodec.Decoder, g *Global) error {
 	if n := d.ReadCount(1<<20, 4); n > 0 {
 		g.relocs = make([]GlobalReloc, n)
 		for j := range g.relocs {
-			g.relocs[j] = GlobalReloc{
+			r := GlobalReloc{
 				Offset: d.ReadVarint(),
 				Sym:    d.ReadString(0),
 				Addend: d.ReadVarint(),
 				Kind:   GlobalRelocKind(d.ReadUint8()),
 			}
-			if g.relocs[j].Kind > GlobalRelocFuncAddr {
+			if r.Kind > GlobalRelocITab {
 				return errors.New("invalid relocation kind")
 			}
+			if r.Kind == GlobalRelocTypeDesc || r.Kind == GlobalRelocITab {
+				tid := d.ReadUvarint()
+				if !p.validGlobalType(tid) {
+					return fmt.Errorf("invalid relocation type %d for %q", tid, g.Sym)
+				}
+				r.TypeID = TypeID(tid)
+			}
+			if r.Kind == GlobalRelocITab {
+				itid := d.ReadUvarint()
+				if !p.validGlobalType(itid) {
+					return fmt.Errorf("invalid relocation iface type %d for %q", itid, g.Sym)
+				}
+				r.IfaceTypeID = TypeID(itid)
+			}
+			g.relocs[j] = r
 			if d.Err() != nil {
 				return d.Err()
 			}

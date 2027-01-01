@@ -64,16 +64,14 @@ func (e *emitter) prescanGlobalFuncRelocs() {
 		if fn.NumBlocks() == 0 {
 			continue
 		}
-		bid := fn.EntryBlock()
-		for bi := 0; bi < fn.NumBlocks(); bi++ {
-			b := fn.Block(bid)
-			for vi := 0; vi < b.NumValues(); vi++ {
-				v := fn.Value(b.ValueID(vi))
-				if v.Op == lir.OpSymAddr && v.HasFlag(lir.FlagFuncSym) {
-					register(v.AuxSym)
+		for bi := range fn.NumBlocks() {
+			bid := lir.BlockID(bi)
+			for vi := range fn.BlockNumValues(bid) {
+				vid := fn.BlockValueID(bid, vi)
+				if fn.ValOp(vid) == lir.OpSymAddr && fn.ValHasFlag(vid, lir.FlagFuncSym) {
+					register(fn.ValAuxSym(vid))
 				}
 			}
-			bid++
 		}
 	}
 }
@@ -253,11 +251,9 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 		}
 	}
 
-	initStr, err := e.formatGlobalInit(g)
-	if err != nil {
+	if err := e.emitGlobalInit(g); err != nil {
 		return err
 	}
-	e.out.WriteString(initStr)
 
 	if g.Section != "" {
 		e.out.WriteString(", section \"")
@@ -276,6 +272,10 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 		e.out.WriteString(", align ")
 		e.out.WriteString(strconv.FormatInt(align, 10))
 	}
+	if dbgID := e.emitGlobalDebugMD(g); dbgID > 0 {
+		e.out.WriteString(", !dbg !")
+		e.out.WriteString(strconv.Itoa(dbgID))
+	}
 	e.out.WriteByte('\n')
 	return nil
 }
@@ -287,159 +287,318 @@ func isUnnamedAddrConstGlobal(sym string) bool {
 		strings.Contains(sym, ".$str.")
 }
 
-func (e *emitter) formatGlobalInit(g *lir.Global) (string, error) {
+func (e *emitter) writeEscapedLLVMBytes(data []byte) {
+	const hexDigits = "0123456789ABCDEF"
+	var buf [512]byte
+	n := 0
+	for _, b := range data {
+		if n+3 > len(buf) {
+			_, _ = e.out.Write(buf[:n])
+			n = 0
+		}
+		if b >= 0x20 && b <= 0x7E && b != '"' && b != '\\' {
+			buf[n] = b
+			n++
+		} else {
+			buf[n] = '\\'
+			buf[n+1] = hexDigits[b>>4]
+			buf[n+2] = hexDigits[b&0x0F]
+			n += 3
+		}
+	}
+	if n > 0 {
+		_, _ = e.out.Write(buf[:n])
+	}
+}
+
+func (e *emitter) writeEscapedLLVMString(s string) {
+	const hexDigits = "0123456789ABCDEF"
+	var buf [512]byte
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if n+3 > len(buf) {
+			_, _ = e.out.Write(buf[:n])
+			n = 0
+		}
+		b := s[i]
+		if b >= 0x20 && b <= 0x7E && b != '"' && b != '\\' {
+			buf[n] = b
+			n++
+		} else {
+			buf[n] = '\\'
+			buf[n+1] = hexDigits[b>>4]
+			buf[n+2] = hexDigits[b&0x0F]
+			n += 3
+		}
+	}
+	if n > 0 {
+		_, _ = e.out.Write(buf[:n])
+	}
+}
+
+func (e *emitter) writeEscapedZeros(count int64) {
+	const zeros = `\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00\00` // 16 zero bytes
+	for count >= 16 {
+		e.out.WriteString(zeros)
+		count -= 16
+	}
+	if count > 0 {
+		e.out.WriteString(zeros[:count*3])
+	}
+}
+
+func sliceRangeAllZero(data []byte, start, end int64) bool {
+	if start >= int64(len(data)) {
+		return true
+	}
+	hi := end
+	if hi > int64(len(data)) {
+		hi = int64(len(data))
+	}
+	return isAllZero(data[start:hi])
+}
+
+func (e *emitter) writeEscapedGlobalRange(data []byte, start, end int64) {
+	if start < int64(len(data)) {
+		hi := end
+		if hi > int64(len(data)) {
+			hi = int64(len(data))
+		}
+		e.writeEscapedLLVMBytes(data[start:hi])
+		if end > hi {
+			e.writeEscapedZeros(end - hi)
+		}
+		return
+	}
+	e.writeEscapedZeros(end - start)
+}
+
+func cmpReloc(a, b lir.Reloc) int {
+	if a.Offset != b.Offset {
+		if a.Offset < b.Offset {
+			return -1
+		}
+		return 1
+	}
+	if a.Sym != b.Sym {
+		return strings.Compare(a.Sym, b.Sym)
+	}
+	if a.Kind != b.Kind {
+		if a.Kind < b.Kind {
+			return -1
+		}
+		return 1
+	}
+	if a.Addend < b.Addend {
+		return -1
+	}
+	if a.Addend > b.Addend {
+		return 1
+	}
+	return 0
+}
+
+// emitGlobalInit streams a global's typed LLVM constant initializer directly
+// into e.out without allocating multi-MB escaped byte strings or full payload copies.
+func (e *emitter) emitGlobalInit(g *lir.Global) error {
 	pt := e.cgu.Type(g.TypeID)
 	tyStr, err := e.llvmType(g.TypeID)
 	if err != nil {
-		return "", err
+		return err
 	}
 	objSize := pt.Size()
 
 	if len(g.Data) == 0 && len(g.Relocs) == 0 {
-		return tyStr + " zeroinitializer", nil
+		e.out.WriteString(tyStr)
+		e.out.WriteString(" zeroinitializer")
+		return nil
 	}
 
 	if len(g.Relocs) == 0 {
 		if objSize == 0 || isAllZero(g.Data) {
-			return tyStr + " zeroinitializer", nil
+			e.out.WriteString(tyStr)
+			e.out.WriteString(" zeroinitializer")
+			return nil
 		}
-		buf := g.Data
-		if int64(len(buf)) != objSize {
-			buf = make([]byte, objSize)
-			copy(buf, g.Data)
-		}
-		if scalar, ok := e.formatScalarBytes(pt.Kind(), buf); ok {
-			return tyStr + " " + scalar, nil
-		}
-		return fmt.Sprintf("[%d x i8] c\"%s\"", objSize, escapeLLVMBytes(buf)), nil
-	}
-
-	// Global with static relocations: emit a byte-exact packed struct covering [0, objSize).
-	relocs := slices.Clone(g.Relocs)
-	slices.SortFunc(relocs, func(a, b lir.Reloc) int {
-		if a.Offset != b.Offset {
-			if a.Offset < b.Offset {
-				return -1
+		if objSize <= 8 {
+			var scalarBuf [8]byte
+			copy(scalarBuf[:objSize], g.Data)
+			if scalar, ok := e.formatScalarBytes(pt.Kind(), scalarBuf[:objSize]); ok {
+				e.out.WriteString(tyStr)
+				e.out.WriteByte(' ')
+				e.out.WriteString(scalar)
+				return nil
 			}
-			return 1
 		}
-		if a.Sym != b.Sym {
-			return strings.Compare(a.Sym, b.Sym)
-		}
-		if a.Kind != b.Kind {
-			if a.Kind < b.Kind {
-				return -1
-			}
-			return 1
-		}
-		if a.Addend < b.Addend {
-			return -1
-		}
-		if a.Addend > b.Addend {
-			return 1
-		}
-		return 0
-	})
-
-	raw := make([]byte, objSize)
-	copy(raw, g.Data)
-
-	type part struct {
-		ty  string
-		val string
-	}
-	var parts []part
-	appendBytes := func(start, end int64) {
-		if end <= start {
-			return
-		}
-		seg := raw[start:end]
-		ty := fmt.Sprintf("[%d x i8]", end-start)
-		if isAllZero(seg) {
-			parts = append(parts, part{ty: ty, val: ty + " zeroinitializer"})
-		} else {
-			parts = append(parts, part{ty: ty, val: fmt.Sprintf("%s c\"%s\"", ty, escapeLLVMBytes(seg))})
-		}
+		e.out.WriteByte('[')
+		e.out.WriteInt(objSize)
+		e.out.WriteString(` x i8] c"`)
+		e.writeEscapedGlobalRange(g.Data, 0, objSize)
+		e.out.WriteByte('"')
+		return nil
 	}
 
+	// Global with static relocations: stream a byte-exact packed struct covering [0, objSize).
+	relocs := g.Relocs
+	if !slices.IsSortedFunc(relocs, cmpReloc) {
+		relocs = slices.Clone(relocs)
+		slices.SortFunc(relocs, cmpReloc)
+	}
+
+	const (
+		partBytes uint8 = iota
+		partPtr
+		partRel32
+	)
+	type initPart struct {
+		kind   uint8
+		start  int64
+		end    int64
+		relIdx int
+	}
+	parts := make([]initPart, 0, len(relocs)*2+1)
 	var pos int64
 	for ri, rel := range relocs {
 		var relWidth int64
+		var pk uint8
 		switch rel.Kind {
 		case RelocAbsPtr, RelocAbsFuncPtr:
 			relWidth = e.rt.addrSize
+			pk = partPtr
 		case RelocRel32, RelocBaseRel32, RelocBaseRel32Func:
 			relWidth = 4
+			pk = partRel32
 		default:
-			return "", fmt.Errorf("llvm: global %q reloc[%d] has unsupported kind %d", g.Sym, ri, rel.Kind)
+			return fmt.Errorf("llvm: global %q reloc[%d] has unsupported kind %d", g.Sym, ri, rel.Kind)
 		}
 		if rel.Offset < pos {
-			return "", fmt.Errorf("llvm: global %q has overlapping relocations at offset %d (previous ended at %d)", g.Sym, rel.Offset, pos)
+			return fmt.Errorf("llvm: global %q has overlapping relocations at offset %d (previous ended at %d)", g.Sym, rel.Offset, pos)
 		}
-		appendBytes(pos, rel.Offset)
-
+		if rel.Offset > pos {
+			parts = append(parts, initPart{kind: partBytes, start: pos, end: rel.Offset})
+		}
 		e.refExtGlobals[rel.Sym] = true
-		targetExpr := e.symDataPtrExpr(rel.Sym)
-		if rel.Addend != 0 {
-			targetExpr = fmt.Sprintf("getelementptr (i8, ptr %s, %s %d)", targetExpr, e.rt.addrIntType, rel.Addend)
-		}
+		parts = append(parts, initPart{kind: pk, relIdx: ri})
+		pos = rel.Offset + relWidth
+	}
+	if objSize > pos {
+		parts = append(parts, initPart{kind: partBytes, start: pos, end: objSize})
+	}
 
-		switch rel.Kind {
-		case RelocAbsPtr, RelocAbsFuncPtr:
-			parts = append(parts, part{
-				ty:  "ptr",
-				val: "ptr " + targetExpr,
-			})
-		case RelocRel32, RelocBaseRel32, RelocBaseRel32Func:
-			selfExpr := quoteSym(g.Sym)
-			if rel.Kind == RelocRel32 && rel.Offset != 0 {
-				selfExpr = fmt.Sprintf("getelementptr (i8, ptr %s, %s %d)", selfExpr, e.rt.addrIntType, rel.Offset)
+	writePartType := func(p initPart) {
+		switch p.kind {
+		case partBytes:
+			e.out.WriteByte('[')
+			e.out.WriteInt(p.end - p.start)
+			e.out.WriteString(" x i8]")
+		case partPtr:
+			e.out.WriteString("ptr")
+		case partRel32:
+			e.out.WriteString("i32")
+		}
+	}
+	writePartVal := func(p initPart) {
+		switch p.kind {
+		case partBytes:
+			writePartType(p)
+			if sliceRangeAllZero(g.Data, p.start, p.end) {
+				e.out.WriteString(" zeroinitializer")
+			} else {
+				e.out.WriteString(` c"`)
+				e.writeEscapedGlobalRange(g.Data, p.start, p.end)
+				e.out.WriteByte('"')
 			}
+		case partPtr:
+			rel := relocs[p.relIdx]
+			e.out.WriteString("ptr ")
+			if rel.Addend != 0 {
+				e.out.WriteString("getelementptr (i8, ptr ")
+				e.writeSymDataPtrExpr(rel.Sym)
+				e.out.WriteString(", ")
+				e.out.WriteString(e.rt.addrIntType)
+				e.out.WriteByte(' ')
+				e.out.WriteInt(rel.Addend)
+				e.out.WriteByte(')')
+			} else {
+				e.writeSymDataPtrExpr(rel.Sym)
+			}
+		case partRel32:
+			rel := relocs[p.relIdx]
 			ai := e.rt.addrIntType
 			if e.rt.addrSize < 4 {
 				ai = "i32"
 			}
-			relTargetPtrTy := "ptr"
-			relTargetExpr := targetExpr
-			if e.rt.progAddrSpace != 0 && e.isFuncSym(rel.Sym) && rel.Addend == 0 {
-				relTargetPtrTy = fmt.Sprintf("ptr addrspace(%d)", e.rt.progAddrSpace)
-				relTargetExpr = quoteSym(rel.Sym)
-			}
-			subExpr := fmt.Sprintf("sub (%s ptrtoint (%s %s to %s), %s ptrtoint (ptr %s to %s))",
-				ai, relTargetPtrTy, relTargetExpr, ai, ai, selfExpr, ai)
-			var val string
+			e.out.WriteString("i32 ")
 			if e.rt.addrSize == 8 {
-				val = fmt.Sprintf("i32 trunc (i64 %s to i32)", subExpr)
-			} else {
-				val = "i32 " + subExpr
+				e.out.WriteString("trunc (i64 ")
 			}
-			parts = append(parts, part{
-				ty:  "i32",
-				val: val,
-			})
+			e.out.WriteString("sub (")
+			e.out.WriteString(ai)
+			e.out.WriteString(" ptrtoint (")
+			if e.rt.progAddrSpace != 0 && e.isFuncSym(rel.Sym) && rel.Addend == 0 {
+				e.out.WriteString(e.funcPtrType())
+				e.out.WriteByte(' ')
+				e.writeQuoteSym(rel.Sym)
+			} else {
+				e.out.WriteString("ptr ")
+				if rel.Addend != 0 {
+					e.out.WriteString("getelementptr (i8, ptr ")
+					e.writeSymDataPtrExpr(rel.Sym)
+					e.out.WriteString(", ")
+					e.out.WriteString(e.rt.addrIntType)
+					e.out.WriteByte(' ')
+					e.out.WriteInt(rel.Addend)
+					e.out.WriteByte(')')
+				} else {
+					e.writeSymDataPtrExpr(rel.Sym)
+				}
+			}
+			e.out.WriteString(" to ")
+			e.out.WriteString(ai)
+			e.out.WriteString("), ")
+			e.out.WriteString(ai)
+			e.out.WriteString(" ptrtoint (ptr ")
+			if rel.Kind == RelocRel32 && rel.Offset != 0 {
+				e.out.WriteString("getelementptr (i8, ptr ")
+				e.writeQuoteSym(g.Sym)
+				e.out.WriteString(", ")
+				e.out.WriteString(e.rt.addrIntType)
+				e.out.WriteByte(' ')
+				e.out.WriteInt(rel.Offset)
+				e.out.WriteByte(')')
+			} else {
+				e.writeQuoteSym(g.Sym)
+			}
+			e.out.WriteString(" to ")
+			e.out.WriteString(ai)
+			e.out.WriteString("))")
+			if e.rt.addrSize == 8 {
+				e.out.WriteString(" to i32)")
+			}
 		}
-		pos = rel.Offset + relWidth
 	}
-	appendBytes(pos, objSize)
 
 	if len(parts) == 1 {
-		return parts[0].val, nil
+		writePartVal(parts[0])
+		return nil
 	}
 
-	var tyBuf, valBuf strings.Builder
-	tyBuf.WriteString("<{ ")
-	valBuf.WriteString("<{ ")
+	e.out.WriteString("<{ ")
 	for i, p := range parts {
 		if i > 0 {
-			tyBuf.WriteString(", ")
-			valBuf.WriteString(", ")
+			e.out.WriteString(", ")
 		}
-		tyBuf.WriteString(p.ty)
-		valBuf.WriteString(p.val)
+		writePartType(p)
 	}
-	tyBuf.WriteString(" }>")
-	valBuf.WriteString(" }>")
-	return tyBuf.String() + " " + valBuf.String(), nil
+	e.out.WriteString(" }> <{ ")
+	for i, p := range parts {
+		if i > 0 {
+			e.out.WriteString(", ")
+		}
+		writePartVal(p)
+	}
+	e.out.WriteString(" }>")
+	return nil
 }
 
 func (e *emitter) formatScalarBytes(kind lir.PhysKind, buf []byte) (string, bool) {
@@ -516,4 +675,13 @@ func (e *emitter) formatScalarBytes(kind lir.PhysKind, buf []byte) (string, bool
 	default:
 		return "", false
 	}
+}
+
+func isAllZero(data []byte) bool {
+	for _, b := range data {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
 }

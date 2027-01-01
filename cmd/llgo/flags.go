@@ -162,65 +162,6 @@ func (f *cliFlags) resolveOptLevel(spec *target.Spec, pgoProfile string) build.O
 	return build.OptOs
 }
 
-// gcFlagsDisableOpt parses Go-compatible -gcflags="[pattern=]arg list" entries
-// and matches gc's -N and -l semantics:
-//   - -N (non-zero count/value) disables optimization.
-//   - -l is a counter where 0 means default (inlining enabled), 1 (-l or -l=1)
-//     disables inlining, and >= 2 enables more aggressive inlining.
-//
-// Other gc-specific flags (e.g. -l=4) are ignored here; -d=converthash is
-// parsed separately via build.ParseGCFlagsConverthash.
-func gcFlagsDisableOpt(entries []string) bool {
-	nCount := 0
-	lCount := 0
-	for _, entry := range entries {
-		payload := strings.TrimSpace(entry)
-		if payload == "" {
-			continue
-		}
-		if eq := strings.IndexByte(payload, '='); eq > 0 && !strings.HasPrefix(payload, "-") {
-			// Strip optional package pattern prefix such as "all=" or "./...=".
-			prefix := payload[:eq]
-			if !strings.ContainsAny(prefix, " \t") {
-				payload = strings.TrimSpace(payload[eq+1:])
-			}
-		}
-		tokens, err := build.SplitFlagString(payload)
-		if err != nil {
-			continue
-		}
-		for _, tok := range tokens {
-			if !strings.HasPrefix(tok, "-") || tok == "-" {
-				continue
-			}
-			name, val, hasEq := strings.Cut(strings.TrimLeft(tok, "-"), "=")
-			switch name {
-			case "N":
-				nCount = applyGCCountFlag(nCount, val, hasEq)
-			case "l":
-				lCount = applyGCCountFlag(lCount, val, hasEq)
-			}
-		}
-	}
-	return nCount != 0 || lCount == 1
-}
-
-func applyGCCountFlag(cur int, val string, hasEq bool) int {
-	if !hasEq {
-		return cur + 1
-	}
-	if n, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
-		return n
-	}
-	if b, err := strconv.ParseBool(strings.TrimSpace(val)); err == nil {
-		if b {
-			return cur + 1
-		}
-		return 0
-	}
-	return cur
-}
-
 func (f *cliFlags) parseBuildMode() (build.BuildMode, error) {
 	switch strings.ToLower(strings.TrimSpace(f.buildMode)) {
 	case "", "exe", "default":
@@ -305,38 +246,63 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	f.bindToolingFlags(fs, allowOutput)
 }
 
-func (f *cliFlags) validate() error {
+type validatedCLIFlags struct {
+	coverEnabled bool
+	coverMode    string
+	ldSpec       build.LDFlagsSpec
+	pclnMode     build.PCLNMode
+	pclnLoad     build.PCLNLoadPolicy
+}
+
+func (f *cliFlags) validateAndParse() (validatedCLIFlags, error) {
+	var parsed validatedCLIFlags
 	if strings.TrimSpace(f.dir) != "" {
-		return errors.New("-C flag must be first")
+		return parsed, errors.New("-C flag must be first")
 	}
 	if f.jobs < 0 {
-		return fmt.Errorf("parallel build jobs must be >= 0 (got %d)", f.jobs)
+		return parsed, fmt.Errorf("parallel build jobs must be >= 0 (got %d)", f.jobs)
 	}
-	coverEnabled := f.cover || strings.TrimSpace(f.coverMode) != "" || strings.TrimSpace(f.coverPkg) != ""
-	if coverEnabled {
-		if _, err := build.ResolveCoverMode(f.coverMode, f.race); err != nil {
-			return err
+	parsed.coverEnabled = f.cover || strings.TrimSpace(f.coverMode) != "" || strings.TrimSpace(f.coverPkg) != ""
+	if parsed.coverEnabled {
+		mode, err := build.ResolveCoverMode(f.coverMode, f.race)
+		if err != nil {
+			return parsed, err
 		}
+		parsed.coverMode = mode
 	}
 	if lto := strings.ToLower(strings.TrimSpace(f.lto)); lto != "" && lto != "off" && lto != "thin" && lto != "full" {
-		return fmt.Errorf("unsupported -lto %q (expected off|thin|full)", f.lto)
+		return parsed, fmt.Errorf("unsupported -lto %q (expected off|thin|full)", f.lto)
 	}
 	if err := build.ValidateModMode(f.modMode); err != nil {
-		return err
+		return parsed, err
 	}
-	if _, err := build.ParseLDFlags([]string(f.ldflags)); err != nil {
-		return err
+	ldSpec, err := build.ParseLDFlags([]string(f.ldflags))
+	if err != nil {
+		return parsed, err
 	}
-	if _, err := build.ParsePCLNMode(f.pclntab); err != nil {
-		return err
+	parsed.ldSpec = ldSpec
+	pclnMode, err := build.ParsePCLNMode(f.pclntab)
+	if err != nil {
+		return parsed, err
 	}
-	if _, err := build.ParsePCLNLoadPolicy(f.pclntabLoad); err != nil {
-		return err
+	parsed.pclnMode = pclnMode
+	pclnLoad, err := build.ParsePCLNLoadPolicy(f.pclntabLoad)
+	if err != nil {
+		return parsed, err
 	}
+	parsed.pclnLoad = pclnLoad
 	if err := build.ValidateGCFlags([]string(f.gcflags)); err != nil {
-		return err
+		return parsed, err
 	}
-	return f.validateToolingFlags()
+	if err := f.validateToolingFlags(); err != nil {
+		return parsed, err
+	}
+	return parsed, nil
+}
+
+func (f *cliFlags) validate() error {
+	_, err := f.validateAndParse()
+	return err
 }
 
 func (f *cliFlags) toBuildConfig(dir string) (build.Config, error) {
@@ -352,29 +318,21 @@ func (f *cliFlags) toBuildConfigFor(dir string, isIR bool) (build.Config, error)
 }
 
 func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[string]string) (build.Config, error) {
-	if err := f.validate(); err != nil {
+	parsed, err := f.validateAndParse()
+	if err != nil {
 		return build.Config{}, err
 	}
 	mode, err := f.parseBuildMode()
 	if err != nil {
 		return build.Config{}, err
 	}
-	ldSpec, err := build.ParseLDFlags([]string(f.ldflags))
-	if err != nil {
-		return build.Config{}, err
-	}
+	ldSpec := parsed.ldSpec
 	goVersion, err := build.ParseGCFlagsLang([]string(f.gcflags))
 	if err != nil {
 		return build.Config{}, err
 	}
-	pclnMode, err := build.ParsePCLNMode(f.pclntab)
-	if err != nil {
-		return build.Config{}, err
-	}
-	pclnLoad, err := build.ParsePCLNLoadPolicy(f.pclntabLoad)
-	if err != nil {
-		return build.Config{}, err
-	}
+	pclnMode := parsed.pclnMode
+	pclnLoad := parsed.pclnLoad
 	debugArt, err := build.ParseDebugArtifactMode(f.debugArtifact)
 	if err != nil {
 		return build.Config{}, err
@@ -401,6 +359,11 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 	}
 	if s := strings.TrimSpace(f.cpu); s != "" {
 		spec.CPU = s
+	}
+	if goarm64 := pickEnvValue("GOARM64", fileEnv, ""); goarm64 != "" {
+		if err := target.ApplyGOARM64(spec, goarm64); err != nil {
+			return build.Config{}, err
+		}
 	}
 	if s := strings.TrimSpace(f.mattr); s != "" {
 		spec.Features = s
@@ -478,14 +441,8 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 	if overlayFile != "" {
 		overlayFile = resolvePathFromDir(dir, overlayFile)
 	}
-	coverEnabled := f.cover || strings.TrimSpace(f.coverMode) != "" || strings.TrimSpace(f.coverPkg) != ""
-	var coverMode string
-	if coverEnabled {
-		coverMode, err = build.ResolveCoverMode(f.coverMode, f.race)
-		if err != nil {
-			return build.Config{}, err
-		}
-	}
+	coverEnabled := parsed.coverEnabled
+	coverMode := parsed.coverMode
 	pgoProfile := strings.TrimSpace(f.pgo)
 	if pgoProfile != "" && !strings.EqualFold(pgoProfile, "off") && !strings.EqualFold(pgoProfile, "auto") {
 		pgoProfile = resolvePathFromDir(dir, pgoProfile)

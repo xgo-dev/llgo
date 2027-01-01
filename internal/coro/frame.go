@@ -50,6 +50,18 @@ type funcPlan struct {
 	deferStateByParam bool // true when fn is $deferUnwind taking *F$deferState by param (lazy heap-copy on suspend)
 	dstackAnchorVal   ssa.ValueID
 	tailPassthrough   bool // true when all suspend sites are pure tail calls (no $resume)
+	useSaveBuf        bool // true when single-body wide/multi-site func uses O(S+V) saveBuf hub
+}
+
+func (p *funcPlan) isSaveBufVal(origV ssa.ValueID) bool {
+	if p == nil || !p.useSaveBuf || origV == ssa.NoValue {
+		return false
+	}
+	if origV == p.deferStateVal || origV == p.dstackAnchorVal {
+		return false
+	}
+	slotIdx, ok := p.valToSlot[origV]
+	return ok && slotIdx >= 0 && slotIdx < len(p.slotCast) && p.slotCast[slotIdx] != slotCastHeapBox
 }
 
 // FrameAnalyzer caches a single lazily-derived scratch Package for read-only
@@ -190,7 +202,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	if !fn.Valid() || !fn.IsDefined() || !fn.HasFeature(goir.FeatHasSuspendOp) {
 		return nil, nil
 	}
-	dt := fn.DomTree()
+	dt := fn.DomTreeWithCache(opts.Cache)
 	rpo := dt.RPO()
 	if len(rpo) == 0 {
 		return nil, nil
@@ -213,15 +225,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	uncondRemat := scan.uncondRemat
 
 	// 2. Natural loop analysis (HasLoopSuspend + post-suspend loop/body policy).
+	loopInfo := fn.LoopInfoWithCache(opts.Cache)
 	loops := fn.Loops()
-	inLoopBlock := make([]bool, nBlocks)
-	for _, L := range loops {
-		for _, b := range L.Blocks {
-			if int(b) < nBlocks {
-				inLoopBlock[b] = true
-			}
-		}
-	}
 
 	postSuspendBlocks := computePostSuspendBlocks(fn, sites, reachable)
 	postSuspendHasLoop := false
@@ -435,7 +440,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 			StateID:    int32(si + 1),
 			CallValue:  sites[si].callVal,
 			Block:      sites[si].block,
-			inLoop:     inLoopBlock[sites[si].block],
+			inLoop:     loopInfo.IsInLoop(sites[si].block),
 			LiveAcross: siteLiveLists[si],
 		}
 	}
@@ -512,7 +517,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	allowAddrCast := len(sites) < 3
 	valToSlot, slotCast, usedLinear := colorAndPackSlots(
 		fn, fl, allSpilled, siteLiveLists, maxInterf, allowAddrCast, preservedVals,
-		inlineDeferVal, inlineDeferType,
+		inlineDeferVal, inlineDeferType, deferStateVal, dstackAnchorVal, nil,
 	)
 	fl.linearSlotFallback = usedLinear
 
@@ -581,6 +586,11 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 	if err := verifyFrameLayout(fn, plan); err != nil {
 		return nil, err
+	}
+	if goir.VerifyEnabled() {
+		if err := verifyPlanGCRoots(pkg, fn, plan); err != nil {
+			return nil, err
+		}
 	}
 	return plan, nil
 }

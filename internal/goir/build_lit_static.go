@@ -23,6 +23,7 @@ type staticGlobalPayload struct {
 	data        []byte
 	relocs      []GlobalReloc
 	funcValSigs map[string]TypeID
+	boxed       []pendingStaticBoxed
 }
 
 type pendingStaticGlobalInit struct {
@@ -30,6 +31,7 @@ type pendingStaticGlobalInit struct {
 	relocs      []GlobalReloc
 	backing     []Global
 	funcValSigs map[string]TypeID
+	boxed       []pendingStaticBoxed
 }
 
 type mapInitHelperKey struct {
@@ -59,7 +61,9 @@ func (b *pkgBuilder) recordStaticRelocRefs(ownerSym string, rs []GlobalReloc, fu
 	}
 	refs := make([]string, 0, len(rs))
 	for _, rel := range rs {
-		refs = append(refs, rel.Sym)
+		if rel.Sym != "" {
+			refs = append(refs, rel.Sym)
+		}
 		if rel.Kind == GlobalRelocFuncVal {
 			b.staticFuncValSigs = append(b.staticFuncValSigs, pendingStaticFuncValSig{
 				ownerSym:  ownerSym,
@@ -205,12 +209,13 @@ func (b *pkgBuilder) precomputeStaticGlobalInits() map[*gotypes.Var]*pendingStat
 			continue
 		}
 		if initItem.Rhs != nil {
-			if data, relocs, backing, funcValSigs, ok := b.encodeTopLevelStaticInit(initItem.Rhs, v.Type(), cleanPrefix); ok {
+			if data, relocs, backing, funcValSigs, boxed, ok := b.encodeTopLevelStaticInit(initItem.Rhs, v.Type(), cleanPrefix); ok {
 				results[v] = &pendingStaticGlobalInit{
 					data:        data,
 					relocs:      relocs,
 					backing:     backing,
 					funcValSigs: funcValSigs,
+					boxed:       boxed,
 				}
 				b.staticInitVars[v] = true
 				tid := b.types.lower(v.Type())
@@ -221,6 +226,7 @@ func (b *pkgBuilder) precomputeStaticGlobalInits() map[*gotypes.Var]*pendingStat
 						data:        data,
 						relocs:      relocs,
 						funcValSigs: funcValSigs,
+						boxed:       boxed,
 					}
 				}
 				continue
@@ -263,6 +269,12 @@ func (fl *funcLowerer) canStaticLowerLit() bool {
 func (fl *funcLowerer) commitStaticConstGlobal(g Global, enc *staticInitEncoder) {
 	fl.b.pkg.AddGlobal(g)
 	fl.b.recordStaticRelocRefs(g.Sym, g.relocs, enc.funcValSigs)
+	if len(enc.pendingBoxed) > 0 {
+		fl.b.recordGlobalBoxed(g.Sym, enc.pendingBoxed)
+		for _, pb := range enc.pendingBoxed {
+			fl.recordBoxedConcrete(pb.concreteTID, pb.concreteGoT)
+		}
+	}
 	backing := enc.commit()
 	for _, bg := range backing {
 		fl.b.pkg.AddGlobal(bg)
@@ -284,6 +296,8 @@ func (e *staticInitEncoder) isPureBlankFieldExpr(valExpr ast.Expr, fGoT gotypes.
 	probe := *e
 	probe.pending = nil
 	probe.pendingCstr = nil
+	probe.pendingIfaceBox = nil
+	probe.pendingBoxed = nil
 	probe.funcValSigs = nil
 	probe.pendingFuncLits = nil
 	probe.pendingMethodThunks = nil
@@ -515,6 +529,12 @@ func (fl *funcLowerer) tryLowerStaticMapLit(x *ast.CompositeLit, litGoT, keyGoT,
 		fl.b.pkg.AddGlobal(vGlob)
 		fl.b.recordStaticRelocRefs(vSym, vGlob.relocs, enc.funcValSigs)
 		fl.recordInitExtraRef(vSym)
+	}
+	if len(enc.pendingBoxed) > 0 {
+		fl.b.recordGlobalBoxed(kSym, enc.pendingBoxed)
+		for _, pb := range enc.pendingBoxed {
+			fl.recordBoxedConcrete(pb.concreteTID, pb.concreteGoT)
+		}
 	}
 	for _, bg := range backing {
 		fl.b.pkg.AddGlobal(bg)

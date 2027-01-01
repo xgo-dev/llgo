@@ -38,7 +38,7 @@ func testCGUCodecRoundTrip(t *testing.T, dwarf bool) {
 	c.AddFunc(FuncSpec{Sym: "external", Sig: sig})
 	f := c.AddFunc(FuncSpec{
 		Sym: "p.F", Sig: FuncSig{Params: []ParamSpec{}, Results: []TypeID{i32}},
-		Attr: AttrNoInline | AttrNoRace, Section: SectionAttr{Kind: 3, Name: ".text.f"},
+		Attr: AttrNoInline | AttrNoRace | AttrUsed, Section: SectionAttr{Kind: 3, Name: ".text.f"},
 		Platform: PlatformAttr{TargetFeatures: "+simd128"},
 	})
 	entry, left, right, join := f.AddBlock(), f.AddBlock(), f.AddBlock(), f.AddBlock()
@@ -81,9 +81,13 @@ func testCGUCodecRoundTrip(t *testing.T, dwarf bool) {
 	f.Block(right).SetTermInlSite(1)
 	v := FuncVarMeta{Name: "result", TypeID: i32, DebugType: dt, ValueID: phi, Loc: loc}
 	f.DebugMeta = &FuncDebugMeta{Name: "F", Loc: loc, RetDebugType: dt, Vars: []FuncVarMeta{v}, InlSites: sites}
+	c.DebugGlobals = []DebugGlobal{{
+		Sym: "p.Table", Name: "Table", TypeID: record, DebugType: dt, Loc: loc,
+	}}
 	if dwarf {
 		c.Debug = &DebugInfo{
 			DWARFVersion: 5, AddrSize: 8, Files: c.SrcFiles, Types: c.DebugTypes,
+			Globals: c.DebugGlobals,
 			Subprograms: []DebugSubprogram{{
 				Sym: "p.F", IsDefined: true, Loc: loc, RetDebugType: dt,
 				Vars: []DebugVar{DebugVar(v)}, InlSites: sites,
@@ -109,7 +113,7 @@ func testCGUCodecRoundTrip(t *testing.T, dwarf bool) {
 		t.Fatal("CGU arenas or metadata changed across the round trip")
 	}
 	fn := got.Func("p.F")
-	if fn.Block(join).Pred(0) != right || fn.Value(phi).Arg(0) != fn.Value(x) || fn.Value(x).Block() != fn.Block(right) {
+	if fn.Block(join).Pred(0) != right || fn.Value(phi).Arg(0).ID != fn.Value(x).ID || fn.Value(x).Block().BlockID() != fn.Block(right).BlockID() {
 		t.Fatal("incorrect predecessor order or stale SSA owner pointers")
 	}
 	opts := ShardOptions{SoloFuncWeight: 1}
@@ -168,12 +172,12 @@ func TestCGUCodecRejectsInvalidInput(t *testing.T) {
 	v := f.AddValue(b, OpConstInt, i32, 1, "")
 	f.SetBlock(b, BlockRet, nil, nil)
 	c.Hash = c.ComputeHash()
-	f.Value(v).AuxInt = 2
+	f.SetValueAuxInt(v, 2)
 	if _, err := EncodeCGU(c); err == nil || !strings.Contains(err.Error(), "stale content hash") {
 		t.Fatalf("encoding with stale hash: %v", err)
 	}
 
-	f.Value(v).Op = numOps
+	f.values[v].op = numOps
 	if err := c.Verify(); err == nil || !strings.Contains(err.Error(), "unknown opcode") {
 		t.Fatalf("verifying unknown opcode: %v", err)
 	}
@@ -223,76 +227,34 @@ func TestCGUCodecRejectsCorruptInput(t *testing.T) {
 	bad = bytes.Clone(payload)
 	bad[len(cguHeader)+2] = 2 // AddrSize = 1 (signed varint)
 	reject(seal(bad))
-	typeCount := len(cguHeader) + 4 + len(c.Hash) // ID("p")+AddrSize(1)+LLVMWideAlign(1)+Hash
+	typeCount := len(cguHeader) + 3 + len(c.Hash)
 	bad = bytes.Clone(payload)
 	clear(bad[typeCount-len(c.Hash) : typeCount])
 	reject(seal(bad))
 	reject(seal(binary.AppendVarint(bytes.Clone(payload[:typeCount]), 1<<32)))
 }
 
-func TestCGUCodecPreservesLLVMWideAlign(t *testing.T) {
-	c := NewCGU("wide", 4)
-	c.SetLLVMWideAlign(8)
-	i64 := c.AddType(PhysI64, 8, 4)
-	f := c.AddFunc(FuncSpec{Sym: "wide.f", Sig: FuncSig{Results: []TypeID{i64}}})
-	b := f.AddBlock()
-	v := f.AddValue(b, OpConstInt, i64, 7, "")
-	f.SetBlock(b, BlockRet, []ValueID{v}, nil)
+func TestCGULLVMI64AlignCodecAndClone(t *testing.T) {
+	c := NewCGU("arm32", 4)
+	c.LLVMI64Align = 8
+	f64 := c.AddType(PhysF64, 8, 4)
+	if got := c.Type(f64).LLVMNaturalAlign(); got != 8 {
+		t.Fatalf("PhysF64.LLVMNaturalAlign = %d, want 8", got)
+	}
+	cloned := c.CloneMutable()
+	if cloned.LLVMI64Align != 8 || cloned.Type(f64).LLVMNaturalAlign() != 8 {
+		t.Fatalf("CloneMutable lost LLVMI64Align: got %d", cloned.LLVMI64Align)
+	}
+	c.Freeze()
 	raw, err := EncodeCGU(c)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("EncodeCGU: %v", err)
 	}
 	got, err := DecodeCGU(raw)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("DecodeCGU: %v", err)
 	}
-	if got.LLVMWideAlign() != 8 {
-		t.Fatalf("decoded LLVMWideAlign = %d, want 8", got.LLVMWideAlign())
-	}
-	if got.Hash != c.ComputeHash() {
-		t.Fatal("LLVMWideAlign did not participate in the canonical hash")
-	}
-
-	plain := NewCGU("wide", 4)
-	plain.AddType(PhysI64, 8, 4)
-	if plain.ComputeHash() == c.ComputeHash() {
-		t.Fatal("hash ignored LLVMWideAlign")
-	}
-
-	for _, bad := range []int64{-1, 3} {
-		c.llvmWideAlign = bad
-		if err := c.Verify(); err == nil {
-			t.Fatalf("Verify accepted LLVMWideAlign %d", bad)
-		}
-		if _, err := EncodeCGU(c); err == nil {
-			t.Fatalf("EncodeCGU accepted LLVMWideAlign %d", bad)
-		}
-	}
-}
-
-func TestShardCGUPreservesLLVMWideAlign(t *testing.T) {
-	c := NewCGU("wide.shards", 4)
-	c.SetLLVMWideAlign(8)
-	i32 := c.AddType(PhysI32, 4, 4)
-	for _, sym := range []string{"wide.a", "wide.b"} {
-		f := c.AddFunc(FuncSpec{Sym: sym, Sig: FuncSig{Results: []TypeID{i32}}})
-		b := f.AddBlock()
-		v := f.AddValue(b, OpConstInt, i32, 1, "")
-		f.SetBlock(b, BlockRet, []ValueID{v}, nil)
-	}
-	shards, err := ShardCGU(c, ShardOptions{SoloFuncWeight: 1})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(shards) < 2 {
-		t.Fatalf("got %d shards, want at least 2", len(shards))
-	}
-	for _, sc := range shards {
-		if sc.LLVMWideAlign() != 8 {
-			t.Fatalf("shard %s LLVMWideAlign = %d, want 8", sc.ID, sc.LLVMWideAlign())
-		}
-	}
-	if shards[0].Hash == shards[1].Hash {
-		t.Fatal("shard hashes unexpectedly match")
+	if got.LLVMI64Align != 8 || got.Type(f64).LLVMNaturalAlign() != 8 {
+		t.Fatalf("DecodeCGU LLVMI64Align = %d, want 8", got.LLVMI64Align)
 	}
 }

@@ -43,6 +43,7 @@ type cframeHeader struct {
 
 // cframeSlab is an unmanaged OS page slab carved into fixed-size cframe blocks.
 type cframeSlab struct {
+	_     rtNotInHeap
 	next  *cframeSlab
 	base  unsafe.Pointer
 	limit uintptr
@@ -53,6 +54,7 @@ type cframeSlab struct {
 // dedicated osAllocPages mappings. cframeHeader sits at offset +32 inside the
 // 48-byte prefix so frame - 16 always points to cframeHeader.
 type cframeLargeNode struct {
+	_     rtNotInHeap
 	prev  *cframeLargeNode
 	next  *cframeLargeNode
 	total uintptr
@@ -117,8 +119,26 @@ func cframeHasHeader() bool { return true }
 func rtAllocZeroed(size uintptr) unsafe.Pointer { return gcAllocObjectNoTrigger(size, false) }
 
 //go:nosplit
+//go:nowritebarrierrec
 func gcAlloc(size uintptr, rtti unsafe.Pointer) unsafe.Pointer {
-	return gcAllocObject(size, rtti != nil && (*rtABIType)(rtti).ptrBytes == 0)
+	if size == 0 {
+		return unsafe.Pointer(&gcZeroBase)
+	}
+	if rtti != nil {
+		rt := (*rtABIType)(rtti)
+		if rt.ptrBytes == 0 {
+			return gcAllocObject(size, true)
+		}
+		if size <= gcMaxSmallSize {
+			p := gcAllocObject(size, false)
+			if rtTypeHasFlatGCData(rt) && rt.size > 0 && size >= rt.size {
+				gcSetSmallHeapBits(p, size, rt)
+			}
+			return p
+		}
+		return gcAllocLargeWithTrigger(gTLS.m, size, false, 0, rtti)
+	}
+	return gcAllocObject(size, false)
 }
 
 //go:nosplit

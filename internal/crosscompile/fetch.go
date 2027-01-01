@@ -20,40 +20,14 @@ import (
 
 const espClangLicenseFile = "XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt"
 
-// checkDownloadAndExtractWasiSDK downloads and extracts WASI SDK.
-func checkDownloadAndExtractWasiSDK(dir string) (wasiSdkRoot string, err error) {
-	wasiSdkRoot = filepath.Join(dir, wasiMacosSubdir)
-
-	// Check if already exists.
-	if _, err := os.Stat(wasiSdkRoot); err == nil {
-		return wasiSdkRoot, nil
-	}
-
-	// Lock the parent directory since extraction publishes into dir.
-	lockPath := dir + ".lock"
-	lockFile, err := acquireLock(lockPath)
-	if err != nil {
-		return "", fmt.Errorf("failed to acquire lock: %w", err)
-	}
-	defer releaseLock(lockFile)
-
-	// Double-check after acquiring lock.
-	if _, err := os.Stat(wasiSdkRoot); err == nil {
-		return wasiSdkRoot, nil
-	}
-
-	err = downloadAndExtractArchive(wasiSdkUrl, dir, "WASI SDK")
-	return wasiSdkRoot, err
-}
-
 // checkDownloadAndExtractESPClang downloads and extracts ESP Clang binaries and libraries.
 func checkDownloadAndExtractESPClang(baseURL, asset, expectedSHA256, dir string) error {
-	return checkDownloadAndExtractESPClangWithConfig(EnvConfig{}, baseURL, asset, expectedSHA256, dir)
+	return checkDownloadAndExtractESPClangWithConfig(EnvConfig{}, baseURL, asset, expectedSHA256, dir, runtime.GOOS)
 }
 
-func checkDownloadAndExtractESPClangWithConfig(cfg EnvConfig, baseURL, asset, expectedSHA256, dir string) error {
+func checkDownloadAndExtractESPClangWithConfig(cfg EnvConfig, baseURL, asset, expectedSHA256, dir, goos string) error {
 	description := "ESP Clang " + strings.TrimSuffix(strings.TrimPrefix(asset, "clang-esp-"), ".tar.xz")
-	return installESPClang(cfg, dir, func(extracted string) error {
+	return installESPClang(cfg, dir, goos, func(extracted string) error {
 		return downloadAndExtractArchiveWithChecksum(baseURL+"/"+asset, extracted, description, expectedSHA256)
 	})
 }
@@ -62,11 +36,11 @@ func checkDownloadAndExtractESPClangWithConfig(cfg EnvConfig, baseURL, asset, ex
 // aliases stored as tar hard links. Extract into a writable per-user cache;
 // installation directories can be read-only (WinGet, DEB and RPM).
 func checkInstallESPClangArchive(archive, expectedSHA256, dir string) error {
-	return checkInstallESPClangArchiveWithConfig(EnvConfig{}, archive, expectedSHA256, dir)
+	return checkInstallESPClangArchiveWithConfig(EnvConfig{}, archive, expectedSHA256, dir, runtime.GOOS)
 }
 
-func checkInstallESPClangArchiveWithConfig(cfg EnvConfig, archive, expectedSHA256, dir string) error {
-	return installESPClang(cfg, dir, func(extracted string) error {
+func checkInstallESPClangArchiveWithConfig(cfg EnvConfig, archive, expectedSHA256, dir, goos string) error {
+	return installESPClang(cfg, dir, goos, func(extracted string) error {
 		actual, err := fileSHA256(archive)
 		if err != nil {
 			return fmt.Errorf("read bundled ESP Clang archive: %w", err)
@@ -84,9 +58,9 @@ func checkInstallESPClangArchiveWithConfig(cfg EnvConfig, archive, expectedSHA25
 	})
 }
 
-func installESPClang(cfg EnvConfig, dir string, extract func(string) error) error {
-	// Check if already exists.
-	if _, err := os.Stat(dir); err == nil {
+func installESPClang(cfg EnvConfig, dir, goos string, extract func(string) error) error {
+	// Check if an intact installation already exists.
+	if usable, err := espClangUsable(dir, goos); err == nil && usable {
 		return nil
 	}
 
@@ -99,7 +73,7 @@ func installESPClang(cfg EnvConfig, dir string, extract func(string) error) erro
 	defer releaseLock(lockFile)
 
 	// Double-check after acquiring lock.
-	if _, err := os.Stat(dir); err == nil {
+	if usable, err := espClangUsable(dir, goos); err == nil && usable {
 		return nil
 	}
 
@@ -113,10 +87,15 @@ func installESPClang(cfg EnvConfig, dir string, extract func(string) error) erro
 		return err
 	}
 
-	// Move esp-clang subdirectory to final destination.
+	// Move esp-clang subdirectory to final destination, replacing any hollow
+	// or incomplete cache directory left behind by interrupted extraction or
+	// external pruning.
 	espClangDir := filepath.Join(tempExtractDir, "esp-clang")
 	if err := installESPClangLicenseWithConfig(cfg, espClangDir); err != nil {
 		return err
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("failed to remove incomplete esp-clang directory: %w", err)
 	}
 	if err := os.Rename(espClangDir, dir); err != nil {
 		return fmt.Errorf("failed to rename esp-clang directory: %w", err)
@@ -166,7 +145,7 @@ func checkDownloadAndExtractLib(url, dstDir, internalArchiveSrcDir string) error
 
 	// Use temporary extraction directory.
 	tempExtractDir := dstDir + ".extract"
-	if err := downloadAndExtractArchive(url, tempExtractDir, description); err != nil {
+	if err := downloadAndExtractArchiveWithPrefix(url, tempExtractDir, description, "", internalArchiveSrcDir); err != nil {
 		return err
 	}
 	defer os.RemoveAll(tempExtractDir)
@@ -244,6 +223,10 @@ func downloadAndExtractArchive(url, destDir, description string) error {
 }
 
 func downloadAndExtractArchiveWithChecksum(url, destDir, description, expectedSHA256 string) error {
+	return downloadAndExtractArchiveWithPrefix(url, destDir, description, expectedSHA256, "")
+}
+
+func downloadAndExtractArchiveWithPrefix(url, destDir, description, expectedSHA256, subdirPrefix string) error {
 	fmt.Fprintf(os.Stderr, "Downloading %s...\n", description)
 
 	tempDir := destDir + ".temp"
@@ -272,15 +255,15 @@ func downloadAndExtractArchiveWithChecksum(url, destDir, description, expectedSH
 	fmt.Fprintf(os.Stderr, "Extracting %s...\n", description)
 	switch {
 	case strings.HasSuffix(filename, ".tar.gz") || strings.HasSuffix(filename, ".tgz"):
-		if err := extractTarGz(localFile, tempDir); err != nil {
+		if err := extractTarGzWithPrefix(localFile, tempDir, subdirPrefix); err != nil {
 			return fmt.Errorf("failed to extract %s archive: %w", description, err)
 		}
 	case strings.HasSuffix(filename, ".tar.xz"):
-		if err := extractTarXz(localFile, tempDir); err != nil {
+		if err := extractTarXzWithPrefix(localFile, tempDir, subdirPrefix); err != nil {
 			return fmt.Errorf("failed to extract %s archive: %w", description, err)
 		}
 	case strings.HasSuffix(filename, ".zip"):
-		if err := extractZip(localFile, tempDir); err != nil {
+		if err := extractZipWithPrefix(localFile, tempDir, subdirPrefix); err != nil {
 			return fmt.Errorf("failed to extract %s archive: %w", description, err)
 		}
 	default:
@@ -360,7 +343,20 @@ func ExtractTarGz(tarGzFile, dest string) error {
 	return extractTarGz(tarGzFile, dest)
 }
 
+func matchesArchiveSubdirPrefix(entryName, prefix string) bool {
+	if prefix == "" {
+		return true
+	}
+	cleanName := path.Clean(strings.TrimPrefix(filepath.ToSlash(entryName), "./"))
+	cleanPrefix := strings.Trim(path.Clean(filepath.ToSlash(prefix)), "/")
+	return cleanName == cleanPrefix || strings.HasPrefix(cleanName, cleanPrefix+"/")
+}
+
 func extractTarGz(tarGzFile, dest string) error {
+	return extractTarGzWithPrefix(tarGzFile, dest, "")
+}
+
+func extractTarGzWithPrefix(tarGzFile, dest, subdirPrefix string) error {
 	file, err := os.Open(tarGzFile)
 	if err != nil {
 		return err
@@ -382,6 +378,9 @@ func extractTarGz(tarGzFile, dest string) error {
 		}
 		if !filepath.IsLocal(header.Name) {
 			return fmt.Errorf("%s: illegal file path", header.Name)
+		}
+		if !matchesArchiveSubdirPrefix(header.Name, subdirPrefix) {
+			continue
 		}
 		target := filepath.Join(dest, filepath.FromSlash(header.Name))
 		switch header.Typeflag {
@@ -438,6 +437,37 @@ func ExtractTarXz(tarXzFile, dest string) error {
 
 func extractTarXz(tarXzFile, dest string) error {
 	return extractTarXzForGOOS(runtime.GOOS, os.Getenv("ProgramFiles"), os.Getenv("SystemRoot"), tarXzFile, dest)
+}
+
+func extractTarXzWithPrefix(tarXzFile, dest, subdirPrefix string) error {
+	if subdirPrefix == "" {
+		return extractTarXz(tarXzFile, dest)
+	}
+	cleanPrefix := strings.Trim(path.Clean(filepath.ToSlash(subdirPrefix)), "/")
+	relPrefix := filepath.FromSlash(cleanPrefix)
+	if cleanPrefix == "" || cleanPrefix == "." || !filepath.IsLocal(relPrefix) {
+		return fmt.Errorf("%s: illegal archive subdir prefix %q", tarXzFile, subdirPrefix)
+	}
+	extractDir, err := os.MkdirTemp(filepath.Dir(dest), ".tarxz-extract-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(extractDir)
+	if err := extractTarXz(tarXzFile, extractDir); err != nil {
+		return err
+	}
+	src := filepath.Join(extractDir, relPrefix)
+	if _, err := os.Stat(src); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	dst := filepath.Join(dest, relPrefix)
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	return os.Rename(src, dst)
 }
 
 func extractTarXzForGOOS(goos, programFiles, systemRoot, tarXzFile, dest string) error {
@@ -534,6 +564,10 @@ func ExtractZip(zipFile, dest string) error {
 }
 
 func extractZip(zipFile, dest string) error {
+	return extractZipWithPrefix(zipFile, dest, "")
+}
+
+func extractZipWithPrefix(zipFile, dest, subdirPrefix string) error {
 	r, err := zip.OpenReader(zipFile)
 	if err != nil {
 		if r != nil {
@@ -546,6 +580,9 @@ func extractZip(zipFile, dest string) error {
 	decompress := func(file *zip.File) error {
 		if !filepath.IsLocal(file.Name) {
 			return fmt.Errorf("unsafe ZIP entry path %q", file.Name)
+		}
+		if !matchesArchiveSubdirPrefix(file.Name, subdirPrefix) {
+			return nil
 		}
 		dstPath := filepath.Join(dest, filepath.FromSlash(file.Name))
 

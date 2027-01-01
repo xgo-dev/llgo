@@ -7,121 +7,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// verifyTypes validates CGU.AddrSize and every physical type record in c.types,
-// including fixed scalar storage widths, PhysPtr width consistency, non-zero
-// scalar-element PhysVec lanes, array/vector element-size multiplication
-// overflow, and struct minimum field-layout size/alignment bounds.
-func (c *CGU) verifyTypes() error {
-	if c == nil {
-		return fmt.Errorf("lir: nil CGU")
-	}
-	if c.AddrSize != 2 && c.AddrSize != 4 && c.AddrSize != 8 {
-		return fmt.Errorf("lir: invalid CGU AddrSize %d (expected 2, 4, or 8)", c.AddrSize)
-	}
-	if c.llvmWideAlign < 0 || (c.llvmWideAlign > 1 && c.llvmWideAlign&(c.llvmWideAlign-1) != 0) {
-		return fmt.Errorf("lir: invalid CGU LLVMWideAlign %d (expected 0 or a power of two)", c.llvmWideAlign)
-	}
-	for i := range c.types {
-		r := &c.types[i]
-		if r.id != TypeID(i) {
-			return fmt.Errorf("lir: type[%d] has mismatched id %d", i, r.id)
-		}
-		if r.kind != PhysVoid && (r.align < 1 || r.align&(r.align-1) != 0) {
-			return fmt.Errorf("lir: type[%d] (%s) has invalid align %d", i, r.kind, r.align)
-		}
-		if r.kind != PhysStruct && len(r.padFields) != 0 {
-			return fmt.Errorf("lir: non-struct type[%d] (%s) has padFields", i, r.kind)
-		}
-		switch r.kind {
-		case PhysVoid:
-			if r.size != 0 {
-				return fmt.Errorf("lir: type[%d] (void) has non-zero size %d", i, r.size)
-			}
-		case PhysI1, PhysI8, PhysI16, PhysI32, PhysI64, PhysF32, PhysF64:
-			wantSize, _ := fixedScalarWidth(r.kind)
-			if r.size != wantSize {
-				return fmt.Errorf("lir: type[%d] (%s) declared size %d != fixed scalar width %d", i, r.kind, r.size, wantSize)
-			}
-		case PhysPtr:
-			validAlign := r.align == c.AddrSize || (c.AddrSize == 2 && r.align == 1)
-			if r.size != c.AddrSize || !validAlign {
-				return fmt.Errorf("lir: type[%d] PhysPtr (size=%d, align=%d) disagrees with CGU AddrSize %d",
-					i, r.size, r.align, c.AddrSize)
-			}
-		case PhysVec, PhysArray:
-			if !c.ValidTypeID(r.elemID) || r.elemID >= r.id || c.types[r.elemID].kind == PhysVoid {
-				return fmt.Errorf("lir: type[%d] (%s) has invalid elem TypeID %d", i, r.kind, r.elemID)
-			}
-			elem := &c.types[r.elemID]
-			if r.kind == PhysVec {
-				if r.arrayLen <= 0 {
-					return fmt.Errorf("lir: type[%d] (vec) requires positive lane count, got %d", i, r.arrayLen)
-				}
-				if elem.kind < PhysI1 || elem.kind > PhysPtr {
-					return fmt.Errorf("lir: type[%d] (vec) requires scalar elem kind, got %s", i, elem.kind)
-				}
-			} else if r.arrayLen < 0 {
-				return fmt.Errorf("lir: type[%d] (%s) has negative len %d", i, r.kind, r.arrayLen)
-			}
-			var wantSize int64
-			if r.arrayLen > 0 && elem.size > 0 {
-				if r.arrayLen > math.MaxInt64/elem.size {
-					return fmt.Errorf("lir: type[%d] (%s) size overflow (%d * %d)", i, r.kind, r.arrayLen, elem.size)
-				}
-				wantSize = r.arrayLen * elem.size
-			}
-			if r.size != wantSize {
-				return fmt.Errorf("lir: type[%d] (%s) declared size %d != %d", i, r.kind, r.size, wantSize)
-			}
-			if r.align < elem.align {
-				return fmt.Errorf("lir: type[%d] (%s) align %d < elem align %d", i, r.kind, r.align, elem.align)
-			}
-		case PhysStruct:
-			if r.size < 0 {
-				return fmt.Errorf("lir: type[%d] (struct) has negative size %d", i, r.size)
-			}
-			if len(r.padFields) != 0 && len(r.padFields) != len(r.fields) {
-				return fmt.Errorf("lir: struct type[%d] padFields len %d != fields len %d", i, len(r.padFields), len(r.fields))
-			}
-			var offset int64
-			var maxFieldAlign int64 = 1
-			for fi, fid := range r.fields {
-				if !c.ValidTypeID(fid) || fid >= r.id || c.types[fid].kind == PhysVoid {
-					return fmt.Errorf("lir: struct type[%d] field %d has invalid TypeID %d", i, fi, fid)
-				}
-				ft := &c.types[fid]
-				fa := int64(1)
-				if !r.packed {
-					fa = max(ft.align, 1)
-					maxFieldAlign = max(maxFieldAlign, fa)
-				}
-				var ok bool
-				offset, ok = alignUpChecked(offset, fa)
-				if !ok || ft.size > math.MaxInt64-offset {
-					return fmt.Errorf("lir: struct type[%d] field %d layout size overflow", i, fi)
-				}
-				offset += ft.size
-			}
-			if !r.packed && r.align < maxFieldAlign {
-				return fmt.Errorf("lir: struct type[%d] align %d < max field align %d", i, r.align, maxFieldAlign)
-			}
-			minSize, ok := alignUpChecked(offset, r.align)
-			if !ok {
-				return fmt.Errorf("lir: struct type[%d] aligned size overflow", i)
-			}
-			if r.size < minSize {
-				return fmt.Errorf("lir: struct type[%d] declared size %d < required layout size %d", i, r.size, minSize)
-			}
-			if r.size%r.align != 0 {
-				return fmt.Errorf("lir: struct type[%d] declared size %d is not a multiple of align %d", i, r.size, r.align)
-			}
-		default:
-			return fmt.Errorf("lir: type[%d] has unknown PhysKind %d", i, r.kind)
-		}
-	}
-	return nil
-}
-
 // Verify enforces Stage 6.5 LIR invariants before Stage 7 backend codegen:
 //   - Valid physical type table (sizes, alignments, array overflow, struct layout bounds);
 //   - Valid globals (unique symbols, valid non-void TypeIDs, alignment, relocs);
@@ -278,7 +163,9 @@ func (c *CGU) VerifyAggregateLimit(maxBytes int64) error {
 				return fmt.Errorf("lir: %s resultSpec[%d] references invalid LogicalType %d", f.Spec.Sym, i, rs.LogicalType)
 			}
 		}
-		for vid, csig := range f.callSigs {
+		for _, ref := range f.callSigRefs {
+			vid := ref.valID
+			csig := f.callSigPool[ref.sigID]
 			for i, p := range csig.Params {
 				if isBadType(p.TypeID) {
 					return typeErr(fmt.Sprintf("%s callSig[%s] param[%d]", f.Spec.Sym, vid, i), p.TypeID)
@@ -303,34 +190,34 @@ func (c *CGU) VerifyAggregateLimit(maxBytes int64) error {
 		}
 		for bi := range f.blocks {
 			b := &f.blocks[bi]
-			for _, vid := range b.values {
+			for _, vid := range f.blockValues(b) {
 				if vid == ssa.NoValue || uint64(vid) >= nValues {
 					return fmt.Errorf("lir: %s %s contains invalid ValueID %s", f.Spec.Sym, ssa.BlockID(bi), vid)
 				}
 				v := &f.values[vid]
-				if isBadType(v.TypeID) {
-					return typeErr(fmt.Sprintf("%s %s %s %v", f.Spec.Sym, ssa.BlockID(bi), v.ID, v.Op), v.TypeID)
+				if isBadType(v.typeID) {
+					return typeErr(fmt.Sprintf("%s %s %s %v", f.Spec.Sym, ssa.BlockID(bi), vid, v.op), v.typeID)
 				}
 				if uint64(v.argOff)+uint64(v.argLen) > nArgs {
-					return fmt.Errorf("lir: %s %s %s operand slice out of range", f.Spec.Sym, ssa.BlockID(bi), v.ID)
+					return fmt.Errorf("lir: %s %s %s operand slice out of range", f.Spec.Sym, ssa.BlockID(bi), vid)
 				}
 				args := f.args[v.argOff : v.argOff+uint32(v.argLen)]
 				for ai, argID := range args {
 					if argID == ssa.NoValue || uint64(argID) >= nValues {
-						return fmt.Errorf("lir: %s %s %s %v arg[%d] has invalid ValueID %s", f.Spec.Sym, ssa.BlockID(bi), v.ID, v.Op, ai, argID)
+						return fmt.Errorf("lir: %s %s %s %v arg[%d] has invalid ValueID %s", f.Spec.Sym, ssa.BlockID(bi), vid, v.op, ai, argID)
 					}
-					if isBadType(f.values[argID].TypeID) {
-						return typeErr(fmt.Sprintf("%s %s %s %v arg[%d]", f.Spec.Sym, ssa.BlockID(bi), v.ID, v.Op, ai), f.values[argID].TypeID)
+					if isBadType(f.values[argID].typeID) {
+						return typeErr(fmt.Sprintf("%s %s %s %v arg[%d]", f.Spec.Sym, ssa.BlockID(bi), vid, v.op, ai), f.values[argID].typeID)
 					}
 				}
 			}
 			if b.kind == BlockRet {
-				for ci, ctrlID := range b.controls {
+				for ci, ctrlID := range f.blockControlsSlice(b) {
 					if ctrlID == ssa.NoValue || uint64(ctrlID) >= nValues {
 						return fmt.Errorf("lir: %s %s BlockRet control[%d] has invalid ValueID %s", f.Spec.Sym, ssa.BlockID(bi), ci, ctrlID)
 					}
-					if isBadType(f.values[ctrlID].TypeID) {
-						return typeErr(fmt.Sprintf("%s %s BlockRet control[%d]", f.Spec.Sym, ssa.BlockID(bi), ci), f.values[ctrlID].TypeID)
+					if isBadType(f.values[ctrlID].typeID) {
+						return typeErr(fmt.Sprintf("%s %s BlockRet control[%d]", f.Spec.Sym, ssa.BlockID(bi), ci), f.values[ctrlID].typeID)
 					}
 				}
 			}
@@ -418,16 +305,24 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 	validVal := func(id ssa.ValueID) bool {
 		return id != ssa.NoValue && uint64(id) < uint64(nValues)
 	}
-	for vid, csig := range f.callSigs {
+	checkedSig := make([]bool, len(f.callSigPool))
+	for _, ref := range f.callSigRefs {
+		vid := ref.valID
 		if !validVal(vid) {
 			return fmt.Errorf("lir: func %s callSig references invalid ValueID %s", f.Spec.Sym, vid)
 		}
-		op := f.values[vid].Op
+		if uint64(ref.sigID) >= uint64(len(f.callSigPool)) {
+			return fmt.Errorf("lir: func %s callSig[%s] has invalid sigID %d", f.Spec.Sym, vid, ref.sigID)
+		}
+		op := f.values[vid].op
 		if op != OpCall && op != OpCallIndirect {
 			return fmt.Errorf("lir: func %s callSig[%s] attached to non-call op %v", f.Spec.Sym, vid, op)
 		}
-		if err := checkFuncSig(c, fmt.Sprintf("func %s callSig[%s]", f.Spec.Sym, vid), csig); err != nil {
-			return err
+		if !checkedSig[ref.sigID] {
+			checkedSig[ref.sigID] = true
+			if err := checkFuncSig(c, fmt.Sprintf("func %s callSig[%s]", f.Spec.Sym, vid), f.callSigPool[ref.sigID]); err != nil {
+				return err
+			}
 		}
 	}
 	isPhysInt := func(k PhysKind) bool {
@@ -451,90 +346,96 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 	for bi := range nBlocks {
 		b := &f.blocks[bi]
 		bid := ssa.BlockID(bi)
+		bvals := f.blockValues(b)
+		bpreds := f.blockPredsSlice(b)
+		bsuccs := f.blockSuccsSlice(b)
+		bctrls := f.blockControlsSlice(b)
+		bcases := f.blockSwCasesSlice(b)
 
 		// Validate every instruction in b before checking block control operands.
 		firstNonPhiSeen := false
-		for _, vid := range b.values {
+		for _, vid := range bvals {
 			if !validVal(vid) {
 				return fmt.Errorf("lir: %s %s contains invalid ValueID %s", f.Spec.Sym, bid, vid)
 			}
 			v := &f.values[vid]
-			if v.Op == OpInvalid {
+			if v.op == OpInvalid {
 				return fmt.Errorf("lir: %s %s %s has OpInvalid", f.Spec.Sym, bid, vid)
 			}
-			if v.Op >= numOps {
-				return fmt.Errorf("lir: %s %s %s has unknown opcode %d", f.Spec.Sym, bid, vid, v.Op)
+			if v.op >= numOps {
+				return fmt.Errorf("lir: %s %s %s has unknown opcode %d", f.Spec.Sym, bid, vid, v.op)
 			}
-			if !c.ValidTypeID(v.TypeID) {
-				return fmt.Errorf("lir: %s %s %s references invalid TypeID %d", f.Spec.Sym, bid, vid, v.TypeID)
+			if !c.ValidTypeID(v.typeID) {
+				return fmt.Errorf("lir: %s %s %s references invalid TypeID %d", f.Spec.Sym, bid, vid, v.typeID)
 			}
 			if uint64(v.argOff)+uint64(v.argLen) > uint64(len(f.args)) {
 				return fmt.Errorf("lir: %s %s %s operand slice [%d:%d] out of range", f.Spec.Sym, bid, vid, v.argOff, uint64(v.argOff)+uint64(v.argLen))
 			}
 			// Validate every operand ValueID in EVERY block (reachable and unreachable),
 			// since ssa.DomTree.VerifySSA inspects dominance on reachable blocks only.
-			for k := range v.NumArgs() {
-				if arg := v.ArgID(k); !validVal(arg) {
+			vargs := f.args[v.argOff : v.argOff+uint32(v.argLen)]
+			for k, arg := range vargs {
+				if !validVal(arg) {
 					return fmt.Errorf("lir: %s %s %s arg[%d] has invalid ValueID %s", f.Spec.Sym, bid, vid, k, arg)
 				}
 			}
 
-			if v.Op == OpPhi {
-				if v.NumArgs() != len(b.preds) {
-					return fmt.Errorf("lir: %s %s %s OpPhi arg count %d != preds %d", f.Spec.Sym, bid, vid, v.NumArgs(), len(b.preds))
+			if v.op == OpPhi {
+				if int(v.argLen) != len(bpreds) {
+					return fmt.Errorf("lir: %s %s %s OpPhi arg count %d != preds %d", f.Spec.Sym, bid, vid, v.argLen, len(bpreds))
 				}
 				continue
 			}
 
-			if v.Op == OpLandingPad {
+			if v.op == OpLandingPad {
 				if firstNonPhiSeen {
 					return fmt.Errorf("lir: %s %s %s OpLandingPad must be first non-Phi instruction", f.Spec.Sym, bid, vid)
 				}
 			}
 			firstNonPhiSeen = true
 
-			switch v.Op {
+			switch v.op {
 			case OpParam:
 				if bi != 0 {
 					return fmt.Errorf("lir: %s %s %s OpParam must reside in entry block b0", f.Spec.Sym, bid, vid)
 				}
-				if v.AuxInt < 0 || v.AuxInt >= int64(len(f.Spec.Sig.Params)) {
-					return fmt.Errorf("lir: %s %s %s OpParam index %d out of range", f.Spec.Sym, bid, vid, v.AuxInt)
+				if v.auxInt < 0 || v.auxInt >= int64(len(f.Spec.Sig.Params)) {
+					return fmt.Errorf("lir: %s %s %s OpParam index %d out of range", f.Spec.Sym, bid, vid, v.auxInt)
 				}
-				if v.AuxInt < 64 {
-					bit := uint64(1) << uint(v.AuxInt)
+				if v.auxInt < 64 {
+					bit := uint64(1) << uint(v.auxInt)
 					if seenParamMask&bit != 0 {
-						return fmt.Errorf("lir: %s duplicate OpParam index %d", f.Spec.Sym, v.AuxInt)
+						return fmt.Errorf("lir: %s duplicate OpParam index %d", f.Spec.Sym, v.auxInt)
 					}
 					seenParamMask |= bit
 				} else {
 					if seenParamIdx == nil {
 						seenParamIdx = make(map[int64]bool)
 					}
-					if seenParamIdx[v.AuxInt] {
-						return fmt.Errorf("lir: %s duplicate OpParam index %d", f.Spec.Sym, v.AuxInt)
+					if seenParamIdx[v.auxInt] {
+						return fmt.Errorf("lir: %s duplicate OpParam index %d", f.Spec.Sym, v.auxInt)
 					}
-					seenParamIdx[v.AuxInt] = true
+					seenParamIdx[v.auxInt] = true
 				}
-				if want := f.Spec.Sig.Params[v.AuxInt].TypeID; v.TypeID != want {
-					return fmt.Errorf("lir: %s %s %s OpParam[%d] TypeID %d != param TypeID %d", f.Spec.Sym, bid, vid, v.AuxInt, v.TypeID, want)
+				if want := f.Spec.Sig.Params[v.auxInt].TypeID; v.typeID != want {
+					return fmt.Errorf("lir: %s %s %s OpParam[%d] TypeID %d != param TypeID %d", f.Spec.Sym, bid, vid, v.auxInt, v.typeID, want)
 				}
 			case OpCall, OpCallIndirect:
-				if v.AuxInt < 0 || v.AuxInt > math.MaxUint8 || !CallConv(v.AuxInt).Valid() {
-					return fmt.Errorf("lir: %s %s %s has unknown CallConv %d", f.Spec.Sym, bid, vid, v.AuxInt)
+				if v.auxInt < 0 || v.auxInt > math.MaxUint8 || !CallConv(v.auxInt).Valid() {
+					return fmt.Errorf("lir: %s %s %s has unknown CallConv %d", f.Spec.Sym, bid, vid, v.auxInt)
 				}
 			case OpResume:
-				if v.NumArgs() != 1 {
-					return fmt.Errorf("lir: %s %s %s OpResume requires 1 exception arg, got %d", f.Spec.Sym, bid, vid, v.NumArgs())
+				if v.argLen != 1 {
+					return fmt.Errorf("lir: %s %s %s OpResume requires 1 exception arg, got %d", f.Spec.Sym, bid, vid, v.argLen)
 				}
 			case OpSelectN:
-				if v.NumArgs() != 1 {
-					return fmt.Errorf("lir: %s %s %s OpSelectN requires 1 arg, got %d", f.Spec.Sym, bid, vid, v.NumArgs())
+				if v.argLen != 1 {
+					return fmt.Errorf("lir: %s %s %s OpSelectN requires 1 arg, got %d", f.Spec.Sym, bid, vid, v.argLen)
 				}
-				srcV := &f.values[v.ArgID(0)]
-				srcPT := c.Type(srcV.TypeID)
+				srcID := vargs[0]
+				srcPT := c.Type(f.values[srcID].typeID)
 				if srcPT.Kind() != PhysStruct && srcPT.Kind() != PhysArray {
-					return fmt.Errorf("lir: %s %s %s OpSelectN[%d] on non-aggregate %s (%s)", f.Spec.Sym, bid, vid, v.AuxInt, srcV.ID, srcPT)
+					return fmt.Errorf("lir: %s %s %s OpSelectN[%d] on non-aggregate %s (%s)", f.Spec.Sym, bid, vid, v.auxInt, srcID, srcPT)
 				}
 			}
 		}
@@ -542,60 +443,60 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 		// Validate BlockKind, successor counts, and control operands.
 		switch b.kind {
 		case BlockPlain:
-			if len(b.controls) != 0 || len(b.succs) != 1 || len(b.swCases) != 0 {
+			if len(bctrls) != 0 || len(bsuccs) != 1 || len(bcases) != 0 {
 				return fmt.Errorf("lir: %s %s BlockPlain requires 0 controls, 1 succ, 0 cases (got %d/%d/%d)",
-					f.Spec.Sym, bid, len(b.controls), len(b.succs), len(b.swCases))
+					f.Spec.Sym, bid, len(bctrls), len(bsuccs), len(bcases))
 			}
-			if uint64(b.succs[0]) < uint64(nBlocks) && len(nonUnwindPreds) > 0 {
-				nonUnwindPreds[b.succs[0]]++
+			if uint64(bsuccs[0]) < uint64(nBlocks) && len(nonUnwindPreds) > 0 {
+				nonUnwindPreds[bsuccs[0]]++
 			}
 		case BlockIf:
-			if len(b.controls) != 1 || len(b.succs) != 2 || len(b.swCases) != 0 {
+			if len(bctrls) != 1 || len(bsuccs) != 2 || len(bcases) != 0 {
 				return fmt.Errorf("lir: %s %s BlockIf requires 1 control, 2 succs, 0 cases (got %d/%d/%d)",
-					f.Spec.Sym, bid, len(b.controls), len(b.succs), len(b.swCases))
+					f.Spec.Sym, bid, len(bctrls), len(bsuccs), len(bcases))
 			}
-			if !validVal(b.controls[0]) || c.types[f.values[b.controls[0]].TypeID].kind != PhysI1 {
-				return fmt.Errorf("lir: %s %s BlockIf control %s must have type i1", f.Spec.Sym, bid, b.controls[0])
+			if !validVal(bctrls[0]) || c.types[f.values[bctrls[0]].typeID].kind != PhysI1 {
+				return fmt.Errorf("lir: %s %s BlockIf control %s must have type i1", f.Spec.Sym, bid, bctrls[0])
 			}
-			for _, s := range b.succs {
+			for _, s := range bsuccs {
 				if uint64(s) < uint64(nBlocks) && len(nonUnwindPreds) > 0 {
 					nonUnwindPreds[s]++
 				}
 			}
 		case BlockSwitch:
-			if len(b.controls) != 1 || len(b.succs) != 1+len(b.swCases) {
+			if len(bctrls) != 1 || len(bsuccs) != 1+len(bcases) {
 				return fmt.Errorf("lir: %s %s BlockSwitch invalid shape (controls=%d succs=%d cases=%d)",
-					f.Spec.Sym, bid, len(b.controls), len(b.succs), len(b.swCases))
+					f.Spec.Sym, bid, len(bctrls), len(bsuccs), len(bcases))
 			}
-			if !validVal(b.controls[0]) || !isPhysInt(c.types[f.values[b.controls[0]].TypeID].kind) {
-				return fmt.Errorf("lir: %s %s BlockSwitch tag %s must be integer", f.Spec.Sym, bid, b.controls[0])
+			if !validVal(bctrls[0]) || !isPhysInt(c.types[f.values[bctrls[0]].typeID].kind) {
+				return fmt.Errorf("lir: %s %s BlockSwitch tag %s must be integer", f.Spec.Sym, bid, bctrls[0])
 			}
-			seenCases := make(map[int64]struct{}, len(b.swCases))
-			for _, cv := range b.swCases {
+			seenCases := make(map[int64]struct{}, len(bcases))
+			for _, cv := range bcases {
 				if _, dup := seenCases[cv]; dup {
 					return fmt.Errorf("lir: %s %s BlockSwitch duplicate case %d", f.Spec.Sym, bid, cv)
 				}
 				seenCases[cv] = struct{}{}
 			}
-			for _, s := range b.succs {
+			for _, s := range bsuccs {
 				if uint64(s) < uint64(nBlocks) && len(nonUnwindPreds) > 0 {
 					nonUnwindPreds[s]++
 				}
 			}
 		case BlockInvoke:
-			if len(b.succs) != 2 || len(b.swCases) != 0 {
+			if len(bsuccs) != 2 || len(bcases) != 0 {
 				return fmt.Errorf("lir: %s %s BlockInvoke requires 2 succs [normal, unwind] and 0 cases (got succs=%d cases=%d)",
-					f.Spec.Sym, bid, len(b.succs), len(b.swCases))
+					f.Spec.Sym, bid, len(bsuccs), len(bcases))
 			}
-			if len(b.controls) != 1 || !validVal(b.controls[0]) {
+			if len(bctrls) != 1 || !validVal(bctrls[0]) {
 				return fmt.Errorf("lir: %s %s BlockInvoke requires 1 call control value", f.Spec.Sym, bid)
 			}
-			callVal := &f.values[b.controls[0]]
-			if callVal.BlockID != bid || (callVal.Op != OpCall && callVal.Op != OpCallIndirect) {
+			callVal := &f.values[bctrls[0]]
+			if callVal.blockID != bid || (callVal.op != OpCall && callVal.op != OpCallIndirect) {
 				return fmt.Errorf("lir: %s %s BlockInvoke control %s must be OpCall/OpCallIndirect in %s",
-					f.Spec.Sym, bid, b.controls[0], bid)
+					f.Spec.Sym, bid, bctrls[0], bid)
 			}
-			normID, unwindID := b.succs[0], b.succs[1]
+			normID, unwindID := bsuccs[0], bsuccs[1]
 			if uint64(normID) >= uint64(nBlocks) || uint64(unwindID) >= uint64(nBlocks) {
 				return fmt.Errorf("lir: %s %s BlockInvoke targets (%s, %s) out of range", f.Spec.Sym, bid, normID, unwindID)
 			}
@@ -606,19 +507,19 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 			if invokeDefs == nil {
 				invokeDefs = make(map[ssa.ValueID]invokeDef)
 			}
-			invokeDefs[b.controls[0]] = invokeDef{block: bid, normal: normID}
+			invokeDefs[bctrls[0]] = invokeDef{block: bid, normal: normID}
 		case BlockRet:
-			if len(b.succs) != 0 || len(b.swCases) != 0 || len(b.controls) != len(f.Spec.Sig.Results) {
+			if len(bsuccs) != 0 || len(bcases) != 0 || len(bctrls) != len(f.Spec.Sig.Results) {
 				return fmt.Errorf("lir: %s %s BlockRet invalid return shape (controls=%d want=%d succs=%d)",
-					f.Spec.Sym, bid, len(b.controls), len(f.Spec.Sig.Results), len(b.succs))
+					f.Spec.Sym, bid, len(bctrls), len(f.Spec.Sig.Results), len(bsuccs))
 			}
-			for ri, rv := range b.controls {
-				if !validVal(rv) || f.values[rv].TypeID != f.Spec.Sig.Results[ri] {
+			for ri, rv := range bctrls {
+				if !validVal(rv) || f.values[rv].typeID != f.Spec.Sig.Results[ri] {
 					return fmt.Errorf("lir: %s %s BlockRet result[%d] type mismatch", f.Spec.Sym, bid, ri)
 				}
 			}
 		case BlockUnreachable:
-			if len(b.controls) != 0 || len(b.succs) != 0 || len(b.swCases) != 0 {
+			if len(bctrls) != 0 || len(bsuccs) != 0 || len(bcases) != 0 {
 				return fmt.Errorf("lir: %s %s BlockUnreachable requires 0 controls, 0 succs, 0 cases", f.Spec.Sym, bid)
 			}
 		default:
@@ -633,8 +534,8 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 		b := &f.blocks[bi]
 		bid := ssa.BlockID(bi)
 		var firstNonPhi Op
-		for _, vid := range b.values {
-			if op := f.values[vid].Op; op != OpPhi {
+		for _, vid := range f.blockValues(b) {
+			if op := f.values[vid].op; op != OpPhi {
 				firstNonPhi = op
 				break
 			}
@@ -685,7 +586,7 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 			if !dt.Dominates(inv.normal, useBlk) {
 				return false
 			}
-			for _, p := range f.blocks[inv.normal].preds {
+			for _, p := range f.blockPredsSlice(&f.blocks[inv.normal]) {
 				if !reachable[p] {
 					continue
 				}
@@ -698,16 +599,17 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 
 		for _, u := range rpo {
 			ub := &f.blocks[u]
-			for _, vid := range ub.values {
+			upreds := f.blockPredsSlice(ub)
+			for _, vid := range f.blockValues(ub) {
 				v := &f.values[vid]
-				if v.Op == OpPhi {
-					for k := range v.NumArgs() {
-						arg := v.ArgID(k)
+				vargs := f.args[v.argOff : v.argOff+uint32(v.argLen)]
+				if v.op == OpPhi {
+					for k, arg := range vargs {
 						inv, isInv := invokeDefs[arg]
 						if !isInv {
 							continue
 						}
-						pred := ub.preds[k]
+						pred := upreds[k]
 						if !reachable[pred] {
 							continue
 						}
@@ -721,15 +623,14 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 					}
 					continue
 				}
-				for k := range v.NumArgs() {
-					arg := v.ArgID(k)
+				for _, arg := range vargs {
 					if inv, isInv := invokeDefs[arg]; isInv && !normalEdgeDominatesBlock(inv, u) {
 						return fmt.Errorf("lir: %s %s %s uses invoke result %s outside its normal continuation %s",
 							f.Spec.Sym, u, vid, arg, inv.normal)
 					}
 				}
 			}
-			for ci, ctrl := range ub.controls {
+			for ci, ctrl := range f.blockControlsSlice(ub) {
 				if ub.kind == BlockInvoke && ci == 0 {
 					continue // The invoke terminator itself references its call value.
 				}

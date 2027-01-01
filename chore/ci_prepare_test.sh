@@ -976,21 +976,42 @@ with tempfile.TemporaryDirectory() as td:
     cdir = os.path.join(td, "cache")
     os.makedirs(os.path.join(cdir, "olddir"), exist_ok=True)
     os.makedirs(os.path.join(cdir, "newdir"), exist_ok=True)
-    oldf = os.path.join(cdir, "olddir", "stale.bin")
-    with open(oldf, "wb") as fh:
-        fh.write(b"x" * (2 * 1024 * 1024))
+    cc_bin = os.path.join(cdir, "crosscompile", "esp-clang-test", "bin")
+    os.makedirs(cc_bin, exist_ok=True)
+    # 1) A >1 MB crosscompile/ dir plus a small (<1 MB) stale file outside
+    # crosscompile/ must NOT trigger pruning when MAX_MB=1.
+    small_oldf = os.path.join(cdir, "olddir", "small-stale.bin")
+    with open(small_oldf, "wb") as fh:
+        fh.write(b"s" * 1024)
+    cc_clang = os.path.join(cc_bin, "clang-23")
+    with open(cc_clang, "wb") as fh:
+        fh.write(b"c" * (2 * 1024 * 1024))
+    os.symlink("clang-23", os.path.join(cc_bin, "clang"))
     mark = os.path.join(td, "cache.mark")
     open(mark, "wb").close()
-    os.utime(oldf, (1700000000, 1700000000))
+    os.utime(small_oldf, (1700000000, 1700000000))
+    os.utime(cc_clang, (1700000000, 1700000000))
     os.utime(mark, (1700000100, 1700000100))
     newf = os.path.join(cdir, "newdir", "fresh.bin")
     with open(newf, "wb") as fh:
         fh.write(b"y" * 1024)
     os.utime(newf, (1700000200, 1700000200))
     subprocess.run(["bash", os.path.join(root, "chore/ci_prune_cache.sh"), cdir, mark, "1"], check=True)
+    assert os.path.exists(small_oldf), "large crosscompile/ must not trigger pruning when prunable cache is <= MAX_MB"
+    assert os.path.exists(os.path.join(cc_bin, "clang")), "crosscompile toolchain files must be preserved"
+
+    # 2) Adding a >1 MB stale file outside crosscompile/ pushes prunable size
+    # over MAX_MB=1, pruning stale files while preserving fresh files and crosscompile/.
+    oldf = os.path.join(cdir, "olddir", "stale.bin")
+    with open(oldf, "wb") as fh:
+        fh.write(b"x" * (2 * 1024 * 1024))
+    os.utime(oldf, (1700000000, 1700000000))
+    subprocess.run(["bash", os.path.join(root, "chore/ci_prune_cache.sh"), cdir, mark, "1"], check=True)
+    assert not os.path.exists(small_oldf), "small stale file must be pruned once prunable cache exceeds threshold"
     assert not os.path.exists(oldf), "stale file must be pruned when over threshold"
     assert not os.path.exists(os.path.join(cdir, "olddir")), "empty stale dir must be pruned"
     assert os.path.exists(newf), "fresh file newer than mark must be preserved"
+    assert os.path.exists(os.path.join(cc_bin, "clang")), "crosscompile toolchain files must never be pruned"
 print("PASS [ci.yml cache parity & ci_prune_cache.sh]: verified")
 
 # 10) Bash 3.2 compatibility & syntax check for every `shell: bash` run block in ci.yml.

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -286,6 +287,8 @@ func IsLocalPanicValue(v Value) bool {
 	case OpIntrinsic:
 		name := v.SymName()
 		return name == "unsafe.Slice" || name == "unsafe.String"
+	case OpCall:
+		return rtcontract.IntrinsicMayPanic(v.SymName())
 	case OpDiv, OpRem, OpShl, OpShr, OpConvert, OpCmpEQ, OpCmpNE:
 		var arg0T, arg1T Type
 		var arg0IsNil, hasArg1, arg1IsNil, arg1IsConst bool

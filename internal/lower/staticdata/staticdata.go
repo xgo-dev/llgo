@@ -27,6 +27,8 @@ type Options struct {
 	Types               *typelayout.Mapper // Optional shared Stage 6 physical type mapper
 	Target              *target.Spec       // Used to build a target-aware mapper when Types is nil
 	DisableTLS          bool               // Downgrade //llgointernal:tls globals to plain globals on targets without native TLS (Wasm/baremetal)
+	ResolveTypeSym      func(goir.Type) string
+	ResolveITabSym      func(iface, concrete goir.Type) string
 }
 
 // NewFuncValGlobal constructs the canonical read-only Go *funcval descriptor
@@ -62,7 +64,7 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 		return fmt.Errorf("staticdata: pkg.AddrSize %d disagrees with CGU.AddrSize %d", pkg.AddrSize(), cgu.AddrSize)
 	}
 
-	b := newBuilder(pkg, cgu, opts.Types, opts.Target, opts.HideInternalSymbols, opts.DisableTLS)
+	b := newBuilder(pkg, cgu, opts.Types, opts.Target, opts.HideInternalSymbols, opts.DisableTLS, opts.ResolveTypeSym, opts.ResolveITabSym)
 	embedsByVar := make(map[string][]goir.EmbedBlob)
 	for i := range pkg.NumEmbeds() {
 		eb := pkg.Embed(i)
@@ -100,10 +102,12 @@ type builder struct {
 	addrSize            int64
 	hideInternalSymbols bool
 	disableTLS          bool
+	resolveTypeSym      func(goir.Type) string
+	resolveITabSym      func(iface, concrete goir.Type) string
 	seenSyms            map[string]bool
 }
 
-func newBuilder(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper, spec *target.Spec, hideInternalSymbols, disableTLS bool) *builder {
+func newBuilder(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper, spec *target.Spec, hideInternalSymbols, disableTLS bool, resolveTypeSym func(goir.Type) string, resolveITabSym func(iface, concrete goir.Type) string) *builder {
 	seen := make(map[string]bool, len(cgu.Globals)+pkg.NumGlobals()+pkg.NumEmbeds()+1)
 	for i := range cgu.Globals {
 		seen[cgu.Globals[i].Sym] = true
@@ -117,6 +121,8 @@ func newBuilder(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper, spec *ta
 		addrSize:            cgu.AddrSize,
 		hideInternalSymbols: hideInternalSymbols,
 		disableTLS:          disableTLS,
+		resolveTypeSym:      resolveTypeSym,
+		resolveITabSym:      resolveITabSym,
 		seenSyms:            seen,
 	}
 }
@@ -169,9 +175,9 @@ func (b *builder) internFuncVal(fnSym string) string {
 	return sym
 }
 
-func (b *builder) toLIRRelocs(rs []goir.GlobalReloc) []lir.Reloc {
+func (b *builder) toLIRRelocs(rs []goir.GlobalReloc) ([]lir.Reloc, error) {
 	if len(rs) == 0 {
-		return nil
+		return nil, nil
 	}
 	out := make([]lir.Reloc, len(rs))
 	for i, r := range rs {
@@ -182,15 +188,28 @@ func (b *builder) toLIRRelocs(rs []goir.GlobalReloc) []lir.Reloc {
 			sym = b.internFuncVal(r.Sym)
 		case goir.GlobalRelocFuncAddr:
 			kind = lir.RelocAbsFuncPtr
+		case goir.GlobalRelocTypeDesc:
+			if b.resolveTypeSym == nil {
+				return nil, fmt.Errorf("staticdata: missing ResolveTypeSym for GlobalRelocTypeDesc (TypeID %d)", r.TypeID)
+			}
+			sym = b.resolveTypeSym(b.pkg.Type(r.TypeID))
+		case goir.GlobalRelocITab:
+			if b.resolveITabSym == nil {
+				return nil, fmt.Errorf("staticdata: missing ResolveITabSym for GlobalRelocITab (IfaceTypeID %d, TypeID %d)", r.IfaceTypeID, r.TypeID)
+			}
+			sym = b.resolveITabSym(b.pkg.Type(r.IfaceTypeID), b.pkg.Type(r.TypeID))
 		}
 		out[i] = lir.Reloc{Offset: r.Offset, Sym: sym, Addend: r.Addend, Kind: kind}
 	}
-	return out
+	return out, nil
 }
 
 func (b *builder) globalLinkage(sym string, hasStaticData, isConst, isInternal bool) lir.Linkage {
-	if isInternal || sym == "runtime.rtLocalSymProbeAnchor" {
+	if sym == "runtime.rtLocalSymProbeAnchor" {
 		return lir.LinkInternal
+	}
+	if isInternal {
+		return lir.LinkPrivate
 	}
 	pkgPath := b.pkg.PkgPath()
 	if pkgPath != "" && !hasStaticData && !isConst && sym != "__llgo_cfence_safe_token" && !strings.HasPrefix(sym, pkgPath+".") {
@@ -277,10 +296,12 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 		}
 		return b.emitStringGlobal(g.Sym, []byte(overrideVal), g.Const, g.Weak, g.Align, tlsModel, section)
 	}
-	if g.ElemCount == 0 {
+	if g.ElemCount == 0 && !g.Internal {
 		switch goType.Kind() {
 		case goir.TypeString:
-			return b.emitStringGlobal(g.Sym, g.DataCopy(), g.Const, g.Weak, g.Align, tlsModel, section)
+			if g.RelocsLen() == 0 {
+				return b.emitStringGlobal(g.Sym, g.DataCopy(), g.Const, g.Weak, g.Align, tlsModel, section)
+			}
 		case goir.TypeSlice:
 			return b.emitSliceGlobal(g, goType, tlsModel, section)
 		case goir.TypeStruct:
@@ -299,7 +320,10 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 	}
 	pt := b.cgu.Type(physTID)
 	data := g.DataCopy()
-	relocs := b.toLIRRelocs(g.RelocsCopy())
+	relocs, err := b.toLIRRelocs(g.RelocsCopy())
+	if err != nil {
+		return fmt.Errorf("staticdata: global %q: %w", g.Sym, err)
+	}
 	if int64(len(data)) > pt.Size() {
 		return fmt.Errorf("staticdata: global %q data len %d exceeds type size %d", g.Sym, len(data), pt.Size())
 	}
@@ -372,7 +396,10 @@ func (b *builder) emitSliceGlobal(g goir.Global, goType goir.Type, tls lir.TLSMo
 		align = int32(b.wordSize)
 	}
 	content := g.DataCopy()
-	elemRelocs := b.toLIRRelocs(g.RelocsCopy())
+	elemRelocs, err := b.toLIRRelocs(g.RelocsCopy())
+	if err != nil {
+		return fmt.Errorf("staticdata: slice global %q: %w", g.Sym, err)
+	}
 	var hdr []byte
 	var relocs []lir.Reloc
 	if len(elemRelocs) == 1 && elemRelocs[0].Offset == 0 && int64(len(content)) == 3*b.wordSize {
@@ -429,7 +456,7 @@ func (b *builder) lowerEmbed(eb goir.EmbedBlob) error {
 	payload := eb.DataCopy()
 	return b.addGlobal(lir.Global{
 		Sym: eb.Sym, TypeID: tm.InternArrayType(tm.I8T, int64(len(payload))),
-		Linkage: lir.LinkInternal, Vis: lir.VisHidden, Const: true, Align: 1, Data: payload,
+		Linkage: lir.LinkPrivate, Vis: lir.VisHidden, Const: true, Align: 1, Data: payload,
 	})
 }
 

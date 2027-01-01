@@ -52,9 +52,6 @@ func TestAutoPGOOptLevelPromotionFromLoadedEntryPkg(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepareFrontendAndIPA (no pgo): %v", err)
 	}
-	if prepNoPGO.pgoUnbind != nil {
-		prepNoPGO.pgoUnbind()
-	}
 	if prepNoPGO.optLevel != build.OptOs {
 		t.Fatalf("optLevel without default.pgo = %v, want OptOs", prepNoPGO.optLevel)
 	}
@@ -79,9 +76,6 @@ func TestAutoPGOOptLevelPromotionFromLoadedEntryPkg(t *testing.T) {
 	if err != nil {
 		t.Fatalf("prepareFrontendAndIPA (with pgo): %v", err)
 	}
-	if prepWithPGO.pgoUnbind != nil {
-		prepWithPGO.pgoUnbind()
-	}
 	if prepWithPGO.optLevel != build.OptO2 {
 		t.Fatalf("optLevel with cmd/tool/default.pgo = %v, want OptO2", prepWithPGO.optLevel)
 	}
@@ -92,9 +86,6 @@ func TestAutoPGOOptLevelPromotionFromLoadedEntryPkg(t *testing.T) {
 	prepExplicit, err := drv.prepareFrontendAndIPA(context.Background(), explicitCfg, []string{"example.org/m/cmd/tool"}, drv.diskCache, sched, &BuildMetrics{}, newTraceRecorder(false))
 	if err != nil {
 		t.Fatalf("prepareFrontendAndIPA (explicit Os): %v", err)
-	}
-	if prepExplicit.pgoUnbind != nil {
-		prepExplicit.pgoUnbind()
 	}
 	if prepExplicit.optLevel != build.OptOs {
 		t.Fatalf("explicit OptOs with default.pgo = %v, want OptOs", prepExplicit.optLevel)

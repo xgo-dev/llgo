@@ -22,7 +22,7 @@ func TestResolveBaremetalLibcSkipsTargetsWithoutLibc(t *testing.T) {
 		{"host target", hostSpec},
 		{"baremetal without libc/rtlib", bareNoLibc},
 	} {
-		got, err := resolveBaremetalLibc(tc.spec, build.Config{})
+		got, err := resolveBaremetalLibc(tc.spec, build.Config{}, nil)
 		if err != nil {
 			t.Fatalf("%s: unexpected error: %v", tc.name, err)
 		}
@@ -36,7 +36,7 @@ func TestResolveBaremetalLibcSkipsExplicitCRTNone(t *testing.T) {
 	// A target that declares a libc must still stay libc-free when the caller
 	// forces -crt=none; the check must return before crosscompile is invoked.
 	spec := &target.Spec{Triple: "riscv32-esp-elf", GOOS: "none", Libc: "newlib-esp32", BuildTags: []string{"baremetal"}}
-	got, err := resolveBaremetalLibc(spec, build.Config{CRTMode: build.CRTNone})
+	got, err := resolveBaremetalLibc(spec, build.Config{CRTMode: build.CRTNone}, nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}

@@ -88,6 +88,14 @@ func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) stri
 		e.ensurePromotedMethodWrapper(m)
 	}
 	if !m.isValRecv {
+		if concreteT.Valid() && concreteT.Kind() == goir.TypePointer && !e.isDirectIface(concreteT) &&
+			m.sig != 0 && uint64(m.sig) < uint64(e.pkg.NumTypes()) {
+			fnSig := e.pkg.Type(m.sig)
+			sigHasRecv := !m.sigNoRecv
+			if fnSig.Valid() && fnSig.Kind() == goir.TypeFunc && (!sigHasRecv || fnSig.NumParams() >= 1) {
+				return e.ensureIndirectPtrRecvThunk(m.sym, fnSig, sigHasRecv)
+			}
+		}
 		return m.sym
 	}
 	if m.sig == 0 || uint64(m.sig) >= uint64(e.pkg.NumTypes()) {
@@ -119,6 +127,9 @@ func (e *emitter) methodIfaceCallSym(concreteT goir.Type, m concreteMethod) stri
 	}
 	if !recvT.Valid() {
 		return m.sym
+	}
+	if concreteT.Valid() && concreteT.Kind() == goir.TypePointer && !e.isDirectIface(concreteT) {
+		return e.ensureIndirectPtrValueRecvThunk(m.sym, m.name, recvT, fnSig, sigHasRecv)
 	}
 	return e.ensurePromotedPtrValueRecvThunk(m.sym, m.name, recvT, fnSig, sigHasRecv)
 }
@@ -519,12 +530,146 @@ func (e *emitter) emitItables() {
 			boxedMethodsByRecv[recv][mname] = impl.ConcreteMethod
 		}
 	}
+	seenBoxedPair := make(map[[2]goir.TypeID]bool)
+	addBoxedItab := func(dstT, srcT goir.Type) {
+		if !dstT.Valid() || dstT.Kind() != goir.TypeInterface || dstT.NumMethods() == 0 {
+			return
+		}
+		if !srcT.Valid() || srcT.Kind() == goir.TypeInterface {
+			return
+		}
+		pair := [2]goir.TypeID{dstT.ID(), srcT.ID()}
+		if seenBoxedPair[pair] {
+			return
+		}
+		seenBoxedPair[pair] = true
+		recvKey := typeMethodSetKey(srcT)
+		var matched []string
+		if recvKey != "" {
+			if ic, ok := concreteByRecv[recvKey]; ok {
+				matched, _ = e.matchInterfaceMethods(dstT, ic)
+			}
+		} else if ic, ok := concreteByTypeKey[e.typeKey(srcT)]; ok {
+			matched, _ = e.matchInterfaceMethods(dstT, ic)
+		}
+		if matched == nil && recvKey != "" {
+			ic := concreteByRecv[recvKey]
+			cand := make([]string, 0, dstT.NumMethods())
+			okAll := true
+			for mi := range dstT.NumMethods() {
+				m := dstT.Method(mi)
+				mPkg := m.PkgPath
+				if mPkg == "" {
+					mPkg = e.pkg.PkgPath()
+				}
+				if e.isNoInterfaceMethod(recvKey, m.Name, mPkg) {
+					okAll = false
+					break
+				}
+				if !e.isLiveIfaceMethod(dstT, mi) {
+					cand = append(cand, "")
+					continue
+				}
+				if ic != nil {
+					if cm, ok := ic.methods[methodKey(m.Name, mPkg)]; ok && cm.sig != 0 {
+						cand = append(cand, e.methodIfaceCallSym(srcT, cm))
+						continue
+					}
+				}
+				rawSym := boxedMethodsByRecv[recvKey][m.Name]
+				promotedFromVal := false
+				if rawSym == "" && strings.HasPrefix(recvKey, "*") {
+					if vs := boxedMethodsByRecv[recvKey[1:]][m.Name]; vs != "" {
+						rawSym = vs
+						promotedFromVal = true
+					}
+				}
+				if rawSym == "" {
+					// Match parseMethodSym and goir.canonicalFuncSym:
+					// both value and pointer receivers use "(recvKey).Method".
+					rawSym = "(" + recvKey + ")." + m.Name
+				}
+				if rawSym == "" || e.noInterfaceSyms[rawSym] {
+					okAll = false
+					break
+				}
+				ifnSym := rawSym
+				isDirect := e.isDirectIface(srcT)
+				switch {
+				case promotedFromVal && srcT.Kind() == goir.TypePointer && srcT.Elem().Valid() && !isDirect:
+					ifnSym = e.ensureIndirectPtrValueRecvThunk(rawSym, m.Name, srcT.Elem(), dstT.MethodSig(mi), false)
+				case promotedFromVal && srcT.Kind() == goir.TypePointer && srcT.Elem().Valid():
+					ifnSym = e.ensurePromotedPtrValueRecvThunk(rawSym, m.Name, srcT.Elem(), dstT.MethodSig(mi), false)
+				case strings.HasPrefix(recvKey, "*") && !isDirect:
+					ifnSym = e.ensureIndirectPtrRecvThunk(rawSym, dstT.MethodSig(mi), false)
+				case !strings.HasPrefix(recvKey, "*") && !isDirect:
+					ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT, dstT.MethodSig(mi), false)
+				case !strings.HasPrefix(recvKey, "*") && e.isDirectIfaceAggregate(srcT):
+					ifnSym = e.ensureDirectIfaceValueRecvThunk(rawSym, srcT, dstT.MethodSig(mi), false)
+				}
+				cand = append(cand, ifnSym)
+			}
+			if okAll {
+				matched = cand
+			}
+		}
+		if matched == nil && recvKey == "" {
+			// Anonymous struct (or pointer to anonymous struct) boxed into a
+			// non-empty interface (e.g. net/http `struct{ io.Reader }`).
+			// Match synthesized promoted wrappers in pkg by exact receiver type.
+			cand := make([]string, 0, dstT.NumMethods())
+			okAll := true
+			for mi := range dstT.NumMethods() {
+				m := dstT.Method(mi)
+				if !e.isLiveIfaceMethod(dstT, mi) {
+					cand = append(cand, "")
+					continue
+				}
+				mSig := dstT.MethodSig(mi)
+				var rawSym string
+				for fi2 := range e.pkg.NumFuncs() {
+					f := e.pkg.FuncAt(fi2)
+					if !f.IsDefined() || f.IsNoInterface() {
+						continue
+					}
+					_, mname, ok := parseMethodSym(f.Sym())
+					if !ok || mname != m.Name {
+						continue
+					}
+					fsig := f.Sig()
+					if fsig.NumParams() > 0 && fsig.Param(0).Identical(srcT) && methodSigMatches(fsig, mSig) {
+						rawSym = f.Sym()
+						break
+					}
+				}
+				if rawSym == "" {
+					okAll = false
+					break
+				}
+				ifnSym := rawSym
+				if srcT.Kind() == goir.TypePointer && !e.isDirectIface(srcT) {
+					ifnSym = e.ensureIndirectPtrRecvThunk(rawSym, mSig, false)
+				} else if srcT.Kind() != goir.TypePointer && !e.isDirectIface(srcT) {
+					ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT, mSig, false)
+				} else if srcT.Kind() != goir.TypePointer && e.isDirectIfaceAggregate(srcT) {
+					ifnSym = e.ensureDirectIfaceValueRecvThunk(rawSym, srcT, mSig, false)
+				}
+				cand = append(cand, ifnSym)
+			}
+			if okAll {
+				matched = cand
+			}
+		}
+		if matched != nil {
+			addReq(itabReq{
+				sym: "rtti.itab." + e.typeKey(dstT) + "." + e.typeKey(srcT), ifaceSym: e.typeSym(dstT),
+				concreteSym: e.typeSym(srcT), ifaceT: dstT, concreteT: srcT, hash: typeHash32(e.typeDesc(srcT)), methods: matched,
+			})
+		}
+	}
 	for fi := range e.pkg.NumFuncs() {
 		fn := e.pkg.FuncAt(fi)
-		if !fn.IsDefined() {
-			continue
-		}
-		if e.liveFuncs != nil && !e.liveFuncs[fn.Sym()] {
+		if !fn.IsDefined() || (e.liveFuncs != nil && !e.liveFuncs[fn.Sym()]) {
 			continue
 		}
 		for bi := range fn.NumBlocks() {
@@ -538,133 +683,26 @@ func (e *emitter) emitItables() {
 				if dstT.IsTuple() && dstT.NumTupleElems() > 0 {
 					dstT = dstT.TupleElem(0)
 				}
-				if !dstT.Valid() || dstT.Kind() != goir.TypeInterface || dstT.NumMethods() == 0 {
-					continue
-				}
 				var srcT goir.Type
 				if v.AuxType() != 0 && uint64(v.AuxType()) < uint64(e.pkg.NumTypes()) {
 					srcT = e.pkg.Type(v.AuxType())
 				} else if v.NumArgs() >= 1 {
 					srcT = v.Arg(0).Type()
 				}
-				if !srcT.Valid() || srcT.Kind() == goir.TypeInterface {
-					continue
-				}
-				recvKey := typeMethodSetKey(srcT)
-				var matched []string
-				if recvKey != "" {
-					if ic, ok := concreteByRecv[recvKey]; ok {
-						matched, _ = e.matchInterfaceMethods(dstT, ic)
-					}
-				} else if ic, ok := concreteByTypeKey[e.typeKey(srcT)]; ok {
-					matched, _ = e.matchInterfaceMethods(dstT, ic)
-				}
-				if matched == nil && recvKey != "" {
-					ic := concreteByRecv[recvKey]
-					cand := make([]string, 0, dstT.NumMethods())
-					okAll := true
-					for mi := range dstT.NumMethods() {
-						m := dstT.Method(mi)
-						mPkg := m.PkgPath
-						if mPkg == "" {
-							mPkg = e.pkg.PkgPath()
-						}
-						if e.isNoInterfaceMethod(recvKey, m.Name, mPkg) {
-							okAll = false
-							break
-						}
-						if !e.isLiveIfaceMethod(dstT, mi) {
-							cand = append(cand, "")
-							continue
-						}
-						if ic != nil {
-							if cm, ok := ic.methods[methodKey(m.Name, mPkg)]; ok && cm.sig != 0 {
-								cand = append(cand, e.methodIfaceCallSym(srcT, cm))
-								continue
-							}
-						}
-						rawSym := boxedMethodsByRecv[recvKey][m.Name]
-						promotedFromVal := false
-						if rawSym == "" && strings.HasPrefix(recvKey, "*") {
-							if vs := boxedMethodsByRecv[recvKey[1:]][m.Name]; vs != "" {
-								rawSym = vs
-								promotedFromVal = true
-							}
-						}
-						if rawSym == "" {
-							// Match parseMethodSym and goir.canonicalFuncSym:
-							// both value and pointer receivers use "(recvKey).Method".
-							rawSym = "(" + recvKey + ")." + m.Name
-						}
-						if rawSym == "" || e.noInterfaceSyms[rawSym] {
-							okAll = false
-							break
-						}
-						ifnSym := rawSym
-						if promotedFromVal && srcT.Kind() == goir.TypePointer && srcT.Elem().Valid() {
-							ifnSym = e.ensurePromotedPtrValueRecvThunk(rawSym, m.Name, srcT.Elem(), dstT.MethodSig(mi), false)
-						} else if !strings.HasPrefix(recvKey, "*") && !e.isDirectIface(srcT) {
-							ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT, dstT.MethodSig(mi), false)
-						} else if !strings.HasPrefix(recvKey, "*") && e.isDirectIfaceAggregate(srcT) {
-							ifnSym = e.ensureDirectIfaceValueRecvThunk(rawSym, srcT, dstT.MethodSig(mi), false)
-						}
-						cand = append(cand, ifnSym)
-					}
-					if okAll {
-						matched = cand
-					}
-				}
-				if matched == nil && recvKey == "" {
-					// Anonymous struct (or pointer to anonymous struct) boxed into a
-					// non-empty interface (e.g. net/http `struct{ io.Reader }`).
-					// Match synthesized promoted wrappers in pkg by exact receiver type.
-					cand := make([]string, 0, dstT.NumMethods())
-					okAll := true
-					for mi := range dstT.NumMethods() {
-						m := dstT.Method(mi)
-						if !e.isLiveIfaceMethod(dstT, mi) {
-							cand = append(cand, "")
-							continue
-						}
-						mSig := dstT.MethodSig(mi)
-						var rawSym string
-						for fi2 := range e.pkg.NumFuncs() {
-							f := e.pkg.FuncAt(fi2)
-							if !f.IsDefined() || f.IsNoInterface() {
-								continue
-							}
-							_, mname, ok := parseMethodSym(f.Sym())
-							if !ok || mname != m.Name {
-								continue
-							}
-							fsig := f.Sig()
-							if fsig.NumParams() > 0 && fsig.Param(0).Identical(srcT) && methodSigMatches(fsig, mSig) {
-								rawSym = f.Sym()
-								break
-							}
-						}
-						if rawSym == "" {
-							okAll = false
-							break
-						}
-						ifnSym := rawSym
-						if srcT.Kind() != goir.TypePointer && !e.isDirectIface(srcT) {
-							ifnSym = e.ensureValueRecvThunk(rawSym, m.Name, srcT, mSig, false)
-						} else if srcT.Kind() != goir.TypePointer && e.isDirectIfaceAggregate(srcT) {
-							ifnSym = e.ensureDirectIfaceValueRecvThunk(rawSym, srcT, mSig, false)
-						}
-						cand = append(cand, ifnSym)
-					}
-					if okAll {
-						matched = cand
-					}
-				}
-				if matched != nil {
-					addReq(itabReq{
-						sym: "rtti.itab." + e.typeKey(dstT) + "." + e.typeKey(srcT), ifaceSym: e.typeSym(dstT),
-						concreteSym: e.typeSym(srcT), ifaceT: dstT, concreteT: srcT, hash: typeHash32(e.typeDesc(srcT)), methods: matched,
-					})
-				}
+				addBoxedItab(dstT, srcT)
+			}
+		}
+	}
+	nTypes := uint64(e.pkg.NumTypes())
+	for gi := range e.pkg.NumGlobals() {
+		g := e.pkg.Global(gi)
+		if e.opts.PrunedGlobals[g.Sym] {
+			continue
+		}
+		for ri := range g.RelocsLen() {
+			rel := g.Reloc(ri)
+			if rel.Kind == goir.GlobalRelocITab && rel.IfaceTypeID != 0 && uint64(rel.IfaceTypeID) < nTypes && rel.TypeID != 0 && uint64(rel.TypeID) < nTypes {
+				addBoxedItab(e.pkg.Type(rel.IfaceTypeID), e.pkg.Type(rel.TypeID))
 			}
 		}
 	}

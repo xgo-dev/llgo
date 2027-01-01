@@ -329,11 +329,15 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		gcDataSym = e.internGCData(bitmap)
 	}
 
-	// Compiler-synthesized coroutine defer state/node structs are only passed to
-	// runtime.gcAlloc for GC bitmap scanning (never compared, hashed, or
-	// observed by reflect): emit a minimal GC-only descriptor with zero eq/hash,
-	// zero $fields, and zero typelinks overhead.
-	if isInternalCoroAuxType(t) {
+	// Compiler-synthesized internal auxiliary structs (defer state/node,
+	// multi-return tuples, closure capture envs, select/map-iter buffers) and
+	// pointers to them are never compared, hashed, or observed by reflect: emit
+	// a minimal GC-only descriptor with zero eq/hash, zero $fields, zero *T,
+	// and zero typelinks overhead. Under DemandDriven, a synthetic-shape struct
+	// that was actually demanded by a real RTTI op (e.g. a user struct literal
+	// boxed into any) retains full RTTI, while unambiguous compiler-only aux
+	// types ($deferState, $deferNode*, empty-name fields) always emit minimal.
+	if e.isMinimalOnlyAuxType(t) {
 		b := newTypeDescBuilder(e, cs)
 		align := uint8(max(t.Align(), 1))
 		b.writeABITypeHeader(t.Size(), ptrData, typeHash32(desc), 0, align, align, e.abiKind(t), "", gcDataSym, "", false)
@@ -361,6 +365,9 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	}
 	if e.goMinor >= 26 && e.isDirectIface(t) {
 		tflag |= tflagDirectIface
+	}
+	if t.IsNotInHeap() {
+		tflag |= tflagNotInHeap
 	}
 
 	typeObservable := e.isTypeReflectObservable(t)
@@ -403,11 +410,22 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		len(methods) > 0 && isDeclPkg
 	var ptrToThisSym string
 	ptrHasMethods := false
-	if pt, ok := e.ptrToType[e.typeDesc(t)]; ok {
+	if pt, ok := e.ptrToType[e.typeDesc(t)]; ok && !isInternalAuxType(pt) {
 		ptrHasMethods = len(e.concreteMethodsFor(pt)) > 0
-		if e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil ||
-			e.isLeafOrSummaryVisible(pt) ||
-			(ptrHasMethods && e.isLeafOrSummaryVisible(t)) {
+		var linkPtr bool
+		switch {
+		case !e.useDemandDriven():
+			linkPtr = e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil ||
+				e.isLeafOrSummaryVisible(pt) ||
+				(ptrHasMethods && e.isLeafOrSummaryVisible(t))
+		case e.opts.OpenWorldTypelinks:
+			linkPtr = ptrHasMethods || e.demandQueued[pt.ID()]
+		default:
+			linkPtr = e.opts.TypelinkVisible == nil ||
+				e.isLeafOrSummaryVisible(pt) ||
+				(ptrHasMethods && e.isLeafOrSummaryVisible(t))
+		}
+		if linkPtr {
 			ptrToThisSym = e.typeSym(pt)
 			e.enqueueType(pt)
 		}
@@ -442,7 +460,8 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 		elem := t.Elem()
 		b.putPtr(cs, e.typeSym(elem))
 		e.enqueueType(elem)
-		arrTypelink := e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(t)
+		arrTypelink := (e.opts.OpenWorldTypelinks && (e.typelinkOwned == nil || e.typelinkOwned[t.ID()])) ||
+			(!e.opts.OpenWorldTypelinks && (e.opts.TypelinkVisible == nil || e.isLeafOrSummaryVisible(t)))
 		var sliceSym string
 		if st, ok := e.sliceToElem[e.typeDesc(elem)]; ok {
 			sliceSym = e.typeSym(st)
@@ -516,7 +535,7 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 
 	// Optional abi.UncommonType + [Mcount]abi.Method right after kind extension.
 	if hasUncommon {
-		e.writeUncommonMethods(b, t, declPkgPath, methods, uncommonOff, methodsOff, typeObservable)
+		e.writeUncommonMethods(b, t, goir.Type{}, declPkgPath, methods, uncommonOff, methodsOff, typeObservable)
 	}
 	b.writePtrToThis(ptrToThisSym)
 	linkage := lir.LinkOnceODR
@@ -531,13 +550,12 @@ func (e *emitter) emitTypeDescriptor(t goir.Type) error {
 	return nil
 }
 
-func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, pkgPath string, methods []concreteMethod, uncommonOff, methodsOff int64, ownerVisible bool) {
+func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT, synthPtrElem goir.Type, pkgPath string, methods []concreteMethod, uncommonOff, methodsOff int64, ownerVisible bool) {
 	if pkgPath == "" && len(methods) > 0 && methods[0].pkgPath != "" {
 		pkgPath = methods[0].pkgPath
 	}
 	if pkgPath != "" {
-		pkgOff := b.addNameOff(pkgPath, "", false, false)
-		binary.LittleEndian.PutUint32(b.buf[uncommonOff:uncommonOff+4], uint32(pkgOff))
+		b.writeNameOff(uncommonOff, pkgPath, "", "", false, false)
 	}
 	var xcount uint16
 	for _, m := range methods {
@@ -555,11 +573,15 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 	// otherwise emit all pointer-sized indirect slots before 1-byte abi.Name
 	// payloads so descriptor buffers incur zero inter-method alignment padding.
 	useRel32 := e.useRel32RTTI()
+	foreignOwner := e.opts.OpenWorldTypelinks && isForeignNonGenericMethodOwner(concreteT, e.pkg.PkgPath())
 	for i, m := range methods {
 		mOff := methodsOff + int64(i)*16
 		exported := isExportedName(m.name)
-		recordMtyp := e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil ||
-			(!e.opts.PruneMethodTables && ownerVisible && exported)
+		recordMtyp := !foreignOwner && exported &&
+			(e.opts.OpenWorldTypelinks || e.opts.TypelinkVisible == nil || (!e.opts.PruneMethodTables && ownerVisible))
+		if e.typelinkOwned != nil && !e.curEnqueueOwned {
+			recordMtyp = false
+		}
 		var mtypSym string
 		if m.sigNoRecv && m.sig != 0 && uint64(m.sig) < uint64(e.pkg.NumTypes()) {
 			mt := e.pkg.Type(m.sig)
@@ -573,11 +595,21 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 			if m.promoted != nil {
 				e.ensurePromotedMethodWrapper(m)
 			}
-			ifnSym = e.methodIfaceCallSym(concreteT, m)
+			isIndirectPtr := (concreteT.Valid() && concreteT.Kind() == goir.TypePointer && !e.isDirectIface(concreteT)) ||
+				(!concreteT.Valid() && synthPtrElem.Valid() && synthPtrElem.IsNotInHeap())
+			if isIndirectPtr && !concreteT.Valid() {
+				ifnSym = e.synthIndirectPtrMethodIfn(synthPtrElem, m)
+			} else {
+				ifnSym = e.methodIfaceCallSym(concreteT, m)
+			}
 			e.recordUncommonMethodSig(concreteT, m, ifnSym)
 			tfnSym = m.sym
 			if m.isValRecv && (!concreteT.Valid() || concreteT.Kind() == goir.TypePointer) {
-				tfnSym = ifnSym
+				if isIndirectPtr {
+					tfnSym = e.indirectPtrMethodTfn(concreteT, synthPtrElem, m, ifnSym)
+				} else {
+					tfnSym = ifnSym
+				}
 			}
 			e.recordUncommonMethodSig(concreteT, m, tfnSym)
 		}
@@ -601,8 +633,7 @@ func (e *emitter) writeUncommonMethods(b *typeDescBuilder, concreteT goir.Type, 
 		if !exported && m.pkgPath != "" && m.pkgPath != pkgPath {
 			namePkg = m.pkgPath
 		}
-		nameOff := b.addNameOffWithPkg(m.name, "", namePkg, exported, false)
-		binary.LittleEndian.PutUint32(b.buf[mOff:mOff+4], uint32(nameOff))
+		b.writeNameOff(mOff, m.name, "", namePkg, exported, false)
 	}
 }
 

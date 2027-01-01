@@ -16,15 +16,7 @@ type loadLinkKey struct {
 }
 
 func isDirectIfaceWordType(t goir.Type) bool {
-	if !t.Valid() {
-		return false
-	}
-	switch t.Kind() {
-	case goir.TypePointer, goir.TypeUnsafePtr, goir.TypeMap,
-		goir.TypeChan, goir.TypeFunc, goir.TypeInterface:
-		return true
-	}
-	return false
+	return t.Valid() && (t.Kind() == goir.TypeInterface || goir.IsDirectIface(t))
 }
 
 // connectAliasedLoads connects every pointer-bearing load site (ptr -> loadedVal)

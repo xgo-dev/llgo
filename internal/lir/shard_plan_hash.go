@@ -1,11 +1,5 @@
 package lir
 
-import (
-	"slices"
-
-	"github.com/xgo-dev/llgo/internal/ssa"
-)
-
 // shardHashScratch holds reusable tables across shards inside a single
 // PlanShards call so computing canonical per-shard ContentHashes allocates
 // near-zero heap memory and clones zero function bodies or global payloads.
@@ -19,8 +13,8 @@ type shardHashScratch struct {
 	dbgTypes []DebugType
 	dbg      debugTableRemapper
 
-	callSigIDs []ssa.ValueID
-	hasher     cguHasher
+	seenSig []bool
+	hasher  cguHasher
 }
 
 func newShardHashScratch(src *CGU) *shardHashScratch {
@@ -66,18 +60,23 @@ func (s *shardHashScratch) remapFuncSigTypes(sig FuncSig) {
 func (s *shardHashScratch) remapFuncBodyTypes(f *Func) {
 	s.remapFuncSigTypes(f.Spec.Sig)
 	for i := range f.values {
-		if f.values[i].Op != OpInvalid {
-			s.types.remap(f.values[i].TypeID)
+		if f.values[i].op != OpInvalid {
+			s.types.remap(f.values[i].typeID)
 		}
 	}
-	if len(f.callSigs) > 0 {
-		s.callSigIDs = s.callSigIDs[:0]
-		for vid := range f.callSigs {
-			s.callSigIDs = append(s.callSigIDs, vid)
+	if len(f.callSigRefs) > 0 {
+		nPool := len(f.callSigPool)
+		if cap(s.seenSig) < nPool {
+			s.seenSig = make([]bool, nPool)
+		} else {
+			s.seenSig = s.seenSig[:nPool]
+			clear(s.seenSig)
 		}
-		slices.Sort(s.callSigIDs)
-		for _, vid := range s.callSigIDs {
-			s.remapFuncSigTypes(f.callSigs[vid])
+		for _, ref := range f.callSigRefs {
+			if !s.seenSig[ref.sigID] {
+				s.seenSig[ref.sigID] = true
+				s.remapFuncSigTypes(f.callSigPool[ref.sigID])
+			}
 		}
 	}
 	if f.DebugMeta != nil {
@@ -89,7 +88,7 @@ func (s *shardHashScratch) remapFuncBodyTypes(f *Func) {
 
 func (s *shardHashScratch) remapFuncDebugLocs(f *Func) {
 	for vi := range f.values {
-		s.dbg.mapFile(f.values[vi].Loc.FileIdx)
+		s.dbg.mapFile(f.values[vi].loc.FileIdx)
 	}
 	for bi := range f.blocks {
 		s.dbg.mapFile(f.blocks[bi].termLoc.FileIdx)
@@ -136,8 +135,14 @@ func hashPlannedShard(src *CGU, entry *ShardPlanEntry, promotedSym map[string]bo
 		s.remapFuncSigTypes(src.Funcs[fi].Spec.Sig)
 	}
 
-	hasShardDebug := src.Debug != nil && len(entry.debugSubprogIdxs) > 0
+	hasShardDebug := src.Debug != nil && (len(entry.debugSubprogIdxs) > 0 || len(entry.debugGlobalIdxs) > 0)
 	if hasShardDebug {
+		for _, gIdx := range entry.debugGlobalIdxs {
+			dg := &src.Debug.Globals[gIdx]
+			s.types.remap(dg.TypeID)
+			s.dbg.mapDebugType(dg.DebugType)
+			s.dbg.mapFile(dg.Loc.FileIdx)
+		}
 		for _, spIdx := range entry.debugSubprogIdxs {
 			sp := &src.Debug.Subprograms[spIdx]
 			s.dbg.mapFile(sp.Loc.FileIdx)
@@ -169,7 +174,7 @@ func hashPlannedShard(src *CGU, entry *ShardPlanEntry, promotedSym map[string]bo
 	h.fileMap = s.dbg.fileMap
 	h.dbgTypeMap = s.dbg.dbgTypeMap
 
-	h.writeHeader(entry.ID, src.AddrSize, src.llvmWideAlign, s.vtypes)
+	h.writeHeader(entry.ID, src.AddrSize, src.LLVMI64Align, s.vtypes)
 
 	totalGlobals := len(entry.globalIndices) + len(entry.repGlobalIndices) + len(entry.extGlobalIndices)
 	h.bh.writeU64(uint64(totalGlobals))
@@ -213,9 +218,9 @@ func hashPlannedShard(src *CGU, entry *ShardPlanEntry, promotedSym map[string]bo
 	}
 
 	if !hasShardDebug {
-		h.writeDebug(nil, "", nil, nil, nil)
+		h.writeDebug(nil, "", nil, nil, nil, nil)
 	} else {
-		h.writeDebug(src.Debug, entry.ID, s.files, s.dbgTypes, entry.debugSubprogIdxs)
+		h.writeDebug(src.Debug, entry.ID, s.files, s.dbgTypes, entry.debugSubprogIdxs, entry.debugGlobalIdxs)
 	}
 	return h.sum()
 }

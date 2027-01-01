@@ -123,7 +123,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 				}
 				continue
 			}
-			if !v.IsMemory() && (v.Type().HasPointers() || v.Type().IsTuple()) && isSeedNonLocalOrigin(v) {
+			if !v.IsMemory() && (v.Type().HasAnyPointer() || v.Type().IsTuple()) && isSeedNonLocalOrigin(v) {
 				st.mayBeNonLocal[vid] = true
 			}
 		}
@@ -157,7 +157,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 				case OpNilCheck, OpCmpEQ, OpCmpNE, OpCmpLT, OpCmpLE, OpCmpGT, OpCmpGE,
 					OpSliceLen, OpSliceCap, OpStringLen, OpIfaceType, OpMemZero, OpKeepAlive:
 				case OpLoad:
-					if !v.Type().HasPointers() && !v.Type().IsTuple() {
+					if !v.Type().HasAnyPointer() && !v.Type().IsTuple() {
 						continue
 					}
 					ptr := v.ArgID(0)
@@ -265,7 +265,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 								}
 							}
 						}
-					} else if v.Type().HasPointers() && v.NumArgs() > 0 {
+					} else if v.Type().HasAnyPointer() && v.NumArgs() > 0 {
 						a0 := v.ArgID(0)
 						if st.isLocalPtr[a0] {
 							if st.markLocal(vid, st.rootOf[a0], st.mayBeNonLocal[a0]) {
@@ -346,7 +346,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 							}
 						}
 					case OpCall:
-						if v.Type().HasPointers() {
+						if v.Type().HasAnyPointer() {
 							if st.markNonLocal(vid) {
 								changed = true
 							}
@@ -382,7 +382,7 @@ func funcHeapPromoteAllocClass(p *Package, f Func, knownCallee map[string]LocalE
 							}
 						}
 					default:
-						if v.Type().HasPointers() {
+						if v.Type().HasAnyPointer() {
 							if st.isLocalPtr[src.ID()] {
 								if st.markLocal(vid, st.rootOf[src.ID()], st.mayBeNonLocal[src.ID()]) {
 									changed = true
@@ -546,7 +546,7 @@ func isSeedNonLocalOrigin(v Value) bool {
 			return false
 		}
 	case OpConvert:
-		return v.Type().HasPointers() && (v.NumArgs() == 0 || !v.Arg(0).Type().HasPointers())
+		return v.Type().HasAnyPointer() && (v.NumArgs() == 0 || !v.Arg(0).Type().HasAnyPointer())
 	case OpIntrinsic:
 		name := v.SymName()
 		return name != "unsafe.String" && name != "unsafe.Slice"

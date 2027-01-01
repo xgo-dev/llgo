@@ -13,7 +13,7 @@ func unwindUintptrArithBase(fn goir.Func, id ssa.ValueID) ssa.ValueID {
 			if v.NumArgs() == 0 {
 				return ssa.NoValue
 			}
-			if v.Arg(0).Type().HasPointers() {
+			if v.Arg(0).Type().HasAnyPointer() {
 				return v.ArgID(0)
 			}
 			id = v.ArgID(0)
@@ -62,7 +62,7 @@ func applyContentEscapeArgs(
 
 	for _, arg := range contentEscArgs {
 		argT := fn.Value(arg).Type()
-		if !argT.Valid() || !argT.HasPointers() {
+		if !argT.Valid() || !argT.HasAnyPointer() {
 			continue
 		}
 		if k := argT.Kind(); k == goir.TypeStruct || k == goir.TypeArray {

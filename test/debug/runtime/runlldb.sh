@@ -2,4 +2,4 @@
 
 set -e
 
-exec llgo lldb "$@"
+exec "${LLGO:-llgo}" lldb "$@"

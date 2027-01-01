@@ -202,7 +202,7 @@ func (e *emitter) tryFoldPCLNHookCall(fs *funcState, v *lir.Value, isInvoke bool
 			val = "true"
 		}
 		e.out.WriteString("  ")
-		e.out.WriteString(fs.valExpr[int(v.ID)])
+		e.writeValDef(fs, v.ID)
 		e.out.WriteString(" = or i1 false, ")
 		e.out.WriteString(val)
 		e.out.WriteByte('\n')
@@ -212,7 +212,7 @@ func (e *emitter) tryFoldPCLNHookCall(fs *funcState, v *lir.Value, isInvoke bool
 			return false
 		}
 		e.out.WriteString("  ")
-		e.out.WriteString(fs.valExpr[int(v.ID)])
+		e.writeValDef(fs, v.ID)
 		e.out.WriteString(" = getelementptr i8, ptr null, i64 0\n")
 		return true
 	}
@@ -255,6 +255,6 @@ func (e *emitter) emitPanicTraceBeforeUnwindCall(fs *funcState, v *lir.Value) {
 	e.out.WriteString("  call void ")
 	e.out.WriteString(quoteSym(hook))
 	e.out.WriteString("(ptr ")
-	e.out.WriteString(fs.valExpr[int(v.ArgID(0))])
+	e.writeVal(fs, fs.fn.ValueArg(v.ID, 0))
 	e.out.WriteString(") nounwind\n")
 }

@@ -67,7 +67,8 @@ func isNoCallerFrameTrap(preFn *lir.Func, bid ssa.BlockID, sp ssa.ValueID, hasDe
 		return false
 	}
 	ob := preFn.Block(bid)
-	v := preFn.Value(sp)
+	var v lir.Value
+	preFn.FillValue(sp, &v)
 	if v.Op != lir.OpCall {
 		return false
 	}
@@ -77,8 +78,8 @@ func isNoCallerFrameTrap(preFn *lir.Func, bid ssa.BlockID, sp ssa.ValueID, hasDe
 	if v.AuxSym == "internal/runtime/maps.fatal" {
 		return true
 	}
-	if ob.Kind() == lir.BlockUnreachable && ob.NumValues() > 0 && ob.Value(ob.NumValues()-1).ID == sp {
-		return isPrePopTrapCall(v)
+	if ob.Kind() == lir.BlockUnreachable && ob.NumValues() > 0 && ob.ValueID(ob.NumValues()-1) == sp {
+		return isPrePopTrapCall(&v)
 	}
 	return false
 }
@@ -87,9 +88,12 @@ func hasManualShadowPushPop(preFn *lir.Func, rpo []ssa.BlockID) bool {
 	for _, b := range rpo {
 		blk := preFn.Block(b)
 		for vi := range blk.NumValues() {
-			v := blk.Value(vi)
-			if v.Op == lir.OpCall && (v.AuxSym == "runtime.gcPop" || strings.HasPrefix(v.AuxSym, "runtime.gcPush")) {
-				return true
+			vid := blk.ValueID(vi)
+			if preFn.ValOp(vid) == lir.OpCall {
+				sym := preFn.ValAuxSym(vid)
+				if sym == "runtime.gcPop" || strings.HasPrefix(sym, "runtime.gcPush") {
+					return true
+				}
 			}
 		}
 	}
@@ -260,7 +264,7 @@ func tryMultiRegionPlan(
 		pb := preFn.Block(p)
 		return pb.Kind() == lir.BlockIf && pb.NumSuccs() == 2 &&
 			pb.Succ(0) == succ && pb.Succ(1) != succ &&
-			pb.NumControls() > 0 && preFn.Value(pb.Control(0)).HasFlag(lir.FlagUnlikely)
+			pb.NumControls() > 0 && preFn.ValHasFlag(pb.Control(0), lir.FlagUnlikely)
 	}
 	fwdFree := make([]bool, nBlocks)
 	fwdFree[0] = true
@@ -493,8 +497,9 @@ func attachEnclosedPrePopTraps(preFn *lir.Func, rpo []ssa.BlockID, reachable []b
 		if ob.Kind() != lir.BlockUnreachable || ob.NumValues() == 0 {
 			continue
 		}
-		last := ob.Value(ob.NumValues() - 1)
-		if !IsNoHeapArgTrapCall(last) {
+		var last lir.Value
+		preFn.FillValue(ob.ValueID(ob.NumValues()-1), &last)
+		if !IsNoHeapArgTrapCall(&last) {
 			continue
 		}
 		shared := 0
@@ -515,114 +520,6 @@ func attachEnclosedPrePopTraps(preFn *lir.Func, rpo []ssa.BlockID, reachable []b
 			regionOf[bid] = shared
 		}
 	}
-}
-
-// markAllIterSafepointLoopHeaders adds to isSPBlk/spBlocks any natural loop
-// header L whose loop body contains a safepoint and has no safepoint-free
-// cycle back to L. This prevents while-style loops (L -> body(SP) -> L,
-// L -> exit) from leaving L on the hot spine and emitting gcPush/gcPop inside
-// the loop body on every iteration, while preserving cold-branch shrink-wrapping
-// on hot loops that do have a safepoint-free iteration path.
-func markAllIterSafepointLoopHeaders(
-	preFn *lir.Func,
-	dt *ssa.DomTree,
-	rpo []ssa.BlockID,
-	reachable []bool,
-	isSPBlk []bool,
-	spBlocks []ssa.BlockID,
-) []ssa.BlockID {
-	nBlocks := preFn.NumBlocks()
-	vis := make([]bool, nBlocks)
-	inLoop := make([]bool, nBlocks)
-	queue := make([]ssa.BlockID, 0, len(rpo))
-
-	for changed := true; changed; {
-		changed = false
-		for _, L := range rpo {
-			if isSPBlk[L] {
-				continue
-			}
-			lb := preFn.Block(L)
-			var backPreds []ssa.BlockID
-			for pi := range lb.NumPreds() {
-				p := lb.Pred(pi)
-				if reachable[p] && dt.Dominates(L, p) {
-					backPreds = append(backPreds, p)
-				}
-			}
-			if len(backPreds) == 0 {
-				continue
-			}
-
-			// Step 1: Collect L's natural loop body and check for any safepoint.
-			clear(inLoop)
-			queue = queue[:0]
-			loopHasSP := false
-			for _, bp := range backPreds {
-				if bp == L || inLoop[bp] {
-					continue
-				}
-				inLoop[bp] = true
-				queue = append(queue, bp)
-				if isSPBlk[bp] {
-					loopHasSP = true
-				}
-			}
-			for head := 0; head < len(queue); head++ {
-				cb := preFn.Block(queue[head])
-				for pi := range cb.NumPreds() {
-					p := cb.Pred(pi)
-					if !reachable[p] || p == L || inLoop[p] {
-						continue
-					}
-					inLoop[p] = true
-					queue = append(queue, p)
-					if isSPBlk[p] {
-						loopHasSP = true
-					}
-				}
-			}
-			if !loopHasSP {
-				continue
-			}
-
-			// Step 2: Check whether L has any safepoint-free cycle back to L.
-			clear(vis)
-			queue = queue[:0]
-			hasFreeCycle := false
-			for si := range lb.NumSuccs() {
-				s := lb.Succ(si)
-				if s == L {
-					hasFreeCycle = true
-					break
-				}
-				if inLoop[s] && !isSPBlk[s] && !vis[s] {
-					vis[s] = true
-					queue = append(queue, s)
-				}
-			}
-			for head := 0; head < len(queue) && !hasFreeCycle; head++ {
-				cb := preFn.Block(queue[head])
-				for si := range cb.NumSuccs() {
-					s := cb.Succ(si)
-					if s == L {
-						hasFreeCycle = true
-						break
-					}
-					if inLoop[s] && !isSPBlk[s] && !vis[s] {
-						vis[s] = true
-						queue = append(queue, s)
-					}
-				}
-			}
-			if !hasFreeCycle {
-				isSPBlk[L] = true
-				spBlocks = append(spBlocks, L)
-				changed = true
-			}
-		}
-	}
-	return spBlocks
 }
 
 // reentersHeaderWithinDom reports whether any exit from candRegion can reach h

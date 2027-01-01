@@ -18,7 +18,7 @@ func IsARM64(spec *target.Spec) bool {
 
 // IsAMD64 reports whether spec targets x86-64.
 func IsAMD64(spec *target.Spec) bool {
-	return spec != nil && spec.GOARCH == "amd64"
+	return rtcontract.IsAMD64(spec)
 }
 
 // HasBaselineRoundFP reports whether the target baseline ISA has single-instruction
@@ -63,4 +63,5 @@ type Emitter struct {
 	V2I64          func() lir.TypeID
 	U64Pair        func() lir.TypeID
 	RegisterGCRoot func(ssa.ValueID, goir.TypeID)
+	EmitPanicGuard func(curBlk ssa.BlockID, cond ssa.ValueID, sym string, src goir.Value) ssa.BlockID
 }

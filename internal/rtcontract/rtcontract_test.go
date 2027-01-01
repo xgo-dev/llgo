@@ -73,6 +73,60 @@ func TestHasHardwareIntrinsicTargetAware(t *testing.T) {
 		}
 	}
 
+	// math/bits Div/Rem intrinsics:
+	// - Div32/Rem32 are portable (64-bit widened udiv/urem).
+	// - Div64/Rem64 are amd64-only (hardware divq; never slow __udivti3 on arm64/wasm).
+	// - Div/Rem follow word size: amd64 (64-bit) or any 32-bit target, not arm64/wasm.
+	// - All 6 retain MayPanic semantics (IntrinsicMayPanic == true, IsNoPanicDecl == false).
+	for _, sym := range []string{"math/bits.Div32", "math/bits.Rem32"} {
+		for _, spec := range []*target.Spec{amd64, arm64, linuxArm64, linux386, wasm, cortexM0, nil} {
+			if !rtcontract.HasHardwareIntrinsic(sym, spec) {
+				t.Errorf("expected %q to be true on %v", sym, spec)
+			}
+		}
+	}
+	for _, sym := range []string{"math/bits.Div64", "math/bits.Rem64"} {
+		for _, spec := range []*target.Spec{amd64, nil} {
+			if !rtcontract.HasHardwareIntrinsic(sym, spec) {
+				t.Errorf("expected %q to be true on %v", sym, spec)
+			}
+		}
+		for _, spec := range []*target.Spec{arm64, linuxArm64, linux386, wasm, cortexM0} {
+			if rtcontract.HasHardwareIntrinsic(sym, spec) {
+				t.Errorf("expected %q to be false on %v", sym, spec)
+			}
+		}
+	}
+	for _, sym := range []string{"math/bits.Div", "math/bits.Rem"} {
+		for _, spec := range []*target.Spec{amd64, linux386, cortexM0, nil} {
+			if !rtcontract.HasHardwareIntrinsic(sym, spec) {
+				t.Errorf("expected %q to be true on %v", sym, spec)
+			}
+		}
+		for _, spec := range []*target.Spec{arm64, linuxArm64, wasm} {
+			if rtcontract.HasHardwareIntrinsic(sym, spec) {
+				t.Errorf("expected %q to be false on %v", sym, spec)
+			}
+		}
+	}
+	for _, sym := range []string{
+		"math/bits.Div", "math/bits.Div64", "math/bits.Div32",
+		"math/bits.Rem", "math/bits.Rem64", "math/bits.Rem32",
+	} {
+		if !rtcontract.IntrinsicMayPanic(sym) {
+			t.Errorf("expected IntrinsicMayPanic(%q) == true", sym)
+		}
+		if rtcontract.IsNoPanicDecl(sym, 8) || rtcontract.IsNoPanicDecl(sym, 4) {
+			t.Errorf("expected IsNoPanicDecl(%q) == false on 64-bit and 32-bit", sym)
+		}
+	}
+	if rtcontract.IntrinsicMayPanic("math/bits.Mul64") {
+		t.Error("expected IntrinsicMayPanic(math/bits.Mul64) == false")
+	}
+	if !rtcontract.HasAttr("runtime.panicoverflow", rtcontract.AttrDirectPanic|rtcontract.AttrNoReturn|rtcontract.AttrCold|rtcontract.AttrNoHeapArgTrap|rtcontract.AttrPrePopTrap) {
+		t.Error("runtime.panicoverflow missing expected panic trap attributes")
+	}
+
 	// Runtime hardware atomic & pause intrinsics: native only, not Wasm or bare-metal.
 	for _, sym := range []string{
 		"runtime.rtAtomicLoad32", "runtime.rtAtomicLoadSeq32", "runtime.rtAtomicCas32",
@@ -341,8 +395,8 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 	if expectsSuspend != 67 {
 		t.Errorf("expected 67 ExpectsSuspendWhenSchedActive contracts, got %d", expectsSuspend)
 	}
-	if nonSuspIndir != 81 {
-		t.Errorf("expected 81 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
+	if nonSuspIndir != 82 {
+		t.Errorf("expected 82 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
 	}
 	if allocRoots != 8 {
 		t.Errorf("expected 8 AllocRoot contracts, got %d", allocRoots)

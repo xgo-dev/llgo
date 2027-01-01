@@ -46,36 +46,36 @@ func buildSlotProvenance(
 		for _, bid := range rpo {
 			b := preFn.Block(bid)
 			for vi := range b.NumValues() {
-				v := b.Value(vi)
-				if base, ok := in.RootInput.BaseOf[v.ID]; ok && int(base) < nVals && valSlots[base] != nil {
-					if bitsOR(ensure(v.ID), valSlots[base]) {
+				vid := b.ValueID(vi)
+				if base, ok := in.RootInput.BaseOf[vid]; ok && int(base) < nVals && valSlots[base] != nil {
+					if bitsOR(ensure(vid), valSlots[base]) {
 						changed = true
 					}
 				}
-				switch v.Op {
+				switch preFn.ValOp(vid) {
 				case lir.OpFieldPtr, lir.OpGEP, lir.OpBitCast, lir.OpSelectN, lir.OpPtrToInt:
-					if v.NumArgs() > 0 {
-						a := v.ArgID(0)
+					if preFn.NumValueArgs(vid) > 0 {
+						a := preFn.ValueArg(vid, 0)
 						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensure(v.ID), valSlots[a]) {
+							if bitsOR(ensure(vid), valSlots[a]) {
 								changed = true
 							}
 						}
 					}
 				case lir.OpInsertValue, lir.OpPhi:
-					for ai := range v.NumArgs() {
-						a := v.ArgID(ai)
+					for ai := range preFn.NumValueArgs(vid) {
+						a := preFn.ValueArg(vid, ai)
 						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensure(v.ID), valSlots[a]) {
+							if bitsOR(ensure(vid), valSlots[a]) {
 								changed = true
 							}
 						}
 					}
 				case lir.OpSelect:
-					for ai := 1; ai < v.NumArgs(); ai++ {
-						a := v.ArgID(ai)
+					for ai := 1; ai < preFn.NumValueArgs(vid); ai++ {
+						a := preFn.ValueArg(vid, ai)
 						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensure(v.ID), valSlots[a]) {
+							if bitsOR(ensure(vid), valSlots[a]) {
 								changed = true
 							}
 						}
@@ -248,20 +248,22 @@ func filterActiveStackRanges(
 	for _, bid := range rpo {
 		b := preFn.Block(bid)
 		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			for ai := range v.NumArgs() {
+			vid := b.ValueID(vi)
+			op := preFn.ValOp(vid)
+			nArgs := preFn.NumValueArgs(vid)
+			for ai := range nArgs {
 				escaped := false
-				switch v.Op {
+				switch op {
 				case lir.OpStore, lir.OpAtomicStore, lir.OpAtomicRMW:
 					escaped = ai == 1
 				case lir.OpAtomicCmpXchg:
 					escaped = ai == 1 || ai == 2
 				case lir.OpCall, lir.OpCallIndirect:
-					escaped = !(v.Op == lir.OpCall && isNonEscapingRuntimeCall(v.AuxSym))
+					escaped = !(op == lir.OpCall && isNonEscapingRuntimeCall(preFn.ValAuxSym(vid)))
 				}
-				recordUse(v.ArgID(ai), bid, vi, escaped)
+				recordUse(preFn.ValueArg(vid, ai), bid, vi, escaped)
 			}
-			for _, ka := range in.RootInput.KeepAlives[v.ID] {
+			for _, ka := range in.RootInput.KeepAlives[vid] {
 				recordUse(ka, bid, vi, true)
 			}
 		}
@@ -340,9 +342,9 @@ func collectExclusiveHeaderSlotBlocks(
 	for _, bid := range rpo {
 		b := preFn.Block(bid)
 		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			for ai := range v.NumArgs() {
-				recordUse(v.ArgID(ai), bid)
+			vid := b.ValueID(vi)
+			for ai := range preFn.NumValueArgs(vid) {
+				recordUse(preFn.ValueArg(vid, ai), bid)
 			}
 		}
 		for ci := range b.NumControls() {
@@ -395,9 +397,9 @@ func partitionRegionRangesAndZeros(
 	for _, bid := range rpo {
 		b := preFn.Block(bid)
 		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			for ai := range v.NumArgs() {
-				recordUse(v.ArgID(ai), bid)
+			vid := b.ValueID(vi)
+			for ai := range preFn.NumValueArgs(vid) {
+				recordUse(preFn.ValueArg(vid, ai), bid)
 			}
 		}
 		for ci := range b.NumControls() {
@@ -473,4 +475,157 @@ func partitionRegionRangesAndZeros(
 			sp.maxRangeCount = n
 		}
 	}
+}
+
+// markAllIterSafepointLoopHeaders adds to isSPBlk/spBlocks any non-safepoint
+// block inside a cyclic SCC (reducible or irreducible, including single-body
+// coroutine loops) whose every cycle hits a safepoint, plus any natural loop
+// header L in a mixed SCC that has no safepoint-free cycle back to L. This
+// prevents all-iteration safepoint loops from emitting gcPush/gcPop inside
+// the loop body, while preserving cold-branch shrink-wrapping on hot loops
+// that have a safepoint-free iteration path (e.g. decoderState.consumeValue).
+func markAllIterSafepointLoopHeaders(
+	preFn *lir.Func,
+	dt *ssa.DomTree,
+	rpo []ssa.BlockID,
+	reachable []bool,
+	isSPBlk []bool,
+	spBlocks []ssa.BlockID,
+) []ssa.BlockID {
+	nBlocks := preFn.NumBlocks()
+	index := make([]int, nBlocks)
+	lowlink := make([]int, nBlocks)
+	onStack := make([]bool, nBlocks)
+	stack := make([]ssa.BlockID, 0, len(rpo))
+
+	runTarjan := func(nodes []ssa.BlockID, allowed func(ssa.BlockID) bool) [][]ssa.BlockID {
+		for _, b := range nodes {
+			index[b], lowlink[b], onStack[b] = 0, 0, false
+		}
+		stack = stack[:0]
+		nextIdx := 1
+		var comps [][]ssa.BlockID
+		var dfs func(u ssa.BlockID)
+		dfs = func(u ssa.BlockID) {
+			index[u], lowlink[u] = nextIdx, nextIdx
+			nextIdx++
+			stack = append(stack, u)
+			onStack[u] = true
+			ub := preFn.Block(u)
+			for si := range ub.NumSuccs() {
+				v := ub.Succ(si)
+				if !allowed(v) {
+					continue
+				}
+				if index[v] == 0 {
+					dfs(v)
+					if lowlink[v] < lowlink[u] {
+						lowlink[u] = lowlink[v]
+					}
+				} else if onStack[v] && index[v] < lowlink[u] {
+					lowlink[u] = index[v]
+				}
+			}
+			if lowlink[u] == index[u] {
+				var comp []ssa.BlockID
+				for {
+					w := stack[len(stack)-1]
+					stack = stack[:len(stack)-1]
+					onStack[w] = false
+					comp = append(comp, w)
+					if w == u {
+						break
+					}
+				}
+				if len(comp) > 1 {
+					comps = append(comps, comp)
+				} else if bb := preFn.Block(comp[0]); hasSelfEdge(bb, comp[0]) {
+					comps = append(comps, comp)
+				}
+			}
+		}
+		for _, b := range nodes {
+			if index[b] == 0 {
+				dfs(b)
+			}
+		}
+		return comps
+	}
+
+	sccs := runTarjan(rpo, func(b ssa.BlockID) bool {
+		return int(b) < nBlocks && reachable[b]
+	})
+	if len(sccs) == 0 {
+		return spBlocks
+	}
+	inComp := make([]bool, nBlocks)
+	onFreeCycle := make([]bool, nBlocks)
+	var freeNodes []ssa.BlockID
+	for _, comp := range sccs {
+		hasSP := false
+		for _, b := range comp {
+			if isSPBlk[b] {
+				hasSP = true
+				break
+			}
+		}
+		if !hasSP {
+			continue
+		}
+		freeNodes = freeNodes[:0]
+		for _, b := range comp {
+			inComp[b] = true
+			if !isSPBlk[b] {
+				freeNodes = append(freeNodes, b)
+			}
+		}
+		if len(freeNodes) > 0 {
+			freeSCCs := runTarjan(freeNodes, func(b ssa.BlockID) bool {
+				return inComp[b] && !isSPBlk[b]
+			})
+			hasAnyFreeCycle := len(freeSCCs) > 0
+			for _, fc := range freeSCCs {
+				for _, b := range fc {
+					onFreeCycle[b] = true
+				}
+			}
+			for _, b := range freeNodes {
+				if onFreeCycle[b] {
+					continue
+				}
+				mark := !hasAnyFreeCycle
+				if !mark {
+					bb := preFn.Block(b)
+					for pi := range bb.NumPreds() {
+						if p := bb.Pred(pi); reachable[p] && dt.Dominates(b, p) {
+							mark = true
+							break
+						}
+					}
+				}
+				if mark {
+					isSPBlk[b] = true
+					spBlocks = append(spBlocks, b)
+				}
+			}
+			for _, fc := range freeSCCs {
+				for _, b := range fc {
+					onFreeCycle[b] = false
+				}
+			}
+		}
+		for _, b := range comp {
+			inComp[b] = false
+		}
+	}
+	return spBlocks
+}
+
+func hasSelfEdge(bb *lir.Block, b ssa.BlockID) bool {
+	for si := range bb.NumSuccs() {
+		if bb.Succ(si) == b {
+			return true
+		}
+	}
+	return false
 }

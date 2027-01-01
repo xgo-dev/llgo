@@ -122,12 +122,12 @@ func planNoEscapeTrim(
 						if pv.Op() != goir.OpSelectN || pv.NumArgs() != 1 || pv.ArgID(0) != uid {
 							break
 						}
-						if !pv.IsMemory() && pv.Type().HasPointers() && (len(users[pv.ID()]) > 0 || usedInCtrl[pv.ID()]) {
+						if !pv.IsMemory() && pv.Type().HasAnyPointer() && (len(users[pv.ID()]) > 0 || usedInCtrl[pv.ID()]) {
 							return false
 						}
 						endPos = j
 					}
-				} else if !uv.IsMemory() && uv.Type().HasPointers() && (len(users[uid]) > 0 || usedInCtrl[uid]) {
+				} else if !uv.IsMemory() && uv.Type().HasAnyPointer() && (len(users[uid]) > 0 || usedInCtrl[uid]) {
 					return false
 				}
 				if endPos > lastAddrPos {

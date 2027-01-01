@@ -485,7 +485,7 @@ func rtSysmonKickIdleLocked(now int64) (needWake, overdueTimer bool) {
 //go:nosplit
 func rtEnterSyscallEnableMultiMSlow() {
 	if rtLiveGoroutines() > 1 {
-		rtEnableMultiMForce()
+		rtEnableMultiMForceIfHooked()
 	}
 }
 
@@ -501,7 +501,7 @@ func entersyscallblock() {
 		return
 	}
 	if rtMultiM == 0 && rtLiveGoroutines() > 1 {
-		rtEnableMultiMForce()
+		rtEnableMultiMForceIfHooked()
 	}
 	if p := ehActivePanicPtr(); p != nil {
 		mp.activePanic = p
@@ -539,6 +539,16 @@ func entersyscallblock() {
 	rtAtomicXadd32(&mp.retakePending, -1)
 }
 
+// rtExitsyscallShouldParkSTW reports whether mp must park for an active STW.
+// The STW collector M itself must never park waiting on its own STW cycle.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtExitsyscallShouldParkSTW(mp *mState) bool {
+	return rtAtomicLoadSeq32(&gcSTWRequested) != 0 &&
+		unsafe.Pointer(mp) != rtAtomicLoadPtr(&gcCollectorM)
+}
+
 // exitsyscallSlow handles slow exits from C/syscalls when fast-path
 // CAS(mCStateInC -> mCStateGo) failed due to STW GC or sysmon P retake.
 //
@@ -553,18 +563,15 @@ func exitsyscallSlow(mp *mState) {
 		st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
 		if st == mCStateInC {
 			if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
-				if rtAtomicLoadSeq32(&mp.cSlow) != 0 {
+				if rtAtomicLoadSeq32(&mp.cSlow) != 0 || rtExitsyscallShouldParkSTW(mp) {
 					continue
-				}
-				if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-					gcSTWPark()
 				}
 				break
 			}
 			continue
 		}
 		if st == mCStateGo {
-			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+			if rtExitsyscallShouldParkSTW(mp) {
 				// Park directly on gcSTWSeq without mutating activePanic/stwFP
 				// because STW may already be scanning this M after observing InC.
 				seq := rtAtomicLoadSeq32(&gcSTWSeq)
@@ -596,14 +603,14 @@ func exitsyscallSlow(mp *mState) {
 			// Publish mCStateGo with SeqCst and Dekker re-check gcSTWRequested
 			// before returning to Go (covers monotonic asymmetric fast-path exit).
 			rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateGo))
-			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+			if rtExitsyscallShouldParkSTW(mp) {
 				continue
 			}
 			break
 		}
-		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+		if rtExitsyscallShouldParkSTW(mp) {
 			seq := rtAtomicLoadSeq32(&gcSTWSeq)
-			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+			if rtExitsyscallShouldParkSTW(mp) {
 				gcSTWWait(seq)
 			}
 			continue
@@ -612,8 +619,8 @@ func exitsyscallSlow(mp *mState) {
 		case mCStateDetachedSTW:
 			if !rtNeedsPForGo(mp) || rtAtomicLoadPtr(&mp.p) != nil {
 				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSTW), uint32(mCStateGo)) {
-					if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-						gcSTWPark()
+					if rtExitsyscallShouldParkSTW(mp) {
+						continue
 					}
 					goto haveStateGo
 				}
@@ -652,7 +659,7 @@ func exitsyscallSlow(mp *mState) {
 			goto haveStateGo
 		case mCStateSTWParked:
 			seq := rtAtomicLoadSeq32(&gcSTWSeq)
-			if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
+			if rtExitsyscallShouldParkSTW(mp) {
 				gcSTWWait(seq)
 			}
 		}

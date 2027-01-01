@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"go/ast"
-	"go/token"
 	gotypes "go/types"
 	"slices"
 	"strings"
@@ -22,6 +21,7 @@ func (b *pkgBuilder) registerGlobals() error {
 			asmGlobals[sym] = true
 		}
 	}
+	seenExternal := make(map[string]int)
 	for _, v := range b.varOrder {
 		if b.varBuiltin(v) != directive.BuiltinNone {
 			continue
@@ -41,6 +41,25 @@ func (b *pkgBuilder) registerGlobals() error {
 		}
 		if !external && asmGlobals[v.Name()] && b.varExprs[v] == nil && len(b.varEmbeds[v]) == 0 {
 			external = true
+		}
+		if external {
+			if idx, dup := seenExternal[sym]; dup {
+				prev := b.pkg.Global(idx)
+				if !weak {
+					prev.Weak = false
+				}
+				if align > prev.Align {
+					prev.Align = align
+				}
+				if b.pkg.Type(tid).Size() > b.pkg.Type(prev.TypeID).Size() {
+					prev.TypeID = tid
+				}
+				if prev.Storage == 0 && storage != 0 {
+					prev.Storage = storage
+				}
+				b.pkg.SetGlobal(idx, prev)
+				continue
+			}
 		}
 		g := Global{
 			Sym:      sym,
@@ -62,15 +81,17 @@ func (b *pkgBuilder) registerGlobals() error {
 				g.SetRelocs(pre.relocs)
 				extraGlobals = pre.backing
 				b.recordStaticRelocRefs(sym, pre.relocs, pre.funcValSigs)
+				b.recordGlobalBoxed(sym, pre.boxed)
 				for _, bg := range pre.backing {
 					b.recordStaticRelocRefs(bg.Sym, bg.relocs, pre.funcValSigs)
 				}
 			} else if expr, ok := b.varExprs[v]; ok && expr != nil {
-				if data, relocs, backing, funcValSigs, ok := b.encodeTopLevelStaticInit(expr, v.Type(), false); ok {
+				if data, relocs, backing, funcValSigs, boxed, ok := b.encodeTopLevelStaticInit(expr, v.Type(), false); ok {
 					g.SetData(data)
 					g.SetRelocs(relocs)
 					extraGlobals = backing
 					b.recordStaticRelocRefs(sym, relocs, funcValSigs)
+					b.recordGlobalBoxed(sym, boxed)
 					for _, bg := range backing {
 						b.recordStaticRelocRefs(bg.Sym, bg.relocs, funcValSigs)
 					}
@@ -78,7 +99,10 @@ func (b *pkgBuilder) registerGlobals() error {
 				}
 			}
 		}
-		b.pkg.AddGlobal(g)
+		idx := b.pkg.AddGlobal(g)
+		if external {
+			seenExternal[sym] = idx
+		}
 		for _, bg := range extraGlobals {
 			b.pkg.AddGlobal(bg)
 		}
@@ -374,85 +398,6 @@ func containsUninstantiatedTypeParam(t gotypes.Type, seen map[gotypes.Type]bool)
 		return false
 	}
 	return false
-}
-
-func (b *pkgBuilder) buildPkgInit() error {
-	sym := b.pkg.PkgPath() + ".init"
-	sig := gotypes.NewSignatureType(nil, nil, nil, nil, nil, false)
-	sigID := b.types.lowerFuncSig(sig, directive.CallConvGo, false, false)
-	fl := newFuncLowerer(b, sym, sig, sigID, b.basePkgPolicy(), nil, nil)
-	fl.allowPkgVarRead = true
-	fl.trackInitRefs = true
-
-	for _, initItem := range b.info.InitOrder {
-		stmtSum := b.analyzeInitStmt(initItem)
-		stmtIdx := len(b.initStmts)
-		b.initStmts = append(b.initStmts, stmtSum)
-		fl.initExtraRefs = fl.initExtraRefs[:0]
-
-		lhsVars := initItem.Lhs
-		if len(lhsVars) == 1 {
-			v := lhsVars[0]
-			if b.staticInitVars[v] {
-				continue
-			}
-			if v.Name() == "_" && b.isTrivialNoPanicBlankInit(initItem.Rhs) {
-				continue
-			}
-			if !b.isPureInitExpr(initItem.Rhs) {
-				fl.allowPkgVarRead = false
-			}
-			if !fl.funcPos.IsValid() && initItem.Rhs != nil {
-				fl.funcPos = initItem.Rhs.Pos()
-			}
-			val := fl.lowerExprAs(initItem.Rhs, v.Type())
-			if v.Name() != "_" {
-				gPtr := fl.emitGlobalAddr(v)
-				fl.emitStore(gPtr, val, initItem.Rhs.Pos())
-			}
-		} else {
-			fl.allowPkgVarRead = false
-			if !fl.funcPos.IsValid() && initItem.Rhs != nil {
-				fl.funcPos = initItem.Rhs.Pos()
-			}
-			vals := fl.lowerMultiExpr(initItem.Rhs, len(lhsVars))
-			for i, v := range lhsVars {
-				if v.Name() == "_" || i >= len(vals) {
-					continue
-				}
-				srcT := fl.tupleElemType(initItem.Rhs, i)
-				conv := fl.emitAssignConvert(vals[i], srcT, v.Type(), initItem.Rhs.Pos())
-				gPtr := fl.emitGlobalAddr(v)
-				fl.emitStore(gPtr, conv, initItem.Rhs.Pos())
-			}
-		}
-		if len(fl.initExtraRefs) > 0 {
-			st := &b.initStmts[stmtIdx]
-			st.Refs = append(st.Refs, fl.initExtraRefs...)
-			slices.Sort(st.Refs)
-			st.Refs = slices.Compact(st.Refs)
-			for _, defSym := range st.Defines {
-				b.globalInitRefs[defSym] = append(b.globalInitRefs[defSym], fl.initExtraRefs...)
-			}
-		}
-	}
-	fl.allowPkgVarRead = false
-	fl.trackInitRefs = false
-
-	for _, initFnSym := range b.initSyms {
-		fl.emitDirectCall(initFnSym, nil, nil, token.NoPos)
-		b.initStmts = append(b.initStmts, InitStmtSummary{
-			Pure: false,
-			Refs: []string{initFnSym},
-		})
-	}
-
-	fl.termRet()
-	if err := fl.finish(); err != nil {
-		return err
-	}
-	b.pkg.AddInitSym(b.internSym(sym))
-	return nil
 }
 
 func (fl *funcLowerer) getSubstKey() string {

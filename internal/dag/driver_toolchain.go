@@ -14,7 +14,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/linker"
-
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
@@ -355,28 +355,27 @@ func detectCInterop(prepared *preparedBuild, cgoFrameworks, cgoLibs, extraLinkFl
 	return !isEmbedded && linker.HasLinkerScriptFlags(extraLinkFlags)
 }
 
+func resolveRuntimeCapability(spec *target.Spec, explicitGC, explicitSched string) (rtcontract.RuntimeCapability, error) {
+	rtCap, err := rtcontract.ResolveRuntimeCapability(spec, explicitGC, explicitSched)
+	if err != nil {
+		return rtcontract.RuntimeCapability{}, fmt.Errorf("dag: %w", err)
+	}
+	return rtCap, nil
+}
+
+func coroModeFromCapability(rtCap rtcontract.RuntimeCapability) compiler.CoroMode {
+	if rtCap.NeedsCoroSplit {
+		return compiler.CoroStackless
+	}
+	return compiler.CoroNone
+}
+
 func parseGCProfile(explicit string, spec *target.Spec) (gc.Profile, string, error) {
-	name := strings.ToLower(strings.TrimSpace(explicit))
-	if name == "" && spec != nil {
-		name = strings.ToLower(strings.TrimSpace(spec.GC))
+	prof, name, err := rtcontract.ResolveGCProfile(spec, explicit)
+	if err != nil {
+		return gc.ProfilePrecise, "", fmt.Errorf("dag: %w", err)
 	}
-	if name == "" && spec != nil && spec.IsBareMetal() {
-		return gc.ProfileNoGC, "nogc", nil
-	}
-	switch name {
-	case "", "precise":
-		return gc.ProfilePrecise, "precise", nil
-	case "linear":
-		return gc.ProfileLinear, "linear", nil
-	case "tiny", "compact", "conservative":
-		return gc.ProfileTiny, "tiny", nil
-	case "nogc", "none", "bump", "leaking":
-		return gc.ProfileNoGC, "nogc", nil
-	case "bdwgc", "arena":
-		return gc.ProfilePrecise, "", fmt.Errorf("dag: GC profile %q is not yet implemented by the runtime (supported: precise, linear, tiny, nogc)", name)
-	default:
-		return gc.ProfilePrecise, "", fmt.Errorf("dag: unsupported GC profile %q", name)
-	}
+	return prof, name, nil
 }
 
 func toBackendPCLNMode(m build.PCLNMode) backend.PCLNMode {
@@ -584,7 +583,7 @@ func (h *testRunHost) EffectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoT
 	if err != nil {
 		return nil, err
 	}
-	ov, _, err := h.d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race || cfg.MSan, cfg.BuildTags, userOverlay)
+	ov, _, err := h.d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.SanitizerEnabled(), cfg.BuildTags, userOverlay)
 	return ov, err
 }
 

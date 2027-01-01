@@ -167,11 +167,11 @@ func (g *boxedImplGraphBuilder) internNode(t gotypes.Type, isDirect, addressable
 	return id, true
 }
 
-func (g *boxedImplGraphBuilder) buildForPackage(p *Package) ([]BoxedTypeNode, map[string][]uint32) {
-	if p == nil || len(g.b.funcBoxedConcretes) == 0 {
-		return nil, nil
+func (g *boxedImplGraphBuilder) buildForPackage(p *Package) ([]BoxedTypeNode, map[string][]uint32, map[string][]uint32) {
+	if p == nil || (len(g.b.funcBoxedConcretes) == 0 && len(g.b.staticIface.globalBoxed) == 0) {
+		return nil, nil, nil
 	}
-	rawRoots := make(map[string][]uint32, len(g.b.funcBoxedConcretes))
+	rawFuncRoots := make(map[string][]uint32, len(g.b.funcBoxedConcretes))
 	for i := range p.NumFuncs() {
 		sym := p.FuncAt(i).Sym()
 		roots := g.b.funcBoxedConcretes[sym]
@@ -185,11 +185,30 @@ func (g *boxedImplGraphBuilder) buildForPackage(p *Package) ([]BoxedTypeNode, ma
 			}
 		}
 		if len(ids) > 0 {
-			rawRoots[sym] = ids
+			rawFuncRoots[sym] = ids
+		}
+	}
+	rawGlobalRoots := make(map[string][]uint32, len(g.b.staticIface.globalBoxed))
+	if len(g.b.staticIface.globalBoxed) > 0 {
+		gSyms := make([]string, 0, len(g.b.staticIface.globalBoxed))
+		for sym := range g.b.staticIface.globalBoxed {
+			gSyms = append(gSyms, sym)
+		}
+		slices.Sort(gSyms)
+		for _, sym := range gSyms {
+			var ids []uint32
+			for _, item := range g.b.staticIface.globalBoxed[sym] {
+				if id, ok := g.internNode(item.concreteGoT, true, false); ok {
+					ids = append(ids, id)
+				}
+			}
+			if len(ids) > 0 {
+				rawGlobalRoots[sym] = ids
+			}
 		}
 	}
 	if len(g.nodes) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	// Keep only nodes that carry at least one IfaceImpl or can reach one.
@@ -228,7 +247,7 @@ func (g *boxedImplGraphBuilder) buildForPackage(p *Package) ([]BoxedTypeNode, ma
 		}
 	}
 	if keptCount == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	outNodes := make([]BoxedTypeNode, keptCount)
@@ -254,22 +273,31 @@ func (g *boxedImplGraphBuilder) buildForPackage(p *Package) ([]BoxedTypeNode, ma
 		}
 	}
 
-	funcRoots := make(map[string][]uint32, len(rawRoots))
-	for sym, ids := range rawRoots {
-		var mapped []uint32
-		for _, id := range ids {
-			if nid := remap[id]; nid != dropped {
-				mapped = append(mapped, nid)
+	remapRoots := func(raw map[string][]uint32) map[string][]uint32 {
+		if len(raw) == 0 {
+			return nil
+		}
+		out := make(map[string][]uint32, len(raw))
+		for sym, ids := range raw {
+			var mapped []uint32
+			for _, id := range ids {
+				if nid := remap[id]; nid != dropped {
+					mapped = append(mapped, nid)
+				}
 			}
+			if len(mapped) == 0 {
+				continue
+			}
+			if len(mapped) > 1 {
+				slices.Sort(mapped)
+				mapped = slices.Compact(mapped)
+			}
+			out[sym] = mapped
 		}
-		if len(mapped) == 0 {
-			continue
+		if len(out) == 0 {
+			return nil
 		}
-		if len(mapped) > 1 {
-			slices.Sort(mapped)
-			mapped = slices.Compact(mapped)
-		}
-		funcRoots[sym] = mapped
+		return out
 	}
-	return outNodes, funcRoots
+	return outNodes, remapRoots(rawFuncRoots), remapRoots(rawGlobalRoots)
 }

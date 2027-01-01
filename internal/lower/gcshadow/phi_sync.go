@@ -46,25 +46,26 @@ func buildPhiEdgeIndex(
 	for _, bid := range rpo {
 		b := preFn.Block(bid)
 		for vi := range b.NumValues() {
-			pv := b.Value(vi)
-			if pv.Op != lir.OpPhi {
+			vid := b.ValueID(vi)
+			if preFn.ValOp(vid) != lir.OpPhi {
 				break
 			}
-			slot, ok := plan.ValueSlot[pv.ID]
+			slot, ok := plan.ValueSlot[vid]
 			if !ok {
 				continue
 			}
 			base := logicalBaseSlot[slot]
-			paths := getExtractPaths(pv.ID)
+			paths := getExtractPaths(vid)
 			if len(paths) == 0 {
 				paths = directPtrPath
 			}
+			tid := preFn.ValTypeID(vid)
 			for pi, path := range paths {
-				if !extractPathResultIsPhysPtr(cgu, pv.TypeID, path) {
+				if !extractPathResultIsPhysPtr(cgu, tid, path) {
 					continue
 				}
 				idx.byBlock[bid] = append(idx.byBlock[bid], phiSlotEntry{
-					phiID:   pv.ID,
+					phiID:   vid,
 					pSlot:   base + int32(pi),
 					pathIdx: int32(pi),
 					path:    path,
@@ -77,15 +78,14 @@ func buildPhiEdgeIndex(
 
 func phiIncomingArgForPred(preFn *lir.Func, succ, pred ssa.BlockID, phiID ssa.ValueID) (ssa.ValueID, bool) {
 	sb := preFn.Block(succ)
-	phi := preFn.Value(phiID)
 	found := ssa.NoValue
 	hasFound := false
-	nPreds := min(sb.NumPreds(), phi.NumArgs())
+	nPreds := min(sb.NumPreds(), preFn.NumValueArgs(phiID))
 	for pi := range nPreds {
 		if sb.Pred(pi) != pred {
 			continue
 		}
-		arg := phi.ArgID(pi)
+		arg := preFn.ValueArg(phiID, pi)
 		if !hasFound {
 			found = arg
 			hasFound = true
@@ -109,7 +109,7 @@ func translateSlotsForEdge(
 ) {
 	copy(out, cur)
 	for s := range out {
-		if out[s].kind == slotBound && preFn.ValueBlock(out[s].preVal) == succ && preFn.Value(out[s].preVal).Op == lir.OpPhi {
+		if out[s].kind == slotBound && preFn.ValueBlock(out[s].preVal) == succ && preFn.ValOp(out[s].preVal) == lir.OpPhi {
 			if arg, ok := phiIncomingArgForPred(preFn, succ, bid, out[s].preVal); !ok || arg != out[s].preVal {
 				out[s] = shadowSlotState{kind: slotUnknown}
 			}
@@ -157,8 +157,9 @@ func isSyncablePlainPred(
 		return false
 	}
 	for vi := range pb.NumValues() {
-		pv := pb.Value(vi)
-		if pv.Op == lir.OpLandingPad || pv.Op == lir.OpResume || in.RootInput.Safepoints[pv.ID] {
+		vid := pb.ValueID(vi)
+		op := preFn.ValOp(vid)
+		if op == lir.OpLandingPad || op == lir.OpResume || in.RootInput.Safepoints[vid] {
 			return false
 		}
 	}
@@ -311,11 +312,11 @@ func computeShadowSlotsWithColdSyncs(
 						break
 					}
 					arg, ok := phiIncomingArgForPred(preFn, succ, pred, pe.phiID)
-					if !ok || arg == ssa.NoValue || preFn.Value(arg).Op == lir.OpUndef {
+					if !ok || arg == ssa.NoValue || preFn.ValOp(arg) == lir.OpUndef {
 						okSync = false
 						break
 					}
-					if !extractPathResultIsPhysPtr(cgu, preFn.Value(arg).TypeID, pe.path) {
+					if !extractPathResultIsPhysPtr(cgu, preFn.ValTypeID(arg), pe.path) {
 						okSync = false
 						break
 					}
@@ -409,14 +410,14 @@ func computeShadowSlotsWithColdSyncs(
 					continue
 				}
 				defBlk := preFn.ValueBlock(want.preVal)
-				if defBlk == succ || !dt.Dominates(defBlk, succ) || preFn.Value(want.preVal).Op == lir.OpUndef {
+				if defBlk == succ || !dt.Dominates(defBlk, succ) || preFn.ValOp(want.preVal) == lir.OpUndef {
 					continue
 				}
 				paths := getExtractPaths(want.preVal)
 				if len(paths) == 0 {
 					paths = directPtrPath
 				}
-				if int(want.pathIdx) >= len(paths) || !extractPathResultIsPhysPtr(cgu, preFn.Value(want.preVal).TypeID, paths[want.pathIdx]) {
+				if int(want.pathIdx) >= len(paths) || !extractPathResultIsPhysPtr(cgu, preFn.ValTypeID(want.preVal), paths[want.pathIdx]) {
 					continue
 				}
 				path := paths[want.pathIdx]
