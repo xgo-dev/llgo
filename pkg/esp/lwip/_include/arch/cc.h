@@ -17,6 +17,7 @@
  * libc errno (picolibc numbering - the same values pkg/esp/net's ErrName
  * maps). */
 #include <errno.h>
+#include <fcntl.h>
 
 /* RV32 is little-endian. (newlib's <sys/endian.h>-ish defines already
  * provide the _BYTE_ORDER triple; guard ours.) */

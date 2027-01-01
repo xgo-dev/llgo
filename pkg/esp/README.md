@@ -29,6 +29,7 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `dac` | S3, S31 | 8-bit DAC API (S3 RTC DAC on GPIO17/18; S31 LP_DAC) |
 | `wifi` | C3 flash | Experimental Wi-Fi radio binding, trusted hardware entropy and STA association (C `internal/radio` glue + ESP-IDF C3 blobs) |
 | `lwip` | C3 flash | Bare-metal lwIP 2.2.0 netif/DHCP stack; shares the C3 radio arena and registers station netif hooks |
+| `net` | C3 flash | Bounded-quantum TCP/UDP sockets over the C3 lwIP stack, with `esperr` transport sentinels and relative-ms deadlines |
 | `tls` | C3 flash | mbedTLS 4.1.1 client over the lwIP non-blocking socket ABI; fail-closed C3 hardware entropy, wall-clock certificate dates, TLS 1.2/1.3, `Dial`/`Read`/`Write`/`Close`/`State` (host-only `net.Conn` adapter) |
 | `internal/mbedtls` | C3, S3, S31 (archives) | Prebuilt mbedTLS 4.1.1 archives and headers (`_lib` RV32IMC, `_lib-f` RV32F, `_lib-s3` Xtensa) with reproducible build scripts and MANIFEST |
 | `bmperf` | C3, S3, S31 | Bare-metal cycle counter and spin helpers |
