@@ -132,10 +132,12 @@ func resolveESPClangRootForHost(cfg EnvConfig, forceEspClang bool, goos, goarch 
 	}
 
 	cacheClangDir := espClangCacheDirIn(cfg.CrosscompileCacheDir(), platformSuffix)
-	if _, err := os.Stat(cacheClangDir); err != nil {
-		if !errors.Is(err, fs.ErrNotExist) {
-			return "", err
-		}
+	usable, statErr := espClangUsable(cacheClangDir, goos)
+	if statErr != nil {
+		return "", statErr
+	}
+	if !usable {
+		var err error
 		var bundleErr error
 		bundle := ""
 		if espClangRoot != "" {
@@ -147,10 +149,10 @@ func resolveESPClangRootForHost(cfg EnvConfig, forceEspClang bool, goos, goarch 
 		switch {
 		case bundleErr == nil:
 			fmt.Fprintln(os.Stderr, "Using bundled ESP Clang archive:", bundle)
-			err = checkInstallESPClangArchiveWithConfig(cfg, bundle, checksum, cacheClangDir)
+			err = checkInstallESPClangArchiveWithConfig(cfg, bundle, checksum, cacheClangDir, goos)
 		case errors.Is(bundleErr, fs.ErrNotExist):
 			fmt.Fprintln(os.Stderr, "ESP Clang not found in LLGO_ROOT or cache, will download.")
-			err = checkDownloadAndExtractESPClangWithConfig(cfg, espClangBaseUrl+"/"+version, pin.Asset, checksum, cacheClangDir)
+			err = checkDownloadAndExtractESPClangWithConfig(cfg, espClangBaseUrl+"/"+version, pin.Asset, checksum, cacheClangDir, goos)
 		default:
 			return "", bundleErr
 		}
@@ -159,6 +161,33 @@ func resolveESPClangRootForHost(cfg EnvConfig, forceEspClang bool, goos, goarch 
 		}
 	}
 	return cacheClangDir, nil
+}
+
+// espClangUsable reports whether root holds an intact ESP Clang installation
+// with a resolvable clang executable (detecting hollow cache directories or
+// dangling bin/clang symlinks). Non-ErrNotExist stat errors on root itself are
+// surfaced directly.
+func espClangUsable(root, goos string) (bool, error) {
+	info, err := os.Stat(root)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, nil
+	}
+	candidates := []string{"clang"}
+	if goos == "windows" {
+		candidates = []string{"clang.exe", "clang"}
+	}
+	for _, name := range candidates {
+		if fi, err := os.Stat(filepath.Join(root, "bin", name)); err == nil && !fi.IsDir() {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // ESPClangCacheDir returns the per-host cache directory for the pinned ESP
