@@ -260,6 +260,7 @@ type typeLowerer struct {
 	ifaceCache  map[string]TypeID
 
 	namedByKey   map[string]TypeID
+	loweredNamed []*gotypes.Named
 	pendingNamed []*gotypes.Named
 	pendingAnons []pendingAnon
 	anonInFlight map[gotypes.Type]TypeID
@@ -359,6 +360,7 @@ func (tl *typeLowerer) lowerInner(t gotypes.Type, allowIncomplete bool) TypeID {
 			}
 			id = tl.b.pkg.DeclareNamedType(name)
 			tl.namedByKey[name] = id
+			tl.loweredNamed = append(tl.loweredNamed, x)
 			tl.pendingNamed = append(tl.pendingNamed, x)
 		}
 		if !allowIncomplete && tl.b.pkg.types[id].incomplete {

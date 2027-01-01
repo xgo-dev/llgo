@@ -87,3 +87,83 @@ func Box(b *foreign.Base) foreign.Object {
 		t.Fatalf("FuncSummary(Box) boxed impls missing delegated foreign unexported method (*example.com/foreign.Base).secret for *example.com/user.Wrapped; got %+v", sum.ResolveFuncBoxedImpls(&boxFS))
 	}
 }
+
+func TestForeignEmbeddedStructDeclaresDirectMethods(t *testing.T) {
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	foreignSrc := `package foreign
+
+type Encoder interface {
+	Encode(v int) int
+	ID() int
+}
+
+type Wrapper struct {
+	Encoder
+}
+
+func (w Wrapper) Encode(v int) int { return w.Encoder.Encode(v + 1) }
+
+type Inner struct{ N int }
+
+func (i Inner) String() string { return "inner" }
+
+type Config struct {
+	Inner
+}
+
+func (c *Config) String() string { return "config" }
+
+type EmbedOnly struct {
+	Inner
+}
+`
+	fPkg, _, _, _, _ := checkPkgForGenericsTest(t, spec, "example.com/foreign", foreignSrc, nil)
+
+	userSrc := `package user
+
+import "example.com/foreign"
+
+type LocalConfig struct {
+	foreign.Config
+}
+
+func BoxWrapper(w foreign.Wrapper) foreign.Encoder {
+	return w
+}
+
+func InspectTypes() (any, any) {
+	return (**foreign.Config)(nil), (**foreign.EmbedOnly)(nil)
+}
+
+func UseLocal(c LocalConfig) any { return c }
+`
+	imp := types.ImporterFromExportData(map[string][]byte{
+		"example.com/foreign": fPkg.ExportData(),
+	}, nil)
+	uTPkg, uFset, uFiles, uDirs, uInfo := checkPkgForGenericsTest(t, spec, "example.com/user", userSrc, imp)
+	uPkg, _, _ := buildPkgForGenericsTest(t, spec, uTPkg, uFset, uFiles, uDirs, uInfo, nil)
+
+	// Foreign direct methods on embedded structs must have bodyless external
+	// declarations (without PolicyWrapper) so Stage 6 reflectdata sees them as
+	// overriding/shadowing direct methods.
+	for _, sym := range []string{
+		"(example.com/foreign.Wrapper).Encode",
+		"(*example.com/foreign.Config).String",
+		"(example.com/foreign.Inner).String",
+	} {
+		fn := uPkg.Func(sym)
+		if !fn.Valid() || !fn.IsDecl() {
+			t.Fatalf("%s: valid=%v isDecl=%v, want bodyless external declaration", sym, fn.Valid(), fn.IsDecl())
+		}
+		if fn.IsWrapper() {
+			t.Fatalf("%s must not carry PolicyWrapper", sym)
+		}
+	}
+	if wrapID := uPkg.Func("(example.com/foreign.Wrapper).ID"); !wrapID.Valid() || !wrapID.IsDefined() {
+		t.Fatalf("(example.com/foreign.Wrapper).ID: valid=%v defined=%v, want promoted wrapper", wrapID.Valid(), wrapID.IsDefined())
+	}
+}

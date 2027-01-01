@@ -187,4 +187,16 @@ func TestPointerReceiverShadowsEmbeddedValueStringer(t *testing.T) {
 	if got := fmt.Sprintf("%#v", &val); got != "outer-gostring:localhost" {
 		t.Fatalf("fmt.Sprintf(%%#v, &shadowOuter) = %q, want outer-gostring:localhost", got)
 	}
+
+	// Cross-package foreign struct with pointer-receiver shadowing embedded value methods.
+	if got := reflect.TypeOf((**embeddep.ShadowConfig)(nil)).Elem().Elem().NumMethod(); got != 0 {
+		t.Fatalf("embeddep.ShadowConfig.NumMethod() = %d, want 0", got)
+	}
+	fcfg := embeddep.ShadowConfig{Host: "api", ShadowTLS: embeddep.ShadowTLS{Token: "ok"}}
+	if got, want := fmt.Sprintf("%#v", fcfg), `embeddep.ShadowConfig{Host:"api", ShadowTLS:tls-gostring}`; got != want {
+		t.Fatalf("fmt.Sprintf(%%#v, embeddep.ShadowConfig) = %q, want %q", got, want)
+	}
+	if got, want := fmt.Sprintf("%v", fcfg), `{api tls-string}`; got != want {
+		t.Fatalf("fmt.Sprintf(%%v, embeddep.ShadowConfig) = %q, want %q", got, want)
+	}
 }

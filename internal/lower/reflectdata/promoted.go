@@ -251,13 +251,13 @@ func (e *emitter) promoteStructMethods(
 	isForeignStruct := isNamed && declPkg != "" && declPkg != e.pkg.PkgPath()
 
 	// IR build already emits promoted wrappers for boxed exported/same-package
-	// methods. Always promote missing foreign unexported methods; also promote
-	// missing exported/same-package methods for package-owned and anonymous
-	// structs when reflect typelinks are active and rootStruct is
-	// reflect-visible. Never synthesize exported/same-package promoted wrappers
-	// for foreign named structs whose direct overriding methods are declared
-	// in another package and may be absent from e.pkg.
-	allowReflectPromoted := !isForeignStruct && !e.opts.SkipTypelinks && e.isTypeReflectObservable(rootStruct)
+	// methods and bodyless external declarations for direct methods of lowered
+	// foreign embedded structs. Always promote missing foreign unexported
+	// methods; also promote missing exported/same-package methods when reflect
+	// typelinks are active, rootStruct is reflect-visible, and rootStruct was
+	// not injected post-Stage-2 by cross-package optimization (whose foreign
+	// direct method declarations may be absent from e.pkg).
+	allowReflectPromoted := !e.isOptInjectedForeignNamed(rootStruct) && !e.opts.SkipTypelinks && e.isTypeReflectObservable(rootStruct)
 	wantPromotedMethod := func(mname, mPkg string) (string, bool) {
 		if mname == "" {
 			return "", false

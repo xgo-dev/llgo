@@ -140,6 +140,9 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 				continue
 			}
 			if len(sel.Index()) <= 1 {
+				if hasEmbeddedStructFieldForRecv(concreteGoT) {
+					b.ensureExternalPromotedMethodDecl(fn)
+				}
 				continue
 			}
 			// For an unexported promoted method owned by a foreign package, emit
@@ -167,19 +170,22 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 		}
 		seenDeclared[concreteGoT] = true
 		mset := gotypes.NewMethodSet(concreteGoT)
-		if mset == nil || mset.Len() == 0 {
-			return
+		if mset != nil && mset.Len() > 0 {
+			for i := range mset.Len() {
+				sel := mset.At(i)
+				fn, ok := sel.Obj().(*gotypes.Func)
+				if !ok || fn == nil || b.isNoInterfaceFunc(fn) {
+					continue
+				}
+				if len(sel.Index()) <= 1 {
+					b.ensureExternalPromotedMethodDecl(fn)
+					continue
+				}
+				b.ensurePromotedMethodTarget(fn)
+			}
 		}
-		for i := range mset.Len() {
-			sel := mset.At(i)
-			if len(sel.Index()) <= 1 {
-				continue
-			}
-			fn, ok := sel.Obj().(*gotypes.Func)
-			if !ok || fn == nil || b.isNoInterfaceFunc(fn) {
-				continue
-			}
-			b.ensurePromotedMethodTarget(fn)
+		if st := embeddedStructOfRecv(concreteGoT); st != nil {
+			b.declareAmbiguousEmbeddedShadowTargets(st)
 		}
 	}
 	visited := make(map[gotypes.Type]bool, len(pairs)*4)
@@ -322,6 +328,171 @@ func (b *pkgBuilder) declareEmbeddedStructPromotedTargets() {
 				b.ensureExternalPromotedMethodDecl(fn)
 			}
 		}
+		if st, ok := named.Underlying().(*gotypes.Struct); ok && st != nil {
+			b.declareAmbiguousEmbeddedShadowTargets(st)
+		}
+	}
+	// For lowered foreign named structs with embedded fields, declare any
+	// direct method (value or pointer receiver) that overrides or shadows a
+	// method of an embedded field, so reflectdata never synthesizes a bogus
+	// promoted wrapper for it even when the foreign struct is not directly
+	// boxed in b.pkg. Non-overriding direct methods on unboxed foreign structs
+	// (such as reflect.Value) are skipped to avoid unrelated external decls.
+	for _, named := range b.types.loweredNamed {
+		if named == nil || named.NumMethods() == 0 || named.TypeParams().Len() > 0 {
+			continue
+		}
+		if obj := named.Obj(); obj != nil && obj.Pkg() == b.rawPkg {
+			continue
+		}
+		st, ok := named.Underlying().(*gotypes.Struct)
+		if !ok || st == nil || !hasEmbeddedStructField(named) {
+			continue
+		}
+		embKeys := collectEmbeddedMethodKeys(st)
+		if len(embKeys) == 0 {
+			continue
+		}
+		for i := range named.NumMethods() {
+			fn := named.Method(i)
+			if fn == nil || b.isNoInterfaceFunc(fn) || containsUninstantiatedTypeParam(fn.Type(), nil) {
+				continue
+			}
+			if embKeys[promotedMethodKey(fn)] {
+				b.ensureExternalPromotedMethodDecl(fn)
+			}
+		}
+	}
+}
+
+type promotedMKey struct {
+	name string
+	pkg  string
+}
+
+func promotedMethodKey(fn *gotypes.Func) promotedMKey {
+	var pkgPath string
+	if !fn.Exported() && fn.Pkg() != nil {
+		pkgPath = fn.Pkg().Path()
+	}
+	return promotedMKey{name: fn.Name(), pkg: pkgPath}
+}
+
+func embeddedStructOfRecv(t gotypes.Type) *gotypes.Struct {
+	if t == nil {
+		return nil
+	}
+	u := gotypes.Unalias(t)
+	if pt, ok := u.(*gotypes.Pointer); ok {
+		u = gotypes.Unalias(pt.Elem())
+	}
+	st, _ := u.Underlying().(*gotypes.Struct)
+	return st
+}
+
+func embeddedLookupType(ft gotypes.Type) gotypes.Type {
+	if _, isPtr := ft.(*gotypes.Pointer); isPtr {
+		return ft
+	}
+	if _, isIface := ft.Underlying().(*gotypes.Interface); isIface {
+		return ft
+	}
+	return gotypes.NewPointer(ft)
+}
+
+func collectEmbeddedMethodKeys(st *gotypes.Struct) map[promotedMKey]bool {
+	var keys map[promotedMKey]bool
+	for i := range st.NumFields() {
+		f := st.Field(i)
+		if !f.Embedded() {
+			continue
+		}
+		ft := gotypes.Unalias(f.Type())
+		if containsUninstantiatedTypeParam(ft, nil) {
+			continue
+		}
+		mset := gotypes.NewMethodSet(embeddedLookupType(ft))
+		if mset == nil {
+			continue
+		}
+		for mi := range mset.Len() {
+			fn, ok := mset.At(mi).Obj().(*gotypes.Func)
+			if !ok || fn == nil {
+				continue
+			}
+			if keys == nil {
+				keys = make(map[promotedMKey]bool, mset.Len())
+			}
+			keys[promotedMethodKey(fn)] = true
+		}
+	}
+	return keys
+}
+
+// declareAmbiguousEmbeddedShadowTargets emits bodyless external declarations
+// for foreign concrete methods that collide at depth 1 across multiple embedded
+// fields of st. Because Go's MethodSet omits ambiguous methods on both T and
+// *T, declaring the colliding foreign method ensures reflectdata sees both
+// sides of the ambiguity instead of promoting the surviving local/interface one.
+func (b *pkgBuilder) declareAmbiguousEmbeddedShadowTargets(st *gotypes.Struct) {
+	if st == nil {
+		return
+	}
+	nEmb := 0
+	for i := range st.NumFields() {
+		if st.Field(i).Embedded() {
+			nEmb++
+		}
+	}
+	if nEmb < 2 {
+		return
+	}
+	counts := make(map[promotedMKey]int)
+	var foreignOrder []promotedMKey
+	var funcsByKey map[promotedMKey][]*gotypes.Func
+	for i := range st.NumFields() {
+		f := st.Field(i)
+		if !f.Embedded() {
+			continue
+		}
+		ft := gotypes.Unalias(f.Type())
+		if containsUninstantiatedTypeParam(ft, nil) {
+			continue
+		}
+		mset := gotypes.NewMethodSet(embeddedLookupType(ft))
+		if mset == nil {
+			continue
+		}
+		seenInField := make(map[promotedMKey]bool, mset.Len())
+		for mi := range mset.Len() {
+			fn, ok := mset.At(mi).Obj().(*gotypes.Func)
+			if !ok || fn == nil || b.isNoInterfaceFunc(fn) || containsUninstantiatedTypeParam(fn.Type(), nil) {
+				continue
+			}
+			k := promotedMethodKey(fn)
+			if seenInField[k] {
+				continue
+			}
+			seenInField[k] = true
+			counts[k]++
+			if fn.Pkg() != nil && fn.Pkg() != b.rawPkg {
+				if funcsByKey == nil {
+					funcsByKey = make(map[promotedMKey][]*gotypes.Func)
+				}
+				if _, exists := funcsByKey[k]; !exists {
+					foreignOrder = append(foreignOrder, k)
+				}
+				funcsByKey[k] = append(funcsByKey[k], fn)
+			}
+		}
+	}
+	for _, k := range foreignOrder {
+		if counts[k] < 2 {
+			continue
+		}
+		for _, fn := range funcsByKey[k] {
+			b.ensureExternalPromotedMethodDecl(fn)
+		}
 	}
 }
 
@@ -437,6 +608,11 @@ func (b *pkgBuilder) ensureExternalPromotedMethodDecl(fn *gotypes.Func) {
 	}
 	if _, isIface := gotypes.Unalias(fnSig.Recv().Type()).Underlying().(*gotypes.Interface); isIface {
 		return
+	}
+	if obj := b.lookupObject(fn); obj != nil {
+		if ls, ok := obj.LinkSpec(); ok && ls.Variadic {
+			return
+		}
 	}
 	targetSym := b.funcSym(fn)
 	if targetSym == "" || b.pkg.Func(targetSym).Valid() {

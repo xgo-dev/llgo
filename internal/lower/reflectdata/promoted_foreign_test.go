@@ -155,70 +155,120 @@ func TestOptInjectedForeignTypeNotEmittedInUpstreamPkg(t *testing.T) {
 
 func TestForeignStructDoesNotPromoteOverriddenExportedIfaceMethod(t *testing.T) {
 	// Models k8s.io/apimachinery/pkg/runtime.WithVersionEncoder boxed in a
-	// downstream package (serializer): foreign struct Wrapper embeds interface
-	// Encoder{Encode, ID} and overrides Encode directly in its declaring pkg.
-	// Stage 2 emits only the promoted wrapper for ID; Stage 6 must NOT synthesize
-	// a bogus rtti.promoted.*.Encode wrapper bypassing Wrapper.Encode in the itab.
-	pkg := goir.NewPackage("example.com/ser", 8, 8)
-	intT := pkg.AddBasicType(goir.TypeInt)
-	mSig := pkg.AddFuncType(nil, []goir.TypeID{intT}, directive.CallConvGo, false)
-	encIface := pkg.AddInterfaceType("example.com/rt.Encoder", []goir.MethodDesc{
-		{Name: "Encode", SigID: mSig},
-		{Name: "ID", SigID: mSig},
-	})
-	wrapperT := pkg.AddStructType("example.com/rt.Wrapper", []goir.FieldDesc{
-		{Name: "Encoder", TypeID: encIface, Offset: 0, Embedded: true},
-	})
-
-	// Stage 2 emitted promoted wrapper for ID (not Encode, which is direct in rt).
-	idSig := pkg.AddFuncType([]goir.TypeID{wrapperT}, []goir.TypeID{intT}, directive.CallConvGo, false)
-	fbID := pkg.NewFuncBuilder("(example.com/rt.Wrapper).ID", idSig)
-	fbID.SetPolicy(goir.PolicyLinkOnce | goir.PolicyWrapper)
-	bID := fbID.NewBlock()
-	bID.Set(goir.Ret(bID.AddConstInt(intT, 1).ID()))
-	pkg.AddFunc(fbID)
-
-	// Downstream function boxes rt.Wrapper into rt.Encoder.
-	boxSig := pkg.AddFuncType([]goir.TypeID{wrapperT}, []goir.TypeID{encIface}, directive.CallConvGo, false)
-	fbBox := pkg.NewFuncBuilder("example.com/ser.Make", boxSig)
-	b0 := fbBox.NewBlock()
-	ifaces, _ := b0.AddMemOp(goir.OpMakeIface, fbBox.InitMem(), 0, 0, wrapperT, []goir.TypeID{encIface}, fbBox.Param(0))
-	b0.Set(goir.Ret(ifaces[0].ID()))
-	pkg.AddFunc(fbBox)
-	pkg.Freeze()
-
-	cgu := lir.NewCGU("example.com/ser", 8)
-	if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{
-		GoVersion:          "go1.27",
-		OpenWorldTypelinks: true,
-	}); err != nil {
-		t.Fatalf("reflectdata.Lower: %v", err)
-	}
-	if err := cgu.Verify(); err != nil {
-		t.Fatalf("cgu.Verify: %v", err)
-	}
-
-	for _, fn := range cgu.Funcs {
-		if strings.HasPrefix(fn.Spec.Sym, "rtti.promoted.") && strings.HasSuffix(fn.Spec.Sym, ".Encode") {
-			t.Fatalf("unexpected synthesized promoted wrapper %q overriding foreign direct method Encode", fn.Spec.Sym)
+	// downstream package (serializer) under two scenarios:
+	//  1. Normal Stage-2 lowering: Stage 2 emits a bodyless external decl for
+	//     foreign direct method (rt.Wrapper).Encode, while EmbedOnly (no direct
+	//     methods) still promotes embedded Point.String.
+	//  2. Stage-4 opt-injected foreign struct (absent from pre-opt
+	//     RawSummary.TypelinkLeafTypes) without direct method decl: Stage 6
+	//     still refuses to synthesize a bogus rtti.promoted.*.Encode wrapper.
+	for _, optInjected := range []bool{false, true} {
+		name := "direct_decl"
+		if optInjected {
+			name = "opt_injected"
 		}
-	}
-	itabSym := reflectdata.ITabSymbol(pkg.Type(encIface), pkg.Type(wrapperT))
-	itabG := findLIRGlobal(cgu, itabSym)
-	if itabG == nil {
-		t.Fatalf("missing itab %q", itabSym)
-	}
-	var sawDirectEncode bool
-	for _, r := range itabG.Relocs {
-		if strings.Contains(r.Sym, "rtti.promoted.") && strings.HasSuffix(r.Sym, ".Encode") {
-			t.Fatalf("itab %q wired bogus promoted Encode wrapper %q", itabSym, r.Sym)
-		}
-		if r.Sym == "rtti.thunk.(example.com/rt.Wrapper).Encode" {
-			sawDirectEncode = true
-		}
-	}
-	if !sawDirectEncode {
-		t.Fatalf("itab %q did not reference direct Wrapper.Encode thunk; relocs=%+v", itabSym, itabG.Relocs)
+		t.Run(name, func(t *testing.T) {
+			pkg := goir.NewPackage("example.com/ser", 8, 8)
+			intT := pkg.AddBasicType(goir.TypeInt)
+			mSig := pkg.AddFuncType(nil, []goir.TypeID{intT}, directive.CallConvGo, false)
+			encIface := pkg.AddInterfaceType("example.com/rt.Encoder", []goir.MethodDesc{
+				{Name: "Encode", SigID: mSig},
+				{Name: "ID", SigID: mSig},
+			})
+			wrapperT := pkg.AddStructType("example.com/rt.Wrapper", []goir.FieldDesc{
+				{Name: "Encoder", TypeID: encIface, Offset: 0, Embedded: true},
+			})
+			pointT := pkg.AddStructType("example.com/base.Point", []goir.FieldDesc{
+				{Name: "X", TypeID: intT, Offset: 0},
+			})
+			embedOnlyT := pkg.AddStructType("example.com/mid.EmbedOnly", []goir.FieldDesc{
+				{Name: "Point", TypeID: pointT, Offset: 0, Embedded: true},
+			})
+
+			// Promoted wrapper for Wrapper.ID (non-overridden interface method).
+			idSig := pkg.AddFuncType([]goir.TypeID{wrapperT}, []goir.TypeID{intT}, directive.CallConvGo, false)
+			fbID := pkg.NewFuncBuilder("(example.com/rt.Wrapper).ID", idSig)
+			fbID.SetPolicy(goir.PolicyLinkOnce | goir.PolicyWrapper)
+			bID := fbID.NewBlock()
+			bID.Set(goir.Ret(bID.AddConstInt(intT, 1).ID()))
+			pkg.AddFunc(fbID)
+
+			// External decl for base.Point.Sum so mid.EmbedOnly promotes Sum.
+			sumSig := pkg.AddFuncType([]goir.TypeID{pointT}, []goir.TypeID{intT}, directive.CallConvGo, false)
+			pkg.AddFunc(pkg.NewFuncBuilder("(example.com/base.Point).Sum", sumSig))
+
+			if !optInjected {
+				// Stage-2 bodyless external decl for overriding direct method Wrapper.Encode.
+				pkg.AddFunc(pkg.NewFuncBuilder("(example.com/rt.Wrapper).Encode", idSig))
+			}
+
+			// Downstream function boxes rt.Wrapper into rt.Encoder.
+			boxSig := pkg.AddFuncType([]goir.TypeID{wrapperT}, []goir.TypeID{encIface}, directive.CallConvGo, false)
+			fbBox := pkg.NewFuncBuilder("example.com/ser.Make", boxSig)
+			b0 := fbBox.NewBlock()
+			ifaces, _ := b0.AddMemOp(goir.OpMakeIface, fbBox.InitMem(), 0, 0, wrapperT, []goir.TypeID{encIface}, fbBox.Param(0))
+			b0.Set(goir.Ret(ifaces[0].ID()))
+			pkg.AddFunc(fbBox)
+
+			sum := &goir.RawSummary{
+				PkgPath: "example.com/ser",
+				TypelinkLeafTypes: []string{
+					goir.CanonicalTypeKey(pkg.Type(embedOnlyT)),
+					goir.CanonicalTypeKey(pkg.Type(pointT)),
+				},
+			}
+			if !optInjected {
+				sum.TypelinkLeafTypes = append(sum.TypelinkLeafTypes, goir.CanonicalTypeKey(pkg.Type(wrapperT)))
+			}
+			pkg.SetSummary(sum)
+			pkg.Freeze()
+
+			cgu := lir.NewCGU("example.com/ser", 8)
+			if err := reflectdata.Lower(pkg, cgu, reflectdata.Options{
+				GoVersion:          "go1.27",
+				OpenWorldTypelinks: true,
+			}); err != nil {
+				t.Fatalf("reflectdata.Lower: %v", err)
+			}
+			if err := cgu.Verify(); err != nil {
+				t.Fatalf("cgu.Verify: %v", err)
+			}
+
+			for _, fn := range cgu.Funcs {
+				if strings.HasPrefix(fn.Spec.Sym, "rtti.promoted.") && strings.HasSuffix(fn.Spec.Sym, ".Encode") {
+					t.Fatalf("unexpected synthesized promoted wrapper %q overriding foreign direct method Encode", fn.Spec.Sym)
+				}
+			}
+			itabSym := reflectdata.ITabSymbol(pkg.Type(encIface), pkg.Type(wrapperT))
+			itabG := findLIRGlobal(cgu, itabSym)
+			if itabG == nil {
+				t.Fatalf("missing itab %q", itabSym)
+			}
+			var sawDirectEncode bool
+			for _, r := range itabG.Relocs {
+				if strings.Contains(r.Sym, "rtti.promoted.") && strings.HasSuffix(r.Sym, ".Encode") {
+					t.Fatalf("itab %q wired bogus promoted Encode wrapper %q", itabSym, r.Sym)
+				}
+				if r.Sym == "rtti.thunk.(example.com/rt.Wrapper).Encode" {
+					sawDirectEncode = true
+				}
+			}
+			if !sawDirectEncode {
+				t.Fatalf("itab %q did not reference direct Wrapper.Encode thunk; relocs=%+v", itabSym, itabG.Relocs)
+			}
+
+			// Non-opt-injected foreign EmbedOnly must still emit promoted Sum.
+			var sawEmbedOnlySum bool
+			for _, fn := range cgu.Funcs {
+				if strings.HasPrefix(fn.Spec.Sym, "rtti.promoted.") && strings.HasSuffix(fn.Spec.Sym, ".Sum") {
+					sawEmbedOnlySum = true
+					break
+				}
+			}
+			if !sawEmbedOnlySum {
+				t.Fatal("foreign EmbedOnly missing promoted Sum wrapper")
+			}
+		})
 	}
 }
 

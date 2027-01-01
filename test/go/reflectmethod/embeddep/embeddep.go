@@ -41,3 +41,18 @@ type PrefixCoder struct {
 func (p PrefixCoder) Encode(v string) string {
 	return p.Prefix + ":" + p.Coder.Encode(v)
 }
+
+type ShadowTLS struct {
+	Token string
+}
+
+func (s ShadowTLS) String() string   { return "tls-string" }
+func (s ShadowTLS) GoString() string { return "tls-gostring" }
+
+type ShadowConfig struct {
+	Host string
+	ShadowTLS
+}
+
+func (c *ShadowConfig) String() string   { return "cfg-string:" + c.Host }
+func (c *ShadowConfig) GoString() string { return "cfg-gostring:" + c.Host }
