@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3 || esp32s31)
+//go:build llgo && baremetal && esp32s31
 
 package vendortask
 
