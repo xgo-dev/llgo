@@ -234,6 +234,7 @@ const (
 	HWSMulOverflow
 	HWUMulOverflow
 	HWUMulFull
+	HWUDivRemFull
 	HWSAddSat
 	HWUAddSat
 	HWSSubSat

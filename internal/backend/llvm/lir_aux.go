@@ -321,6 +321,7 @@ const (
 	HWSMulOverflow HWIntrinsic = lir.HWSMulOverflow
 	HWUMulOverflow HWIntrinsic = lir.HWUMulOverflow
 	HWUMulFull     HWIntrinsic = lir.HWUMulFull
+	HWUDivRemFull  HWIntrinsic = lir.HWUDivRemFull
 	HWSAddSat      HWIntrinsic = lir.HWSAddSat
 	HWUAddSat      HWIntrinsic = lir.HWUAddSat
 	HWSSubSat      HWIntrinsic = lir.HWSSubSat
@@ -401,6 +402,8 @@ func hwIntrinsicBaseName(h HWIntrinsic) (string, error) {
 		return "umul.with.overflow", nil
 	case HWUMulFull:
 		return "umul.full", nil
+	case HWUDivRemFull:
+		return "udivrem.full", nil
 	case HWSAddSat:
 		return "sadd.sat", nil
 	case HWUAddSat:

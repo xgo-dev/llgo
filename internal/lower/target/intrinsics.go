@@ -378,6 +378,18 @@ func (e *Emitter) TryLowerStdIntrinsic(v goir.Value, sym string) bool {
 		return e.emitAddSubCarry(v, 64, true)
 	case "math/bits.Sub32":
 		return e.emitAddSubCarry(v, 32, true)
+	case "math/bits.Div":
+		return e.emitUDivRem(v, wordBits, false)
+	case "math/bits.Div64":
+		return e.emitUDivRem(v, 64, false)
+	case "math/bits.Div32":
+		return e.emitUDivRem(v, 32, false)
+	case "math/bits.Rem":
+		return e.emitUDivRem(v, wordBits, true)
+	case "math/bits.Rem64":
+		return e.emitUDivRem(v, 64, true)
+	case "math/bits.Rem32":
+		return e.emitUDivRem(v, 32, true)
 	}
 	return e.tryLowerRuntimeAtomicIntrinsic(v, sym)
 }

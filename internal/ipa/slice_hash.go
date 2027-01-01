@@ -662,7 +662,7 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 			if pureIntrinsic {
 				maySusp = false
 				maySP = false
-				mayPan = false
+				mayPan = isStdIntrinsicMayPanic(fs.Sym) || (fs.IsDecl && isArchSIMDMayPanic(fs.Sym))
 				mayRec = false
 			}
 			if !fs.IsDecl || !definedFuncs[fs.Sym] {
