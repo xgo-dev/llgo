@@ -52,7 +52,8 @@ func TestGCNoSplitSuppressesRecursiveHooks(t *testing.T) {
 		"runtime.gcAlloc", "runtime.gcAllocNoScan", "runtime.gcAllocObject",
 		"runtime.gcAllocSmall", "runtime.gcAllocLarge", "runtime.gcFindSpan",
 		"runtime.gcFindObject", "runtime.gcShade", "runtime.gcScanAllRoots",
-		"runtime.gcDrainMarkStack", "runtime.gcSweepAll", "runtime.gcCollect",
+		"runtime.gcDrainMarkStack", "runtime.gcStartSweepSTW", "runtime.gcSweepOneSmallUnlocked",
+		"runtime.gcSweepAllRemaining", "runtime.gcCollect",
 		"runtime.rtRunGC", "runtime.rtGCWriteBarrier", "runtime.rtGCWriteBarrierRange",
 		"runtime.coroAllocFrame", "runtime.coroFreeFrame",
 	}
@@ -270,6 +271,13 @@ func TestTLSLayoutMatchesSchedGo(t *testing.T) {
 			}
 		}
 	}
+	typeDecls = append(typeDecls, &ast.GenDecl{
+		Tok: token.TYPE,
+		Specs: []ast.Spec{&ast.TypeSpec{
+			Name: ast.NewIdent("rtNotInHeap"),
+			Type: &ast.StructType{Fields: &ast.FieldList{}},
+		}},
+	})
 	trimmed := &ast.File{
 		Name:    file.Name,
 		Imports: file.Imports,

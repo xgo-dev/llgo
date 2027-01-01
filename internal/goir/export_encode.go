@@ -8,7 +8,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 4}
+var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 5}
 
 // irTables describes a projection of the package arenas. Cross-package
 // exports keep signatures for all definitions, selected bodies, and the
@@ -188,7 +188,7 @@ func encodeIR(enc *bincodec.Encoder, pkg *Package, t irTables) {
 		enc.WriteString(tr.name)
 		enc.WriteVarint(tr.size)
 		enc.WriteVarint(tr.align)
-		enc.WriteUint8(bincodec.PackBits8(tr.hostLayout, tr.incomplete, tr.variadic, tr.hasPtrs))
+		enc.WriteUint8(bincodec.PackBits8(tr.hostLayout, tr.incomplete, tr.variadic, tr.hasPtrs, tr.notInHeap, tr.hasAnyPtr))
 		enc.WriteUint8(byte(tr.callConv))
 		enc.WriteUint8(tr.chanDir)
 		switch tr.kind {

@@ -43,6 +43,9 @@ func osNanotime() int64 { return 0 }
 func osSignalNanotime() int64 { return osNanotime() }
 
 //go:nosplit
+func osWalltime() (int64, int32) { return 0, 0 }
+
+//go:nosplit
 func osWalltimeNs() int64 { return 0 }
 
 func osGetRandom(dst *byte, n uintptr) {

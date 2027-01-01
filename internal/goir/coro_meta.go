@@ -169,6 +169,23 @@ func (p *Package) DerivedFuncFacts(sym string) (DerivedFuncFacts, bool) {
 	return d.Clone(), true
 }
 
+// SetPGOHot marks sym as hot in the active PGO profile on mutable Package p.
+func (p *Package) SetPGOHot(sym string) {
+	p.requireMutable()
+	if sym == "" {
+		return
+	}
+	if p.pgoHot == nil {
+		p.pgoHot = make(map[string]bool)
+	}
+	p.pgoHot[sym] = true
+}
+
+// IsPGOHot reports whether sym was marked hot in the active PGO profile.
+func (p *Package) IsPGOHot(sym string) bool {
+	return p != nil && p.pgoHot[sym]
+}
+
 func cloneCoroFramesMap(src map[string]CoroFrameMeta) map[string]CoroFrameMeta {
 	if len(src) == 0 {
 		return nil

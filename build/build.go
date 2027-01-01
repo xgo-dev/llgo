@@ -148,6 +148,12 @@ type Config struct {
 	Test                 TestOptions // Test flags and streaming outputs for Session.Test / Driver.Test
 }
 
+// SanitizerEnabled reports whether any runtime sanitizer (-asan, -race, or
+// -msan) is enabled in c.
+func (c Config) SanitizerEnabled() bool {
+	return c.ASan || c.Race || c.MSan
+}
+
 // SizeItem reports section/module/package byte size in a SizeReport.
 type SizeItem struct {
 	Name string `json:"name"`

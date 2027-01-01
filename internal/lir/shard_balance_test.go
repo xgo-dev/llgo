@@ -194,6 +194,18 @@ func TestShardBalanceGiantPackageMaxShards16(t *testing.T) {
 	if got := planGiant.NumShards(); got != 16 {
 		t.Fatalf("giant MaxShards=16 NumShards = %d, want 16", got)
 	}
+
+	// Weight-bounded micro-sharding scales past 16 buckets cleanly up to MaxShards=96.
+	planMicro, err := lir.PlanShards(cgu, lir.ShardOptions{
+		MaxShards:      96,
+		MaxShardWeight: 1024,
+	})
+	if err != nil {
+		t.Fatalf("PlanShards(MaxShards=96, MaxShardWeight=1024): %v", err)
+	}
+	if got := planMicro.NumShards(); got != 64 {
+		t.Fatalf("weight-sized micro-shards = %d, want 64", got)
+	}
 }
 
 func TestShardPlanSuperlinearScheduleWeightAndHeavyMidSizePkg(t *testing.T) {

@@ -103,9 +103,9 @@ func cloneFuncFolded(
 				continue
 			}
 			nid := dst.AddValue(newB, lir.OpPhi, sv.TypeID, sv.AuxInt, sv.AuxSym)
-			dst.Value(nid).SetFlags(sv.Flags)
-			dst.Value(nid).SetLoc(sv.Loc)
-			dst.Value(nid).InlSite = sv.InlSite
+			dst.SetValueFlags(nid, sv.Flags)
+			dst.SetValueLoc(nid, sv.Loc)
+			dst.SetValueInlSite(nid, sv.InlSite)
 			valMap[sv.ID] = nid
 			pendingPhis = append(pendingPhis, phiPending{oldBlk: oldB, oldPhi: sv, newPhi: nid})
 		}
@@ -132,8 +132,8 @@ func cloneFuncFolded(
 						iv = 1
 					}
 					nid := dst.AddValue(newB, lir.OpConstInt, sv.TypeID, iv, "")
-					dst.Value(nid).SetLoc(sv.Loc)
-					dst.Value(nid).InlSite = sv.InlSite
+					dst.SetValueLoc(nid, sv.Loc)
+					dst.SetValueInlSite(nid, sv.InlSite)
 					valMap[sv.ID] = nid
 					continue
 				}
@@ -142,15 +142,15 @@ func cloneFuncFolded(
 			if rewrite != nil {
 				if rr, ok := rewrite(cgu, dst, newB, sv, valMap, isInvoke); ok {
 					if rr.retSlot != ssa.NoValue && isInvoke {
-						dst.Value(rr.invCallID).SetLoc(sv.Loc)
-						dst.Value(rr.invCallID).InlSite = sv.InlSite
+						dst.SetValueLoc(rr.invCallID, sv.Loc)
+						dst.SetValueInlSite(rr.invCallID, sv.InlSite)
 						invokeOrigVal = sv
 						invokeCallID = rr.invCallID
 						invokeRetSlot = rr.retSlot
 						continue
 					}
-					dst.Value(rr.valID).SetLoc(sv.Loc)
-					dst.Value(rr.valID).InlSite = sv.InlSite
+					dst.SetValueLoc(rr.valID, sv.Loc)
+					dst.SetValueInlSite(rr.valID, sv.InlSite)
 					valMap[sv.ID] = rr.valID
 					continue
 				}
@@ -163,9 +163,9 @@ func cloneFuncFolded(
 				}
 			}
 			nid := dst.AddValue(newB, sv.Op, sv.TypeID, sv.AuxInt, sv.AuxSym, args...)
-			dst.Value(nid).SetFlags(sv.Flags)
-			dst.Value(nid).SetLoc(sv.Loc)
-			dst.Value(nid).InlSite = sv.InlSite
+			dst.SetValueFlags(nid, sv.Flags)
+			dst.SetValueLoc(nid, sv.Loc)
+			dst.SetValueInlSite(nid, sv.InlSite)
 			if csig, hasSig := src.CallSig(sv.ID); hasSig {
 				dst.SetCallSig(nid, csig)
 			}
@@ -177,8 +177,8 @@ func cloneFuncFolded(
 			oldNorm, oldUnw := sb.Succ(0), sb.Succ(1)
 			bReload := dst.AddBlock()
 			loaded := dst.AddValue(bReload, lir.OpLoad, invokeOrigVal.TypeID, 8, "", invokeRetSlot)
-			dst.Value(loaded).SetLoc(invokeOrigVal.Loc)
-			dst.Value(loaded).InlSite = invokeOrigVal.InlSite
+			dst.SetValueLoc(loaded, invokeOrigVal.Loc)
+			dst.SetValueInlSite(loaded, invokeOrigVal.InlSite)
 			valMap[invokeOrigVal.ID] = loaded
 			dst.SetBlock(newB, lir.BlockInvoke, []ssa.ValueID{invokeCallID}, []ssa.BlockID{bReload, blkMap[oldUnw]})
 			dst.Block(newB).SetTermLoc(sb.TermLoc())

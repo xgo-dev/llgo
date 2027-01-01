@@ -4,6 +4,11 @@ package runtime
 
 import "unsafe"
 
+// rtNotInHeap is the zero-dependency freestanding companion for
+// internal/runtime/sys.NotInHeap, recognized identically by the compiler so
+// bare-metal and freestanding runtime builds keep zero stdlib imports.
+type rtNotInHeap struct{}
+
 // Freestanding zero-dependency companion for WebAssembly (wasip1/js) and
 // embedded targets. Reuses alloc.go, sched.go, iface.go, slice_str_print.go,
 // chan_sync_time.go, and os_wasip1.go / os_freestanding_other.go directly.

@@ -3,49 +3,43 @@
 Run from the repository root:
 
 ```sh
-python3 test/sizebuild/runtest.py --target=wasi
-python3 test/sizebuild/runtest.py --target=esp32c3
-python3 test/sizebuild/runtest.py --target=cortex-m-mps2
-LLGO_WASM_WORKERS=1 python3 test/sizebuild/runtest.py --target=emscripten --browser
+python3 test/sizebuild/runtest.py
 python3 test/sizebuild/runtest.py --target=native
+python3 test/sizebuild/runtest.py --target=wasi
+python3 test/sizebuild/runtest.py --target=emscripten
+python3 test/sizebuild/runtest.py --target=cortex-m-mps2
+python3 test/sizebuild/runtest.py --target=esp32c3
 ```
 
-The runner builds its own development LLGo. Pass `--llgo /path/to/llgo` to
-reuse an existing development build. The WASI lane verifies that
-`-Oz -lto=full -globaldce=false` enables production Go reachability pruning
-and preserves formatter caller identity and panic/recover during thread startup.
-It also verifies that the standalone value formatter handles compound values
-and reports that it was selected. The codec probe uses
-`-deadcodedrop -globaldce=false` with Full LTO. It checks fixed-size and mixed
-`encoding/binary` calls on WASI, Emscripten and supported native Linux and macOS
-builds. When the standard library uses the v2-backed legacy JSON API, the probe
-also compares typed JSON decoding and error behavior with Go. Emscripten needs
-Node with `LLGO_WASM_WORKERS=1`. `--browser` also runs the probe in Chrome.
-WASI requires Wasmer (`wasmer`, or `WASMER=/path/to/wasmer`) with threads and
-standard exception handling. It builds and
-runs C printf and println with off/full/ThinLTO and fmt.Printf with full LTO, first forcing
-compilation and then permitting package-cache reuse. The existing worker-defer
-fixture checks Go panic/recover, Goexit, and C setjmp/longjmp with both full and
-ThinLTO. A full-LTO build of the threaded-GC fixture also checks goroutines,
-panic/recover during collection, C blocking, and arena growth.
+With no `--target` argument (`--target=auto`), the runner verifies the native
+lane and also runs the WASI lane whenever `wasmtime` or `wasmer` is installed.
+The runner builds its own LLGo executable unless `--llgo /path/to/llgo` is
+provided, and isolates cache state with `-cache-dir` (override with
+`--cache-dir`).
 
-Before that matrix, a shared helper is built in a pure program, a panicking
-program, and the pure program again. This verifies that cached packages retain
-the correct runtime policy and panic source locations. The pure case also checks
-NUL/Unicode text, booleans, signed/unsigned integer limits and stderr routing.
+Coverage per lane:
 
-Wasmer runs with `--enable-exceptions --enable-simd --stack-size=1048576`
-and the same source and `/tmp` volumes as the main WASI acceptance runner.
+- **Native**: builds and runs `benchmark/binary_size/*` fixtures with `-Oz`,
+  `-Os`, `-lto=thin`, `-lto=full`, and `-size -size-format=json`; verifies `-Oz`
+  with Full LTO reduces code size relative to `-O0`; verifies cold (`-a`) vs
+  warm cache parity, `encoding/binary` and `encoding/json` output parity against
+  `go run`, environment mutation, stdout pipe/SIGPIPE behavior, shared-helper
+  cache switching between pure and panicking programs, and single/multi-goroutine
+  panic tracebacks.
+- **WASI**: builds and runs `benchmark/binary_size/*` and
+  `test/wasm/reflect-method-value` under `-target=wasi` with `-Oz`, `-Os`,
+  `-lto=thin` (and `-lto=full` when supported by the host `wasm-ld`), validating
+  Wasm `-size -size-format=json` reports, cold/warm cache parity, codec parity,
+  environment handling, and pure-vs-panic cache switching under `wasmtime` or
+  `wasmer`.
+- **Emscripten**: verifies `-target=emscripten` (Wasm32) and
+  `-target=emscripten-memory64` (Wasm64) `-Oz` builds produce valid `.wasm`
+  modules and JSON size reports.
+- **Embedded (`cortex-m-mps2`, `esp32c3`)**: verifies `-Oz` ELF generation,
+  JSON size reports, and (when `qemu-system-arm` is installed for
+  `cortex-m-mps2`) semihosted QEMU execution.
 
-The ESP32-C3 lane checks C-only `-deadcodedrop` firmware compilation before and
-after cache reuse, then runs C printf and a Full LTO Go `fmt.Printf` build in QEMU.
-It also runs `fmt.Printf` with `-Oz` on the SPI flash layout. The SPI flash
-and Cortex-M3 lanes verify allocation-free `println`, stdout and deadline
-behavior, reflective fields and methods, and codec output in QEMU.
-Pass `--esp32c3-go-root` for each additional Go toolchain to run the `fmt.Printf`
-probe against its standard library.
-
-The runner's failure diagnostics have a short host-only regression:
+The runner's unit tests run with:
 
 ```sh
 python3 -m unittest discover -s test/sizebuild -p '*_test.py'

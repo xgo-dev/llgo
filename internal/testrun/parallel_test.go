@@ -314,3 +314,32 @@ func TestRunParallelSharedPoolAndDecoupledBuildExec(t *testing.T) {
 		t.Fatalf("expected p01 test binary to execute while peer package builds were still active")
 	}
 }
+
+type fakeBudgetPoolHost struct {
+	*fakePoolHost
+	budgetBytes int64
+}
+
+func (h *fakeBudgetPoolHost) WorkBudgetBytes() int64 { return h.budgetBytes }
+
+func TestTestPackageConcurrencyRespectsBudgetHost(t *testing.T) {
+	base := &fakeParallelHost{}
+	host := &fakeBudgetPoolHost{
+		fakePoolHost: &fakePoolHost{fakeParallelHost: base},
+		budgetBytes:  256 << 20,
+	}
+	workers, perPkgJobs, totalJobs := testPackageConcurrency(host, build.Config{Jobs: 16}, 32)
+	if workers != 8 || perPkgJobs != 16 || totalJobs != 16 {
+		t.Fatalf("256MiB budget with Jobs=16: got (%d, %d, %d), want (8, 16, 16)", workers, perPkgJobs, totalJobs)
+	}
+	host.budgetBytes = 64 << 20
+	workers, perPkgJobs, totalJobs = testPackageConcurrency(host, build.Config{Jobs: 16}, 32)
+	if workers != 2 || perPkgJobs != 16 || totalJobs != 16 {
+		t.Fatalf("64MiB budget with Jobs=16: got (%d, %d, %d), want (2, 16, 16)", workers, perPkgJobs, totalJobs)
+	}
+	host.budgetBytes = 16 << 20
+	workers, perPkgJobs, totalJobs = testPackageConcurrency(host, build.Config{Jobs: 16}, 32)
+	if workers != 1 || perPkgJobs != 16 || totalJobs != 16 {
+		t.Fatalf("16MiB budget with Jobs=16: got (%d, %d, %d), want (1, 16, 16)", workers, perPkgJobs, totalJobs)
+	}
+}

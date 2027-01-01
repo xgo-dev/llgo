@@ -134,14 +134,15 @@ func analyzePkgUnexportedGlobals(
 	}
 
 	type defGlobalInfo struct {
-		isIface      bool
-		storeCount   int
-		disqualified bool
-		staticTarget string
-		staticNil    bool
-		hasFactory   bool
-		factoryEdge  ParamCallEdge
-		glob         Global
+		isIface         bool
+		storeCount      int
+		disqualified    bool
+		staticTarget    string
+		staticIfaceRecv string
+		staticNil       bool
+		hasFactory      bool
+		factoryEdge     ParamCallEdge
+		glob            Global
 	}
 	defGlobals := make(map[string]*defGlobalInfo)
 	for gi := range p.NumGlobals() {
@@ -229,8 +230,27 @@ func analyzePkgUnexportedGlobals(
 							}
 							sv := unwrapSimpleCopy(v.Arg(1))
 							if di.isIface {
-								if sv.Valid() && (sv.Op() == OpConstNil || sv.Op() == OpConstZero) {
+								iv := sv
+								for iv.Valid() {
+									if iv.Op() == OpSelectN && !iv.IsMemory() && iv.AuxInt() == 0 && iv.NumArgs() == 1 && iv.Arg(0).Op() == OpMakeIface {
+										iv = iv.Arg(0)
+										continue
+									}
+									if iv.Op() == OpConvert && iv.NumArgs() == 1 && iv.Arg(0).Type().Kind() == TypeInterface {
+										iv = iv.Arg(0)
+										continue
+									}
+									break
+								}
+								if iv.Valid() && (iv.Op() == OpConstNil || iv.Op() == OpConstZero) {
 									di.staticNil = true
+								} else if iv.Valid() && iv.Op() == OpMakeIface && p.validTypeID(iv.AuxType()) {
+									srcT := p.Type(iv.AuxType())
+									if srcT.Valid() && srcT.Kind() != TypeInterface && srcT.String() != "" {
+										di.staticIfaceRecv = srcT.String()
+									} else {
+										di.disqualified = true
+									}
 								} else {
 									di.disqualified = true
 								}
@@ -242,7 +262,7 @@ func analyzePkgUnexportedGlobals(
 									di.staticNil = true
 								} else if sv.Valid() && sv.Op() == OpCall && sv.SymName() != "" {
 									di.hasFactory = true
-									di.factoryEdge = buildCallEdgeAlways(p, sv, &raw.IfaceMethodSets)
+									di.factoryEdge = buildCallEdgeAlways(p, f, sv, &raw.IfaceMethodSets)
 								} else {
 									di.disqualified = true
 								}
@@ -278,7 +298,23 @@ func analyzePkgUnexportedGlobals(
 			continue
 		}
 		if di.storeCount == 0 {
-			if di.glob.RelocsLen() != 0 {
+			if di.isIface && di.glob.RelocsLen() >= 1 {
+				for ri := range di.glob.RelocsLen() {
+					r := di.glob.Reloc(ri)
+					if r.Offset == 0 && r.Addend == 0 &&
+						(r.Kind == GlobalRelocITab || r.Kind == GlobalRelocTypeDesc) &&
+						r.TypeID != 0 && p.validTypeID(r.TypeID) {
+						if srcT := p.Type(r.TypeID); srcT.Valid() && srcT.Kind() != TypeInterface {
+							imm = append(imm, ImmutableGlobalBinding{
+								Sym:       g,
+								Kind:      ImmutableGlobalIfaceConcrete,
+								IsIface:   true,
+								StaticSym: srcT.String(),
+							})
+						}
+						break
+					}
+				}
 				continue
 			}
 			allZero := true
@@ -288,12 +324,24 @@ func analyzePkgUnexportedGlobals(
 					break
 				}
 			}
-			if allZero {
+			if !allZero {
+				continue
+			}
+			if di.glob.RelocsLen() == 0 {
 				imm = append(imm, ImmutableGlobalBinding{
 					Sym:     g,
 					Kind:    ImmutableGlobalNil,
 					IsIface: di.isIface,
 				})
+			} else if !di.isIface && di.glob.RelocsLen() == 1 {
+				r := di.glob.Reloc(0)
+				if r.Kind == GlobalRelocFuncVal && r.Offset == 0 && r.Addend == 0 && r.Sym != "" {
+					imm = append(imm, ImmutableGlobalBinding{
+						Sym:       g,
+						Kind:      ImmutableGlobalFunc,
+						StaticSym: r.Sym,
+					})
+				}
 			}
 		} else if di.storeCount == 1 {
 			switch {
@@ -302,6 +350,13 @@ func analyzePkgUnexportedGlobals(
 					Sym:     g,
 					Kind:    ImmutableGlobalNil,
 					IsIface: di.isIface,
+				})
+			case di.staticIfaceRecv != "":
+				imm = append(imm, ImmutableGlobalBinding{
+					Sym:       g,
+					Kind:      ImmutableGlobalIfaceConcrete,
+					IsIface:   true,
+					StaticSym: di.staticIfaceRecv,
 				})
 			case di.staticTarget != "":
 				imm = append(imm, ImmutableGlobalBinding{
@@ -389,7 +444,7 @@ func analyzePkgUnexportedGlobals(
 				globalCalls = append(globalCalls, GlobalFuncCall{
 					GlobalSym: g,
 					SigKey:    sk,
-					CallArgs:  buildIndirectCallArgsEdge(p, v, sk, &raw.IfaceMethodSets),
+					CallArgs:  buildIndirectCallArgsEdge(p, f, v, sk, &raw.IfaceMethodSets),
 				})
 			}
 		}

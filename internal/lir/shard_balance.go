@@ -2,8 +2,6 @@ package lir
 
 import (
 	"slices"
-
-	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 // FuncWeight returns the deterministic compilation-cost weight of f combining
@@ -18,11 +16,11 @@ func FuncWeight(f *Func) int {
 	invokes := 0
 	backEdges := 0
 	for bi := range nBlocks {
-		b := f.Block(ssa.BlockID(bi))
+		b := &f.blocks[bi]
 		if b.kind == BlockInvoke {
 			invokes++
 		}
-		for _, succ := range b.succs {
+		for _, succ := range f.blockSuccsSlice(b) {
 			if int(succ) <= bi {
 				backEdges++
 			}
@@ -100,10 +98,38 @@ func computePlannedShardScheduleWeight(fc FrozenCGU, entry *ShardPlanEntry, func
 	return total
 }
 
-// chooseBucketCount picks a bucket count K that depends strictly on coarse
-// power-of-2 tiers of non-RTTI unit count (never on instruction counts) so
-// editing function bodies never changes K or reshuffles hash buckets.
-func chooseBucketCount(nRealUnits int, opts ShardOptions) int {
+func roundUpBucketTier(need int) int {
+	switch {
+	case need <= 2:
+		return 2
+	case need <= 4:
+		return 4
+	case need <= 8:
+		return 8
+	case need <= 16:
+		return 16
+	case need <= 32:
+		return 32
+	case need <= 48:
+		return 48
+	case need <= 64:
+		return 64
+	case need <= 96:
+		return 96
+	default:
+		k := 128
+		for k < need && k < (1<<20) {
+			k <<= 1
+		}
+		return k
+	}
+}
+
+// chooseBucketCount picks a bucket count K from coarse power-of-2 tiers of
+// non-RTTI unit count, and for wide-sharded giant packages also scales K across
+// coarse weight tiers so individual shard `.ll` size and clang peak RSS remain
+// bounded without reshuffling buckets on small body edits.
+func chooseBucketCount(nRealUnits, ordinaryWeight int, opts ShardOptions) int {
 	if opts.FixedBuckets > 0 {
 		return min(opts.FixedBuckets, opts.MaxShards)
 	}
@@ -115,8 +141,25 @@ func chooseBucketCount(nRealUnits int, opts ShardOptions) int {
 		k = 4
 	case nRealUnits < 1280:
 		k = 8
-	default:
+	case nRealUnits < 2560:
 		k = 16
+	case nRealUnits < 5120:
+		k = 32
+	default:
+		k = 64
+	}
+	maxW := opts.MaxShardWeight
+	if maxW <= 0 && opts.MaxShards > DefaultMaxShards {
+		maxW = DefaultMaxBucketWeight
+	}
+	if maxW > 0 && ordinaryWeight > maxW && nRealUnits > 1 {
+		need := (ordinaryWeight + maxW - 1) / maxW
+		if wtK := roundUpBucketTier(need); wtK > k {
+			k = wtK
+		}
+		if k > nRealUnits {
+			k = nRealUnits
+		}
 	}
 	if k > opts.MaxShards {
 		k = opts.MaxShards

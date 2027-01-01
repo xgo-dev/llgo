@@ -191,6 +191,13 @@ func osSignalNanotime() int64 {
 }
 
 //go:nosplit
+func osWalltime() (int64, int32) {
+	w := osWalltimeNs()
+	sec := w / 1_000_000_000
+	return sec, int32(w - sec*1_000_000_000)
+}
+
+//go:nosplit
 func osWalltimeNs() int64 {
 	var t uint64
 	wasiClockTimeGet(0, 1, &t)

@@ -29,17 +29,23 @@ func (fl *funcLowerer) registerStackRange(slot ssa.ValueID, offset int64, goT go
 			return
 		}
 	}
-	fl.registerRawStackRange(slot, offset, sym)
+	fl.registerSizedStackRangeOpts(slot, offset, goT.Size(), sym, goT.IsNotInHeap())
 }
 
 func (fl *funcLowerer) registerRawStackRange(slot ssa.ValueID, offset int64, rttiSym string) {
+	fl.registerSizedStackRangeOpts(slot, offset, 0, rttiSym, false)
+}
+
+func (fl *funcLowerer) registerSizedStackRangeOpts(slot ssa.ValueID, offset, size int64, rttiSym string, noDemand bool) {
 	if slot == ssa.NoValue || rttiSym == "" || !fl.pl.seenGlobals[rttiSym] {
 		return
 	}
 	fl.meta.stackRanges = append(fl.meta.stackRanges, gcshadow.StackRange{
-		Slot:    slot,
-		Offset:  offset,
-		RTTISym: rttiSym,
+		Slot:     slot,
+		Offset:   offset,
+		Size:     size,
+		RTTISym:  rttiSym,
+		NoDemand: noDemand,
 	})
 }
 
@@ -268,7 +274,8 @@ func buildReflectDataOptions(pkg *goir.Package, facts *ipa.ProgramFacts, opts Op
 		TypelinkVisible:              typelinkVisible,
 		MethodCallable:               methodCallable,
 		OpenWorldTypelinks:           openWorldTypelinks,
-		DemandDriven:                 facts != nil && !openWorldTypelinks,
+		SharedStd:                    facts != nil && facts.IsSharedStdPkg(pkgPath),
+		DemandDriven:                 facts != nil,
 		LiveFuncs:                    liveFuncs,
 		Target:                       opts.Target,
 		GoVersion:                    opts.GoVersion,

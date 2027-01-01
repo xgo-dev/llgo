@@ -48,34 +48,31 @@ func (g *Global) IsTLS() bool { return g.TLSModel != TLSNone }
 // via requireMutable). Downstream consumers validate via VerifyForRead() (O(1)
 // structural check on frozen CGUs) and treat the CGU as strictly read-only.
 type CGU struct {
-	ID       string
-	AddrSize int64 // Target physical address/pointer width in bytes (4 for ILP32/Wasm32, 8 for LP64/Wasm64)
-	// llvmWideAlign is the LLVM ABI alignment of 64-bit scalars (i64/f64)
-	// when the target DataLayout aligns them wider than the Go/LIR alignment
-	// recorded on PhysI64/PhysF64 (RV32 and Xtensa use i64:64 while Go uses
-	// 4-byte alignment). Zero keeps the historical rule: LLVM natural
-	// alignment equals the recorded LIR alignment.
-	llvmWideAlign int64
-	Hash          [32]byte
-	types         []physTypeRecord
-	Globals       []Global
-	Funcs         []*Func
-	SrcFiles      []string // 1-based interned source file paths (index i => FileIdx i+1)
-	srcFileIndex  map[string]uint32
-	DebugTypes    []DebugType // 1-based logical DWARF type descriptions (index i => DebugTypeID i+1)
-	Debug         *DebugInfo  // Optional target-aware DWARF metadata attached by internal/lower/dwarfgen
+	ID           string
+	AddrSize     int64 // Target physical address/pointer width in bytes (4 for ILP32/Wasm32, 8 for LP64/Wasm64)
+	LLVMI64Align int64 // Optional LLVM DataLayout ABI alignment for i64/f64 (0 => use PhysType.Align)
+	Hash         [32]byte
+	types        []physTypeRecord
+	Globals      []Global
+	Funcs        []*Func
+	SrcFiles     []string // 1-based interned source file paths (index i => FileIdx i+1)
+	srcFileIndex map[string]uint32
+	DebugTypes   []DebugType   // 1-based logical DWARF type descriptions (index i => DebugTypeID i+1)
+	DebugGlobals []DebugGlobal // Package-level variable DWARF descriptors finalized by dwarfgen
+	Debug        *DebugInfo    // Optional target-aware DWARF metadata attached by internal/lower/dwarfgen
 
-	frozen              atomic.Bool
-	frozenID            string
-	frozenAddrSize      int64
-	frozenLLVMWideAlign int64
-	frozenHash          [32]byte
-	frozenNumTypes      int
-	frozenNumGlobals    int
-	frozenNumFuncs      int
-	frozenNumSrcFiles   int
-	frozenNumDebugTypes int
-	frozenDebug         *DebugInfo
+	frozen                atomic.Bool
+	frozenID              string
+	frozenAddrSize        int64
+	frozenLLVMI64Align    int64
+	frozenHash            [32]byte
+	frozenNumTypes        int
+	frozenNumGlobals      int
+	frozenNumFuncs        int
+	frozenNumSrcFiles     int
+	frozenNumDebugTypes   int
+	frozenNumDebugGlobals int
+	frozenDebug           *DebugInfo
 }
 
 // NewCGU allocates an empty CGU for a target with physical address width
@@ -87,9 +84,6 @@ func NewCGU(id string, addrSize int64) *CGU {
 	return &CGU{ID: id, AddrSize: addrSize}
 }
 
-func (c *CGU) NumTypes() int              { return len(c.types) }
-func (c *CGU) ValidTypeID(id TypeID) bool { return c != nil && uint64(id) < uint64(len(c.types)) }
-
 // LLVMWideAlign returns the LLVM ABI alignment that overrides the recorded
 // LIR alignment of i64/f64 scalars on this CGU's target, or 0 when LLVM's
 // natural alignment matches the recorded LIR alignment.
@@ -97,7 +91,7 @@ func (c *CGU) LLVMWideAlign() int64 {
 	if c == nil {
 		return 0
 	}
-	return c.llvmWideAlign
+	return c.LLVMI64Align
 }
 
 // SetLLVMWideAlign records the LLVM ABI alignment for i64/f64 scalars when it
@@ -111,8 +105,11 @@ func (c *CGU) SetLLVMWideAlign(align int64) {
 	if align > 1 && align&(align-1) != 0 {
 		panic("lir: LLVM wide alignment must be a power of two")
 	}
-	c.llvmWideAlign = align
+	c.LLVMI64Align = align
 }
+
+func (c *CGU) NumTypes() int              { return len(c.types) }
+func (c *CGU) ValidTypeID(id TypeID) bool { return c != nil && uint64(id) < uint64(len(c.types)) }
 
 func (c *CGU) AddType(kind PhysKind, size, align int64) TypeID {
 	c.requireMutable()
@@ -265,7 +262,7 @@ func (c *CGU) ReplaceFunc(idx int, fn *Func) {
 // post-lowering LIR passes such as pure-Go Function Multi-Versioning.
 func (c *CGU) CloneMutable() *CGU {
 	dst := NewCGU(c.ID, c.AddrSize)
-	dst.llvmWideAlign = c.llvmWideAlign
+	dst.LLVMI64Align = c.LLVMI64Align
 	tr := newTypeRemapper(c.types, &dst.types, false)
 	for i := range c.types {
 		tr.remap(TypeID(i))
@@ -296,6 +293,12 @@ func (c *CGU) CloneMutable() *CGU {
 			dst.DebugTypes[i] = dt
 		}
 	}
+	if len(c.DebugGlobals) > 0 {
+		dst.DebugGlobals = slices.Clone(c.DebugGlobals)
+		for i := range dst.DebugGlobals {
+			dst.DebugGlobals[i].TypeID = tr.remap(dst.DebugGlobals[i].TypeID)
+		}
+	}
 	if c.Debug != nil {
 		d := *c.Debug
 		d.Files = slices.Clone(c.Debug.Files)
@@ -303,6 +306,12 @@ func (c *CGU) CloneMutable() *CGU {
 		for i, dt := range c.Debug.Types {
 			dt.Fields = slices.Clone(dt.Fields)
 			d.Types[i] = dt
+		}
+		if len(c.Debug.Globals) > 0 {
+			d.Globals = slices.Clone(c.Debug.Globals)
+			for i := range d.Globals {
+				d.Globals[i].TypeID = tr.remap(d.Globals[i].TypeID)
+			}
 		}
 		d.Subprograms = make([]DebugSubprogram, len(c.Debug.Subprograms))
 		for i, sp := range c.Debug.Subprograms {

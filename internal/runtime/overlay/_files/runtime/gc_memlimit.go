@@ -644,6 +644,9 @@ func rtSetMemoryLimit(in int64) int64 {
 		return int64(rtAtomicLoad64(&gcMemLimit))
 	}
 	newLim := uint64(in)
+	if newLim < rtAtomicLoad64(&gcMemLimit) && gcHasPendingSweepWork() {
+		gcSweepAllRemainingSTW()
+	}
 	gcHeapLock.lock()
 	prev := int64(rtAtomicLoad64(&gcMemLimit))
 	if newLim == uint64(prev) {

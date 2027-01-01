@@ -4,11 +4,6 @@ import (
 	"unsafe"
 )
 
-const (
-	LLGoFiles   = "bar/bar.cpp"
-	LLGoPackage = "link"
-)
-
 type Callback struct {
 	Vptr *CallbackVtbl
 }

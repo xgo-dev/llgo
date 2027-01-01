@@ -23,6 +23,7 @@ import (
 	"cmp"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 )
@@ -74,6 +75,22 @@ func escapeSummaryFromLocal(e goir.LocalEscape) EscapeSummary {
 // Known reports whether e came from an analyzed summary rather than the
 // conservative missing-summary fallback.
 func (e EscapeSummary) Known() bool { return e.known }
+
+// ToLocalEscape converts an analyzed EscapeSummary back into a goir.LocalEscape
+// representation for intra-package escape queries in Stage 4 optimization passes.
+func (e EscapeSummary) ToLocalEscape() goir.LocalEscape {
+	if !e.known {
+		return goir.LocalEscape{}
+	}
+	return goir.LocalEscape{
+		NoEscapeParamMask:      e.noEscapeParamMask,
+		ContentEscapeParamMask: e.contentEscapeParamMask,
+		ReadOnlyParamMask:      e.readOnlyParamMask,
+		RetAliasParamMask:      e.retAliasParamMask,
+		RetSlotParamMasks:      slices.Clone(e.retSlotParamMasks),
+		EnvFieldNoEscapeMask:   e.envFieldNoEscapeMask,
+	}
+}
 
 func (e EscapeSummary) ParamEscapes(idx int) bool {
 	if !e.known || idx < 0 || idx >= 64 {
@@ -194,21 +211,23 @@ func (f FuncFacts) ParamSuspendMask() uint64 { return f.paramSuspendMask }
 func (f FuncFacts) Escape() EscapeSummary    { return f.escape }
 
 // IfaceSlotFacts is the frozen closed-world RTA/WPD view of one interface method slot.
-// Zero value conservatively reports MaySuspend() == true and MayPanic() == true
-// for open-world, shared-stdlib, or unindexed interface slots.
+// Zero value conservatively reports MaySuspend(), MaySafepoint(), MayPanic(),
+// and MayRecover() == true for open-world, shared-stdlib, or unindexed slots.
 type IfaceSlotFacts struct {
-	monoTarget string
-	biTargets  [2]string
-	hasBi      bool
-	noSuspend  bool
-	noPanic    bool
-	noRecover  bool
-	escape     EscapeSummary
+	monoTarget  string
+	biTargets   [2]string
+	hasBi       bool
+	noSuspend   bool
+	noSafepoint bool
+	noPanic     bool
+	noRecover   bool
+	escape      EscapeSummary
 }
 
 func (s IfaceSlotFacts) MonomorphicTarget() (string, bool)   { return s.monoTarget, s.monoTarget != "" }
 func (s IfaceSlotFacts) BimorphicTargets() ([2]string, bool) { return s.biTargets, s.hasBi }
 func (s IfaceSlotFacts) MaySuspend() bool                    { return !s.noSuspend }
+func (s IfaceSlotFacts) MaySafepoint() bool                  { return !s.noSafepoint }
 func (s IfaceSlotFacts) MayPanic() bool                      { return !s.noPanic }
 func (s IfaceSlotFacts) MayRecover() bool                    { return !s.noRecover }
 func (s IfaceSlotFacts) Escape() EscapeSummary               { return s.escape }
@@ -230,6 +249,17 @@ type factoryCallEdge struct {
 	target string
 }
 
+// ParamIfaceSlotFact publishes one parametric interface-receiver slot
+// requirement for a pure parametric function (!BaseMaySuspend && ParamSuspendMask != 0)
+// so ipa.ValueMaySuspend evaluates call-site arguments identically to IPA.
+type ParamIfaceSlotFact struct {
+	ParamIdx      uint8
+	FieldIdxPlus1 uint16
+	ViaTypeAssert bool
+	ViaSliceElem  bool
+	SlotKey       string
+}
+
 // ProgramFacts is the FROZEN, READ-ONLY output of Stage 3 whole-program IPA.
 type ProgramFacts struct {
 	packages            map[string]PkgFacts
@@ -238,8 +268,12 @@ type ProgramFacts struct {
 	ifaceSlots          map[string]IfaceSlotFacts
 	funcSigNoSuspend    map[string]bool // Closed-world canonical Go func signatures proven non-suspending
 	funcSigNoPanic      map[string]bool // Closed-world canonical Go func signatures proven non-panicking
-	liveMethodNames     []string        // Sorted reachable interface method keys when !caps.NeedsAllMethodTables()
-	liveMethodNamesHash [32]byte        // Canonical digest of liveMethodNames for SliceHash invalidation
+	paramIfaceSlots     map[string][]ParamIfaceSlotFact
+	slotSuspRecvs       map[string][]string
+	factoryClosures     map[string]string
+	paramPureInvoke     map[string]uint64
+	liveMethodNames     []string // Sorted reachable interface method keys when !caps.NeedsAllMethodTables()
+	liveMethodNamesHash [32]byte // Canonical digest of liveMethodNames for SliceHash invalidation
 	factoryMethods      map[FactoryKey]string
 	factoryIdxOnce      sync.Once
 	factoryByCall       map[string][]factorySlotEdge
@@ -256,7 +290,9 @@ type ProgramFacts struct {
 
 	detailOnce              sync.Once
 	detailRaw               []byte
-	detailDecoded           bool
+	detailRawLen            int64
+	hasLazyDetails          bool
+	detailDecoded           atomic.Bool
 	summaryQuickFlagsSet    bool
 	reflectCallReflectReach bool
 	reflectCallMethodReach  bool
@@ -264,7 +300,7 @@ type ProgramFacts struct {
 }
 
 func (p *ProgramFacts) ensureDetails() {
-	if p == nil || len(p.detailRaw) == 0 {
+	if p == nil || !p.hasLazyDetails || p.detailDecoded.Load() {
 		return
 	}
 	p.detailOnce.Do(func() {
@@ -633,4 +669,42 @@ func (p *ProgramFacts) ensureFactoryIndex() (map[string][]factorySlotEdge, map[s
 		p.factoryBySlot = bySlot
 	})
 	return p.factoryByCall, p.factoryBySlot
+}
+
+// ParamIfaceSlots returns the verified parametric interface-receiver slot
+// requirements for sym, if any.
+func (p *ProgramFacts) ParamIfaceSlots(sym string) []ParamIfaceSlotFact {
+	if p == nil {
+		return nil
+	}
+	p.ensureDetails()
+	return p.paramIfaceSlots[sym]
+}
+
+// FactoryClosureSym returns the single closure body symbol returned by
+// zero-func-param closure factory sym when that closure has !BaseMaySuspend.
+func (p *ProgramFacts) FactoryClosureSym(sym string) string {
+	if p == nil {
+		return ""
+	}
+	p.ensureDetails()
+	return p.factoryClosures[sym]
+}
+
+// ParamHasPureInvoke reports whether sym's invocations of callback parameter
+// paramIdx are completely enumerated and pass strictly non-suspending static args.
+func (p *ProgramFacts) ParamHasPureInvoke(sym string, paramIdx uint8) bool {
+	if p == nil || paramIdx >= 64 {
+		return false
+	}
+	p.ensureDetails()
+	return p.paramPureInvoke[sym]&(uint64(1)<<paramIdx) != 0
+}
+
+// IsPrunedReflectCall reports whether a direct call to sym inside pkgPath is
+// dynamically unreachable under closed-world IPA (deferred reflect.makeMethodValue
+// with no reachable flagMethod producer) and is lowered to a cold trap.
+func (p *ProgramFacts) IsPrunedReflectCall(pkgPath, sym string) bool {
+	return p != nil && pkgPath == "reflect" && sym == "reflect.makeMethodValue" &&
+		p.HasFunc(sym) && !p.Func(sym).Reachable()
 }

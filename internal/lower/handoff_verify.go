@@ -188,6 +188,7 @@ func DefaultRuntimePreHandoffRules() []PreHandoffRule {
 		"runtime.osYield",
 		"runtime.osNanotime",
 		"runtime.osSignalNanotime",
+		"runtime.osWalltime",
 		"runtime.osWalltimeNs",
 		"runtime.osWriteFD",
 		"runtime.rtMParkFutexWait",

@@ -325,6 +325,7 @@ const (
 	HWUAddSat      HWIntrinsic = lir.HWUAddSat
 	HWSSubSat      HWIntrinsic = lir.HWSSubSat
 	HWUSubSat      HWIntrinsic = lir.HWUSubSat
+	HWUDivRemFull  HWIntrinsic = lir.HWUDivRemFull
 )
 
 func hwIntrinsicBaseName(h HWIntrinsic) (string, error) {
@@ -409,6 +410,8 @@ func hwIntrinsicBaseName(h HWIntrinsic) (string, error) {
 		return "ssub.sat", nil
 	case HWUSubSat:
 		return "usub.sat", nil
+	case HWUDivRemFull:
+		return "udivrem.full", nil
 	default:
 		return "", fmt.Errorf("llvm: unknown HWIntrinsic %d", h)
 	}

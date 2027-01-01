@@ -24,8 +24,8 @@ const (
 )
 
 // mState holds per-OS-thread runtime state (cState MUST remain at offset 0).
-// Keep field types built-ins/unsafe.Pointer/self-contained for standalone checks.
 type mState struct {
+	_                 rtNotInHeap
 	cState            int32
 	id                int32
 	isMain            bool
@@ -130,12 +130,10 @@ type mState struct {
 	vgetrandomState uintptr
 }
 
-// tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache
-// line on 64-bit targets, 36 bytes on 32-bit), pinned in LLVM swiftself
-// (ARM64 x20, AMD64 r13) across Go and runtime functions:
-//
-//	gcFrame @0, suspFrame @ws, m @2*ws, curG @3*ws, closureCtx @4*ws,
-//	p @5*ws, mcache @6*ws, preemptFlag @7*ws, _pad @7*ws+4.
+const _ uintptr = 0 - unsafe.Offsetof(mState{}.cState)
+
+// tlsState matches internal/runtime/gc.TLSLayoutForTarget (64B on 64-bit, 36B
+// on 32-bit), pinned in LLVM swiftself (ARM64 x20, AMD64 r13).
 type tlsState struct {
 	gcFrame     *shadowFrame
 	suspFrame   unsafe.Pointer
@@ -209,8 +207,7 @@ const (
 	gParkWaiting uint32 = 2
 	gParkWoken   uint32 = 3
 
-	// Non-atomic owner-only g.flags bits (atomic state stays in isolated
-	// 4-byte uint32 slots and immutable role in its own uint8).
+	// Non-atomic owner-only g.flags bits (atomic state stays in uint32 slots).
 	gFlagParked          uint32 = 1 << 0
 	gFlagGoexitPending   uint32 = 1 << 1
 	gFlagGoexitForceKill uint32 = 1 << 2
@@ -222,7 +219,8 @@ const (
 	gFlagHasCachedSelect uint32 = 1 << 8
 	gFlagCachedSelectUse uint32 = 1 << 9
 	gFlagNeedWorkerM     uint32 = 1 << 10
-	gFlagResetSlowMask   uint32 = gFlagHasArg | gFlagInlineSudog | gFlagInlineLeaf | gFlagInlineSema | gFlagHasCachedSelect | gFlagCachedSelectUse
+	gFlagInlineNotify    uint32 = 1 << 11
+	gFlagResetSlowMask   uint32 = gFlagHasArg | gFlagInlineSudog | gFlagInlineLeaf | gFlagInlineSema | gFlagInlineNotify | gFlagHasCachedSelect | gFlagCachedSelectUse
 
 	waitReasonZero       uint8 = 0
 	waitReasonChanSend   uint8 = 1
@@ -462,6 +460,7 @@ func entersyscall() {
 	}
 }
 
+//go:noinline
 //go:nosplit
 //go:nowritebarrier
 func exitsyscall() {
@@ -470,20 +469,10 @@ func exitsyscall() {
 		return
 	}
 	if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
-		if rtAtomicLoadSeq32(&mp.cSlow) != 0 {
+		if rtAtomicLoadSeq32(&mp.cSlow) != 0 ||
+			(rtAtomicLoadSeq32(&gcSTWRequested) != 0 && unsafe.Pointer(mp) != rtAtomicLoadPtr(&gcCollectorM)) {
 			exitsyscallSlow(mp)
 			return
-		}
-		if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-			gcSTWPark()
-			if rtNeedsPForGo(mp) {
-				if pp := (*pState)(mp.p); pp == nil || pp.id >= rtNumProcs() {
-					if pp != nil {
-						rtReleasePIdle(mp)
-					}
-					rtEnsurePForGo(mp)
-				}
-			}
 		}
 		if mp.activePanic != nil {
 			mp.activePanic = nil

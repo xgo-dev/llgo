@@ -18,7 +18,7 @@ var (
 	errCorruptPlan  = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 30
+const planCodecVersion uint32 = 32
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a two-envelope binary format: a compact summary envelope (header flags,
@@ -124,7 +124,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 		sf := p.ifaceSlots[k]
 		dw.WriteInternedString(k)
 		dw.WriteInternedString(sf.monoTarget)
-		dw.WriteUint8(bincodec.PackBits8(sf.hasBi, sf.noSuspend, sf.noPanic, sf.noRecover))
+		dw.WriteUint8(bincodec.PackBits8(sf.hasBi, sf.noSuspend, sf.noPanic, sf.noRecover, sf.noSafepoint))
 		if sf.hasBi {
 			dw.WriteInternedString(sf.biTargets[0])
 			dw.WriteInternedString(sf.biTargets[1])
@@ -134,6 +134,40 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 
 	dw.WriteInternedStrings(slices.Sorted(maps.Keys(p.funcSigNoSuspend)))
 	dw.WriteInternedStrings(slices.Sorted(maps.Keys(p.funcSigNoPanic)))
+
+	piKeys := slices.Sorted(maps.Keys(p.paramIfaceSlots))
+	dw.WriteCount(len(piKeys))
+	for _, k := range piKeys {
+		dw.WriteInternedString(k)
+		list := p.paramIfaceSlots[k]
+		dw.WriteCount(len(list))
+		for _, sf := range list {
+			dw.WriteUint8(bincodec.PackBits8(sf.ViaTypeAssert, sf.ViaSliceElem, sf.FieldIdxPlus1 != 0))
+			dw.WriteUint8(sf.ParamIdx)
+			if sf.FieldIdxPlus1 != 0 {
+				dw.WriteUvarint(uint64(sf.FieldIdxPlus1))
+			}
+			dw.WriteInternedString(sf.SlotKey)
+		}
+	}
+	ssrKeys := slices.Sorted(maps.Keys(p.slotSuspRecvs))
+	dw.WriteCount(len(ssrKeys))
+	for _, k := range ssrKeys {
+		dw.WriteInternedString(k)
+		dw.WriteInternedStrings(p.slotSuspRecvs[k])
+	}
+	fcKeys := slices.Sorted(maps.Keys(p.factoryClosures))
+	dw.WriteCount(len(fcKeys))
+	for _, k := range fcKeys {
+		dw.WriteInternedString(k)
+		dw.WriteInternedString(p.factoryClosures[k])
+	}
+	ppiKeys := slices.Sorted(maps.Keys(p.paramPureInvoke))
+	dw.WriteCount(len(ppiKeys))
+	for _, k := range ppiKeys {
+		dw.WriteInternedString(k)
+		dw.WriteUvarint(p.paramPureInvoke[k])
+	}
 
 	fkList := make([]FactoryKey, 0, len(p.factoryMethods))
 	for k := range p.factoryMethods {
@@ -184,8 +218,6 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 	if err := p.decodeDetails(); err != nil {
 		return nil, err
 	}
-	p.detailRaw = nil
-	p.detailDecoded = true
 	return p, nil
 }
 
@@ -296,6 +328,8 @@ func UnmarshalProgramFactsLazy(data []byte) (*ProgramFacts, error) {
 		return nil, err
 	}
 	p.detailRaw = detRaw
+	p.detailRawLen = int64(len(detRaw))
+	p.hasLazyDetails = len(detRaw) > 0
 	return p, nil
 }
 
@@ -358,13 +392,14 @@ func (p *ProgramFacts) decodeDetails() error {
 			k := r.ReadInternedString()
 			sf := IfaceSlotFacts{monoTarget: r.ReadInternedString()}
 			sfFlags := r.ReadUint8()
-			if r.Err() == nil && sfFlags & ^uint8(0x0f) != 0 {
+			if r.Err() == nil && sfFlags & ^uint8(0x1f) != 0 {
 				r.Failf("invalid IfaceSlotFacts flags 0x%x", sfFlags)
 			}
 			sf.hasBi = sfFlags&(1<<0) != 0
 			sf.noSuspend = sfFlags&(1<<1) != 0
 			sf.noPanic = sfFlags&(1<<2) != 0
 			sf.noRecover = sfFlags&(1<<3) != 0
+			sf.noSafepoint = sfFlags&(1<<4) != 0
 			if sf.hasBi {
 				sf.biTargets[0] = r.ReadInternedString()
 				sf.biTargets[1] = r.ReadInternedString()
@@ -379,6 +414,75 @@ func (p *ProgramFacts) decodeDetails() error {
 
 	p.funcSigNoSuspend = r.readStringSet()
 	p.funcSigNoPanic = r.readStringSet()
+
+	if nPI := r.ReadCountMin(2); r.Err() == nil && nPI > 0 {
+		p.paramIfaceSlots = make(map[string][]ParamIfaceSlotFact, nPI)
+		for range nPI {
+			k := r.ReadInternedString()
+			nList := r.ReadCountMin(3)
+			if r.Err() != nil {
+				break
+			}
+			list := make([]ParamIfaceSlotFact, nList)
+			for i := range nList {
+				f := r.ReadUint8()
+				if r.Err() == nil && f & ^uint8(0x07) != 0 {
+					r.Failf("invalid ParamIfaceSlotFact flags 0x%x", f)
+					break
+				}
+				sf := ParamIfaceSlotFact{
+					ParamIdx:      r.ReadUint8(),
+					ViaTypeAssert: f&(1<<0) != 0,
+					ViaSliceElem:  f&(1<<1) != 0,
+				}
+				if f&(1<<2) != 0 {
+					v := r.ReadUvarint()
+					if r.Err() == nil && v > 0xffff {
+						r.Failf("FieldIdxPlus1 overflow %d", v)
+						break
+					}
+					sf.FieldIdxPlus1 = uint16(v)
+				}
+				sf.SlotKey = r.ReadInternedString()
+				list[i] = sf
+			}
+			if r.Err() != nil {
+				break
+			}
+			p.paramIfaceSlots[k] = list
+		}
+	}
+	if nSSR := r.ReadCountMin(2); r.Err() == nil && nSSR > 0 {
+		p.slotSuspRecvs = make(map[string][]string, nSSR)
+		for range nSSR {
+			k := r.ReadInternedString()
+			recvs := r.ReadInternedStrings()
+			if r.Err() != nil {
+				break
+			}
+			p.slotSuspRecvs[k] = recvs
+		}
+	}
+	if nFC := r.ReadCountMin(2); r.Err() == nil && nFC > 0 {
+		p.factoryClosures = make(map[string]string, nFC)
+		for range nFC {
+			k, v := r.ReadInternedString(), r.ReadInternedString()
+			if r.Err() != nil {
+				break
+			}
+			p.factoryClosures[k] = v
+		}
+	}
+	if nPPI := r.ReadCountMin(2); r.Err() == nil && nPPI > 0 {
+		p.paramPureInvoke = make(map[string]uint64, nPPI)
+		for range nPPI {
+			k, v := r.ReadInternedString(), r.ReadUvarint()
+			if r.Err() != nil {
+				break
+			}
+			p.paramPureInvoke[k] = v
+		}
+	}
 
 	if nFact := r.ReadCountMin(3); r.Err() == nil && nFact > 0 {
 		p.factoryMethods = make(map[FactoryKey]string, nFact)
@@ -407,6 +511,7 @@ func (p *ProgramFacts) decodeDetails() error {
 	if err := r.ExpectEOF(); err != nil {
 		return err
 	}
-	p.detailDecoded = true
+	p.detailRaw = nil
+	p.detailDecoded.Store(true)
 	return nil
 }

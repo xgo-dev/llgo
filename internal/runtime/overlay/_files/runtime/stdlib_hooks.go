@@ -121,20 +121,18 @@ func syncRegisterPoolCleanup(f func()) {
 
 //go:linkname timeNow time.now
 func timeNow() (sec int64, nsec int32, mono int64) {
-	w := osWalltimeNs()
-	sec = w / 1_000_000_000
-	nsec = int32(w - sec*1_000_000_000)
+	sec, nsec = osWalltime()
 	return sec, nsec, osNanotime()
 }
 
 //go:linkname timeRuntimeNow time.runtimeNow
 func timeRuntimeNow() (sec int64, nsec int32, mono int64) {
-	if sec, nsec, mono, ok := rtSynctestTimeNow(); ok {
-		return sec, nsec, mono
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		if sec, nsec, mono, ok := rtSynctestTimeNow(); ok {
+			return sec, nsec, mono
+		}
 	}
-	w := osWalltimeNs()
-	sec = w / 1_000_000_000
-	nsec = int32(w - sec*1_000_000_000)
+	sec, nsec = osWalltime()
 	return sec, nsec, osNanotime()
 }
 
@@ -399,10 +397,7 @@ func syscallRuntimeClearenv(env map[string]int) {
 
 //go:linkname syscallNow syscall.now
 func syscallNow() (sec int64, nsec int32) {
-	w := osWalltimeNs()
-	sec = w / 1_000_000_000
-	nsec = int32(w - sec*1_000_000_000)
-	return sec, nsec
+	return osWalltime()
 }
 
 //go:linkname syscallBeforeFork syscall.runtime_BeforeFork
@@ -467,21 +462,28 @@ func rtIfaceE2I(t *_type, src any, dst unsafe.Pointer) {
 func reflectliteChanlen(p unsafe.Pointer) int { return chanlen(p) }
 
 //go:linkname reflectliteUnsafeNew internal/reflectlite.unsafe_New
-func reflectliteUnsafeNew(t *_type) unsafe.Pointer { return mapsNewobject(t) }
+func reflectliteUnsafeNew(t *_type) unsafe.Pointer {
+	rtCheckReflectNotInHeap((*rtABIType)(unsafe.Pointer(t)), "New")
+	return mapsNewobject(t)
+}
 
 //go:linkname reflectliteTypedmemmove internal/reflectlite.typedmemmove
 func reflectliteTypedmemmove(t *_type, dst, src unsafe.Pointer) { mapsTypedmemmove(t, dst, src) }
 
 //go:linkname reflectliteIfaceE2I internal/reflectlite.ifaceE2I
-func reflectliteIfaceE2I(t *_type, src any, dst unsafe.Pointer) {
-	rtIfaceE2I(t, src, dst)
-}
+func reflectliteIfaceE2I(t *_type, src any, dst unsafe.Pointer) { rtIfaceE2I(t, src, dst) }
 
 //go:linkname reflectUnsafeNew reflect.unsafe_New
-func reflectUnsafeNew(t *_type) unsafe.Pointer { return mapsNewobject(t) }
+func reflectUnsafeNew(t *_type) unsafe.Pointer {
+	rtCheckReflectNotInHeap((*rtABIType)(unsafe.Pointer(t)), "New")
+	return mapsNewobject(t)
+}
 
 //go:linkname reflectUnsafeNewArray reflect.unsafe_NewArray
-func reflectUnsafeNewArray(t *_type, n int) unsafe.Pointer { return mapsNewarray(t, n) }
+func reflectUnsafeNewArray(t *_type, n int) unsafe.Pointer {
+	rtCheckReflectNotInHeap((*rtABIType)(unsafe.Pointer(t)), "NewArray")
+	return mapsNewarray(t, n)
+}
 
 //go:linkname reflectTypedmemmove reflect.typedmemmove
 func reflectTypedmemmove(t *_type, dst, src unsafe.Pointer) { mapsTypedmemmove(t, dst, src) }
@@ -573,18 +575,22 @@ func reflectTypedslicecopy(elemT *_type, dst, src rtSliceHdr) int {
 
 //go:linkname reflectGrowslice reflect.growslice
 func reflectGrowslice(elemT *_type, old rtSliceHdr, num int) rtSliceHdr {
+	rtCheckReflectNotInHeap((*rtABIType)(unsafe.Pointer(elemT)), "Growslice")
 	var newCap int
-	nd := growsliceImpl(old.Data, old.Len, old.Cap, num, elemT.Size_, &newCap, elemT.PtrBytes == 0)
+	nd := growsliceImpl(old.Data, old.Len, old.Cap, num, elemT.Size_, unsafe.Pointer(elemT), &newCap, elemT.PtrBytes == 0)
 	return rtSliceHdr{Data: nd, Len: old.Len, Cap: newCap}
 }
 
 //go:linkname reflectIfaceE2I reflect.ifaceE2I
-func reflectIfaceE2I(t *_type, src any, dst unsafe.Pointer) {
-	rtIfaceE2I(t, src, dst)
-}
+func reflectIfaceE2I(t *_type, src any, dst unsafe.Pointer) { rtIfaceE2I(t, src, dst) }
 
 //go:linkname reflectMakechan reflect.makechan
-func reflectMakechan(t unsafe.Pointer, size int) unsafe.Pointer { return makechan(t, size) }
+func reflectMakechan(t unsafe.Pointer, size int) unsafe.Pointer {
+	if t != nil {
+		rtCheckReflectNotInHeap((*rtABIChanType)(t).elem, "MakeChan")
+	}
+	return makechan(t, size)
+}
 
 //go:linkname reflectChancap reflect.chancap
 func reflectChancap(ch unsafe.Pointer) int { return chancap(ch) }
@@ -601,9 +607,7 @@ func reflectChanrecv(ch unsafe.Pointer, nb bool, val unsafe.Pointer) (bool, bool
 }
 
 //go:linkname reflectChansend0 reflect.chansend0
-func reflectChansend0(ch, val unsafe.Pointer, nb bool) bool {
-	return chansend(ch, val, !nb)
-}
+func reflectChansend0(ch, val unsafe.Pointer, nb bool) bool { return chansend(ch, val, !nb) }
 
 //go:linkname reflectRselect reflect.rselect
 func reflectRselect(cases []rtSelectCase) (int, bool) {
@@ -687,17 +691,13 @@ func synctestWait() { rtSynctestWait() }
 func synctestIsInBubble() bool { return rtSynctestIsInBubble() }
 
 //go:linkname synctestAssociate internal/synctest.associate
-func synctestAssociate(p unsafe.Pointer) int {
-	return rtSynctestAssociate(p)
-}
+func synctestAssociate(p unsafe.Pointer) int { return rtSynctestAssociate(p) }
 
 //go:linkname synctestDisassociate internal/synctest.disassociate
 func synctestDisassociate(p unsafe.Pointer) { rtSynctestDisassociate(p) }
 
 //go:linkname synctestIsAssociated internal/synctest.isAssociated
-func synctestIsAssociated(p unsafe.Pointer) bool {
-	return rtSynctestIsAssociated(p)
-}
+func synctestIsAssociated(p unsafe.Pointer) bool { return rtSynctestIsAssociated(p) }
 
 //go:linkname synctestAcquire internal/synctest.acquire
 func synctestAcquire() any { return rtSynctestAcquire() }
@@ -726,13 +726,7 @@ func abiFuncPCABI0(f any) uintptr {
 
 //go:linkname abiFuncPCABIInternal internal/abi.FuncPCABIInternal
 //go:nosplit
-func abiFuncPCABIInternal(f any) uintptr {
-	ef := *(*efaceWord)(unsafe.Pointer(&f))
-	if ef.data == nil {
-		return 0
-	}
-	return *(*uintptr)(ef.data)
-}
+func abiFuncPCABIInternal(f any) uintptr { return abiFuncPCABI0(f) }
 
 //go:linkname bytealgMakeNoZero internal/bytealg.MakeNoZero
 func bytealgMakeNoZero(n int) []byte { return makeByteNoZero(n) }

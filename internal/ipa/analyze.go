@@ -53,14 +53,17 @@ type analyzeState struct {
 	slotHasEmbeddedDeleg map[string]bool
 	slotDelegations      map[string]map[string]struct{}
 	slotMaySusp          map[string]bool
-	slotMayPanic         map[string]bool
-	slotMayRecover       map[string]bool
+	slotSPBits           map[string]uint8
 
-	allMTActivated      bool
-	openMTActivated     bool
-	methodMetaActivated bool
-	anyMissingReach     bool
-	rtSeeded            map[string]bool
+	allMTActivated        bool
+	openMTActivated       bool
+	openLiveMTActivated   bool
+	visLiveTypesSeeded    bool
+	methodMetaActivated   bool
+	hasMethodValProd      bool
+	deferredMakeMethodVal bool
+	anyMissingReach       bool
+	rtSeeded              map[string]bool
 
 	importPkgQueue []string
 	importPkgHead  int
@@ -82,6 +85,7 @@ type analyzeState struct {
 	sortedSlotTargets       map[string][]string
 	visTypeGraphBuilt       bool
 	typeChildren            map[string][]string
+	unexpOnlyField          map[string]map[string]bool
 	methodEdgesByRecv       map[string][]goir.MethodTypeEdge
 	methodRecvPkg           map[string]string
 	methodsByNamedRecv      map[string][]string
@@ -89,14 +93,12 @@ type analyzeState struct {
 	visUnexpMethodKeys      map[string]bool
 	visConcreteUnexpMethods map[string][]string
 	visConcreteUnexpEdges   map[string][]deferredUnexpEdge
+	visConcreteLiveMethods  map[string][]string
+	visConcreteLiveEdges    map[string][]deferredUnexpEdge
 	validImmutableGlobals   map[string]goir.ImmutableGlobalBinding
 	trace                   *maySuspendTrace
 	attrTrace               *attrTraceSet
 	diag                    *diagTrace
-}
-
-func (a *analyzeState) isOpenIfaceWorld() bool {
-	return a.opts.PluginHostOpenWorld || a.pf.caps.UsesDynamicIfaceMethod
 }
 
 func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
@@ -149,14 +151,15 @@ func runAnalyzeState(summaries []*goir.RawSummary, opts PlanOptions, trace *mayS
 		slotHasEmbeddedDeleg:    make(map[string]bool),
 		slotDelegations:         make(map[string]map[string]struct{}),
 		slotMaySusp:             make(map[string]bool),
-		slotMayPanic:            make(map[string]bool),
-		slotMayRecover:          make(map[string]bool),
+		slotSPBits:              make(map[string]uint8),
 		allMTActivated:          opts.PluginHostOpenWorld,
 		openMTActivated:         opts.PluginHostOpenWorld,
+		openLiveMTActivated:     opts.PluginHostOpenWorld,
 		methodMetaActivated:     opts.PluginHostOpenWorld,
 		visTypeReachable:        make(map[string]bool),
 		visUnexpMethodKeys:      make(map[string]bool),
 		visConcreteUnexpMethods: make(map[string][]string),
+		visConcreteLiveMethods:  make(map[string][]string),
 		rtSeeded:                make(map[string]bool, 16),
 		trace:                   trace,
 		attrTrace:               attrTrace,
@@ -263,12 +266,7 @@ func (a *analyzeState) indexSummaries(summaries []*goir.RawSummary) {
 				seenImp[imp] = true
 				a.importersOf[imp] = append(a.importersOf[imp], pkgPath)
 			}
-			for sym := range r.SymbolRefs {
-				if sym == "" {
-					continue
-				}
-				a.symRefsPkg[sym] = append(a.symRefsPkg[sym], pkgPath)
-			}
+			a.indexPkgSymOwners(pkgPath, r)
 			for idx, stmt := range r.InitStmts {
 				for _, def := range stmt.Defines {
 					if def == "" {
@@ -286,7 +284,7 @@ func isInitFuncSym(pkgPath, sym string) bool {
 		return true
 	}
 	if rest, ok := strings.CutPrefix(sym, pkgPath+".init"); ok && len(rest) > 0 {
-		return rest[0] == '#' || rest[0] == '.'
+		return rest[0] == '#' || rest[0] == '.' || strings.HasPrefix(rest, "$p")
 	}
 	return false
 }
@@ -368,19 +366,6 @@ func (a *analyzeState) forEachEntryRoot(onPkg func(string), onFunc func(string))
 		}
 	}
 	return false
-}
-
-func (a *analyzeState) markConservativeMissingReach(dynamicIfaceMethod bool) {
-	a.anyMissingReach = true
-	a.pf.caps.UsesReflect = true
-	a.pf.caps.UsesDynamicIfaceAssert = true
-	a.pf.caps.UnboundedDynamicIfaceAssert = true
-	if dynamicIfaceMethod {
-		a.pf.caps.UsesDynamicIfaceMethod = true
-	}
-	a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
-	a.activateAllMethodTables()
-	a.maybeEscalateOpenAllMT()
 }
 
 func (a *analyzeState) seedRoots() {
@@ -471,30 +456,31 @@ func (a *analyzeState) markFuncReachable(sym string) {
 	}
 	a.funcReachable[sym] = true
 	a.funcQueue = append(a.funcQueue, sym)
+	if isReflectMethodValProducer(sym) {
+		a.hasMethodValProd = true
+		a.wakeDeferredMakeMethodVal()
+	}
+}
+
+func (a *analyzeState) syncCapActivations() {
+	if !a.methodMetaActivated && a.pf.caps.MethodMetadataObservable() {
+		a.activateMethodMetadata()
+	}
+	if !a.allMTActivated && a.pf.caps.NeedsAllMethodTables() {
+		a.activateAllMethodTables()
+	} else {
+		a.maybeEscalateOpenAllMT()
+	}
 }
 
 func (a *analyzeState) includeCaps(u goir.ReachUses) {
 	a.pf.caps.include(u)
-	if !a.methodMetaActivated && a.pf.caps.MethodMetadataObservable() {
-		a.activateMethodMetadata()
-	}
-	if !a.allMTActivated && a.pf.caps.NeedsAllMethodTables() {
-		a.activateAllMethodTables()
-	} else {
-		a.maybeEscalateOpenAllMT()
-	}
+	a.syncCapActivations()
 }
 
 func (a *analyzeState) includeFuncCaps(u goir.ReachUses, hasBoundedMethodNames bool) {
 	a.pf.caps.includeFunc(u, hasBoundedMethodNames)
-	if !a.methodMetaActivated && a.pf.caps.MethodMetadataObservable() {
-		a.activateMethodMetadata()
-	}
-	if !a.allMTActivated && a.pf.caps.NeedsAllMethodTables() {
-		a.activateAllMethodTables()
-	} else {
-		a.maybeEscalateOpenAllMT()
-	}
+	a.syncCapActivations()
 }
 
 func (a *analyzeState) drainWorklists() {
@@ -570,6 +556,9 @@ func (a *analyzeState) drainWorklists() {
 				a.includeCaps(r.ReachUses)
 				for _, asmSym := range r.AsmRefs {
 					a.markSymReachableFrom(pkgPath, asmSym)
+				}
+				if isShared || a.pkgSeedAll[pkgPath] {
+					a.activateAllPkgGlobalBoxed(pkgPath, s)
 				}
 				if isShared {
 					// Keep all init statements in a shared stdlib package so its
@@ -651,11 +640,7 @@ func (a *analyzeState) drainWorklists() {
 			}
 			for _, ownerPkg := range a.symRefsPkg[sym] {
 				a.markPkgReachable(ownerPkg)
-				if s := a.pkgByPath[ownerPkg]; s != nil && s.Reach != nil {
-					for _, ref := range s.Reach.SymbolRefs[sym] {
-						a.markSymReachableFrom(ownerPkg, ref)
-					}
-				}
+				a.activateGlobalSym(ownerPkg, sym)
 			}
 			// Zero-initialized package globals (e.g. log/internal.DefaultOutput)
 			// have no InitStmt or SymbolRefs, so mark their owning package reachable
@@ -677,7 +662,7 @@ func (a *analyzeState) drainWorklists() {
 			a.markPkgReachable(rec.pkgPath)
 			fs := rec.fs
 			a.includeFuncCaps(fs.ReachUses, len(fs.IfaceMethodNames) > 0)
-			if a.allMTActivated && !a.openMTActivated {
+			if a.trackClosedVisTypes() {
 				for _, tk := range fs.BoxedTypes {
 					a.enqueueVisType(tk)
 				}
@@ -689,6 +674,9 @@ func (a *analyzeState) drainWorklists() {
 				a.recordFuncBoxedImpls(rec.pkgPath, s, fs)
 			}
 			for _, callee := range fs.DirectCalls {
+				if a.shouldDeferMakeMethodVal(rec.pkgPath, callee) {
+					continue
+				}
 				a.checkBlockingNativeCallee(rec.pkgPath, callee)
 				a.markSymReachableFrom(rec.pkgPath, callee)
 			}
@@ -732,17 +720,5 @@ func (a *analyzeState) drainWorklists() {
 			a.processVisType(tk)
 		}
 		a.seedDemandRuntimeRoots()
-	}
-}
-
-func (a *analyzeState) finalizeSortedSlotTargets() {
-	a.sortedSlotTargets = make(map[string][]string, len(a.liveBoxedBySlot))
-	for sl, mset := range a.liveBoxedBySlot {
-		tgts := make([]string, 0, len(mset))
-		for m := range mset {
-			tgts = append(tgts, m)
-		}
-		slices.Sort(tgts)
-		a.sortedSlotTargets[sl] = tgts
 	}
 }

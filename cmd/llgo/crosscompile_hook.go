@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
@@ -129,11 +130,41 @@ func configureCrossCompileToolchain(cfg *build.Config, fileEnv map[string]string
 	return clangOverride, nil
 }
 
+func configureBareMetalLibs(cfg *build.Config, fileEnv map[string]string, wd, clangPath string) error {
+	if cfg == nil || cfg.Target == nil || !cfg.Target.IsBareMetal() {
+		return nil
+	}
+	envCfg := crosscompileEnvConfig(*cfg, fileEnv, wd)
+	libs, err := crosscompile.ResolveBareMetalLibs(envCfg, cfg.Target, crosscompile.BareMetalLibOptions{
+		ClangPath: clangPath,
+		OptLevel:  crosscompile.OptOz,
+	})
+	if err != nil {
+		return fmt.Errorf("resolve bare-metal libraries: %w", err)
+	}
+	if len(libs.CFlags) == 0 && len(libs.LDFlags) == 0 {
+		return nil
+	}
+	cloned := *cfg.Target
+	cloned.CFlags = append(slices.Clone(cfg.Target.CFlags), libs.CFlags...)
+	cloned.LDFlags = append(slices.Clone(cfg.Target.LDFlags), libs.LDFlags...)
+	cfg.Target = &cloned
+	return nil
+}
+
 func newDriverForBuildConfig(cfg *build.Config, fileEnv map[string]string, wd string) (*dag.Driver, error) {
 	return newDriverForCompilerMode(cfg, fileEnv, wd, modeInProcess, nil)
 }
 
+func newDriverForIRConfig(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode) (*dag.Driver, error) {
+	return newDriverForCompilerModeOpts(cfg, fileEnv, wd, mode, nil, false)
+}
+
 func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode, trace *dag.ActionTrace) (*dag.Driver, error) {
+	return newDriverForCompilerModeOpts(cfg, fileEnv, wd, mode, trace, true)
+}
+
+func newDriverForCompilerModeOpts(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode, trace *dag.ActionTrace, resolveBareMetalLibs bool) (*dag.Driver, error) {
 	clangOverride, err := configureCrossCompileToolchain(cfg, fileEnv, wd)
 	if err != nil {
 		return nil, err
@@ -160,6 +191,12 @@ func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd s
 	if err != nil {
 		return nil, err
 	}
+	if resolveBareMetalLibs {
+		if err := configureBareMetalLibs(cfg, fileEnv, wd, be.ClangPath()); err != nil {
+			_ = be.Close()
+			return nil, err
+		}
+	}
 	var goTC *toolchain.GoToolchain
 	if goroot := pickEnvValue("GOROOT", fileEnv, ""); goroot != "" {
 		goTC, err = toolchain.ResolveGo(toolchain.GoOptions{GOROOT: goroot})
@@ -173,13 +210,35 @@ func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd s
 		_ = be.Close()
 		return nil, err
 	}
+	exePath := ""
+	if executablePath != nil {
+		exePath, _ = executablePath()
+	}
+	readOnlyLayers := dag.ResolveReadOnlyLayers(pickEnvValue("LLGO_SYSROOT_CACHE", fileEnv, ""), exePath)
+	remoteBackend, remoteReadOnly, err := dag.ResolveRemoteFromEnv(func(k string) string {
+		// Keep bearer tokens process-env only so secrets are never read from LLGOENV.
+		if k == "LLGO_REMOTE_CACHE_TOKEN" {
+			return os.Getenv(k)
+		}
+		return pickEnvValue(k, fileEnv, "")
+	})
+	if err != nil {
+		if client != nil {
+			_ = client.Close()
+		}
+		_ = be.Close()
+		return nil, fmt.Errorf("configure remote cache: %w", err)
+	}
 	drv, err := dag.NewDriver(dag.DriverConfig{
-		ActionTrace: trace,
-		Compiler:    client,
-		Backend:     be,
-		CacheDir:    effCacheDir,
-		GoToolchain: goTC,
-		ClangPath:   be.ClangPath(),
+		ActionTrace:    trace,
+		Compiler:       client,
+		Backend:        be,
+		CacheDir:       effCacheDir,
+		GoToolchain:    goTC,
+		ClangPath:      be.ClangPath(),
+		ReadOnlyLayers: readOnlyLayers,
+		RemoteCache:    remoteBackend,
+		RemoteReadOnly: remoteReadOnly,
 	})
 	if err != nil {
 		if client != nil {

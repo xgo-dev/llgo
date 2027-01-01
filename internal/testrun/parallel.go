@@ -142,7 +142,11 @@ func buildSinglePackageTest(
 			return nil, nil, fmt.Errorf("dag: instrument coverage for %s: %w", tgt.pkgPath, err)
 		}
 	}
-	testMainSrc, err := generateTestMainSourceWithCover(dt, covInfo)
+	testMode := build.ModeExe
+	if cfg.Test.CompileOnly && isLibraryTestBuildMode(cfg.Mode) {
+		testMode = cfg.Mode
+	}
+	testMainSrc, err := generateTestMainSourceWithOptions(dt, covInfo, testMode)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dag: generate testmain for %s: %w", tgt.pkgPath, err)
 	}
@@ -164,7 +168,7 @@ func buildSinglePackageTest(
 	}()
 
 	buildCfg := cfg
-	buildCfg.Mode = build.ModeExe
+	buildCfg.Mode = testMode
 	buildCfg.OutputPath = outPath
 	buildCfg.LDFlags = withTestBinaryLDFlags(cfg.LDFlags)
 	cmdPkgs := slices.Clone(cfg.CmdLinePkgs)
@@ -257,6 +261,8 @@ func execBuiltPackageTest(ctx context.Context, host Host, cfg build.Config, buil
 	return res, execErr
 }
 
+const testBuildSessionBudgetBytes int64 = 32 << 20
+
 func testPackageConcurrency(host Host, cfg build.Config, testableCount int) (workers, perPkgJobs, totalJobs int) {
 	totalJobs = cfg.Jobs
 	if totalJobs <= 0 {
@@ -269,6 +275,12 @@ func testPackageConcurrency(host Host, cfg build.Config, testableCount int) (wor
 		return 1, cfg.Jobs, totalJobs
 	}
 	workers = min(testableCount, totalJobs)
+	if bh, ok := host.(BudgetHost); ok {
+		if budgetBytes := bh.WorkBudgetBytes(); budgetBytes > 0 {
+			budgetCap := max(int(budgetBytes/testBuildSessionBudgetBytes), 1)
+			workers = min(workers, budgetCap)
+		}
+	}
 	if workers <= 1 {
 		return 1, cfg.Jobs, totalJobs
 	}

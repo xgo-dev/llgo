@@ -16,7 +16,7 @@ func gcRecordCycleEnd(forced bool) {
 			rtAtomicStore64(&gcLastGCNs, u)
 		}
 	}
-	gcNumCycles++
+	rtAtomicXadd64(&gcNumCycles, 1)
 	if forced {
 		rtAtomicXadd64(&gcNumForcedCycles, 1)
 	}

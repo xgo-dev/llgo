@@ -131,7 +131,7 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		return out
 	}
 
-	for _, fileName := range []string{"gc_heap.go", "gc_mcache.go", "gc_sweep.go", "pprof_trace_signal.go"} {
+	for _, fileName := range []string{"gc_heap.go", "gc_mcache.go", "gc_sweep.go", "gc_sweep_conc.go", "gc_newspan.go", "gc_corodesc.go", "pprof_trace_signal.go"} {
 		for fnName, fn := range parseFileFuncs(fileName) {
 			initHeld := 0
 			if fnName == "gcEnsureSpanIdxRoom" || fnName == "gcAllocSpanHdrUnlockedRefill" || strings.HasSuffix(fnName, "Locked") {
@@ -141,14 +141,14 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		}
 	}
 
-	// 2. gcSweepAll must execute zero OS page-free / madvise syscalls inside STW.
+	// 2. gcStartSweepSTW must execute zero OS page-free / madvise syscalls inside STW.
 	sweepFuncs := parseFileFuncs("gc_sweep.go")
-	if fn := sweepFuncs["gcSweepAll"]; fn == nil {
-		t.Fatal("gc_sweep.go missing gcSweepAll")
+	if fn := sweepFuncs["gcStartSweepSTW"]; fn == nil {
+		t.Fatal("gc_sweep.go missing gcStartSweepSTW")
 	} else {
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			if ce, ok := n.(*ast.CallExpr); ok && osSysCalls[callName(ce.Fun)] {
-				t.Errorf("gc_sweep.go:gcSweepAll must not call %s inside STW", callName(ce.Fun))
+				t.Errorf("gc_sweep.go:gcStartSweepSTW must not call %s inside STW", callName(ce.Fun))
 			}
 			return true
 		})
@@ -656,17 +656,17 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 					synctestPos = ce.Pos()
 				case "gcMProfSweep":
 					mprofPos = ce.Pos()
-				case "gcSweepAll":
+				case "gcStartSweepSTW":
 					sweepPos = ce.Pos()
 				}
 			}
 			return true
 		})
 		if finPos == token.NoPos || synctestPos == token.NoPos || sweepPos == token.NoPos || synctestPos <= finPos || synctestPos >= sweepPos {
-			t.Errorf("%s:%s must call gcSynctestSweep after gcProcessFinalizers and before gcSweepAll (fin=%v synctest=%v sweep=%v)", spec.file, spec.name, finPos, synctestPos, sweepPos)
+			t.Errorf("%s:%s must call gcSynctestSweep after gcProcessFinalizers and before gcStartSweepSTW (fin=%v synctest=%v sweep=%v)", spec.file, spec.name, finPos, synctestPos, sweepPos)
 		}
 		if finPos == token.NoPos || mprofPos == token.NoPos || sweepPos == token.NoPos || mprofPos <= finPos || mprofPos >= sweepPos {
-			t.Errorf("%s:%s must call gcMProfSweep after gcProcessFinalizers and before gcSweepAll (fin=%v mprof=%v sweep=%v)", spec.file, spec.name, finPos, mprofPos, sweepPos)
+			t.Errorf("%s:%s must call gcMProfSweep after gcProcessFinalizers and before gcStartSweepSTW (fin=%v mprof=%v sweep=%v)", spec.file, spec.name, finPos, mprofPos, sweepPos)
 		}
 	}
 }

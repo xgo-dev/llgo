@@ -54,16 +54,24 @@ const (
 	// GlobalRelocFuncAddr relocates directly to the code address of function Sym
 	// (e.g. a native //llgo:cdecl or //llgo:stdcall function pointer initializer).
 	GlobalRelocFuncAddr
+	// GlobalRelocTypeDesc relocates to the RTTI *abi.Type descriptor for TypeID
+	// (word 0 of a statically initialized empty interface value).
+	GlobalRelocTypeDesc
+	// GlobalRelocITab relocates to the RTTI *abi.ITab descriptor for
+	// (IfaceTypeID, TypeID) (word 0 of a statically initialized non-empty interface value).
+	GlobalRelocITab
 )
 
 // GlobalReloc records one static pointer relocation inside Global.data
-// (e.g., nested static tables, static Go function tables, or flash-resident
-// vector tables referencing handlers or global symbols without runtime init).
+// (e.g., nested static tables, static Go function tables, static interface boxes,
+// or flash-resident vector tables referencing handlers or global symbols without runtime init).
 type GlobalReloc struct {
-	Offset int64
-	Sym    string
-	Addend int64
-	Kind   GlobalRelocKind
+	Offset      int64
+	Sym         string
+	Addend      int64
+	Kind        GlobalRelocKind
+	TypeID      TypeID // Concrete type for GlobalRelocTypeDesc / GlobalRelocITab
+	IfaceTypeID TypeID // Interface type for GlobalRelocITab
 }
 
 // Global describes a package-level variable in Layer-1 GoIR.
@@ -134,35 +142,38 @@ func (e *EmbedBlob) SetData(b []byte) {
 // and permanently freezes p (via atomic.Bool) so downstream passes and parallel
 // build targets can safely share unmodified functions, types, globals, and embeds.
 type Package struct {
-	pkgPath       string
-	wordSize      int64 // Target Go pointer/word storage width (4 or 8)
-	addrSize      int64 // Target physical C address width (4 or 8, <= wordSize)
-	frozen        atomic.Bool
-	importOnce    sync.Once
-	importBytes   []byte
-	importErr     error
-	exportOnly    bool // Selective cross-package view, missing definitions and package state.
-	parent        *Package
-	baseTypes     int
-	baseSyms      int
-	baseSrcFiles  int
-	types         []typeRecord
-	tupleCache    map[string]TypeID
-	symbols       []string
-	symIndex      map[string]SymID
-	srcFiles      []string
-	srcFileIndex  map[string]uint32
-	globals       []Global
-	funcs         []*funcData
-	funcIndex     map[string]int
-	initSyms      []SymID
-	embeds        []EmbedBlob
-	summary       *RawSummary
-	summaryInline map[string]struct{}
-	pkgNames      map[string]string // import path -> declared Go package name (pkg.Name())
-	coroFrames    map[string]CoroFrameMeta
-	coroByResume  map[string]string
-	derivedFacts  map[string]DerivedFuncFacts
+	pkgPath           string
+	wordSize          int64 // Target Go pointer/word storage width (4 or 8)
+	addrSize          int64 // Target physical C address width (4 or 8, <= wordSize)
+	frozen            atomic.Bool
+	importMu          sync.Mutex
+	importCached      bool
+	importUncacheable bool
+	importBytes       []byte
+	importErr         error
+	exportOnly        bool // Selective cross-package view, missing definitions and package state.
+	parent            *Package
+	baseTypes         int
+	baseSyms          int
+	baseSrcFiles      int
+	types             []typeRecord
+	tupleCache        map[string]TypeID
+	symbols           []string
+	symIndex          map[string]SymID
+	srcFiles          []string
+	srcFileIndex      map[string]uint32
+	globals           []Global
+	funcs             []*funcData
+	funcIndex         map[string]int
+	initSyms          []SymID
+	embeds            []EmbedBlob
+	summary           *RawSummary
+	summaryInline     map[string]struct{}
+	pkgNames          map[string]string // import path -> declared Go package name (pkg.Name())
+	coroFrames        map[string]CoroFrameMeta
+	coroByResume      map[string]string
+	derivedFacts      map[string]DerivedFuncFacts
+	pgoHot            map[string]bool
 }
 
 // NewPackage creates a mutable root Package with the target's Go word width
@@ -304,6 +315,16 @@ func (p *Package) NumInitSyms() int         { return len(p.initSyms) }
 func (p *Package) InitSym(i int) SymID      { return p.initSyms[i] }
 func (p *Package) Summary() *RawSummary     { return p.summary.Clone() }
 
+// SummaryView returns a read-only pointer to p's RawSummary without cloning.
+// Callers must treat the returned summary and all nested slices/maps as
+// strictly immutable.
+func (p *Package) SummaryView() *RawSummary {
+	if p == nil {
+		return nil
+	}
+	return p.summary
+}
+
 // IsSummaryInlineCandidate reports whether sym is marked InlineCandidate in
 // p's immutable RawSummary without cloning the summary.
 func (p *Package) IsSummaryInlineCandidate(sym string) bool {
@@ -371,6 +392,11 @@ func (p *Package) AddGlobal(g Global) int {
 	p.requireMutable()
 	p.globals = append(p.globals, g)
 	return len(p.globals) - 1
+}
+
+func (p *Package) SetGlobal(i int, g Global) {
+	p.requireMutable()
+	p.globals[i] = g
 }
 
 func (p *Package) AddEmbed(e EmbedBlob) int {
@@ -514,6 +540,7 @@ func (p *Package) DeriveScratch() *Package {
 		coroFrames:    cloneCoroFramesMap(p.coroFrames),
 		coroByResume:  maps.Clone(p.coroByResume),
 		derivedFacts:  cloneDerivedFactsMap(p.derivedFacts),
+		pgoHot:        maps.Clone(p.pgoHot),
 	}
 }
 

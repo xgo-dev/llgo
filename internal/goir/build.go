@@ -242,6 +242,7 @@ type pkgBuilder struct {
 	staticFuncLits     []pendingStaticFuncLit
 	staticMethodThunks []pendingStaticMethodThunk
 	staticFuncValSigs  []pendingStaticFuncValSig
+	staticIface        staticIfaceState
 	zerobaseEmitted    bool
 	varOrder           []*gotypes.Var
 	funcSyms           map[*gotypes.Func]string

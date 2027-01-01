@@ -60,28 +60,36 @@ func (c *CGU) isFrozenIntact() bool {
 	}
 	return c.ID == c.frozenID &&
 		c.AddrSize == c.frozenAddrSize &&
-		c.llvmWideAlign == c.frozenLLVMWideAlign &&
+		c.LLVMI64Align == c.frozenLLVMI64Align &&
 		c.Hash == c.frozenHash &&
 		len(c.types) == c.frozenNumTypes &&
 		len(c.Globals) == c.frozenNumGlobals &&
 		len(c.Funcs) == c.frozenNumFuncs &&
 		len(c.SrcFiles) == c.frozenNumSrcFiles &&
 		len(c.DebugTypes) == c.frozenNumDebugTypes &&
+		len(c.DebugGlobals) == c.frozenNumDebugGlobals &&
 		c.Debug == c.frozenDebug
 }
 
 // freezeVerified seals an already-verified CGU using precomputed canonical hash.
 func (c *CGU) freezeVerified(hash [32]byte) {
+	for _, fn := range c.Funcs {
+		if fn != nil {
+			fn.sealForFreeze()
+		}
+	}
+	c.srcFileIndex = nil
 	c.Hash = hash
 	c.frozenID = c.ID
 	c.frozenAddrSize = c.AddrSize
-	c.frozenLLVMWideAlign = c.llvmWideAlign
+	c.frozenLLVMI64Align = c.LLVMI64Align
 	c.frozenHash = hash
 	c.frozenNumTypes = len(c.types)
 	c.frozenNumGlobals = len(c.Globals)
 	c.frozenNumFuncs = len(c.Funcs)
 	c.frozenNumSrcFiles = len(c.SrcFiles)
 	c.frozenNumDebugTypes = len(c.DebugTypes)
+	c.frozenNumDebugGlobals = len(c.DebugGlobals)
 	c.frozenDebug = c.Debug
 	c.frozen.Store(true)
 }
@@ -172,6 +180,7 @@ type FrozenCGU struct {
 func (fc FrozenCGU) Valid() bool                { return fc.cgu != nil }
 func (fc FrozenCGU) ID() string                 { return fc.cgu.ID }
 func (fc FrozenCGU) AddrSize() int64            { return fc.cgu.AddrSize }
+func (fc FrozenCGU) LLVMI64Align() int64        { return fc.cgu.LLVMI64Align }
 func (fc FrozenCGU) Hash() [32]byte             { return fc.cgu.Hash }
 func (fc FrozenCGU) IsFrozen() bool             { return fc.cgu.IsFrozen() }
 func (fc FrozenCGU) NumTypes() int              { return len(fc.cgu.types) }
@@ -296,7 +305,7 @@ func (f FrozenFunc) Platform() PlatformAttr           { return f.fn.Spec.Platfor
 func (f FrozenFunc) IsDecl() bool                     { return f.fn == nil || f.fn.NumBlocks() == 0 }
 func (f FrozenFunc) NumBlocks() int                   { return len(f.fn.blocks) }
 func (f FrozenFunc) NumValues() int                   { return len(f.fn.values) }
-func (f FrozenFunc) NumCallSigs() int                 { return len(f.fn.callSigs) }
+func (f FrozenFunc) NumCallSigs() int                 { return len(f.fn.callSigRefs) }
 func (f FrozenFunc) Weight() int                      { return FuncWeight(f.fn) }
 func (f FrozenFunc) Block(id ssa.BlockID) FrozenBlock { return FrozenBlock{fn: f.fn, id: id} }
 func (f FrozenFunc) BlockAt(i int) FrozenBlock        { return FrozenBlock{fn: f.fn, id: ssa.BlockID(i)} }
@@ -343,20 +352,22 @@ type FrozenBlock struct {
 	id ssa.BlockID
 }
 
-func (b FrozenBlock) raw() *Block               { return &b.fn.blocks[b.id] }
+func (b FrozenBlock) raw() *blockData           { return &b.fn.blocks[b.id] }
 func (b FrozenBlock) ID() ssa.BlockID           { return b.id }
 func (b FrozenBlock) Kind() BlockKind           { return b.raw().kind }
-func (b FrozenBlock) NumPreds() int             { return len(b.raw().preds) }
-func (b FrozenBlock) Pred(i int) ssa.BlockID    { return b.raw().preds[i] }
-func (b FrozenBlock) NumSuccs() int             { return len(b.raw().succs) }
-func (b FrozenBlock) Succ(i int) ssa.BlockID    { return b.raw().succs[i] }
-func (b FrozenBlock) NumValues() int            { return len(b.raw().values) }
-func (b FrozenBlock) ValueID(i int) ssa.ValueID { return b.raw().values[i] }
-func (b FrozenBlock) Value(i int) FrozenValue   { return FrozenValue{fn: b.fn, id: b.raw().values[i]} }
-func (b FrozenBlock) NumControls() int          { return len(b.raw().controls) }
-func (b FrozenBlock) Control(i int) ssa.ValueID { return b.raw().controls[i] }
-func (b FrozenBlock) NumSwitchCases() int       { return len(b.raw().swCases) }
-func (b FrozenBlock) SwitchCase(i int) int64    { return b.raw().swCases[i] }
+func (b FrozenBlock) NumPreds() int             { return int(b.raw().predLen) }
+func (b FrozenBlock) Pred(i int) ssa.BlockID    { return b.fn.BlockPred(b.id, i) }
+func (b FrozenBlock) NumSuccs() int             { return int(b.raw().succLen) }
+func (b FrozenBlock) Succ(i int) ssa.BlockID    { return b.fn.BlockSucc(b.id, i) }
+func (b FrozenBlock) NumValues() int            { return int(b.raw().valLen) }
+func (b FrozenBlock) ValueID(i int) ssa.ValueID { return b.fn.BlockValueID(b.id, i) }
+func (b FrozenBlock) Value(i int) FrozenValue {
+	return FrozenValue{fn: b.fn, id: b.fn.BlockValueID(b.id, i)}
+}
+func (b FrozenBlock) NumControls() int          { return int(b.raw().ctrlLen) }
+func (b FrozenBlock) Control(i int) ssa.ValueID { return b.fn.BlockControl(b.id, i) }
+func (b FrozenBlock) NumSwitchCases() int       { return int(b.raw().caseLen) }
+func (b FrozenBlock) SwitchCase(i int) int64    { return b.fn.BlockSwitchCase(b.id, i) }
 func (b FrozenBlock) TermLoc() SrcLoc           { return b.raw().termLoc }
 func (b FrozenBlock) TermInlSite() int32        { return b.raw().termInl }
 
@@ -366,18 +377,18 @@ type FrozenValue struct {
 	id ssa.ValueID
 }
 
-func (v FrozenValue) raw() *Value              { return &v.fn.values[v.id] }
+func (v FrozenValue) raw() *valueData          { return &v.fn.values[v.id] }
 func (v FrozenValue) ID() ssa.ValueID          { return v.id }
-func (v FrozenValue) BlockID() ssa.BlockID     { return v.raw().BlockID }
-func (v FrozenValue) Op() Op                   { return v.raw().Op }
-func (v FrozenValue) TypeID() TypeID           { return v.raw().TypeID }
-func (v FrozenValue) Type() PhysType           { return v.fn.cgu.Type(v.raw().TypeID) }
-func (v FrozenValue) AuxInt() int64            { return v.raw().AuxInt }
-func (v FrozenValue) AuxSym() string           { return v.raw().AuxSym }
-func (v FrozenValue) Flags() uint32            { return v.raw().Flags }
-func (v FrozenValue) HasFlag(flag uint32) bool { return v.raw().Flags&flag != 0 }
-func (v FrozenValue) Loc() SrcLoc              { return v.raw().Loc }
-func (v FrozenValue) InlSite() int32           { return v.raw().InlSite }
+func (v FrozenValue) BlockID() ssa.BlockID     { return v.raw().blockID }
+func (v FrozenValue) Op() Op                   { return v.raw().op }
+func (v FrozenValue) TypeID() TypeID           { return v.raw().typeID }
+func (v FrozenValue) Type() PhysType           { return v.fn.cgu.Type(v.raw().typeID) }
+func (v FrozenValue) AuxInt() int64            { return v.raw().auxInt }
+func (v FrozenValue) AuxSym() string           { return v.fn.symName(v.raw().auxSymID) }
+func (v FrozenValue) Flags() uint32            { return v.raw().flags }
+func (v FrozenValue) HasFlag(flag uint32) bool { return v.raw().flags&flag != 0 }
+func (v FrozenValue) Loc() SrcLoc              { return v.raw().loc }
+func (v FrozenValue) InlSite() int32           { return v.raw().inlSite }
 func (v FrozenValue) NumArgs() int             { return int(v.raw().argLen) }
 func (v FrozenValue) ArgID(i int) ssa.ValueID {
 	r := v.raw()

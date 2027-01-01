@@ -170,19 +170,18 @@ func validateAndIndexRoots(
 		if !validVal(sp) {
 			return 0, fmt.Errorf("liveness: Safepoints contains invalid ValueID %s", sp)
 		}
-		v := f.Value(sp)
-		if v.Op == lir.OpPhi {
+		if f.ValOp(sp) == lir.OpPhi {
 			return 0, fmt.Errorf("liveness: Safepoints anchor %s cannot be OpPhi", sp)
 		}
 		valFlags[sp] |= flagSafepoint
-		blkSPCnt[v.BlockID]++
+		blkSPCnt[f.ValBlockID(sp)]++
 		nSafepoints++
 	}
 	for at, vals := range in.KeepAlives {
 		if !validVal(at) {
 			return 0, fmt.Errorf("liveness: KeepAlives anchor %s is invalid", at)
 		}
-		if f.Value(at).Op == lir.OpPhi {
+		if f.ValOp(at) == lir.OpPhi {
 			return 0, fmt.Errorf("liveness: KeepAlives anchor %s cannot be OpPhi; anchor on a non-Phi instruction", at)
 		}
 		for _, v := range vals {
@@ -341,8 +340,7 @@ func analyzeSmallRoots(
 		}
 		for pos := b.NumValues() - 1; pos >= 0; pos-- {
 			vid := b.ValueID(pos)
-			v := f.Value(vid)
-			if v.Op == lir.OpPhi {
+			if f.ValOp(vid) == lir.OpPhi {
 				if r := valRootIdx[vid]; r >= 0 && rootIDs[r] == vid {
 					cur &^= uint64(1) << uint(r)
 				}
@@ -368,8 +366,8 @@ func analyzeSmallRoots(
 					break
 				}
 			}
-			for ai := range v.NumArgs() {
-				if r := valRootIdx[v.ArgID(ai)]; r >= 0 {
+			for ai := range f.NumValueArgs(vid) {
+				if r := valRootIdx[f.ValueArg(vid, ai)]; r >= 0 {
 					cur |= uint64(1) << uint(r)
 				}
 			}
@@ -507,8 +505,7 @@ func analyzeMultiRoots(
 		}
 		for pos := b.NumValues() - 1; pos >= 0; pos-- {
 			vid := b.ValueID(pos)
-			v := f.Value(vid)
-			if v.Op == lir.OpPhi {
+			if f.ValOp(vid) == lir.OpPhi {
 				if r := valRootIdx[vid]; r >= 0 && rootIDs[r] == vid {
 					curBuf[uint32(r)>>6] &^= uint64(1) << (uint32(r) & 63)
 				}
@@ -541,8 +538,8 @@ func analyzeMultiRoots(
 					break
 				}
 			}
-			for ai := range v.NumArgs() {
-				if r := valRootIdx[v.ArgID(ai)]; r >= 0 {
+			for ai := range f.NumValueArgs(vid) {
+				if r := valRootIdx[f.ValueArg(vid, ai)]; r >= 0 {
 					curBuf[uint32(r)>>6] |= uint64(1) << (uint32(r) & 63)
 				}
 			}

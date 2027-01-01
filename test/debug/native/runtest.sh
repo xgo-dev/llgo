@@ -16,8 +16,8 @@ artifact="$test_tmp_dir/native-debug.out"
 optimized_artifact="$test_tmp_dir/native-debug-o2.out"
 
 cd "$script_dir"
-"$LLGO" build -O0 -o "$artifact" .
-"$LLGO" build -O2 -o "$optimized_artifact" .
+"$LLGO" build -O0 -g -o "$artifact" .
+"$LLGO" build -O2 -g -o "$optimized_artifact" .
 
 export LLGO_NATIVE_DEBUG_SOURCE="$script_dir"
 export LLGO_NATIVE_DEBUG_ARTIFACT="$artifact"

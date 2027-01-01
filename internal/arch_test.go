@@ -65,7 +65,7 @@ var packageLayerRules = map[string]layerRule{
 	"cmd/llgo": {
 		allowedModuleImports: []string{
 			"build", "packages", "target", "toolchain",
-			"internal/compiler", "internal/dag", "internal/ipa", "internal/objpcln", "internal/toolcompile", "internal/backend", "internal/backend/llvm",
+			"internal/compiler", "internal/dag", "internal/ipa", "internal/objpcln", "internal/reduce", "internal/toolcompile", "internal/backend", "internal/backend/llvm",
 			"internal/sizereport", "internal/dwarfcompress",
 			"internal/firmware", "internal/flash", "internal/monitor",
 			"internal/debugabi", "internal/debuggers/gdb", "internal/debuggers/lldb", "internal/debuggers/session",
@@ -76,7 +76,7 @@ var packageLayerRules = map[string]layerRule{
 	},
 
 	"cmd/llgo-compile":  {allowedModuleImports: []string{"internal/compiler", "internal/toolcompile", "internal/backend", "internal/backend/llvm"}, allowLLVM: true},
-	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa", "diag", "directive", "target", "types", "internal/parser", "internal/midway", "internal/plan9asm", "internal/backend", "internal/lir", "internal/coro", "internal/opt", "internal/opt/inline", "internal/pgo", "internal/lower", "internal/runtime/gc"}},
+	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa", "diag", "directive", "target", "types", "internal/parser", "internal/midway", "internal/plan9asm", "internal/backend", "internal/lir", "internal/coro", "internal/opt", "internal/opt/inline", "internal/pgo", "internal/lower", "internal/rtcontract", "internal/runtime/gc", "internal/ssa"}},
 
 	// Internal strictly one-way compiler pipeline
 	"internal/pgo":                        {stdlibOnly: true},
@@ -102,7 +102,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/monitor":                    {allowedModuleImports: []string{"target", "internal/flash", "internal/objpcln"}},
 	"internal/wasmpack":                   {stdlibOnly: true},
 	"internal/wasmworkers":                {allowedModuleImports: []string{"target", "internal/wasmpack"}},
-	"internal/rtcontract":                 {allowedModuleImports: []string{"target"}},
+	"internal/rtcontract":                 {allowedModuleImports: []string{"target", "internal/runtime/gc"}},
 	"internal/specialize":                 {allowedModuleImports: []string{"diag", "directive", "target", "types", "packages"}},
 	"internal/midway":                     {stdlibOnly: true},
 	"internal/parser":                     {allowedModuleImports: []string{"diag", "directive"}},
@@ -110,7 +110,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/crosscompile/compile":       {allowedModuleImports: []string{"toolchain"}},
 	"internal/crosscompile/compile/libc":  {allowedModuleImports: []string{"internal/crosscompile/compile"}},
 	"internal/crosscompile/compile/rtlib": {allowedModuleImports: []string{"internal/crosscompile/compile"}},
-	"internal/crosscompile":               {allowedModuleImports: []string{"target", "toolchain", "internal/crosscompile/compile", "internal/crosscompile/compile/libc", "internal/crosscompile/compile/rtlib"}},
+	"internal/crosscompile":               {allowedModuleImports: []string{"target", "internal/crosscompile/compile", "internal/crosscompile/compile/libc", "internal/crosscompile/compile/rtlib"}},
 	"internal/ssa":                        {allowedModuleImports: []string{"internal/bitvec"}},
 	"internal/goir/summary":               {allowedModuleImports: []string{"internal/bincodec"}},
 	"internal/goir":                       {allowedModuleImports: []string{"directive", "types", "internal/bincodec", "internal/ssa", "internal/rtcontract", "internal/goir/summary"}},
@@ -121,7 +121,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/opt/escape":                 {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/preempt":                {allowedModuleImports: []string{"internal/ssa", "internal/goir", "internal/ipa"}},
 	"internal/opt/prove":                  {allowedModuleImports: []string{"internal/ssa", "internal/goir"}},
-	"internal/opt":                        {allowedModuleImports: []string{"directive", "target", "internal/ssa", "internal/goir", "internal/ipa", "internal/opt/devirtualize", "internal/opt/ehlocal", "internal/opt/inline", "internal/opt/preempt", "internal/opt/escape", "internal/opt/prove"}},
+	"internal/opt":                        {allowedModuleImports: []string{"directive", "target", "internal/ssa", "internal/goir", "internal/ipa", "internal/pgo", "internal/opt/devirtualize", "internal/opt/ehlocal", "internal/opt/inline", "internal/opt/preempt", "internal/opt/escape", "internal/opt/prove"}},
 	"internal/coro":                       {allowedModuleImports: []string{"internal/bitvec", "internal/ssa", "internal/goir", "internal/ipa", "internal/runtime/gc"}},
 	"internal/lower/typelayout":           {allowedModuleImports: []string{"directive", "target", "internal/goir", "internal/lir"}},
 	"internal/lower/reflectdata":          {allowedModuleImports: []string{"directive", "target", "internal/goir", "internal/lir", "internal/lower/typelayout"}},
@@ -138,16 +138,17 @@ var packageLayerRules = map[string]layerRule{
 	"internal/objpcln":                    {allowedModuleImports: []string{"target", "internal/lir"}},
 	"internal/backend/llvm/cabi":          {allowedModuleImports: []string{"target", "internal/lir"}},
 	"internal/backend/llvm": {
-		allowedModuleImports: []string{"internal/lir", "internal/llvmfmv", "internal/backend", "internal/backend/llvm/cabi", "internal/objpcln", "target"},
+		allowedModuleImports: []string{"internal/lir", "internal/llvmfmv", "internal/backend", "internal/backend/llvm/cabi", "internal/debugabi", "internal/objpcln", "target"},
 		allowLLVM:            true,
 	},
 	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},
 	"internal/linker":          {allowedModuleImports: []string{"diag", "target", "toolchain"}},
 	"internal/testrun":         {allowedModuleImports: []string{"build", "packages", "target", "toolchain", "internal/cover", "internal/test2json"}},
-	"internal/dag":             {allowedModuleImports: []string{"internal/compiler", "diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/diskcache", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/pgo", "internal/cover", "internal/lir", "internal/backend", "internal/objpcln", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/runtime/gc", "internal/runtime/overlay", "internal/wasmpack"}},
+	"internal/dag":             {allowedModuleImports: []string{"internal/compiler", "diag", "directive", "target", "toolchain", "types", "packages", "build", "internal/diskcache", "internal/specialize", "internal/parser", "internal/cgo", "internal/goir", "internal/ipa", "internal/pgo", "internal/cover", "internal/lir", "internal/backend", "internal/objpcln", "internal/plan9asm", "internal/linker", "internal/testrun", "internal/rtcontract", "internal/runtime/gc", "internal/runtime/overlay", "internal/wasmpack"}},
+	"internal/reduce":          {allowedModuleImports: []string{"internal/compiler", "internal/goir"}},
 	"internal/toolcompile":     {allowedModuleImports: []string{"internal/compiler", "internal/goir", "diag", "directive", "target", "toolchain", "types", "internal/diskcache"}},
 	"internal/runtime/gc":      {stdlibOnly: true, allowedStdlibOnly: []string{"unsafe"}},
-	"internal/runtime/overlay": {allowedModuleImports: []string{"target"}},
+	"internal/runtime/overlay": {allowedModuleImports: []string{"target", "internal/rtcontract"}},
 	"internal/dsim":            {stdlibOnly: true},
 	"internal/irgate":          {stdlibOnly: true},
 	"internal/audit":           {stdlibOnly: true},
@@ -264,6 +265,10 @@ func checkImportBoundaries(repoRoot string) []string {
 		directGraph[pkgRel] = imports
 
 		for _, imp := range imports {
+			if imp == "testing" {
+				violations = append(violations, fmt.Sprintf("%s: forbidden production import \"testing\" (must not leak testing package into production binaries)", pkgRel))
+				continue
+			}
 			if imp == "C" && !rule.allowCGo {
 				violations = append(violations, fmt.Sprintf("%s: forbidden import \"C\" (CGo disallowed in this layer)", pkgRel))
 				continue
@@ -510,6 +515,22 @@ func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 		writeFile(t, tmp, "internal/goir/summary/bad.go", "package summary\nimport _ \"github.com/xgo-dev/llgo/internal/goir\"\n")
 		if len(checkImportBoundaries(tmp)) == 0 {
 			t.Fatal("expected guardrail to reject internal/goir/summary importing internal/goir")
+		}
+	})
+
+	t.Run("goir_import_testing", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/goir/bad_testing.go", "package goir\nimport _ \"testing\"\n")
+		got := checkImportBoundaries(tmp)
+		found := false
+		for _, v := range got {
+			if strings.Contains(v, `forbidden production import "testing"`) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected guardrail to reject production import \"testing\", got: %v", got)
 		}
 	})
 

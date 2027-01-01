@@ -19,6 +19,8 @@ const (
 	rtRetShapeSRet    uint8 = 3 // Explicit >64B or mixed-hidden sret aggregate return
 	rtRetShapeFloat3  uint8 = 4 // amd64 LLVM RetCC_X86_64_C <=3i+3f return (rax, rdx, rcx, xmm0, xmm1, st0; no sret)
 	rtRetShapeFloat4  uint8 = 5 // amd64 LLVM RetCC_X86_64_C <=3i+4f return (rax, rdx, rcx, xmm0, xmm1, st0, st1; no sret)
+	rtRetShapeFloat1  uint8 = 6 // 386 register return with 1 x87 float (eax, edx, ecx, st0)
+	rtRetShapeFloat2  uint8 = 7 // 386 register return with 2 x87 floats (eax, edx, ecx, st0, st1)
 )
 
 type rtReflectSigInfo struct {
@@ -128,12 +130,15 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 
 	// Mirror returned integer registers that hold Go pointers into regArgs.Ptrs,
 	// because unmodified GOROOT reflect.Value.call reads regArgs.Ptrs[ireg] for
-	// every abiStepPointer return step.
-	for i := 0; i < len(regArgs.Ints); i++ {
-		if regArgs.ReturnIsPtr.Get(i) {
-			regArgs.Ptrs[i] = *(*unsafe.Pointer)(unsafe.Pointer(&regArgs.Ints[i]))
-		} else {
-			regArgs.Ptrs[i] = nil
+	// every abiStepPointer return step. Skip the loop completely when no return
+	// registers carry pointers.
+	if regArgs.ReturnIsPtr != (abi.IntArgRegBitmap{}) {
+		for i := 0; i < len(regArgs.Ints); i++ {
+			if regArgs.ReturnIsPtr.Get(i) {
+				regArgs.Ptrs[i] = *(*unsafe.Pointer)(unsafe.Pointer(&regArgs.Ints[i]))
+			} else {
+				regArgs.Ptrs[i] = nil
+			}
 		}
 	}
 }

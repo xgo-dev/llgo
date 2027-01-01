@@ -61,6 +61,8 @@ _globals_start = _sdata;
 _globals_end = _ebss;
 _heap_start = _ebss;
 _heap_end = ORIGIN(DRAM) + LENGTH(DRAM);
+PROVIDE(__heap_start = _heap_start);
+PROVIDE(__heap_end = _heap_end);
 
 /* It appears that the stack is set to 0x3ffffff0 when main is called.
  * Be conservative and scan all the way up to the end of the RAM.

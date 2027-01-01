@@ -19,6 +19,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/opt/preempt"
 	"github.com/xgo-dev/llgo/internal/opt/prove"
+	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -35,6 +36,7 @@ type Options struct {
 	FastO0          bool                     // Unoptimized (-O0) non-runtime build: skip optional devirtualize and prove passes
 	OptimizeSize    bool                     // -Os/-Oz: apply size-conscious GoIR inlining discipline
 	Race            bool                     // -race: preserve //go:norace boundaries during GoIR inlining
+	PGO             *pgo.Profile             // Optional parsed Go CPU pprof profile for hot-edge inlining
 	Passes          []Pass                   // Optional pass list override (defaults to DefaultPasses())
 	SSAFuncDump     string                   // LLGOSSAFUNC=<sym>: dump textual IR after each pass
 	DumpWriter      io.Writer                // Output sink for SSAFuncDump
@@ -87,6 +89,7 @@ func DefaultPasses() []Pass {
 					MaxCost:         maxCost,
 					OptimizeSize:    opts.OptimizeSize,
 					Race:            opts.Race,
+					PGO:             opts.PGO,
 					ReadBody:        opts.ReadBody,
 					ReadRuntimeBody: opts.ReadRuntimeBody,
 					Cache:           opts.Cache,
@@ -159,6 +162,15 @@ func DefaultPasses() []Pass {
 					DiagWriter: opts.DiagWriter,
 					SpecFacts:  opts.SpecFacts,
 				})
+			},
+		},
+		{
+			Name: "outline",
+			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				if opts.FastO0 {
+					return nil
+				}
+				return runOutline(work, facts, opts)
 			},
 		},
 	}
@@ -255,6 +267,21 @@ func RunOn(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		if opts.CheckIR {
 			if err := work.Verify(); err != nil {
 				return fmt.Errorf("opt: checkir after %s: %w", p.Name, err)
+			}
+			// When goir.VerifyEnabled() is active, prove.Run and escape.Run
+			// already execute their post-pass verifiers; only invoke them here
+			// under -d=checkir when goir.VerifyEnabled() is off.
+			if !goir.VerifyEnabled() {
+				switch p.Name {
+				case "prove":
+					if err := prove.VerifyPackage(work); err != nil {
+						return fmt.Errorf("opt: checkir after %s: %w", p.Name, err)
+					}
+				case "escape":
+					if err := escape.VerifySoundness(work, facts, opts.SpecFacts); err != nil {
+						return fmt.Errorf("opt: checkir after %s: %w", p.Name, err)
+					}
+				}
 			}
 		}
 		if opts.SSAFuncDump != "" && opts.DumpWriter != nil {

@@ -3,10 +3,34 @@ package reflectdata
 import (
 	"encoding/binary"
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/target"
 )
+
+// isMachOX86 reports whether spec targets x86/x86_64 Mach-O (e.g. darwin/amd64,
+// ios/amd64), where X86_64_RELOC_SUBTRACTOR / GENERIC_RELOC_SECTDIFF forbid
+// undefined/external symbols in subtraction expressions.
+func isMachOX86(spec *target.Spec) bool {
+	if spec == nil {
+		return false
+	}
+	triple := strings.ToLower(strings.TrimSpace(spec.Triple))
+	isMachO := spec.IsDarwin() || spec.Caps().Has(target.CapMachO) ||
+		spec.GOOS == "darwin" || spec.GOOS == "ios" ||
+		strings.Contains(triple, "apple-darwin") ||
+		strings.Contains(triple, "apple-macosx") ||
+		strings.Contains(triple, "apple-ios")
+	if !isMachO {
+		return false
+	}
+	return spec.GOARCH == "amd64" || spec.GOARCH == "386" ||
+		strings.HasPrefix(triple, "x86_64") ||
+		strings.HasPrefix(triple, "i386") ||
+		strings.HasPrefix(triple, "i686")
+}
 
 // useRel32RTTI reports whether this build can encode TypeOff, TextOff,
 // Imethod.Typ, PtrToThis, and $typelinks using direct 4-byte base-relative
@@ -15,15 +39,18 @@ import (
 //
 // Gated on HideInternalSymbols (executable/archive builds where RTTI and Go
 // method symbols are hidden so ELF PIC linkers accept PREL32 without dynamic
-// relocations) and non-Wasm/non-embedded 32/64-bit targets (Wasm separates
-// linear memory from function table indices; 16-bit AVR is Harvard).
+// relocations), non-Wasm/non-embedded 32/64-bit targets (Wasm separates linear
+// memory from function table indices; 16-bit AVR is Harvard), and excluding
+// Mach-O x86/x86_64 (whose subtractor relocations cannot reference external
+// cross-object symbols).
 func (e *emitter) useRel32RTTI() bool {
 	return e.opts.HideInternalSymbols &&
 		e.addrSize >= 4 &&
 		e.opts.Target != nil &&
 		!e.opts.Target.IsWasm() &&
 		!e.opts.Target.IsBareMetal() &&
-		!e.opts.Target.IsEmbedded()
+		!e.opts.Target.IsEmbedded() &&
+		!isMachOX86(e.opts.Target)
 }
 
 type typeDescBuilder struct {
@@ -115,6 +142,19 @@ func (b *typeDescBuilder) addNameOffWithPkg(name, tag, pkgPath string, exported,
 	return off
 }
 
+// writeNameOff populates an abi.NameOff field at off using a direct 4-byte
+// base-rel32 offset to a deduplicated LinkOnceODR rtti.name.* global when
+// Rel32 RTTI is enabled, or embeds the abi.Name payload inline otherwise.
+func (b *typeDescBuilder) writeNameOff(off int64, name, tag, pkgPath string, exported, embedded bool) {
+	if b.e.useRel32RTTI() {
+		nameSym := b.e.emitABINameGlobalWithPkg(name, tag, pkgPath, exported, embedded)
+		b.putBaseRel32(off, nameSym)
+		return
+	}
+	nameOff := b.addNameOffWithPkg(name, tag, pkgPath, exported, embedded)
+	binary.LittleEndian.PutUint32(b.buf[off:off+4], uint32(nameOff))
+}
+
 func (b *typeDescBuilder) writeABITypeHeader(
 	size, ptrData int64,
 	hash uint32,
@@ -123,6 +163,10 @@ func (b *typeDescBuilder) writeABITypeHeader(
 	strExported bool,
 ) {
 	ws := b.e.wordSize
+	if b.e.useRel32RTTI() && strName != "" && !strings.HasPrefix(strName, "*") {
+		tflag |= tflagExtraStar
+		strName = "*" + strName
+	}
 	b.e.putWord(b.buf[0:ws], uint64(size))
 	b.e.putWord(b.buf[ws:2*ws], uint64(ptrData))
 	binary.LittleEndian.PutUint32(b.buf[2*ws:2*ws+4], hash)
@@ -132,8 +176,9 @@ func (b *typeDescBuilder) writeABITypeHeader(
 	b.buf[2*ws+7] = kind
 	b.putPtr(2*ws+8, eqValSym)
 	b.putPtr(3*ws+8, gcDataSym)
-	strOff := b.addNameOff(strName, "", strExported, false)
-	binary.LittleEndian.PutUint32(b.buf[4*ws+8:4*ws+12], uint32(strOff))
+	if strName != "" {
+		b.writeNameOff(4*ws+8, strName, "", "", strExported, false)
+	}
 }
 
 // writePtrToThis populates abi.Type.PtrToThis using a direct 4-byte base-rel32
@@ -222,8 +267,7 @@ func (e *emitter) writeInlineInterfaceMethods(t goir.Type, b *typeDescBuilder, i
 		if !exported && m.PkgPath != "" && m.PkgPath != ifacePkg {
 			namePkg = m.PkgPath
 		}
-		nameOff := b.addNameOffWithPkg(m.Name, "", namePkg, exported, false)
-		binary.LittleEndian.PutUint32(b.buf[base:base+4], uint32(nameOff))
+		b.writeNameOff(base, m.Name, "", namePkg, exported, false)
 		sigT := t.MethodSig(i)
 		e.enqueueType(sigT)
 		b.putBaseRel32(base+4, e.typeSym(sigT))

@@ -38,6 +38,9 @@ type DriverConfig struct {
 	NativeToolchain *toolchain.NativeToolchain
 	ClangPath       string
 	VerifyCache     bool
+	ReadOnlyLayers  []string
+	RemoteCache     RemoteBackend
+	RemoteReadOnly  bool
 	ShardOptions    lir.ShardOptions
 }
 
@@ -71,6 +74,10 @@ type BuildMetrics struct {
 	SpecializePackagesPruned int
 	CGUsRebuilt              int
 	CGUsCacheHit             int
+	SysrootHits              int64
+	RemoteHits               int64
+	RemotePuts               int64
+	RemoteErrors             int64
 	Relinked                 bool
 	StageDurations           StageDurations
 	ArtifactSizeBytes        int64
@@ -94,6 +101,7 @@ type Driver struct {
 	externalCompiler [32]byte
 	backend          backend.Backend
 	memory           MemoryBudget
+	workBudget       *workBudgetCoordinator
 	diskCache        *DiskCache
 	statIndex        *StatIndex
 	l1Cache          *ByteCache[[32]byte, *l1Entry]
@@ -195,7 +203,12 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 			return nil, fmt.Errorf("dag: identify compiler: %w", err)
 		}
 	}
-	dc, err := OpenDiskCache(cacheDir, DiskCacheOptions{Verify: cfg.VerifyCache})
+	dc, err := OpenDiskCache(cacheDir, DiskCacheOptions{
+		Verify:         cfg.VerifyCache,
+		ReadOnlyLayers: cfg.ReadOnlyLayers,
+		Remote:         cfg.RemoteCache,
+		RemoteReadOnly: cfg.RemoteReadOnly,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -205,6 +218,7 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 		externalCompiler: external,
 		backend:          cfg.Backend,
 		memory:           mem,
+		workBudget:       driverWorkBudget(mem.WorkBytes),
 		diskCache:        dc,
 		statIndex:        NewStatIndex(DefaultStatTickMargin, nil),
 		l1Cache:          NewByteCache[[32]byte, *l1Entry](l1Budget),
@@ -300,6 +314,9 @@ func (d *Driver) Close() error {
 		return nil
 	}
 	d.trimWG.Wait()
+	if d.diskCache != nil {
+		_ = d.diskCache.Close()
+	}
 	err := d.compilerAPI().Close()
 	if d.backend != nil {
 		return errors.Join(err, d.backend.Close())
@@ -311,7 +328,7 @@ func (d *Driver) newSessionScheduler(jobs int) *Scheduler {
 	if jobs <= 0 {
 		jobs = max(runtime.GOMAXPROCS(0), 1)
 	}
-	return NewScheduler(d.memory, jobs)
+	return newSchedulerWithCoordinator(d.memory, jobs, d.workBudget)
 }
 
 // BuildWithMetrics runs all 7 stages on a single bounded session Scheduler and
@@ -362,6 +379,10 @@ func (d *Driver) buildWithGraphAndDiag(
 	if err != nil {
 		return nil, metrics, err
 	}
+	if diskCache != d.diskCache {
+		defer diskCache.Close()
+	}
+	cacheStatsBefore := diskCache.Stats()
 	d.scheduleTrim(diskCache)
 
 	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
@@ -380,8 +401,8 @@ func (d *Driver) buildWithGraphAndDiag(
 	if err != nil {
 		return nil, metrics, err
 	}
-	if prepared.pgoUnbind != nil {
-		defer prepared.pgoUnbind()
+	if prepared.factsEncoding != nil {
+		defer prepared.factsEncoding.Close()
 	}
 	diskWriter.Go(func() { _ = d.statIndex.SaveFile(statIndexPath) })
 	cfg.OptLevel = prepared.optLevel
@@ -393,14 +414,8 @@ func (d *Driver) buildWithGraphAndDiag(
 	}
 	effDbg := effectiveBuildDebugInfo(prepared.spec, cfg, prepared.ldSpec, false)
 
-	gcProf, gcName, err := parseGCProfile(cfg.GCProfile, prepared.spec)
-	if err != nil {
-		return nil, metrics, err
-	}
-	coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec)
-	if err != nil {
-		return nil, metrics, err
-	}
+	gcProf, gcName := prepared.rtCap.GCProfile, prepared.rtCap.GCName
+	coroMode := coroModeFromCapability(prepared.rtCap)
 	ltoEnabled, err := parseLTOMode(cfg.LTO)
 	if err != nil {
 		return nil, metrics, err
@@ -465,7 +480,7 @@ func (d *Driver) buildWithGraphAndDiag(
 	if err != nil {
 		return nil, metrics, err
 	}
-	libc, err := resolveBaremetalLibc(prepared.spec, cfg)
+	libc, err := resolveBaremetalLibc(prepared.spec, cfg, nativeTC)
 	if err != nil {
 		return nil, metrics, err
 	}
@@ -507,13 +522,8 @@ func (d *Driver) buildWithGraphAndDiag(
 			cgoLibDirs = appendUniqueStrings(cgoLibDirs, ldDirs...)
 			cgoLibs = append(cgoLibs, ldLibs...)
 			cgoExtraFlags = append(cgoExtraFlags, ldExtra...)
-			if len(cm.companionC) > 0 {
-				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap))
-				if cerr != nil {
-					return nil, metrics, cerr
-				}
-				inputs = append(inputs, linker.Input{Path: compRef.Path, Kind: linker.InputObject})
-				inputDigests = append(inputDigests, compRef.Digest)
+			if cerr := d.appendCgoPreambleInputs(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap), &inputs, &inputDigests); cerr != nil {
+				return nil, metrics, cerr
 			}
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
@@ -723,8 +733,14 @@ func (d *Driver) buildWithGraphAndDiag(
 	metrics.ArtifactSizeBytes = artifactSize
 	metrics.StageDurations.Link = linkEnd.Sub(linkPrepStart)
 	metrics.StageDurations.Total = linkEnd.Sub(totalStart)
-	d.setLastMetrics(metrics)
 	diskWriter.Close()
+	diskCache.FlushRemote()
+	cacheStatsAfter := diskCache.Stats()
+	metrics.SysrootHits = cacheStatsAfter.SysrootHits - cacheStatsBefore.SysrootHits
+	metrics.RemoteHits = cacheStatsAfter.RemoteHits - cacheStatsBefore.RemoteHits
+	metrics.RemotePuts = cacheStatsAfter.RemotePuts - cacheStatsBefore.RemotePuts
+	metrics.RemoteErrors = cacheStatsAfter.RemoteErrors - cacheStatsBefore.RemoteErrors
+	d.setLastMetrics(metrics)
 
 	if err := finishBuildTrace(trace, sharedTrace, testPkg, prepared.traceState, linkLane, totalStart, linkStart, linkEnd, outPath, metrics, cfg.DebugTrace); err != nil {
 		return nil, metrics, err

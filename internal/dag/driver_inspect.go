@@ -52,6 +52,10 @@ func (d *Driver) InspectSelectedPackages(
 	if err != nil {
 		return nil, metrics, err
 	}
+	if diskCache != d.diskCache {
+		defer diskCache.Close()
+	}
+	cacheStatsBefore := diskCache.Stats()
 	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
 	defer diskWriter.Close()
 	pool := d.resolveWorkerPool(ctx, cfg.Jobs)
@@ -62,8 +66,8 @@ func (d *Driver) InspectSelectedPackages(
 	if err != nil {
 		return nil, metrics, err
 	}
-	if prepared.pgoUnbind != nil {
-		defer prepared.pgoUnbind()
+	if prepared.factsEncoding != nil {
+		defer prepared.factsEncoding.Close()
 	}
 	cfg.OptLevel = prepared.optLevel
 	if err := build.ValidatePCLNConfig(prepared.spec, cfg.Mode, cfg.PCLNMode, cfg.PCLNLoad, cfg.LTO, true); err != nil {
@@ -73,14 +77,8 @@ func (d *Driver) InspectSelectedPackages(
 		return nil, metrics, err
 	}
 
-	gcProf, _, err := parseGCProfile(cfg.GCProfile, prepared.spec)
-	if err != nil {
-		return nil, metrics, err
-	}
-	coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec)
-	if err != nil {
-		return nil, metrics, err
-	}
+	gcProf := prepared.rtCap.GCProfile
+	coroMode := coroModeFromCapability(prepared.rtCap)
 	ltoEnabled, err := parseLTOMode(cfg.LTO)
 	if err != nil {
 		return nil, metrics, err
@@ -164,6 +162,13 @@ func (d *Driver) InspectSelectedPackages(
 	metrics.StageDurations.LLVM = time.Duration(llvmNS.Load())
 	metrics.CGUsRebuilt = int(rebuilt.Load())
 	metrics.StageDurations.Total = time.Since(totalStart)
+	diskWriter.Close()
+	diskCache.FlushRemote()
+	cacheStatsAfter := diskCache.Stats()
+	metrics.SysrootHits = cacheStatsAfter.SysrootHits - cacheStatsBefore.SysrootHits
+	metrics.RemoteHits = cacheStatsAfter.RemoteHits - cacheStatsBefore.RemoteHits
+	metrics.RemotePuts = cacheStatsAfter.RemotePuts - cacheStatsBefore.RemotePuts
+	metrics.RemoteErrors = cacheStatsAfter.RemoteErrors - cacheStatsBefore.RemoteErrors
 	d.setLastMetrics(metrics)
 	if err := trace.writeFile(cfg.DebugTrace); err != nil {
 		return nil, metrics, err

@@ -140,44 +140,49 @@ func TestCompilePackageFinalizeTarget(t *testing.T) {
 }
 
 // The driver supplies lazy graph exports and may add generated CGo imports.
-// Local type checking should only load needed dependencies. A child process
-// must receive the complete request including the same effective exports.
+// Both local and subprocess compiles should load ONLY direct and transitively
+// type-referenced dependencies, never unrelated packages in the module graph.
 func TestCompilePackageLazyExports(t *testing.T) {
 	spec, err := target.Resolve("linux", "amd64", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	local := new(Local)
-	export := func(path string) []byte {
+	exportSrc := func(path, src string, deps map[string][]byte) []byte {
 		t.Helper()
 		out, err := local.CompilePackage(t.Context(), &CompileRequest{
-			PkgPath: path, Target: spec, ExportOnly: true,
-			Files: []SourceFile{{Name: path + ".go", Data: []byte("package " + path + "\nconst X = 1\n")}},
+			PkgPath: path, Target: spec, ExportOnly: true, DepExports: deps,
+			Files: []SourceFile{{Name: path + ".go", Data: []byte(src)}},
 		})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return out.ExportData
 	}
+	subExp := exportSrc("sub", "package sub\ntype T int\n", nil)
+	depExp := exportSrc("dep", "package dep\nimport \"sub\"\nconst X = 1\nfunc Make() sub.T { return 1 }\n", map[string][]byte{"sub": subExp})
+	genExp := exportSrc("generated", "package generated\nconst X = 1\n", nil)
+	unusedExp := exportSrc("unused", "package unused\nconst X = 1\n", nil)
+
 	req := &CompileRequest{
 		PkgPath: "p", Target: spec,
-		DepExports: map[string][]byte{"generated": export("generated")},
-		Files:      []SourceFile{{Name: "p.go", Data: []byte("package p\nimport (\"dep\"; \"generated\")\n//go:norace\nfunc X() int { return dep.X+generated.X }\n")}},
+		DepExports: map[string][]byte{"generated": genExp},
+		Files:      []SourceFile{{Name: "p.go", Data: []byte("package p\nimport (\"dep\"; \"generated\")\n//go:norace\nfunc X() int { return dep.X+generated.X+int(dep.Make()) }\n")}},
 	}
-	all := map[string][]byte{"dep": export("dep"), "unused": export("unused")}
+	all := map[string][]byte{"dep": depExp, "sub": subExp, "unused": unusedExp}
 	var reads []string
-	req.SetDepExportLookup([]string{"dep", "unused"}, func(path string) ([]byte, bool) {
+	req.SetDepExportLookup([]string{"dep", "sub", "unused"}, func(path string) ([]byte, bool) {
 		reads = append(reads, path)
 		data, ok := all[path]
 		return data, ok
 	})
 	a, err := local.CompilePackage(t.Context(), req)
-	if err != nil || !reflect.DeepEqual(reads, []string{"dep"}) {
+	if err != nil || !reflect.DeepEqual(reads, []string{"dep", "sub"}) {
 		t.Fatalf("local lookup %v: %v", reads, err)
 	}
 	reads = nil
 	b, err := subprocess(t).CompilePackage(t.Context(), req)
-	if err != nil || !reflect.DeepEqual(reads, []string{"dep", "unused"}) {
+	if err != nil || !reflect.DeepEqual(reads, []string{"dep", "sub"}) {
 		t.Fatalf("subprocess lookup %v: %v", reads, err)
 	}
 	if len(req.DepExports) != 1 || a.ExportHash != b.ExportHash || !a.Package.Func("p.X").IsNoRace() || !b.Package.Func("p.X").IsNoRace() {

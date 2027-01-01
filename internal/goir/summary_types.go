@@ -82,6 +82,18 @@ func encodeCanonicalType(t Type, active map[TypeID]int) string {
 		return "chan(" + strconv.Itoa(int(t.ChanDir())) + ")" + encodeCanonicalType(t.Elem(), active)
 	case TypeStruct:
 		var sb strings.Builder
+		if t.IsNotInHeap() {
+			hasNIHField := false
+			for i := range t.NumFields() {
+				if t.FieldType(i).IsNotInHeap() {
+					hasNIHField = true
+					break
+				}
+			}
+			if !hasNIHField {
+				sb.WriteString("nih")
+			}
+		}
 		if t.HasHostLayout() {
 			sb.WriteString("hoststruct{")
 		} else {
@@ -157,6 +169,7 @@ func isImportedNonGenericNamed(p *Package, t Type, importedPkgs map[string]bool)
 
 type pkgTypeGraph struct {
 	typeChildren       map[string][]string
+	embeddedFields     map[string][]string
 	methodEdges        []MethodTypeEdge
 	funcTypes          []FuncTypeMeta
 	exportedMethodSigs []MethodFuncSig
@@ -217,6 +230,18 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 		if s == nil {
 			s = make(map[string]struct{}, 4)
 			childSets[parent] = s
+		}
+		s[child] = struct{}{}
+	}
+	embedSets := make(map[string]map[string]struct{})
+	addEmbed := func(parent, child string) {
+		if parent == "" || child == "" || parent == child {
+			return
+		}
+		s := embedSets[parent]
+		if s == nil {
+			s = make(map[string]struct{}, 2)
+			embedSets[parent] = s
 		}
 		s[child] = struct{}{}
 	}
@@ -298,8 +323,29 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 		if (t.Kind() == TypeInterface && t.NumMethods() > 0) ||
 			t.Kind() == TypeVector ||
 			t.HasHostLayout() ||
+			t.IsNotInHeap() ||
 			(t.Kind() == TypeFunc && t.IsNativeFunc()) {
 			leafSet[pk] = struct{}{}
+		}
+	}
+
+	for gi := range p.NumGlobals() {
+		g := p.Global(gi)
+		for ri := range g.RelocsLen() {
+			rel := g.Reloc(ri)
+			switch rel.Kind {
+			case GlobalRelocTypeDesc:
+				if rel.TypeID != 0 && p.validTypeID(rel.TypeID) {
+					enqueue(rel.TypeID)
+				}
+			case GlobalRelocITab:
+				if rel.IfaceTypeID != 0 && p.validTypeID(rel.IfaceTypeID) {
+					enqueue(rel.IfaceTypeID)
+				}
+				if rel.TypeID != 0 && p.validTypeID(rel.TypeID) {
+					enqueue(rel.TypeID)
+				}
+			}
 		}
 	}
 
@@ -381,6 +427,7 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 					NoRecvSigKey: noRecvSig,
 					RecvSigKey:   recvSig,
 					RecvFuncSig:  recvFuncSig,
+					TargetSym:    f.Sym(),
 					ParamSigs:    mParams,
 				})
 			}
@@ -435,8 +482,63 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 			visitChild(t.Key())
 			visitChild(t.Elem())
 		case TypeStruct:
+			var boxableSet, unexpSet map[string]struct{}
 			for fi := range t.NumFields() {
-				visitChild(t.FieldType(fi))
+				f := t.Field(fi)
+				ft := t.FieldType(fi)
+				visitChild(ft)
+				ck := typeKey(ft)
+				if f.Embedded {
+					if ck != "" {
+						addEmbed(pk, ck)
+					}
+					// Embedded interface fields promote dynamic methods onto this struct.
+					if ft.Kind() == TypeInterface && ft.NumMethods() > 0 {
+						for mi := range ft.NumMethods() {
+							m := ft.Method(mi)
+							if !token.IsExported(m.Name) {
+								continue
+							}
+							msig := ft.MethodSig(mi)
+							if noRecv := CanonicalFuncSigKey(msig); noRecv != "" {
+								exportedMethodSigs = append(exportedMethodSigs, MethodFuncSig{
+									Receiver:     pk,
+									NoRecvSigKey: noRecv,
+								})
+							}
+						}
+					}
+				}
+				if ck == "" || ck == pk {
+					continue
+				}
+				if !f.Embedded && f.Name != "" && !token.IsExported(f.Name) {
+					if unexpSet == nil {
+						unexpSet = make(map[string]struct{})
+					}
+					unexpSet[ck] = struct{}{}
+				} else {
+					if boxableSet == nil {
+						boxableSet = make(map[string]struct{})
+					}
+					boxableSet[ck] = struct{}{}
+				}
+			}
+			if len(unexpSet) > 0 {
+				var unexpOnly []string
+				for ck := range unexpSet {
+					if _, also := boxableSet[ck]; !also {
+						unexpOnly = append(unexpOnly, ck)
+					}
+				}
+				if len(unexpOnly) > 0 {
+					slices.Sort(unexpOnly)
+					methodEdges = append(methodEdges, MethodTypeEdge{
+						Receiver:  pk,
+						MethodKey: "unexpfield:",
+						Types:     unexpOnly,
+					})
+				}
 			}
 		case TypeInterface:
 			for mi := range t.NumMethods() {
@@ -468,6 +570,13 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 		typeChildren = make(map[string][]string, len(childSets))
 		for pk, cset := range childSets {
 			typeChildren[pk] = sortedKeys(cset)
+		}
+	}
+	var embeddedFields map[string][]string
+	if len(embedSets) > 0 {
+		embeddedFields = make(map[string][]string, len(embedSets))
+		for pk, eset := range embedSets {
+			embeddedFields[pk] = sortedKeys(eset)
 		}
 	}
 
@@ -510,6 +619,7 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 				cmp.Compare(a.NoRecvSigKey, b.NoRecvSigKey),
 				cmp.Compare(a.RecvSigKey, b.RecvSigKey),
 				cmp.Compare(a.RecvFuncSig, b.RecvFuncSig),
+				cmp.Compare(a.TargetSym, b.TargetSym),
 				cmpParamSigs(a.ParamSigs, b.ParamSigs),
 			)
 		}
@@ -521,6 +631,7 @@ func collectPkgTypeGraph(p *Package, imports []string) pkgTypeGraph {
 
 	return pkgTypeGraph{
 		typeChildren:       typeChildren,
+		embeddedFields:     embeddedFields,
 		methodEdges:        methodEdges,
 		funcTypes:          funcTypes,
 		exportedMethodSigs: exportedMethodSigs,

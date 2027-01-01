@@ -9,8 +9,12 @@ package runtime
 import (
 	"internal/abi"
 	"internal/chacha8rand"
+	"internal/runtime/sys"
 	"unsafe"
 )
+
+// rtNotInHeap aliases internal/runtime/sys.NotInHeap on full GOROOT builds.
+type rtNotInHeap = sys.NotInHeap
 
 // Compiler is the name of the compiler toolchain that built the running binary.
 const Compiler = "gc"
@@ -210,7 +214,12 @@ func convT(rtti, src unsafe.Pointer) unsafe.Pointer {
 		memmove(p, src, sz)
 		return p
 	}
-	p := gcAllocObject(sz, noscan)
+	var p unsafe.Pointer
+	if !noscan && rtti != nil {
+		p = gcAlloc(sz, rtti)
+	} else {
+		p = gcAllocObject(sz, noscan)
+	}
 	if sz > 0 && src != nil {
 		memmove(p, src, sz)
 	}
@@ -383,6 +392,7 @@ type rtMemSnapshot struct {
 }
 
 func rtCollectMemSnapshot() rtMemSnapshot {
+	gcSweepAllRemaining()
 	var live, totalAlloc, totalAllocs, cycles, forced, freed, osHeap, nextT, cframeOS uint64
 	rtReadGCAllStats(&live, &totalAlloc, &totalAllocs, &cycles, &forced, &freed)
 	lastGC := rtReadGCLastGC()

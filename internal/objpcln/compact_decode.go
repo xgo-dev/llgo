@@ -5,8 +5,145 @@ import (
 	"errors"
 )
 
-// DecodeCompactPayload decodes a v2 compact embedded PCLN payload at virtual
-// address payAddr using readAtVM to resolve self-relative string references.
+func readCStringBytes(buf []byte) (string, bool) {
+	for i, b := range buf {
+		if b == 0 {
+			return string(buf[:i]), true
+		}
+	}
+	return "", false
+}
+
+// resolveCompactPoolEntry decodes entry idx from the front-coded + dict-coded
+// compactPool at poolAddr using readAtVM.
+func resolveCompactPoolEntry(poolAddr uint64, idx uint64, readAtVM func(uint64) ([]byte, bool)) (string, error) {
+	buf, ok := readAtVM(poolAddr)
+	if !ok || len(buf) < 6 {
+		return "", errors.New("objpcln: compact pool out of bounds")
+	}
+	le := binary.LittleEndian
+	rootRel := int32(le.Uint32(buf[0:4]))
+	flags := buf[4]
+	count, n := binary.Uvarint(buf[5:])
+	if n <= 0 || idx >= count {
+		return "", errors.New("objpcln: compact pool index out of range")
+	}
+	p := 5 + n
+	numBlocks := (count + compactPoolBlockSz - 1) / compactPoolBlockSz
+	offSz := uint64(2)
+	if flags&compactPoolFlagWide != 0 {
+		offSz = 4
+	}
+	tableBytes := uint64(0)
+	if numBlocks > 1 {
+		tableBytes = (numBlocks - 1) * offSz
+	}
+	if tableBytes > uint64(len(buf)-p) {
+		return "", errors.New("objpcln: compact pool block table truncated")
+	}
+	blocksBase := p + int(tableBytes)
+	blk := idx / compactPoolBlockSz
+	step := idx % compactPoolBlockSz
+	var blkOff uint64
+	if blk > 0 {
+		to := p + int((blk-1)*offSz)
+		if offSz == 4 {
+			blkOff = uint64(le.Uint32(buf[to : to+4]))
+		} else {
+			blkOff = uint64(le.Uint16(buf[to : to+2]))
+		}
+	}
+	if blkOff > uint64(len(buf)-blocksBase) {
+		return "", errors.New("objpcln: compact pool block offset out of bounds")
+	}
+	cur := blocksBase + int(blkOff)
+	var out []byte
+	for k := uint64(0); k <= step; k++ {
+		lcp := 0
+		if k > 0 {
+			if cur >= len(buf) {
+				return "", errors.New("objpcln: truncated pool lcp")
+			}
+			lcp = int(buf[cur])
+			cur++
+			if lcp > len(out) {
+				return "", errors.New("objpcln: invalid pool lcp")
+			}
+		}
+		encLen, un := binary.Uvarint(buf[cur:])
+		if un <= 0 || encLen > uint64(len(buf)-(cur+un)) {
+			return "", errors.New("objpcln: truncated pool entry")
+		}
+		cur += un
+		dec, dok := decodeCompactDict(out[:lcp], buf[cur:cur+int(encLen)])
+		if !dok {
+			return "", errors.New("objpcln: invalid dict escape in pool")
+		}
+		out = dec
+		cur += int(encLen)
+	}
+	if len(out) > 0 && out[0] == 0x01 && rootRel != 0 {
+		rootAddr := uint64(int64(poolAddr) + int64(rootRel))
+		rbuf, rok := readAtVM(rootAddr)
+		if !rok {
+			return "", errors.New("objpcln: compact pool root out of bounds")
+		}
+		root, cok := readCStringBytes(rbuf)
+		if !cok {
+			return "", errors.New("objpcln: unterminated pool root string")
+		}
+		if root == "/" {
+			return "/" + string(out[1:]), nil
+		}
+		return root + "/" + string(out[1:]), nil
+	}
+	return string(out), nil
+}
+
+// DecodeCompactPoolStrings decodes all string entries stored in a canonical
+// compactPool byte slice (e.g. the prefix of __llgo_pcln_data in a relocatable
+// object), optionally resolving root-prefixed entries against rootCString.
+func DecodeCompactPoolStrings(poolBytes, rootCString []byte) ([]string, error) {
+	if len(poolBytes) < 6 {
+		return nil, errors.New("objpcln: compact pool truncated")
+	}
+	count, n := binary.Uvarint(poolBytes[5:])
+	if n <= 0 {
+		return nil, errors.New("objpcln: invalid compact pool count")
+	}
+	const (
+		poolVA uint64 = 0x1000
+		rootVA uint64 = 0x2000
+	)
+	buf := append([]byte(nil), poolBytes...)
+	if len(rootCString) > 0 {
+		binary.LittleEndian.PutUint32(buf[0:4], uint32(int32(rootVA-poolVA)))
+	} else {
+		binary.LittleEndian.PutUint32(buf[0:4], 0)
+	}
+	readAt := func(va uint64) ([]byte, bool) {
+		switch va {
+		case poolVA:
+			return buf, true
+		case rootVA:
+			return rootCString, len(rootCString) > 0
+		default:
+			return nil, false
+		}
+	}
+	out := make([]string, count)
+	for i := range count {
+		s, err := resolveCompactPoolEntry(poolVA, i, readAt)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = s
+	}
+	return out, nil
+}
+
+// DecodeCompactPayload decodes a canonical compact PCLN payload at virtual
+// address payAddr using readAtVM to resolve the CGU/container compactPool.
 func DecodeCompactPayload(payAddr uint64, raw []byte, flags uint32, readAtVM func(uint64) ([]byte, bool)) (*DecodedPayload, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("objpcln: empty compact payload")
@@ -21,7 +158,7 @@ func DecodeCompactPayload(payAddr uint64, raw []byte, flags uint32, readAtVM fun
 		p += n
 		return v, nil
 	}
-	readStr := func() (string, error) {
+	readDictStr := func() (string, error) {
 		n, err := readU()
 		if err != nil {
 			return "", err
@@ -29,87 +166,64 @@ func DecodeCompactPayload(payAddr uint64, raw []byte, flags uint32, readAtVM fun
 		if n > uint64(len(raw)-p) {
 			return "", errors.New("objpcln: compact string exceeds bounds")
 		}
-		s := string(raw[p : p+int(n)])
+		dec, ok := decodeCompactDict(nil, raw[p:p+int(n)])
+		if !ok {
+			return "", errors.New("objpcln: invalid dict escape in payload")
+		}
 		p += int(n)
-		return s, nil
-	}
-	var resolveAt func(slotAddr uint64, rel int32, depth int) (string, error)
-	resolveAt = func(slotAddr uint64, rel int32, depth int) (string, error) {
-		if rel == 0 || depth > 4 {
-			return "", nil
-		}
-		tgtAddr := uint64(int64(slotAddr) + int64(rel))
-		buf, ok := readAtVM(tgtAddr)
-		if !ok || len(buf) == 0 {
-			return "", errors.New("objpcln: compact string ref out of bounds")
-		}
-		switch buf[0] {
-		case 0:
-			return "", nil
-		case compactStrTagDot, compactStrTagSlash:
-			if len(buf) < 6 {
-				return "", errors.New("objpcln: truncated compound string atom")
-			}
-			subRel := int32(le.Uint32(buf[1:5]))
-			pfx, err := resolveAt(tgtAddr+1, subRel, depth+1)
-			if err != nil {
-				return "", err
-			}
-			end := 5
-			for end < len(buf) && buf[end] != 0 {
-				end++
-			}
-			rest := string(buf[5:end])
-			if pfx == "" {
-				return rest, nil
-			}
-			if buf[0] == compactStrTagDot {
-				return pfx + "." + rest, nil
-			}
-			if pfx == "/" {
-				return "/" + rest, nil
-			}
-			return pfx + "/" + rest, nil
-		default:
-			end := 0
-			for end < len(buf) && buf[end] != 0 {
-				end++
-			}
-			return string(buf[:end]), nil
-		}
-	}
-	readStrRef := func() (string, error) {
-		if p+4 > len(raw) {
-			return "", errors.New("objpcln: truncated compact string ref")
-		}
-		slotAddr := payAddr + uint64(p)
-		rel := int32(le.Uint32(raw[p : p+4]))
-		p += 4
-		return resolveAt(slotAddr, rel, 0)
+		return string(dec), nil
 	}
 
 	hdr := raw[p]
 	p++
+	var poolAddr uint64
+	hasPool := hdr&compactHdrHasPool != 0
+	if hasPool {
+		if p+4 > len(raw) {
+			return nil, errors.New("objpcln: truncated compact poolRel")
+		}
+		rel := int32(le.Uint32(raw[p : p+4]))
+		if rel == 0 {
+			return nil, errors.New("objpcln: zero compact poolRel")
+		}
+		poolAddr = uint64(int64(payAddr+uint64(p)) + int64(rel))
+		p += 4
+	}
+	poolGet := func(idx uint64) (string, error) {
+		if !hasPool {
+			return "", errors.New("objpcln: pool lookup without poolRel")
+		}
+		return resolveCompactPoolEntry(poolAddr, idx, readAtVM)
+	}
+
 	var goName string
 	var err error
 	if hdr&compactHdrNamePfx != 0 {
-		pfx, perr := readStrRef()
+		pIdx, perr := readU()
 		if perr != nil {
 			return nil, perr
 		}
-		rest, rerr := readStr()
+		pfx, rerr := poolGet(pIdx)
 		if rerr != nil {
 			return nil, rerr
 		}
-		if rest == "" {
+		if hdr&compactHdrNameShared != 0 {
 			goName = pfx
-		} else if pfx != "" {
-			goName = pfx + "." + rest
 		} else {
-			goName = rest
+			rest, derr := readDictStr()
+			if derr != nil {
+				return nil, derr
+			}
+			if rest == "" {
+				goName = pfx
+			} else if pfx != "" {
+				goName = pfx + "." + rest
+			} else {
+				goName = rest
+			}
 		}
 	} else {
-		goName, err = readStr()
+		goName, err = readDictStr()
 		if err != nil {
 			return nil, err
 		}
@@ -122,32 +236,61 @@ func DecodeCompactPayload(payAddr uint64, raw []byte, flags uint32, readAtVM fun
 			return nil, err
 		}
 	}
-	if numFiles > uint64(len(raw)-p)/4 {
+	if numFiles > uint64(len(raw)-p) {
 		return nil, errors.New("objpcln: compact file count exceeds bounds")
 	}
 	files := make([]string, int(numFiles))
 	for i := range files {
-		files[i], err = readStrRef()
+		idx, uerr := readU()
+		if uerr != nil {
+			return nil, uerr
+		}
+		files[i], err = poolGet(idx)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	numInlNames := uint64((hdr >> compactHdrInlShift) & 3)
-	if numInlNames == 3 {
-		numInlNames, err = readU()
-		if err != nil {
-			return nil, err
+	var inlNames []string
+	if hdr&compactHdrHasInl != 0 {
+		numInl, uerr := readU()
+		if uerr != nil {
+			return nil, uerr
 		}
-	}
-	if numInlNames > uint64(len(raw)-p)/4 {
-		return nil, errors.New("objpcln: compact inline name count exceeds bounds")
-	}
-	inlNames := make([]string, int(numInlNames))
-	for i := range inlNames {
-		inlNames[i], err = readStrRef()
-		if err != nil {
-			return nil, err
+		if numInl > uint64(len(raw)-p) {
+			return nil, errors.New("objpcln: compact inline name count exceeds bounds")
+		}
+		inlNames = make([]string, int(numInl))
+		for i := range inlNames {
+			tag, terr := readU()
+			if terr != nil {
+				return nil, terr
+			}
+			if tag&1 == 0 {
+				inlNames[i], err = poolGet(tag >> 1)
+				if err != nil {
+					return nil, err
+				}
+				continue
+			}
+			pfxPlus1 := tag >> 1
+			rest, derr := readDictStr()
+			if derr != nil {
+				return nil, derr
+			}
+			if pfxPlus1 == 0 {
+				inlNames[i] = rest
+			} else {
+				pfx, perr := poolGet(pfxPlus1 - 1)
+				if perr != nil {
+					return nil, perr
+				}
+				if pfx != "" && rest != "" {
+					inlNames[i] = pfx + "." + rest
+				} else {
+					inlNames[i] = pfx + rest
+				}
+			}
 		}
 	}
 
@@ -157,31 +300,31 @@ func DecodeCompactPayload(payAddr uint64, raw []byte, flags uint32, readAtVM fun
 	}
 
 	var lines []LineEntry
-	var initFile uint32
-	var initLine int64
-	if hdr&compactHdrHasLines != 0 {
-		if hdr&compactHdrSingleLine != 0 {
-			ln, lerr := readU()
-			if lerr != nil {
-				return nil, lerr
+	var inlRanges []InlinedSite
+	if hdr&(compactHdrHasLines|compactHdrHasInl) != 0 {
+		br := compactBitReader{raw: raw[p:]}
+		var initFile uint32
+		var initLine int64
+		if hdr&compactHdrHasLines != 0 {
+			if hdr&compactHdrSingleLine != 0 {
+				ln := br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym)
+				if br.err {
+					return nil, errors.New("objpcln: truncated compact single line")
+				}
+				initLine = int64(ln)
+				lines = []LineEntry{{PCOff: 0, FileIdx: 0, Line: uint32(ln)}}
+			} else {
+				lines, initFile, initLine, err = decodeCompactLinesBits(&br, int(numFiles), pcShift)
+				if err != nil {
+					return nil, err
+				}
 			}
-			initLine = int64(ln)
-			lines = []LineEntry{{PCOff: 0, FileIdx: 0, Line: uint32(ln)}}
-		} else {
-			var nextP int
-			lines, initFile, initLine, nextP, err = decodeCompactLines(raw, p, int(numFiles), pcShift)
+		}
+		if hdr&compactHdrHasInl != 0 {
+			inlRanges, err = decodeCompactInlBits(&br, initFile, initLine, pcShift, len(files), len(inlNames))
 			if err != nil {
 				return nil, err
 			}
-			p = nextP
-		}
-	}
-
-	var inlRanges []InlinedSite
-	if hdr&compactHdrHasInl != 0 {
-		inlRanges, err = decodeCompactInlTree(raw, p, initFile, initLine, pcShift)
-		if err != nil {
-			return nil, err
 		}
 	}
 
@@ -194,37 +337,21 @@ func DecodeCompactPayload(payAddr uint64, raw []byte, flags uint32, readAtVM fun
 	}, nil
 }
 
-func decodeCompactLines(raw []byte, p, numFiles int, pcShift uint) ([]LineEntry, uint32, int64, int, error) {
-	readU := func() (uint64, error) {
-		v, n := binary.Uvarint(raw[p:])
-		if n <= 0 {
-			return 0, errors.New("objpcln: truncated compact line ULEB128")
-		}
-		p += n
-		return v, nil
-	}
-	if p >= len(raw) {
-		return nil, 0, 0, p, errors.New("objpcln: truncated compact line stream")
-	}
+func decodeCompactLinesBits(br *compactBitReader, numFiles int, pcShift uint) ([]LineEntry, uint32, int64, error) {
 	var curPC uint32
-	if raw[p] == 0x00 {
-		p++
-		initSteps, err := readU()
-		if err != nil {
-			return nil, 0, 0, p, err
-		}
-		curPC = uint32(initSteps << pcShift)
+	if br.readBit() == 1 {
+		curPC = uint32(br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym) << pcShift)
 	}
-	ln0, err := readU()
-	if err != nil {
-		return nil, 0, 0, p, err
-	}
+	ln0 := br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym)
 	var f0 uint64
 	if numFiles > 1 {
-		f0, err = readU()
-		if err != nil {
-			return nil, 0, 0, p, err
-		}
+		f0 = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+	}
+	if br.err {
+		return nil, 0, 0, errors.New("objpcln: truncated compact line header")
+	}
+	if numFiles > 0 && f0 >= uint64(numFiles) {
+		return nil, 0, 0, errors.New("objpcln: compact initial file index out of range")
 	}
 	initFile := uint32(f0)
 	initLine := int64(ln0)
@@ -240,21 +367,30 @@ func decodeCompactLines(raw []byte, p, numFiles int, pcShift uint) ([]LineEntry,
 	altLine := int64(0)
 
 	for {
-		if p >= len(raw) {
-			return nil, 0, 0, p, errors.New("objpcln: unterminated compact line stream")
+		op := br.readHuff(pclnHuffLineCnt, pclnHuffLineSym)
+		if br.err {
+			return nil, 0, 0, errors.New("objpcln: unterminated compact line bitstream")
 		}
-		op := raw[p]
-		p++
 		if op == compactLineEnd {
 			break
 		}
-		var steps uint64
-		var ld int64
-		switch {
-		case op == compactLineSetFile:
-			f, ferr := readU()
-			if ferr != nil {
-				return nil, 0, 0, p, ferr
+		if op == compactLineSwapAlt {
+			if curFile < 16 {
+				lastLine[curFile] = int32(curLine)
+			}
+			altFile, curFile = curFile, altFile
+			altLine, curLine = curLine, altLine
+			continue
+		}
+		if op >= compactLineSetFile0 && op <= compactLineSetFileN {
+			var f uint64
+			if op < compactLineSetFileN {
+				f = uint64(op - compactLineSetFile0)
+			} else {
+				f = 7 + br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+			}
+			if br.err || (numFiles > 0 && f >= uint64(numFiles)) {
+				return nil, 0, 0, errors.New("objpcln: invalid compact file switch")
 			}
 			if curFile < 16 {
 				lastLine[curFile] = int32(curLine)
@@ -267,124 +403,82 @@ func decodeCompactLines(raw []byte, p, numFiles int, pcShift uint) ([]LineEntry,
 				curLine = 0
 			}
 			continue
-		case op == compactLineSwapAlt:
-			if curFile < 16 {
-				lastLine[curFile] = int32(curLine)
+		}
+		var steps uint64
+		var ld int64
+		if op < compactLineFastMax {
+			steps = uint64(op/14) + 1
+			ld = int64(op%14) - 4
+		} else {
+			steps = 1 + br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+			ld = zigzagDecode(br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym))
+			if br.err {
+				return nil, 0, 0, errors.New("objpcln: truncated compact line escape")
 			}
-			altFile, curFile = curFile, altFile
-			altLine, curLine = curLine, altLine
-			continue
-		case op == compactLineStepFull:
-			s, serr := readU()
-			if serr != nil {
-				return nil, 0, 0, p, serr
-			}
-			z, zerr := readU()
-			if zerr != nil {
-				return nil, 0, 0, p, zerr
-			}
-			steps = s
-			ld = zigzagDecode(z)
-		case op < compactLineFastBase:
-			z, zerr := readU()
-			if zerr != nil {
-				return nil, 0, 0, p, zerr
-			}
-			steps = uint64(op-compactLineVarBase) + 1
-			ld = zigzagDecode(z)
-		default:
-			v := op - compactLineFastBase
-			steps = uint64(v>>4) + 1
-			ld = int64(v&15) - 4
 		}
 		curPC += uint32(steps << pcShift)
 		curLine += ld
 		lines = append(lines, LineEntry{PCOff: curPC, FileIdx: curFile, Line: uint32(curLine)})
 	}
-	return lines, initFile, initLine, p, nil
+	return lines, initFile, initLine, nil
 }
 
-func decodeCompactInlTree(raw []byte, p int, initFile uint32, initLine int64, pcShift uint) ([]InlinedSite, error) {
-	readU := func() (uint64, error) {
-		v, n := binary.Uvarint(raw[p:])
-		if n <= 0 {
-			return 0, errors.New("objpcln: truncated compact inline ULEB128")
-		}
-		p += n
-		return v, nil
-	}
-	numNodes, err := readU()
-	if err != nil {
-		return nil, err
-	}
-	if numNodes > uint64(len(raw)-p) {
-		return nil, errors.New("objpcln: compact inline node count exceeds bounds")
+func decodeCompactInlBits(br *compactBitReader, initFile uint32, initLine int64, pcShift uint, numFiles, numInlNames int) ([]InlinedSite, error) {
+	numNodes := br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+	if br.err || numNodes > uint64(len(br.raw))*8 {
+		return nil, errors.New("objpcln: invalid compact inline node count")
 	}
 	nodes := make([]compactInlNode, int(numNodes))
 	curCF := initFile
 	prevCL := initLine
 	for i := range nodes {
-		if p >= len(raw) {
+		tag := br.readHuff(pclnHuffNodeCnt, pclnHuffNodeSym)
+		if br.err {
 			return nil, errors.New("objpcln: truncated compact inline node")
 		}
-		tag := raw[p]
-		p++
+		pm := tag >> 1
+		sameFile := tag & 1
 		var par int32
-		switch (tag >> 5) & 3 {
+		switch pm {
 		case 0:
 			par = -1
 		case 1:
+			if i == 0 {
+				return nil, errors.New("objpcln: invalid compact node parent")
+			}
 			par = int32(i) - 1
 		default:
-			pv, perr := readU()
-			if perr != nil {
-				return nil, perr
+			delta := br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+			if br.err || delta >= uint64(i) {
+				return nil, errors.New("objpcln: invalid compact node parent delta")
 			}
-			par = int32(pv)
+			par = int32(i-1) - int32(delta)
 		}
-		if tag&0x80 == 0 {
-			cf, ferr := readU()
-			if ferr != nil {
-				return nil, ferr
+		if sameFile == 0 {
+			cf := br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+			if br.err || (numFiles > 0 && cf >= uint64(numFiles)) {
+				return nil, errors.New("objpcln: invalid compact node callFile")
 			}
 			curCF = uint32(cf)
 		}
-		nameIdx := uint64((tag >> 2) & 7)
-		if nameIdx == 7 {
-			var nerr error
-			nameIdx, nerr = readU()
-			if nerr != nil {
-				return nil, nerr
-			}
+		nameIdx := br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+		ld := zigzagDecode(br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym))
+		if br.err || (numInlNames > 0 && nameIdx >= uint64(numInlNames)) {
+			return nil, errors.New("objpcln: invalid compact node fields")
 		}
-		var ld int64
-		if cl := tag & 3; cl < 3 {
-			ld = int64(cl)
-		} else {
-			z, zerr := readU()
-			if zerr != nil {
-				return nil, zerr
-			}
-			ld = zigzagDecode(z)
-		}
-		curCL := prevCL + ld
-		prevCL = curCL
+		prevCL += ld
 		nodes[i] = compactInlNode{
 			parent:      par,
 			nameIdx:     uint32(nameIdx),
 			callFileIdx: curCF,
-			callLine:    uint32(curCL),
+			callLine:    uint32(prevCL),
 		}
 	}
 
-	numRanges, err := readU()
-	if err != nil {
-		return nil, err
+	numRanges := br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+	if br.err || numRanges > uint64(len(br.raw))*8 {
+		return nil, errors.New("objpcln: invalid compact inline range count")
 	}
-	if numRanges > uint64(len(raw)-p) {
-		return nil, errors.New("objpcln: compact inline range count exceeds bounds")
-	}
-
 	out := make([]InlinedSite, 0, len(nodes)+int(numRanges))
 	for _, nd := range nodes {
 		out = append(out, InlinedSite{
@@ -396,61 +490,50 @@ func decodeCompactInlTree(raw []byte, p int, initFile uint32, initLine int64, pc
 	}
 	var prevHi uint32
 	prevNid := int32(-1)
+	prev2Nid := int32(-1)
 	for range numRanges {
-		if p >= len(raw) {
+		op := br.readHuff(pclnHuffRngCnt, pclnHuffRngSym)
+		if br.err {
 			return nil, errors.New("objpcln: truncated compact inline range")
 		}
-		op := raw[p]
-		p++
+		var nm int
 		var gap, rlen uint64
+		if op < compactRngFastMax {
+			nm = op / 24
+			rem := op % 24
+			gap = uint64(rem / 6)
+			rlen = uint64(rem%6) + 1
+		} else {
+			nm = op - compactRngFastMax
+			gap = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+			rlen = 1 + br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+		}
 		var nid int32
-		switch {
-		case op < 0x80:
+		switch nm {
+		case 0:
 			nid = prevNid
-			if op >= 0x40 {
-				nid, op = prevNid+1, op-0x40
+		case 1:
+			nid = prevNid + 1
+		case 2:
+			if prevNid < 0 || int(prevNid) >= len(nodes) {
+				return nil, errors.New("objpcln: invalid compact range parent ref")
 			}
-			gap = uint64((op >> 3) & 7)
-			rlen = uint64(op&7) + 1
-		case op < 0xfd:
-			v := op - 0x80
-			gap = uint64(v >> 3)
-			rlen = uint64(v&7) + 1
-			nv, nerr := readU()
-			if nerr != nil {
-				return nil, nerr
-			}
-			nid = int32(nv)
+			nid = nodes[prevNid].parent
+		case 3:
+			nid = prev2Nid
 		default:
-			var gerr, lerr error
-			gap, gerr = readU()
-			if gerr != nil {
-				return nil, gerr
-			}
-			rlen, lerr = readU()
-			if lerr != nil {
-				return nil, lerr
-			}
-			switch op {
-			case 0xfd:
-				nid = prevNid
-			case 0xfe:
-				nid = prevNid + 1
-			default:
-				nv, nerr := readU()
-				if nerr != nil {
-					return nil, nerr
-				}
-				nid = int32(nv)
-			}
+			nid = int32(br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym))
+		}
+		if br.err || nid < 0 || int(nid) >= len(nodes) {
+			return nil, errors.New("objpcln: compact inline node index out of range")
 		}
 		lo := prevHi + uint32(gap)
 		hi := lo + uint32(rlen)
+		if nid != prevNid {
+			prev2Nid = prevNid
+		}
 		prevHi = hi
 		prevNid = nid
-		if nid < 0 || int(nid) >= len(nodes) {
-			return nil, errors.New("objpcln: compact inline node index out of range")
-		}
 		nd := nodes[nid]
 		out = append(out, InlinedSite{
 			StartOff:    lo << pcShift,

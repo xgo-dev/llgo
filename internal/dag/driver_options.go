@@ -1,6 +1,7 @@
 package dag
 
 import (
+	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
@@ -11,7 +12,6 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
@@ -20,6 +20,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/internal/pgo"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
@@ -43,6 +44,10 @@ type parsedNodeFiles struct {
 }
 
 func (d *Driver) parseNodeGoFiles(node *packages.GraphNode, spec *target.Spec, overlay map[string][]byte) (*parsedNodeFiles, error) {
+	return d.parseNodeGoFilesCtx(context.Background(), node, spec, overlay)
+}
+
+func (d *Driver) parseNodeGoFilesCtx(ctx context.Context, node *packages.GraphNode, spec *target.Spec, overlay map[string][]byte) (*parsedNodeFiles, error) {
 	res := &parsedNodeFiles{
 		node:       node,
 		fset:       token.NewFileSet(),
@@ -56,6 +61,11 @@ func (d *Driver) parseNodeGoFiles(node *packages.GraphNode, spec *target.Spec, o
 		}
 	}
 	for _, gf := range node.GoFiles {
+		if ctx != nil {
+			if err := ctx.Err(); err != nil {
+				return res, err
+			}
+		}
 		srcBytes, err := readSourceBytes(gf, node, overlay)
 		if err != nil {
 			return res, fmt.Errorf("dag: read %s: %w", gf, err)
@@ -97,108 +107,6 @@ func toLinkerOptLevel(lvl build.OptLevel) string {
 	default:
 		return ""
 	}
-}
-
-// pkgReleaseTracker reference-counts live GoIR package consumers during Stage
-// 4-6 codegen so each package's frozen *goir.Package is released as soon as
-// both its own midend and every importing midend finish, reusing prep.transDepsByPkg.
-type pkgReleaseTracker struct {
-	prep       *preparedBuild
-	remaining  map[string]*atomic.Int32
-	hasRuntime bool
-}
-
-func newPkgReleaseTracker(prep *preparedBuild) *pkgReleaseTracker {
-	if prep == nil || len(prep.reachableOrder) == 0 {
-		return nil
-	}
-	rem := make(map[string]*atomic.Int32, len(prep.reachableOrder))
-	for _, p := range prep.reachableOrder {
-		c := &atomic.Int32{}
-		c.Store(1) // Package's own midend action.
-		rem[p] = c
-	}
-	hasRuntime := rem["runtime"] != nil
-	for _, p := range prep.reachableOrder {
-		sawRT := p == "runtime"
-		for _, dep := range prep.transDepsByPkg[p] {
-			if dep == p {
-				continue
-			}
-			if c := rem[dep]; c != nil {
-				c.Add(1)
-				if dep == "runtime" {
-					sawRT = true
-				}
-			}
-		}
-		if hasRuntime && !sawRT {
-			rem["runtime"].Add(1)
-		}
-	}
-	return &pkgReleaseTracker{prep: prep, remaining: rem, hasRuntime: hasRuntime}
-}
-
-func (t *pkgReleaseTracker) done(pkgPath string) {
-	if t == nil {
-		return
-	}
-	releaseIfZero := func(p string) {
-		if c := t.remaining[p]; c != nil && c.Add(-1) == 0 {
-			if l2 := t.prep.l2ByPkg[p]; l2 != nil {
-				if t.prep.facts != nil && t.prep.facts.IsSharedStdPkg(p) {
-					if l2.exportSaved.Load() {
-						l2.releaseFullPkg()
-					}
-					return
-				}
-				l2.releasePkg()
-			}
-		}
-	}
-	releaseIfZero(pkgPath)
-	sawRT := pkgPath == "runtime"
-	for _, dep := range t.prep.transDepsByPkg[pkgPath] {
-		if dep == pkgPath {
-			continue
-		}
-		releaseIfZero(dep)
-		if dep == "runtime" {
-			sawRT = true
-		}
-	}
-	if t.hasRuntime && !sawRT {
-		releaseIfZero("runtime")
-	}
-}
-
-func releaseAllL2Pkgs(prep *preparedBuild) {
-	if prep == nil {
-		return
-	}
-	for p, l2 := range prep.l2ByPkg {
-		if prep.facts != nil && prep.facts.IsSharedStdPkg(p) {
-			if l2.exportSaved.Load() {
-				l2.releaseFullPkg()
-			}
-			continue
-		}
-		l2.releasePkg()
-	}
-}
-
-func releasePreparedForLink(prep *preparedBuild) {
-	if prep == nil {
-		return
-	}
-	releaseAllL2Pkgs(prep)
-	prep.l2ByPkg = nil
-	prep.facts = nil
-	prep.factsEncoding = nil
-	prep.nodeByPkg = nil
-	prep.transDepsByPkg = nil
-	prep.effectiveOverlay = nil
-	prep.pkgOverrides = nil
 }
 
 func validateBuildConfig(cfg build.Config) error {
@@ -248,6 +156,13 @@ func validateBuildConfig(cfg build.Config) error {
 	if gv := strings.TrimSpace(cfg.GoVersion); gv != "" && !version.IsValid(gv) {
 		return fmt.Errorf("dag: invalid Go language version %q", cfg.GoVersion)
 	}
+	if cfg.Target != nil && !cfg.Target.IsEmpty() {
+		if _, err := resolveRuntimeCapability(cfg.Target, cfg.GCProfile, cfg.CoroMode); err != nil {
+			return err
+		}
+	} else if err := rtcontract.ValidateRuntimeModeSyntax(cfg.GCProfile, cfg.CoroMode); err != nil {
+		return fmt.Errorf("dag: %w", err)
+	}
 	return nil
 }
 
@@ -262,8 +177,11 @@ func (d *Driver) effectiveDiskCacheForConfig(cfg build.Config) (*DiskCache, erro
 		return d.diskCache, nil
 	}
 	return OpenDiskCache(clean, DiskCacheOptions{
-		Verify:      d.diskCache.Verify(),
-		BypassReads: cfg.ForceRebuild,
+		Verify:         d.diskCache.Verify(),
+		BypassReads:    cfg.ForceRebuild,
+		ReadOnlyLayers: d.diskCache.ReadOnlyLayers(),
+		Remote:         d.diskCache.Remote(),
+		RemoteReadOnly: d.diskCache.RemoteReadOnly(),
 	})
 }
 
@@ -313,38 +231,105 @@ func resolveConfigFilePath(dir, p string) string {
 	return filepath.Clean(p)
 }
 
+var sourceDigestCGoEnvKeys = [...]string{
+	"CGO_ENABLED", "CGO_CPPFLAGS", "CGO_CFLAGS", "CGO_CXXFLAGS",
+	"CGO_LDFLAGS", "PKG_CONFIG", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR",
+}
+
+// sourceDigestEnv pins build-wide CGo environment variables and module-resolution
+// options (-mod, -modcacherw, -modfile content digest) once at build setup so
+// per-package source digests never re-scan env vars or re-read -modfile N times.
+type sourceDigestEnv struct {
+	cgoEnvDigest [32]byte
+	hasBuildOpts bool
+	modMode      string
+	modCacheRW   bool
+	hasModFile   bool
+	modFileAbs   string
+	modFileSum   [32]byte
+}
+
+func captureCGoEnvDigest() [32]byte {
+	h := sha256.New()
+	writeLenStr(h, "llgo-cgo-env-v1")
+	for _, envKey := range sourceDigestCGoEnvKeys {
+		writeLenStr(h, envKey)
+		writeLenStr(h, os.Getenv(envKey))
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
+func newSourceDigestEnv(cfg build.Config, statIdx *StatIndex) (*sourceDigestEnv, error) {
+	env := &sourceDigestEnv{
+		cgoEnvDigest: captureCGoEnvDigest(),
+	}
+	modMode := strings.TrimSpace(cfg.ModMode)
+	modFile := strings.TrimSpace(cfg.ModFile)
+	if modMode == "" && modFile == "" && !cfg.ModCacheRW {
+		return env, nil
+	}
+	env.hasBuildOpts = true
+	env.modMode = modMode
+	env.modCacheRW = cfg.ModCacheRW
+	if modFile != "" {
+		abs := resolveConfigFilePath(cfg.Dir, modFile)
+		var (
+			sum [32]byte
+			err error
+		)
+		if statIdx != nil {
+			sum, _, err = statIdx.Digest(abs)
+		} else {
+			var raw []byte
+			raw, err = os.ReadFile(abs)
+			if err == nil {
+				sum = sha256.Sum256(raw)
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("dag: digest modfile %q: %w", modFile, err)
+		}
+		env.hasModFile = true
+		env.modFileAbs = abs
+		env.modFileSum = sum
+	}
+	return env, nil
+}
+
+func (e *sourceDigestEnv) mixBuildOptions(base [32]byte) [32]byte {
+	if e == nil || !e.hasBuildOpts {
+		return base
+	}
+	h := sha256.New()
+	writeLenStr(h, "llgo-build-opts-v2")
+	h.Write(base[:])
+	writeLenStr(h, e.modMode)
+	h.Write([]byte{boolByte(e.modCacheRW)})
+	writeLenStr(h, "modfile")
+	if !e.hasModFile {
+		h.Write([]byte{0})
+	} else {
+		h.Write([]byte{1})
+		writeLenStr(h, e.modFileAbs)
+		h.Write(e.modFileSum[:])
+	}
+	var out [32]byte
+	h.Sum(out[:0])
+	return out
+}
+
 // mixBuildOptionsDigest folds module-resolution build flags into a package
 // source digest. Per-package overlay files are already hashed individually in
 // computeNodeSourceDigestWithIndex, so -overlay never invalidates untouched
 // packages globally.
 func mixBuildOptionsDigest(base [32]byte, cfg build.Config) ([32]byte, error) {
-	modMode := strings.TrimSpace(cfg.ModMode)
-	modFile := strings.TrimSpace(cfg.ModFile)
-	if modMode == "" && modFile == "" && !cfg.ModCacheRW {
-		return base, nil
+	env, err := newSourceDigestEnv(cfg, nil)
+	if err != nil {
+		return [32]byte{}, err
 	}
-	h := sha256.New()
-	writeLenStr(h, "llgo-build-opts-v2")
-	h.Write(base[:])
-	writeLenStr(h, modMode)
-	h.Write([]byte{boolByte(cfg.ModCacheRW)})
-	writeLenStr(h, "modfile")
-	if modFile == "" {
-		h.Write([]byte{0})
-	} else {
-		abs := resolveConfigFilePath(cfg.Dir, modFile)
-		raw, err := os.ReadFile(abs)
-		if err != nil {
-			return [32]byte{}, fmt.Errorf("dag: digest modfile %q: %w", modFile, err)
-		}
-		h.Write([]byte{1})
-		writeLenStr(h, abs)
-		sum := sha256.Sum256(raw)
-		h.Write(sum[:])
-	}
-	var out [32]byte
-	h.Sum(out[:0])
-	return out, nil
+	return env.mixBuildOptions(base), nil
 }
 
 func hasBuildIDFlag(flags []string) bool {
@@ -369,6 +354,10 @@ func (d *Driver) LoadPackageGraph(cfg build.Config, patterns ...string) (*packag
 	if err != nil {
 		return nil, err
 	}
+	rtCap, err := resolveRuntimeCapability(spec, cfg.GCProfile, cfg.CoroMode)
+	if err != nil {
+		return nil, err
+	}
 	goTC, err := d.resolveGoToolchain(cfg)
 	if err != nil {
 		return nil, err
@@ -377,7 +366,7 @@ func (d *Driver) LoadPackageGraph(cfg build.Config, patterns ...string) (*packag
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, _, err := d.effectiveOverlayMapWithRuntime(spec, goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race || cfg.MSan, cfg.BuildTags, userOverlay)
+	effectiveOverlay, _, err := d.effectiveOverlayMapWithRuntime(spec, goTC, rtCap.GCName, rtCap.SchedName, cfg.SanitizerEnabled(), cfg.BuildTags, userOverlay)
 	if err != nil {
 		return nil, err
 	}
@@ -433,14 +422,6 @@ func effectiveAutoPGOOptLevel(cfg build.Config, spec *target.Spec, pgoProf *pgo.
 	return cfg.OptLevel
 }
 
-func bindBuildPGO(spec *target.Spec, prof *pgo.Profile) (*target.Spec, func()) {
-	if spec == nil || prof == nil {
-		return spec, func() {}
-	}
-	cp := *spec
-	return &cp, compiler.BindPGO(&cp, prof)
-}
-
 func setupBuildPGOAndCover(
 	cfg build.Config,
 	spec *target.Spec,
@@ -450,30 +431,17 @@ func setupBuildPGOAndCover(
 	cacheDir string,
 	graph *packages.Graph,
 	preloaded *packages.Graph,
-) (*target.Spec, *pgo.Profile, [32]byte, func(), error) {
+) (*pgo.Profile, [32]byte, error) {
 	pgoProf, pgoDigest, err := resolveBuildPGO(cfg, graph.Roots[0])
 	if err != nil {
-		return spec, nil, [32]byte{}, func() {}, err
+		return nil, [32]byte{}, err
 	}
-	boundSpec, unbind := bindBuildPGO(spec, pgoProf)
 	if isBuildCoverEnabled(cfg) && preloaded == nil {
-		if err := instrumentBuildGraphForCover(cfg, boundSpec, goTC, effectiveTags, effectiveOverlay, cacheDir, graph); err != nil {
-			unbind()
-			return spec, nil, [32]byte{}, func() {}, err
+		if err := instrumentBuildGraphForCover(cfg, spec, goTC, effectiveTags, effectiveOverlay, cacheDir, graph); err != nil {
+			return nil, [32]byte{}, err
 		}
 	}
-	return boundSpec, pgoProf, pgoDigest, unbind, nil
-}
-
-func finalizeBuildSpecPGO(spec *target.Spec, cfg build.Config, prof *pgo.Profile, unbind func()) (*target.Spec, func()) {
-	finalSpec := applySanitizerCFlags(spec, cfg)
-	if finalSpec != spec && prof != nil {
-		if unbind != nil {
-			unbind()
-		}
-		return bindBuildPGO(finalSpec, prof)
-	}
-	return finalSpec, unbind
+	return pgoProf, pgoDigest, nil
 }
 
 func mixL2InlineCostKey(l2Key [32]byte, maxInlineCost int32) [32]byte {

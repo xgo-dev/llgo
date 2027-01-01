@@ -62,36 +62,29 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 	args = append(args, "-o")
 	outIdx := len(args)
 	args = append(args, cfg.Output)
-	if arch := darwinArch(cfg.Target); arch != "" {
+	arch := darwinArch(cfg.Target)
+	if arch != "" {
 		args = append(args, "-arch", arch)
 	}
 
+	var ltoObjIdx, stripArgPos int
+	var ltoObjPrefix, stripArgPrefix string
 	if directLD {
 		tool = normalizeDirectLinker(cmp.Or(extLD, tools.Linker, "/usr/bin/ld"), platformDarwin)
 		args = append(args, "-platform_version", platform, minVer, minVer, "-syslibroot", tools.SDKPath)
+		if darwinSupportsFixupChains(platform, minVer, arch) && !hasDarwinFixupChainsFlag(cfg.Target.LDFlags, cfg.ExtraFlags, cfg.ExtLDFlags) {
+			args = append(args, "-fixup_chains")
+		}
 		if isSharedMode(cfg.BuildMode) {
 			args = append(args, "-dylib", "-install_name", "@rpath/"+filepath.Base(cfg.Output))
 		}
 		args = append(args, "-dead_strip")
 		args = appendStripFlags(args, cfg, "-S", "-x", "-x", true)
+		args, stripArgPos, stripArgPrefix = appendDarwinNonGlobalStripArgs(args, cfg, true)
 		if cfg.MapFile != "" {
 			args = append(args, "-map", cfg.MapFile)
 		}
-		if cfg.LTOMode != LTOOff {
-			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
-				if isDarwinLLDLinker(tool) {
-					args = append(args, "--lto-O"+ltoNum)
-				} else {
-					args = append(args, "-mllvm", "-O"+ltoNum)
-				}
-			}
-		}
-		if cfg.LTOMode == LTOThin && cfg.LTOCacheDir != "" {
-			args = append(args, "-cache_path_lto", cfg.LTOCacheDir)
-		}
-		if cfg.DisableShrinkWrap && cfg.LTOMode != LTOOff {
-			args = append(args, "-mllvm", "-enable-shrink-wrap=false")
-		}
+		args, ltoObjIdx, ltoObjPrefix = appendDarwinLTOArgs(args, cfg, tools, tool, extLD, true)
 	} else {
 		if tools.SDKPath != "" {
 			args = append(args, "-isysroot", tools.SDKPath)
@@ -104,19 +97,12 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 		}
 		args = append(args, "-Wl,-dead_strip")
 		args = appendStripFlags(args, cfg, "-Wl,-S", "-Wl,-x", "-Wl,-x", true)
+		args, stripArgPos, stripArgPrefix = appendDarwinNonGlobalStripArgs(args, cfg, false)
 		if cfg.MapFile != "" {
 			args = append(args, "-Wl,-map,"+cfg.MapFile)
 		}
 		args = appendClangLTO(args, cfg, "-Wl,-cache_path_lto,")
-		if cfg.LTOMode != LTOOff {
-			if ltoNum := ltoOptLevelNum(cfg.OptLevel); ltoNum != "" {
-				if isDarwinLLDLinker(cmp.Or(extLD, tools.Linker)) {
-					args = append(args, "-Wl,--lto-O"+ltoNum)
-				} else {
-					args = append(args, "-Wl,-mllvm,-O"+ltoNum)
-				}
-			}
-		}
+		args, ltoObjIdx, ltoObjPrefix = appendDarwinLTOArgs(args, cfg, tools, tool, extLD, false)
 		args = appendSanitizersAndPGO(args, cfg)
 	}
 
@@ -129,7 +115,15 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLD, false)
 	args = appendExtraFlags(args, cfg.ExtraFlags, directLD)
 	args = appendExtraFlags(args, cfg.ExtLDFlags, directLD)
-	return newDirectPlan(tool, args, outIdx, "")
+	plan := newDirectPlan(tool, args, outIdx, "")
+	plan.ltoObjArgPos = ltoObjIdx
+	plan.ltoObjArgPrefix = ltoObjPrefix
+	if stripArgPos > 0 {
+		plan.nonGlobalStripListBody = darwinNonGlobalStripList
+		plan.nonGlobalStripListArgPos = stripArgPos
+		plan.nonGlobalStripListPrefix = stripArgPrefix
+	}
+	return plan
 }
 
 func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {

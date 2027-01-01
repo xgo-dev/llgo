@@ -4,9 +4,10 @@ package runtime
 
 import "unsafe"
 
-// Pure-Go thread-safe parked semaphores (bucket-striped locks, atomic nwait
-// fast path, inline waiter/leaf frames) and notifyList (sync.Cond). Timer heaps
-// and public timer APIs live in timer_heap.go and timer_api.go.
+// Pure-Go thread-safe parked semaphores (64-bucket striped locks padded to 128B
+// cache lines, atomic nwait fast path, inline waiter/leaf frames) and notifyList
+// (sync.Cond). Timer heaps and public timer APIs live in timer_heap.go and
+// timer_api.go.
 
 type semaWaiter struct {
 	addr     *uint32
@@ -152,7 +153,7 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 	}
 	gp := rtCurrentG()
 	var w *semaWaiter
-	if gp != nil && !gp.hasFlag(gFlagInlineSema|gFlagInlineSudog) {
+	if gp != nil && !gp.hasFlag(gFlagInlineSema|gFlagInlineSudog|gFlagInlineNotify) {
 		gp.setFlag(gFlagInlineSema)
 		w = (*semaWaiter)(unsafe.Pointer(&gp.inlineWait))
 		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = s, gp, nil, 0, true, false
@@ -276,12 +277,13 @@ type rtNotifyList struct {
 }
 
 type notifyWaiter struct {
-	list   unsafe.Pointer
-	ticket uint32
-	g      *g
-	next   *notifyWaiter
-	woken  uint32
-	direct bool
+	list     unsafe.Pointer
+	g        *g
+	next     *notifyWaiter
+	ticket   uint32
+	woken    uint32
+	isInline bool
+	direct   bool
 }
 
 type leafNotifyFrame struct {
@@ -295,14 +297,54 @@ var (
 )
 
 //go:nosplit
+func initInlineNotifyLeaf(gp *g, w *notifyWaiter) unsafe.Pointer {
+	gp.setFlag(gFlagInlineLeaf)
+	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
+	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
+	f := (*leafNotifyFrame)(unsafe.Pointer(&gp.inlineLeaf.frame.hdr))
+	f.w = w
+	return unsafe.Pointer(&f.hdr)
+}
+
+//go:nosplit
+func gcScanInlineNotify(gp *g) {
+	w := (*notifyWaiter)(unsafe.Pointer(&gp.inlineWait))
+	if w.list != nil {
+		gcShade(w.list)
+	}
+	if w.next != nil {
+		gcShade(unsafe.Pointer(w.next))
+	}
+}
+
+//go:nosplit
+func rtResetInlineNotify(gp *g) {
+	w := (*notifyWaiter)(unsafe.Pointer(&gp.inlineWait))
+	w.list, w.g, w.next, w.ticket, w.woken, w.isInline, w.direct = nil, nil, nil, 0, 0, false, false
+}
+
+//go:nosplit
 func leafNotifyResume(tls, frame, retOut unsafe.Pointer) int32 {
 	_, _ = tls, retOut
 	f := (*leafNotifyFrame)(frame)
-	if f.w == nil || rtAtomicLoad32(&f.w.woken) == 0 {
+	w := f.w
+	if w == nil || rtAtomicLoad32(&w.woken) == 0 {
 		gopark(waitReasonNotifyList)
 		return coroSuspended
 	}
 	f.w = nil
+	if w.isInline {
+		gp := w.g
+		w.list, w.g, w.next, w.ticket, w.woken, w.isInline, w.direct = nil, nil, nil, 0, 0, false, false
+		if gp != nil {
+			if frame == unsafe.Pointer(&gp.inlineLeaf.frame.hdr) {
+				gp.inlineLeaf.cframeRaw[1] = 0
+				gp.clearFlag(gFlagInlineLeaf | gFlagInlineNotify)
+			} else {
+				gp.clearFlag(gFlagInlineNotify)
+			}
+		}
+	}
 	return coroDone
 }
 
@@ -326,14 +368,26 @@ func rtNotifyWait(l unsafe.Pointer, t uint32) {
 	}
 	b := semaBucket(uintptr(l))
 	lk := &rtNotifyLocks[b]
-	// Allocate waiter outside lk so lk never nests with gcHeapLock.
-	w := (*notifyWaiter)(rtAllocZeroed(unsafe.Sizeof(notifyWaiter{})))
-	w.list = l
-	w.ticket = t
-	w.g = rtCurrentG()
+	gp := rtCurrentG()
+	var w *notifyWaiter
+	if gp != nil && !gp.hasFlag(gFlagInlineSema|gFlagInlineSudog|gFlagInlineNotify) {
+		gp.setFlag(gFlagInlineNotify)
+		w = (*notifyWaiter)(unsafe.Pointer(&gp.inlineWait))
+		w.list, w.g, w.next, w.ticket, w.woken, w.isInline, w.direct = l, gp, nil, t, 0, true, false
+	} else {
+		// Allocate waiter outside lk so lk never nests with gcHeapLock.
+		w = (*notifyWaiter)(rtAllocZeroed(unsafe.Sizeof(notifyWaiter{})))
+		w.list = l
+		w.ticket = t
+		w.g = gp
+	}
 	lk.lock()
 	if int32(rtAtomicLoad32(&nl.notify)-t) > 0 {
 		lk.unlock()
+		if w.isInline {
+			w.list, w.g, w.next, w.ticket, w.woken, w.isInline, w.direct = nil, nil, nil, 0, 0, false, false
+			gp.clearFlag(gFlagInlineNotify)
+		}
 		return
 	}
 	w.next = rtNotifyTable[b]
@@ -343,14 +397,29 @@ func rtNotifyWait(l unsafe.Pointer, t uint32) {
 	if !w.direct {
 		gopark(waitReasonNotifyList)
 		lk.unlock()
-		frame := (*leafNotifyFrame)(coroPoolAlloc(unsafe.Sizeof(leafNotifyFrame{})))
-		frame.w = w
-		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafNotifyResume))
+		var frameRaw unsafe.Pointer
+		if gp != nil && !gp.hasFlag(gFlagInlineLeaf) {
+			frameRaw = initInlineNotifyLeaf(gp, w)
+		} else {
+			frame := (*leafNotifyFrame)(coroPoolAlloc(unsafe.Sizeof(leafNotifyFrame{})))
+			frame.w = w
+			frameRaw = unsafe.Pointer(frame)
+		}
+		pc := rtLoadPC(&rtLeafNotifyResumePC)
+		if pc == 0 {
+			pc = rtResumeCodePtr(leafNotifyResume)
+			rtStorePC(&rtLeafNotifyResumePC, pc)
+		}
+		rtPublishLeafFrame(frameRaw, pc)
 		return
 	}
 	lk.unlock()
 	rtMainWaitFlag(&w.woken)
 	rtWaitDirectWakeDone(&w.woken, semaWakeDone)
+	if w.isInline {
+		w.list, w.g, w.next, w.ticket, w.woken, w.isInline, w.direct = nil, nil, nil, 0, 0, false, false
+		gp.clearFlag(gFlagInlineNotify)
+	}
 }
 
 //go:nosplit

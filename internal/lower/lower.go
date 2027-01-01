@@ -5,11 +5,8 @@ package lower
 
 import (
 	"fmt"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/bitvec"
@@ -113,6 +110,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			return nil, fmt.Errorf("lower: target WordSize %d disagrees with package WordSize %d", ws, pkg.WordSize())
 		}
 	}
+	if err := validateNotInHeapAllocs(pkg); err != nil {
+		return nil, err
+	}
 
 	cgu := lir.NewCGU(pkg.PkgPath(), addrSize)
 	tm := typelayout.NewMapper(pkg, cgu, opts.Target)
@@ -120,6 +120,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// Stage 6.1a: Lower globals, //go:embed payloads, -ldflags -X string overrides,
 	// and package init tasks without mutating the frozen Stage 2/5 goir.Package.
 	prunedGlobals := computePrunedStaticGlobals(pkg, facts, opts)
+	resolveTypeSym, resolveITabSym := newStaticIfaceSymResolvers(pkg.PkgPath())
 	staticOpts := staticdata.Options{
 		PrunedGlobals:       prunedGlobals,
 		StringOverrides:     opts.StringOverrides,
@@ -127,6 +128,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		Types:               tm,
 		Target:              opts.Target,
 		DisableTLS:          opts.Target != nil && !targetSupportsNativeTLS(opts.Target),
+		ResolveTypeSym:      resolveTypeSym,
+		ResolveITabSym:      resolveITabSym,
 	}
 	if facts != nil {
 		if pf, ok := facts.PkgFacts(pkg.PkgPath()); ok {
@@ -145,6 +148,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	mayRecover := computePkgMayRecover(pkg)
 	initialLiveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
 	reflectOpts := buildReflectDataOptions(pkg, facts, opts, tm, mayRecover, initialLiveFuncs)
+	reflectOpts.PrunedGlobals = prunedGlobals
 	if err := reflectdata.Lower(pkg, cgu, reflectOpts); err != nil {
 		return nil, fmt.Errorf("lower reflectdata: %w", err)
 	}
@@ -155,24 +159,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	pl := newPkgLowerer(pkg, cgu, facts, opts, tl)
 	pl.mayRecover = mayRecover
 	liveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
-	type shadowJob struct {
-		fnIdx       int
-		fn          goir.Func
-		meta        *funcLowerMeta
-		caps        gc.GCModeCaps
-		restoreLPad bool
-	}
-	runShadowJob := func(job shadowJob, cache *ssa.Cache, paths map[goir.TypeID][][]int) error {
-		markNoUnwindCalls(cgu.Funcs[job.fnIdx], facts)
-		if err := applyShadowAndTLS(cgu, job.fnIdx, tl, job.meta, job.caps, job.restoreLPad, cache, paths); err != nil {
-			return err
-		}
-		applyDeferRecoverCallAttrs(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, pl.mayRecover)
-		applyFuncNoUnwindAttr(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts)
-		applyNoInlineTailCallAttr(pkg, cgu.Funcs[job.fnIdx], job.fn)
-		return nil
-	}
-	shadowJobs := make([]shadowJob, 0, pkg.NumFuncs())
+	shadows := newShadowStream(pkg, cgu, facts, tl, pl.mayRecover, opts.Target, opts.Cache)
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
 		if fn.IsDefined() && liveFuncs != nil && !liveFuncs[fn.Sym()] {
@@ -197,61 +184,19 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 				fnCaps.NeedsShadowRoots = false
 				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP | lir.AttrPreserveFPNonLeaf
 			}
-			job := shadowJob{fnIdx: fnIdx, fn: fn, meta: meta, caps: fnCaps, restoreLPad: opts.GCCaps.NeedsShadowRoots}
-			shadowJobs = append(shadowJobs, job)
-		}
-	}
-
-	prePaths := make(map[goir.TypeID][][]int)
-	for _, job := range shadowJobs {
-		for _, goTID := range job.meta.rootType {
-			if _, ok := prePaths[goTID]; !ok {
-				prePaths[goTID] = tl.ptrExtractPaths(tl.pkg.Type(goTID))
-			}
-		}
-	}
-	if workers := min(runtime.GOMAXPROCS(0), 4); workers > 1 && len(shadowJobs) >= 64 {
-		var (
-			nextIdx  atomic.Int64
-			errMu    sync.Mutex
-			firstErr error
-			wg       sync.WaitGroup
-		)
-		wg.Add(workers)
-		for range workers {
-			go func() {
-				defer wg.Done()
-				var localCache ssa.Cache
-				for {
-					idx := int(nextIdx.Add(1) - 1)
-					if idx >= len(shadowJobs) {
-						return
-					}
-					err := runShadowJob(shadowJobs[idx], &localCache, prePaths)
-					shadowJobs[idx].meta = nil
-					if err != nil {
-						errMu.Lock()
-						if firstErr == nil {
-							firstErr = err
-						}
-						errMu.Unlock()
-						return
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		if firstErr != nil {
-			return nil, firstErr
-		}
-	} else {
-		for idx := range shadowJobs {
-			err := runShadowJob(shadowJobs[idx], opts.Cache, prePaths)
-			shadowJobs[idx].meta = nil
-			if err != nil {
+			if err := shadows.Submit(shadowJob{
+				fnIdx:       fnIdx,
+				fn:          fn,
+				meta:        meta,
+				caps:        fnCaps,
+				restoreLPad: opts.GCCaps.NeedsShadowRoots,
+			}); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if err := shadows.Flush(); err != nil {
+		return nil, err
 	}
 
 	// Emit deferred Scenario-2 C callback trampolines after post-shadow LIR.
@@ -260,6 +205,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	}
 	if err := emitGlobalGCRoots(pkg, cgu, pl, tl, opts.GCCaps, prunedGlobals); err != nil {
 		return nil, fmt.Errorf("lower gcroots: %w", err)
+	}
+	if err := emitCoroFrameDescs(pkg, cgu, pl, tl, opts.GCCaps); err != nil {
+		return nil, fmt.Errorf("lower coro descs: %w", err)
 	}
 	pl.emitCoroEnsureFrameHelper()
 	lowerFreestandingEH(cgu, pkg, facts, opts, pl.mayRecover)
@@ -273,6 +221,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			OptimizeSize: opts.OptimizeSize,
 			MinSize:      opts.MinSize,
 			SkipVerify:   true,
+			Cache:        opts.Cache,
 		}); err != nil {
 			return nil, fmt.Errorf("lower inline runtime hooks: %w", err)
 		}
@@ -299,9 +248,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	applyDisableOptAndInlineAttrs(cgu, opts.DisableOpt, opts.DisableInline)
 
 	if facts != nil && facts.HasPanicOnFault() {
+		uwAttr := faultUWTableAttr(opts.Target)
 		for _, fn := range cgu.Funcs {
 			if fn != nil && fn.NumBlocks() > 0 {
-				fn.Spec.Attr |= lir.AttrUWTableAsync
+				fn.Spec.Attr |= uwAttr
 			}
 		}
 	}
@@ -309,6 +259,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		finalizeWasmCGU(cgu, pkg, facts, pl, reflectOpts.FuncRelocSigs)
 	}
 	if opts.DebugInfo {
+		pl.collectDebugGlobals(prunedGlobals)
 		if err := dwarfgen.Emit(cgu, dwarfgen.Options{Target: opts.Target, LineTablesOnly: opts.LineTablesOnly}); err != nil {
 			return nil, fmt.Errorf("lower dwarfgen: %w", err)
 		}
@@ -587,7 +538,7 @@ func computePrunedStaticGlobals(pkg *goir.Package, facts *ipa.ProgramFacts, opts
 	if !ok || !pf.Reachable || len(pf.PrunedInitStmts) == 0 {
 		return nil
 	}
-	sum := pkg.Summary()
+	sum := pkg.SummaryView()
 	if sum == nil || sum.Reach == nil || len(sum.Reach.InitStmts) == 0 {
 		return nil
 	}
@@ -686,8 +637,7 @@ func computePrunedStaticGlobals(pkg *goir.Package, facts *ipa.ProgramFacts, opts
 
 	pruned := make(map[string]bool)
 	for i := range pkg.NumGlobals() {
-		sym := pkg.Global(i).Sym
-		if !retained[sym] {
+		if sym := pkg.Global(i).Sym; !retained[sym] {
 			pruned[sym] = true
 		}
 	}
@@ -701,8 +651,7 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 	if pl.seenFuncs[fn.Sym()] || !fn.IsDefined() || fn.Sig().IsNativeFunc() {
 		return false, nil
 	}
-	esc := pl.funcEscape(fn.Sym())
-	lsig, err := pl.tl.lowerFuncSig(fn.Sig(), esc, pl.opts.CallConv)
+	lsig, err := pl.tl.lowerFuncSig(fn.Sig(), pl.funcEscape(fn.Sym()), pl.opts.CallConv)
 	if err != nil {
 		return false, fmt.Errorf("lower %s sig: %w", fn.Sym(), err)
 	}
@@ -711,11 +660,7 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 		vis = lir.VisHidden
 	}
 	spec := lir.FuncSpec{
-		Sym:     fn.Sym(),
-		Sig:     lsig.sig,
-		Linkage: lir.LinkExternal,
-		Vis:     vis,
-		Attr:    lir.AttrPreserveFPNonLeaf,
+		Sym: fn.Sym(), Sig: lsig.sig, Linkage: lir.LinkExternal, Vis: vis, Attr: lir.AttrPreserveFPNonLeaf,
 	}
 	applyGoFuncPolicyAttrs(&spec, fn)
 	applyEmbeddedFuncSpec(&spec, fn, pl.opts.Target)
@@ -724,10 +669,7 @@ func (pl *pkgLowerer) tryLowerMathIntrinsicFunc(fn goir.Func) (bool, error) {
 		return false, nil
 	}
 	if pl.opts.DebugInfo {
-		cand.DebugMeta = &lir.FuncDebugMeta{
-			Name: fn.Sym(),
-			Loc:  pl.mapLoc(fn.Loc()),
-		}
+		cand.DebugMeta = &lir.FuncDebugMeta{Name: fn.Sym(), Loc: pl.mapLoc(fn.Loc())}
 	}
 	pl.cgu.Funcs = append(pl.cgu.Funcs, cand)
 	pl.seenFuncs[fn.Sym()] = true

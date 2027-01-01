@@ -373,7 +373,7 @@ func TestGCBaremetalIdleTrimModel(t *testing.T) {
 		t.Fatal("gc_sweep.go must define compact bare-metal warm/aged idle budgets")
 	}
 	if !strings.Contains(src["gc_heap.go"], "gcShouldTrimIdleSpans") ||
-		!strings.Contains(src["gc_sweep.go"], "gcShouldTrimIdleSpans()") ||
+		!strings.Contains(src["gc_sweep_conc.go"], "gcShouldTrimIdleSpans()") ||
 		!strings.Contains(src["gc_memlimit.go"], "gcShouldTrimIdleSpans()") {
 		t.Fatal("baremetal trim gate must be reachable from sweep/memlimit")
 	}

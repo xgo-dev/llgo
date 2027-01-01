@@ -152,7 +152,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN", "runtime.gcPop",
 		"runtime.memhash", "runtime.memhash32", "runtime.memhash64", "runtime.strhash",
 		"runtime.chanlen", "runtime.chancap",
-		"runtime.osNanotime", "runtime.osWalltimeNs", "runtime.osWriteFD", "runtime.osAllocPages",
+		"runtime.osNanotime", "runtime.osWalltime", "runtime.osWalltimeNs", "runtime.osWriteFD", "runtime.osAllocPages",
 		"__llgo_eh_personality", "__llgo_eh_enter_lpad", "__llgo_eh_end_catch",
 	}
 	color0Forbidden := map[string]bool{

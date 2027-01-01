@@ -10,7 +10,7 @@ import (
 
 // This format is private to the compiler tools. Bump the version whenever
 // the record layout or an enum changes, including newly added values.
-const cguHeader = "LLGOLIR\x05"
+const cguHeader = "LLGOLIR\x09"
 
 var errInvalidCGU = errors.New("lir: invalid CGU encoding")
 
@@ -182,7 +182,7 @@ func present[T any](w *cguCodec, p **T) bool {
 func (w *cguCodec) unit(c *CGU) {
 	w.string(&c.ID)
 	number(w, &c.AddrSize)
-	number(w, &c.llvmWideAlign)
+	number(w, &c.LLVMI64Align)
 	if w.reading {
 		w.raw(c.Hash[:])
 	} else {
@@ -245,6 +245,7 @@ func (w *cguCodec) unit(c *CGU) {
 		w.string(&c.SrcFiles[i])
 	}
 	w.debugTypes(&c.DebugTypes)
+	w.debugGlobals(&c.DebugGlobals)
 	if present(w, &c.Debug) {
 		w.debugInfo(c.Debug)
 	}
@@ -287,57 +288,114 @@ func (w *cguCodec) function(f *Func) {
 	w.string(&s.Platform.WasmExportName)
 	w.string(&s.Platform.TargetFeatures)
 
+	for i := range reserve(w, &f.syms, 1) {
+		w.string(&f.syms[i])
+	}
+
 	// A block's predecessor order determines Phi slots. It cannot be
 	// reconstructed by visiting successors in block ID order.
 	for i := range reserve(w, &f.blocks, 10) {
 		b := &f.blocks[i]
-		if w.reading {
-			b.id, b.fn = BlockID(i), f
+		if !w.reading {
+			preds := f.blockPredsSlice(b)
+			succs := f.blockSuccsSlice(b)
+			vals := f.blockValues(b)
+			ctrls := f.blockControlsSlice(b)
+			cases := f.blockSwCasesSlice(b)
+			numbers(w, &preds)
+			numbers(w, &succs)
+			numbers(w, &vals)
+			number(w, &b.kind)
+			numbers(w, &ctrls)
+			numbers(w, &cases)
+		} else {
+			var preds, succs []BlockID
+			var vals, ctrls []ValueID
+			var cases []int64
+			numbers(w, &preds)
+			numbers(w, &succs)
+			numbers(w, &vals)
+			number(w, &b.kind)
+			numbers(w, &ctrls)
+			numbers(w, &cases)
+			if len(preds) > 0 {
+				b.predOff = uint32(len(f.blockPreds))
+				b.predLen = uint32(len(preds))
+				b.predCap = uint32(len(preds))
+				f.blockPreds = append(f.blockPreds, preds...)
+			}
+			if len(succs) > 0 {
+				b.succOff = uint32(len(f.blockSuccs))
+				b.succLen = uint32(len(succs))
+				f.blockSuccs = append(f.blockSuccs, succs...)
+			}
+			if len(vals) > 0 {
+				b.valOff = uint32(len(f.blockVals))
+				b.valLen = uint32(len(vals))
+				b.valCap = uint32(len(vals))
+				f.blockVals = append(f.blockVals, vals...)
+			}
+			if len(ctrls) > 0 {
+				b.ctrlOff = uint32(len(f.blockControls))
+				b.ctrlLen = uint32(len(ctrls))
+				f.blockControls = append(f.blockControls, ctrls...)
+			}
+			if len(cases) > 0 {
+				b.caseOff = uint32(len(f.blockSwCases))
+				b.caseLen = uint32(len(cases))
+				f.blockSwCases = append(f.blockSwCases, cases...)
+			}
 		}
-		numbers(w, &b.preds)
-		numbers(w, &b.succs)
-		numbers(w, &b.values)
-		number(w, &b.kind)
-		numbers(w, &b.controls)
-		numbers(w, &b.swCases)
 		w.loc(&b.termLoc)
 		number(w, &b.termInl)
 	}
 	numbers(w, &f.args)
 	for i := range reserve(w, &f.values, 12) {
 		v := &f.values[i]
-		if w.reading {
-			v.ID, v.fn = ValueID(i), f
-		}
-		number(w, &v.BlockID)
-		number(w, &v.Op)
-		number(w, &v.TypeID)
+		number(w, &v.blockID)
+		number(w, &v.op)
+		number(w, &v.typeID)
 		number(w, &v.argOff)
 		number(w, &v.argLen)
-		number(w, &v.AuxInt)
-		w.string(&v.AuxSym)
-		number(w, &v.Flags)
-		w.loc(&v.Loc)
-		number(w, &v.InlSite)
+		number(w, &v.auxInt)
+		number(w, &v.auxSymID)
+		number(w, &v.flags)
+		w.loc(&v.loc)
+		number(w, &v.inlSite)
 		// Check even forward references before Verify follows operands.
-		if w.reading && i != 0 && !f.cgu.ValidTypeID(v.TypeID) {
-			w.err = errInvalidCGU
-			return
-		}
-		// Writing call signatures alongside their instructions gives
-		// deterministic ordering without serializing a map.
-		if v.Op == OpCall || v.Op == OpCallIndirect {
-			sig, ok := f.callSigs[v.ID]
-			w.flag(&ok)
-			if ok {
-				w.signature(&sig)
-				if w.reading {
-					if f.callSigs == nil {
-						f.callSigs = make(map[ValueID]FuncSig)
-					}
-					f.callSigs[v.ID] = sig
-				}
+		if w.reading {
+			if uint64(v.auxSymID) > uint64(len(f.syms)) {
+				w.err = errInvalidCGU
+				return
 			}
+			if i != 0 && !f.cgu.ValidTypeID(v.typeID) {
+				w.err = errInvalidCGU
+				return
+			}
+		}
+	}
+	for i := range reserve(w, &f.callSigPool, 5) {
+		w.signature(&f.callSigPool[i])
+	}
+	var prevCallVal ValueID
+	for i := range reserve(w, &f.callSigRefs, 2) {
+		ref := &f.callSigRefs[i]
+		number(w, &ref.valID)
+		number(w, &ref.sigID)
+		if w.reading {
+			if (i > 0 && ref.valID <= prevCallVal) ||
+				ref.valID == NoValue ||
+				uint64(ref.valID) >= uint64(len(f.values)) ||
+				uint64(ref.sigID) >= uint64(len(f.callSigPool)) {
+				w.err = errInvalidCGU
+				return
+			}
+			op := f.values[ref.valID].op
+			if op != OpCall && op != OpCallIndirect {
+				w.err = errInvalidCGU
+				return
+			}
+			prevCallVal = ref.valID
 		}
 	}
 	if present(w, &f.DebugMeta) {
@@ -401,6 +459,18 @@ func (w *cguCodec) inlSites(sites *[]DebugInlSite) {
 	}
 }
 
+func (w *cguCodec) debugGlobals(globals *[]DebugGlobal) {
+	for i := range reserve(w, globals, 8) {
+		g := &(*globals)[i]
+		w.string(&g.Sym)
+		w.string(&g.Name)
+		number(w, &g.TypeID)
+		number(w, &g.DebugType)
+		w.loc(&g.Loc)
+		w.flag(&g.IsLocal)
+	}
+}
+
 func (w *cguCodec) debugInfo(d *DebugInfo) {
 	w.string(&d.Producer)
 	w.string(&d.UnitName)
@@ -415,6 +485,7 @@ func (w *cguCodec) debugInfo(d *DebugInfo) {
 		w.string(&d.Files[i])
 	}
 	w.debugTypes(&d.Types)
+	w.debugGlobals(&d.Globals)
 	for i := range reserve(w, &d.Subprograms, 13) {
 		s := &d.Subprograms[i]
 		w.string(&s.Sym)

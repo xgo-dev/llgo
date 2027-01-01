@@ -197,48 +197,13 @@ func checkNotInHeapTypeArgs(
 }
 
 type notInHeapChecker struct {
-	memo   map[gotypes.Type]bool
+	inner  types.NotInHeapChecker
 	visits int
 }
 
 func (c *notInHeapChecker) isNotInHeap(t gotypes.Type) bool {
-	c.visits++
-	if t == nil {
-		return false
-	}
-	t = gotypes.Unalias(t)
-	if res, ok := c.memo[t]; ok {
-		return res
-	}
-	if c.memo == nil {
-		c.memo = make(map[gotypes.Type]bool)
-	}
-	// Mark false while active to break cycles on malformed recursive types.
-	c.memo[t] = false
-
-	var res bool
-	switch u := t.(type) {
-	case *gotypes.Named:
-		if obj := u.Obj(); obj != nil && obj.Pkg() != nil {
-			pkgPath := obj.Pkg().Path()
-			if (obj.Name() == "nih" && (pkgPath == "internal/runtime/sys" || pkgPath == "runtime/internal/sys")) ||
-				(obj.Name() == "Incomplete" && pkgPath == "runtime/cgo") {
-				res = true
-				break
-			}
-		}
-		res = c.isNotInHeap(u.Underlying())
-	case *gotypes.Array:
-		res = c.isNotInHeap(u.Elem())
-	case *gotypes.Struct:
-		for i := range u.NumFields() {
-			if c.isNotInHeap(u.Field(i).Type()) {
-				res = true
-				break
-			}
-		}
-	}
-	c.memo[t] = res
+	res := c.inner.IsNotInHeap(t)
+	c.visits = c.inner.Visits
 	return res
 }
 

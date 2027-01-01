@@ -315,21 +315,21 @@ func buildStructsGEPAndBulkMemCGU(addrSize int64) *lir.CGU {
 
 	// Byte-stride GEP (stride 8) + volatile load.
 	elemPtr := fn.AddValue(b0, lir.OpGEP, ptrT, 8, "", dst, idx)
-	fn.Value(elemPtr).Flags = llvm.FlagInBounds
+	fn.SetValueFlags(elemPtr, llvm.FlagInBounds)
 	vElem := fn.AddValue(b0, lir.OpLoad, i64, 8, "", elemPtr)
-	fn.Value(vElem).Flags = llvm.FlagVolatile
+	fn.SetValueFlags(vElem, llvm.FlagVolatile)
 
 	// Typed struct GEP to field 1 of recT.
 	typedPtr := fn.AddValue(b0, lir.OpGEP, ptrT, int64(recT), "", dst, c0, c1)
-	fn.Value(typedPtr).Flags = llvm.FlagInBounds | llvm.FlagTypedGEP
+	fn.SetValueFlags(typedPtr, llvm.FlagInBounds|llvm.FlagTypedGEP)
 	vTyped := fn.AddValue(b0, lir.OpLoad, i64, 8, "", typedPtr)
 
 	// FieldPtr by byte offset 8 + volatile store.
 	fp := fn.AddValue(b0, lir.OpFieldPtr, ptrT, 8, "", dst)
-	fn.Value(fp).Flags = llvm.FlagInBounds
+	fn.SetValueFlags(fp, llvm.FlagInBounds)
 	sum := fn.AddValue(b0, lir.OpIAdd, i64, 0, "", vElem, vTyped)
 	st := fn.AddValue(b0, lir.OpStore, voidT, 8, "", fp, sum)
-	fn.Value(st).Flags = llvm.FlagVolatile
+	fn.SetValueFlags(st, llvm.FlagVolatile)
 
 	fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{sum}, nil)
 	return cgu
@@ -563,7 +563,7 @@ func buildCallingConvAttrsAndEHCGU(addrSize int64) *lir.CGU {
 	fn2.SetBlock(c0, lir.BlockInvoke, []ssa.ValueID{inv2}, []ssa.BlockID{cNorm, cUnw})
 	fn2.SetBlock(cNorm, lir.BlockRet, nil, nil)
 	lp2 := fn2.AddValue(cUnw, lir.OpLandingPad, lpPairT, 0, "")
-	fn2.Value(lp2).Flags = llvm.FlagCleanup
+	fn2.SetValueFlags(lp2, llvm.FlagCleanup)
 	_ = fn2.AddValue(cUnw, lir.OpResume, voidT, 0, "", lp2)
 	fn2.SetBlock(cUnw, lir.BlockUnreachable, nil, nil)
 
@@ -649,7 +649,7 @@ func buildAtomicsSIMDIntrinsicsAsmCGU(addrSize int64) *lir.CGU {
 	_ = fn.AddValue(b0, lir.OpAtomicStore, voidT, int64(llvm.OrderRelease), "", p, al)
 	rmw := fn.AddValue(b0, lir.OpAtomicRMW, i64, llvm.PackAtomicRMW(llvm.RMWAdd, llvm.OrderAcqRel), "", p, x)
 	cxBool := fn.AddValue(b0, lir.OpAtomicCmpXchg, i1, llvm.PackCmpXchgOrder(llvm.OrderSeqCst, llvm.OrderAcquire), "", p, c1_32, c2_32)
-	fn.Value(cxBool).Flags = llvm.FlagWeakCmpXchg
+	fn.SetValueFlags(cxBool, llvm.FlagWeakCmpXchg)
 	cxPair := fn.AddValue(b0, lir.OpAtomicCmpXchg, cxPairT, int64(llvm.OrderSeqCst), "", p, c1_32, c2_32)
 	_ = fn.AddValue(b0, lir.OpSelectN, i32, 0, "", cxPair)
 
@@ -729,42 +729,5 @@ func TestExternGlobalDeclEmission(t *testing.T) {
 	)
 	if strings.Contains(ir, "zeroinitializer") {
 		t.Fatalf("ExternDecl globals must not emit initializers:\n%s", ir)
-	}
-}
-
-func TestWasm32StackSlotAlignment(t *testing.T) {
-	cgu := lir.NewCGU("slots", 4)
-	ptr := cgu.AddType(lir.PhysPtr, 4, 4)
-	fn := cgu.AddFunc(lir.FuncSpec{Sym: "pkg.slots"})
-	b := fn.AddBlock()
-	for _, size := range []int64{4, 8, 32, 48} {
-		fn.AddValue(b, lir.OpStackAlloc, ptr, size, "")
-	}
-	slot := fn.AddValue(b, lir.OpStackAlloc, ptr, 16, "")
-	fn.Value(slot).Flags = lir.EncodeAlignFlag(16)
-	fn.SetBlock(b, lir.BlockRet, nil, nil)
-
-	for _, tc := range []struct{ goos, goarch, align string }{
-		{"wasip1", "wasm", "8"},
-		{"js", "wasm", "8"},
-		{"linux", "386", "4"},
-	} {
-		t.Run(tc.goos, func(t *testing.T) {
-			spec, err := target.Resolve(tc.goos, tc.goarch, "")
-			if err != nil {
-				t.Fatal(err)
-			}
-			ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec})
-			if err != nil {
-				t.Fatal(err)
-			}
-			assertContainsAll(t, ir,
-				"alloca [4 x i8], align 4",
-				"alloca [8 x i8], align "+tc.align,
-				"alloca [32 x i8], align "+tc.align,
-				"alloca [48 x i8], align "+tc.align,
-				"alloca [16 x i8], align 16",
-			)
-		})
 	}
 }

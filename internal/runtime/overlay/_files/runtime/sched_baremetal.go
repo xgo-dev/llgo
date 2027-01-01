@@ -15,8 +15,11 @@ type shadowFrame struct {
 }
 
 type mState struct {
+	_      rtNotInHeap
 	cState int32
 }
+
+const _ uintptr = 0 - unsafe.Offsetof(mState{}.cState)
 
 // tlsState matches internal/runtime/gc.TLSLayoutForTarget (64B on 64-bit, 36B on 32-bit).
 type tlsState struct {

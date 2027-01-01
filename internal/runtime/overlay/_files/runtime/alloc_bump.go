@@ -12,11 +12,13 @@ const (
 	gcMaxSmallSize    uintptr = 0
 	gcPhaseMark       uint32  = 1
 	cframeFlagCFrame  uint32  = 1
-	cframeMagicInline uint32  = 0x4346524F // "CFRO" live inline g leaf frame
+	cframeMagicMask   uint32  = 0xFFFFFFFC
+	cframeMagicBase   uint32  = 0x4346524C
+	cframeMagicPool   uint32  = 0x4346524D
+	cframeMagicInline uint32  = 0x4346524F
+	cframeHdrSize     uintptr = 16
 )
 
-// cframeHeader mirrors the header layout used by the GC build so the inline
-// leaf-frame code shared with the stackless scheduler compiles with -gc=nogc.
 type cframeHeader struct {
 	magic  uint32
 	class  uint8
@@ -31,6 +33,7 @@ var (
 	gcInProgress   uint32
 	gcSTWRequested uint32
 	gcSTWSeq       uint32
+	gcCollectorM   unsafe.Pointer
 )
 
 //go:nosplit
@@ -186,9 +189,25 @@ func gcScanShadowStack(top *shadowFrame) { _ = top }
 func gcScanCoroFrameChain(frame unsafe.Pointer) { _ = frame }
 
 //go:nosplit
+func gcRegisterCoroDescNode(nodeRaw unsafe.Pointer) { _ = nodeRaw }
+
+//go:nosplit
+func gcSweepAllRemaining() {}
+
+//go:nosplit
 //go:nowritebarrierrec
 func coroAllocFrame(size uintptr) unsafe.Pointer {
-	return rtAllocZeroed(size)
+	raw := rtAllocZeroed(cframeHdrSize + size)
+	hdr := (*cframeHeader)(raw)
+	hdr.magic = cframeMagicPool
+	return unsafe.Add(raw, cframeHdrSize)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func coroAllocFrameDesc(size uintptr, descNode unsafe.Pointer) unsafe.Pointer {
+	_ = descNode
+	return coroAllocFrame(size)
 }
 
 //go:nosplit
@@ -197,23 +216,58 @@ func coroFreeFrame(frame unsafe.Pointer) { _ = frame }
 
 //go:nosplit
 func coroPoolAlloc(size uintptr) unsafe.Pointer {
-	return rtAllocZeroed(size)
+	return coroAllocFrame(size)
 }
 
 //go:nosplit
 func coroPoolFree(frame unsafe.Pointer) { _ = frame }
 
 //go:nosplit
-func cframeHasHeader() bool { return false }
+func cframeHasHeader() bool { return true }
 
 //go:nosplit
-func cframeSetParent(frame, parent unsafe.Pointer) { _, _ = frame, parent }
+func cframeSetParent(frame, parent unsafe.Pointer) {
+	if frame == nil {
+		return
+	}
+	hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
+	if (hdr.magic & cframeMagicMask) == cframeMagicBase {
+		hdr.parent = parent
+	}
+}
 
 //go:nosplit
-func cframeGetParent(frame unsafe.Pointer) unsafe.Pointer { _ = frame; return nil }
+func cframeGetParent(frame unsafe.Pointer) unsafe.Pointer {
+	if frame == nil {
+		return nil
+	}
+	hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
+	if (hdr.magic & cframeMagicMask) == cframeMagicBase {
+		return hdr.parent
+	}
+	return nil
+}
 
 //go:nosplit
 func rtFlushMCFrameCache(mp *mState) { _ = mp }
+
+//go:nosplit
+func rtReadGCAllStats(live, totalAlloc, totalAllocs, cycles, forced, freed *uint64) {
+	_, _, _, _, _, _ = live, totalAlloc, totalAllocs, cycles, forced, freed
+}
+
+//go:nosplit
+func rtReadGCLastGC() uint64 { return 0 }
+
+//go:nosplit
+func rtReadGCExtraStats(osBytes, liveSpans, freedSpans, nextTarget *uint64) {
+	_, _, _, _ = osBytes, liveSpans, freedSpans, nextTarget
+}
+
+//go:nosplit
+func rtReadCFrameStats(inUse, freeSlots, reused, osBytes *uint64) {
+	_, _, _, _ = inUse, freeSlots, reused, osBytes
+}
 
 //go:nosplit
 func memmove(to, from unsafe.Pointer, n uintptr) {

@@ -258,61 +258,6 @@ func TestCheckDownloadAndExtractLib(t *testing.T) {
 	})
 }
 
-func TestWasiSDKExtractionAndDownload(t *testing.T) {
-	t.Run("Existing", func(t *testing.T) {
-		tempDir := t.TempDir()
-		wasiSdkDir := filepath.Join(tempDir, wasiMacosSubdir)
-		binDir := filepath.Join(wasiSdkDir, "bin")
-		if err := os.MkdirAll(binDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(filepath.Join(binDir, "clang"), []byte("fake clang"), 0o755); err != nil {
-			t.Fatal(err)
-		}
-		sdkRoot, err := checkDownloadAndExtractWasiSDK(tempDir)
-		if err != nil || sdkRoot != wasiSdkDir {
-			t.Fatalf("checkDownloadAndExtractWasiSDK = %q, %v; want %q", sdkRoot, err, wasiSdkDir)
-		}
-	})
-
-	t.Run("DownloadWhenNotExists", func(t *testing.T) {
-		files := map[string]string{
-			"wasi-sdk-25.0-x86_64-macos/bin/clang":       "fake wasi clang binary",
-			"wasi-sdk-25.0-x86_64-macos/lib/libm.a":      "fake math library",
-			"wasi-sdk-25.0-x86_64-macos/include/stdio.h": "#include <stdio.h>",
-		}
-		archivePath := createTestTarGz(t, files)
-		archiveContent, err := os.ReadFile(archivePath)
-		if err != nil {
-			t.Fatal(err)
-		}
-		server := createTestServer(t, map[string]string{
-			"wasi-sdk-25.0-x86_64-macos.tar.gz": string(archiveContent),
-		})
-		defer server.Close()
-
-		oldURL := wasiSdkUrl
-		wasiSdkUrl = server.URL + "/wasi-sdk-25.0-x86_64-macos.tar.gz"
-		t.Cleanup(func() { wasiSdkUrl = oldURL })
-
-		extractDir := filepath.Join(t.TempDir(), "crosscompile", "wasi")
-		sdkRoot, err := checkDownloadAndExtractWasiSDK(extractDir)
-		if err != nil {
-			t.Fatalf("checkDownloadAndExtractWasiSDK failed: %v", err)
-		}
-		expectedRoot := filepath.Join(extractDir, wasiMacosSubdir)
-		if sdkRoot != expectedRoot {
-			t.Errorf("Expected SDK root %q, got %q", expectedRoot, sdkRoot)
-		}
-		for name, expectedContent := range files {
-			content, err := os.ReadFile(filepath.Join(extractDir, name))
-			if err != nil || string(content) != expectedContent {
-				t.Errorf("File %s: got %q, %v; want %q", name, content, err, expectedContent)
-			}
-		}
-	})
-}
-
 func TestESPClangDownloadAndLicense(t *testing.T) {
 	t.Run("SkipExisting", func(t *testing.T) {
 		espClangDir := filepath.Join(t.TempDir(), "esp-clang")

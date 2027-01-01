@@ -30,6 +30,12 @@ func TestFormatGoFuncNameAndClassifyFlags(t *testing.T) {
 		{"main", "example.com/pkg.Run$coro$rescoro", "example.com/pkg.Run"},
 		{"main", "example.com/pkg.Kernel.__llgo_fmv_guard_avx2", "example.com/pkg.Kernel"},
 		{"main", "(*example.com/pkg.Box).Eval.__llgo_fmv_guard_base", "example.com/pkg.(*Box).Eval"},
+		{"main", "example.com/pkg.Big$outline#0", "example.com/pkg.Big"},
+		{"main", "example.com/pkg.Big$outline#12$resume", "example.com/pkg.Big"},
+		{"main", "(*example.com/pkg.Box).Big$outline#3", "example.com/pkg.(*Box).Big"},
+		{"main", "main.main$func1$outline#2", "main.main.func1"},
+		{"main", "example.com/pkg.init$p0", "example.com/pkg.init"},
+		{"main", "example.com/pkg.init$p14", "example.com/pkg.init"},
 	} {
 		if got := FormatGoFuncName(tc.cguID, tc.sym); got != tc.want {
 			t.Errorf("FormatGoFuncName(%q, %q) = %q, want %q", tc.cguID, tc.sym, got, tc.want)
@@ -101,6 +107,11 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 	addFn("example.com/pkg.DualBody$resume", 10, 0)
 	addFn("(*example.com/pkg.Wrap).UserMethod", 42, 0)
 	addFn("(*example.com/pkg.Wrap).UserMethod$func1", 0, 0)
+	addFn("example.com/pkg.Big$outline#0", 25, lir.AttrNoInline)
+	addFn("example.com/pkg.Big$outline#0$sb$resume", 25, lir.AttrWrapper)
+	addFn("example.com/pkg.init$p0", 12, lir.AttrNoInline)
+	fnOutRes := cgu.AddFunc(lir.FuncSpec{Sym: "example.com/pkg.Big$outline#1$resume", OwnerSym: "example.com/pkg.Big$outline#1", Sig: voidSig})
+	fnOutRes.SetBlock(fnOutRes.AddBlock(), lir.BlockRet, nil, nil)
 	// Renamed defer-unwind resume companion (F$deferUnwind$c1$resume) gets FlagSkip via OwnerSym + AttrWrapper.
 	fnUnwC1 := cgu.AddFunc(lir.FuncSpec{Sym: "example.com/pkg.F$deferUnwind$c1$resume", OwnerSym: "example.com/pkg.F$deferUnwind", Sig: voidSig, Attr: lir.AttrWrapper})
 	fnUnwC1.SetBlock(fnUnwC1.AddBlock(), lir.BlockRet, nil, nil)
@@ -157,6 +168,41 @@ func TestBuildCGUFuncMapWrapperFlags(t *testing.T) {
 		if meta.flags&FlagSkip != 0 {
 			t.Fatalf("%s flags = %#x, want FlagSkip clear", sym, meta.flags)
 		}
+		if meta.flags&FlagOutline != 0 {
+			t.Fatalf("%s flags = %#x, want FlagOutline clear", sym, meta.flags)
+		}
+	}
+	if meta, ok := m["_example.com/pkg.Big$outline#0"]; !ok || meta.goName != "example.com/pkg.Big" || meta.flags&FlagOutline == 0 || meta.flags&FlagSkip != 0 {
+		t.Fatalf("Big$outline#0 meta = (%+v, ok=%v), want goName=example.com/pkg.Big with FlagOutline and without FlagSkip", meta, ok)
+	}
+	if meta, ok := m["_example.com/pkg.Big$outline#1$resume"]; !ok || meta.goName != "example.com/pkg.Big" || meta.flags&FlagOutline == 0 || meta.flags&FlagSkip != 0 {
+		t.Fatalf("Big$outline#1$resume meta = (%+v, ok=%v), want goName=example.com/pkg.Big with FlagOutline and without FlagSkip", meta, ok)
+	}
+	if meta, ok := m["_example.com/pkg.Big$outline#0$sb$resume"]; !ok || meta.flags&FlagSkip == 0 || meta.flags&FlagOutline != 0 {
+		t.Fatalf("Big$outline#0$sb$resume meta = (%+v, ok=%v), want FlagSkip without FlagOutline", meta, ok)
+	}
+	if meta, ok := m["_example.com/pkg.init$p0"]; !ok || meta.goName != "example.com/pkg.init" || meta.flags&FlagOutline == 0 {
+		t.Fatalf("init$p0 meta = (%+v, ok=%v), want goName=example.com/pkg.init with FlagOutline", meta, ok)
+	}
+
+	// Verify Subprograms line fallback works identically after dwarfgen clears fn.DebugMeta.
+	cguSub := lir.NewCGU("example.com/pkg", 8)
+	cguSub.Debug = &lir.DebugInfo{
+		Subprograms: []lir.DebugSubprogram{
+			{Sym: "(*example.com/pkg.Wrap).UserMethod", IsDefined: true, Line: 42},
+			{Sym: "(*example.com/pkg.Wrap).Catch", IsDefined: true, Line: 0},
+		},
+	}
+	for _, sym := range []string{"(*example.com/pkg.Wrap).UserMethod", "(*example.com/pkg.Wrap).Catch"} {
+		fn := cguSub.AddFunc(lir.FuncSpec{Sym: sym, Sig: voidSig})
+		fn.SetBlock(fn.AddBlock(), lir.BlockRet, nil, nil)
+	}
+	mSub := buildCGUFuncMap(FormatMachO, 8, cguSub)
+	if meta := mSub["_(*example.com/pkg.Wrap).UserMethod"]; meta.flags&FlagWrapper != 0 {
+		t.Fatalf("UserMethod with Subprogram line=42 and nil DebugMeta unexpectedly got FlagWrapper: %+v", meta)
+	}
+	if meta := mSub["_(*example.com/pkg.Wrap).Catch"]; meta.flags&FlagWrapper == 0 {
+		t.Fatalf("Catch wrapper with Subprogram line=0 and nil DebugMeta missing FlagWrapper: %+v", meta)
 	}
 }
 

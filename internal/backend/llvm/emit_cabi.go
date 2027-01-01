@@ -438,7 +438,8 @@ func (e *emitter) emitCABIPrologue(fs *funcState) error {
 	return nil
 }
 
-func (e *emitter) emitCABIRet(fs *funcState, b *lir.Block) error {
+func (e *emitter) emitCABIRet(fs *funcState, bid lir.BlockID) error {
+	fn := fs.fn
 	rp := fs.cabiPlan.Ret
 	t := fs.cabiPlan.Target
 	switch rp.Kind {
@@ -447,25 +448,27 @@ func (e *emitter) emitCABIRet(fs *funcState, b *lir.Block) error {
 		return nil
 
 	case cabi.RetDirect:
-		if b.NumControls() != 1 {
-			return fmt.Errorf("llvm: %s C ABI RetDirect expects 1 control, got %d", fs.fn.Spec.Sym, b.NumControls())
+		if fn.BlockNumControls(bid) != 1 {
+			return fmt.Errorf("llvm: %s C ABI RetDirect expects 1 control, got %d", fn.Spec.Sym, fn.BlockNumControls(bid))
 		}
-		rv := fs.fn.Value(b.Control(0))
+		rvID := fn.BlockControl(bid, 0)
 		e.out.WriteString("  ret ")
 		e.out.WriteString(rp.LLVMRetTypeStr)
 		e.out.WriteByte(' ')
-		e.out.WriteString(fs.valExpr[int(rv.ID)])
+		e.writeVal(fs, rvID)
 		e.out.WriteByte('\n')
 		return nil
 
 	case cabi.RetSRet:
 		if !rp.LIRHasSRet {
-			for i := 0; i < b.NumControls(); i++ {
-				rv := fs.fn.Value(b.Control(i))
-				if rv.Type().Size() == 0 {
+			nCtrl := fn.BlockNumControls(bid)
+			for i := 0; i < nCtrl; i++ {
+				rvID := fn.BlockControl(bid, i)
+				rvTy := fn.ValType(rvID)
+				if rvTy.Size() == 0 {
 					continue
 				}
-				rTy, err := e.llvmType(rv.TypeID)
+				rTy, err := e.llvmType(fn.ValTypeID(rvID))
 				if err != nil {
 					return err
 				}
@@ -474,15 +477,15 @@ func (e *emitter) emitCABIRet(fs *funcState, b *lir.Block) error {
 					off = rp.ResultOffsets[i]
 				}
 				p := e.emitCABIByteGEP(fs, "%p0", off)
-				al := cabi.OffsetSafeAlign(rp.Align, off, rv.Type().Align())
+				al := cabi.OffsetSafeAlign(rp.Align, off, rvTy.Align())
 				e.out.WriteString("  store ")
 				e.out.WriteString(rTy)
 				e.out.WriteByte(' ')
-				e.out.WriteString(fs.valExpr[int(rv.ID)])
+				e.writeVal(fs, rvID)
 				e.out.WriteString(", ptr ")
 				e.out.WriteString(p)
 				e.out.WriteString(", align ")
-				e.out.WriteString(strconv.FormatInt(al, 10))
+				e.out.WriteInt(al)
 				e.out.WriteByte('\n')
 			}
 		}
@@ -492,12 +495,14 @@ func (e *emitter) emitCABIRet(fs *funcState, b *lir.Block) error {
 	case cabi.RetCoerce:
 		bufSz, bufAl := cabi.CoerceBufferLayout(t, rp.Size, rp.Align, rp.CoerceTypes, rp.CoerceOffsets)
 		e.emitCABIMemsetZero(fs, "%cabi.ret", bufSz, bufAl)
-		for i := 0; i < b.NumControls(); i++ {
-			rv := fs.fn.Value(b.Control(i))
-			if rv.Type().Size() == 0 {
+		nCtrl := fn.BlockNumControls(bid)
+		for i := 0; i < nCtrl; i++ {
+			rvID := fn.BlockControl(bid, i)
+			rvTy := fn.ValType(rvID)
+			if rvTy.Size() == 0 {
 				continue
 			}
-			rTy, err := e.llvmType(rv.TypeID)
+			rTy, err := e.llvmType(fn.ValTypeID(rvID))
 			if err != nil {
 				return err
 			}
@@ -506,15 +511,15 @@ func (e *emitter) emitCABIRet(fs *funcState, b *lir.Block) error {
 				off = rp.ResultOffsets[i]
 			}
 			p := e.emitCABIByteGEP(fs, "%cabi.ret", off)
-			al := cabi.OffsetSafeAlign(bufAl, off, rv.Type().Align())
+			al := cabi.OffsetSafeAlign(bufAl, off, rvTy.Align())
 			e.out.WriteString("  store ")
 			e.out.WriteString(rTy)
 			e.out.WriteByte(' ')
-			e.out.WriteString(fs.valExpr[int(rv.ID)])
+			e.writeVal(fs, rvID)
 			e.out.WriteString(", ptr ")
 			e.out.WriteString(p)
 			e.out.WriteString(", align ")
-			e.out.WriteString(strconv.FormatInt(al, 10))
+			e.out.WriteInt(al)
 			e.out.WriteByte('\n')
 		}
 		chunks := make([]string, len(rp.CoerceTypes))

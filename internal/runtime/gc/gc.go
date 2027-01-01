@@ -19,7 +19,7 @@ const (
 
 // GCModeCaps drives Stage 6.4 lowering so the compiler never hardcodes profile names.
 type GCModeCaps struct {
-	NeedsShadowRoots  bool // true: precise, linear;   false: bdwgc, tiny(stack-scan), nogc, arena
+	NeedsShadowRoots  bool // true: precise, linear, tiny; false: bdwgc, nogc, arena
 	NeedsWriteBarrier bool // true: precise (conc.);   false: bdwgc, stw, tiny, nogc, arena
 	NeedsTypeBitmap   bool // true: precise, linear, tiny; false: bdwgc (scan vs noscan only), nogc
 	NeedsThreadReg    bool // true: bdwgc (GC_register_my_thread / GC_pthread_create)

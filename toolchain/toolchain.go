@@ -80,7 +80,8 @@ type NativeToolchain struct {
 	ClangXX     string
 	Linker      string // ld64 | ld.lld | lld-link | wasm-ld | ld | custom Target.Linker
 	SDKPath     string // Cached macOS SDK / Linux sysroot / Windows SDK
-	EspClang    string // Optional Layer-2 Xtensa handoff compiler
+	EspClang    string // Optional Xtensa handoff compiler
+	LibLTO      string // Optional Darwin libLTO.dylib matching Clang for Apple ld64 LTO
 	fingerprint [32]byte
 }
 

@@ -342,7 +342,7 @@ func debugReadGCStats(pauses *[]uint64) {
 	}
 	p = p[:3]
 	p[0] = rtReadGCLastGC()
-	p[1] = gcNumCycles
+	p[1] = rtAtomicLoad64(&gcNumCycles)
 	p[2] = 0
 	*pauses = p
 }

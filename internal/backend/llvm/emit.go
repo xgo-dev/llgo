@@ -3,13 +3,12 @@ package llvm
 import (
 	"bufio"
 	"fmt"
-	"math"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/backend/llvm/cabi"
+	"github.com/xgo-dev/llgo/internal/debugabi"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/llvmfmv"
 )
@@ -70,6 +69,7 @@ type emitter struct {
 	typeCache []string
 
 	definedGlobals   map[string]bool
+	tlsGlobals       map[string]bool
 	definedFuncs     map[string]*lir.Func
 	funcCABIPlans    map[string]*cabi.Plan
 	autoFuncs        map[string]*autoFuncDecl
@@ -86,6 +86,7 @@ type emitter struct {
 	dbg                *debugState
 	dbgBuf             irWriter
 	lineTableOnly      bool
+	unnamedSSA         bool
 	profLikelyMD       int
 	profUnlikelyMD     int
 	extraMD            []string
@@ -98,7 +99,7 @@ type emitter struct {
 	out irWriter
 }
 
-func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat, lineTableOnly bool, cabiReg *cabi.Registry, bw *bufio.Writer) (string, error, error) {
+func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options, compat irCompat, lineTableOnly, unnamedSSA bool, cabiReg *cabi.Registry, bw *bufio.Writer) (string, error, error) {
 	if cabiReg == nil {
 		cabiReg = cabi.DefaultRegistry()
 	}
@@ -110,6 +111,7 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 		opts:             opts,
 		compat:           compat,
 		lineTableOnly:    lineTableOnly,
+		unnamedSSA:       unnamedSSA,
 		typeCache:        make([]string, cgu.NumTypes()),
 		definedGlobals:   make(map[string]bool, len(cgu.Globals)),
 		definedFuncs:     make(map[string]*lir.Func, len(cgu.Funcs)),
@@ -121,6 +123,7 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 		attrGroupID:      make(map[string]int),
 		profLikelyMD:     -1,
 		profUnlikelyMD:   -1,
+		dbgBuf:           irWriter{buf: make([]byte, 0, 512)},
 		out:              irWriter{bw: bw},
 	}
 
@@ -179,7 +182,7 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 		}
 	}
 	e.emitArm64FaultTrampoline()
-	e.emitWasmCoroOwners()
+	e.emitModuleRetainedSymbols()
 	e.emitNoRaceMemHelpers()
 	// Auto-declared external globals (deterministic sorted order) as unsized
 	// [0 x i8] so LLVM AA/InstCombine never treats cross-module GEPs as poison.
@@ -258,7 +261,14 @@ func (e *emitter) addExtraMD(body string) int {
 
 func (e *emitter) prescanModule() error {
 	for i := range e.cgu.Globals {
-		e.definedGlobals[e.cgu.Globals[i].Sym] = true
+		g := &e.cgu.Globals[i]
+		e.definedGlobals[g.Sym] = true
+		if g.TLSModel != lir.TLSNone {
+			if e.tlsGlobals == nil {
+				e.tlsGlobals = make(map[string]bool, 4)
+			}
+			e.tlsGlobals[g.Sym] = true
+		}
 	}
 	for _, fn := range e.cgu.Funcs {
 		e.definedFuncs[fn.Spec.Sym] = fn
@@ -300,25 +310,27 @@ func (e *emitter) prescanModule() error {
 			estBytes = addEst(estBytes, int64(len(g.Relocs))*48)
 		}
 	}
+	var valBuf lir.Value
 	for _, fn := range e.cgu.Funcs {
 		estBytes = addEst(estBytes, 128+int64(fn.NumValues())*64+int64(fn.NumBlocks())*24)
 		if fn.NumBlocks() == 0 {
 			continue
 		}
-		bid := fn.EntryBlock()
-		for bi := 0; bi < fn.NumBlocks(); bi++ {
-			b := fn.Block(bid)
-			for vi := 0; vi < b.NumValues(); vi++ {
-				v := fn.Value(b.ValueID(vi))
-				if v.Op == lir.OpCall && v.AuxSym != "" {
-					if _, exists := e.definedFuncs[v.AuxSym]; !exists {
-						if err := e.registerAutoCallVal(fn, v); err != nil {
-							return err
+		for bi := range fn.NumBlocks() {
+			bid := lir.BlockID(bi)
+			for vi := range fn.BlockNumValues(bid) {
+				vid := fn.BlockValueID(bid, vi)
+				if fn.ValOp(vid) == lir.OpCall {
+					if sym := fn.ValAuxSym(vid); sym != "" {
+						if _, exists := e.definedFuncs[sym]; !exists {
+							fn.FillValue(vid, &valBuf)
+							if err := e.registerAutoCallVal(fn, &valBuf); err != nil {
+								return err
+							}
 						}
 					}
 				}
 			}
-			bid++
 		}
 	}
 	e.prescanGlobalFuncRelocs()
@@ -577,73 +589,6 @@ func validOptionalAlign(auxAlign, flagAlign int64) int64 {
 	return 0
 }
 
-func formatConstInt(kind lir.PhysKind, val int64) (string, error) {
-	switch kind {
-	case lir.PhysI1:
-		if val != 0 {
-			return "true", nil
-		}
-		return "false", nil
-	case lir.PhysI8:
-		return strconv.FormatInt(int64(int8(val)), 10), nil
-	case lir.PhysI16:
-		return strconv.FormatInt(int64(int16(val)), 10), nil
-	case lir.PhysI32:
-		return strconv.FormatInt(int64(int32(val)), 10), nil
-	case lir.PhysI64:
-		return strconv.FormatInt(val, 10), nil
-	default:
-		return "", fmt.Errorf("OpConstInt invalid non-integer type %s", kind)
-	}
-}
-
-func formatConstFloat(kind lir.PhysKind, bits int64) (string, error) {
-	switch kind {
-	case lir.PhysF32:
-		return formatLLVMFloat32(uint32(bits)), nil
-	case lir.PhysF64:
-		return fmt.Sprintf("0x%016X", uint64(bits)), nil
-	default:
-		return "", fmt.Errorf("OpConstFloat invalid non-float type %s", kind)
-	}
-}
-
-// formatLLVMFloat32 formats an IEEE-754 binary32 bit pattern into the 64-bit
-// double hexadecimal constant syntax required by LLVM IR for `float` literals.
-func formatLLVMFloat32(bits uint32) string {
-	f64 := float64(math.Float32frombits(bits))
-	f64Bits := math.Float64bits(f64)
-	// LLVM requires the low 29 mantissa bits of a float hex literal to be zero.
-	f64Bits &^= (uint64(1) << 29) - 1
-	return fmt.Sprintf("0x%016X", f64Bits)
-}
-
-func formatZeroVal(kind lir.PhysKind) string {
-	switch kind {
-	case lir.PhysI1:
-		return "false"
-	case lir.PhysI8, lir.PhysI16, lir.PhysI32, lir.PhysI64:
-		return "0"
-	case lir.PhysF32, lir.PhysF64:
-		return "0.0"
-	case lir.PhysPtr:
-		return "null"
-	default:
-		return "zeroinitializer"
-	}
-}
-
-func needsCOFFComdat(l lir.Linkage) bool {
-	return l == lir.LinkOnceODR || l == lir.LinkWeakODR
-}
-
-func quoteComdat(sym string) string {
-	if isSimpleIdent(sym) {
-		return "$" + sym
-	}
-	return `$"` + escapeLLVMString(sym) + `"`
-}
-
 func (e *emitter) emitCOFFComdats() {
 	seen := make(map[string]bool)
 	var syms []string
@@ -659,6 +604,9 @@ func (e *emitter) emitCOFFComdats() {
 			seen[fn.Spec.Sym] = true
 			syms = append(syms, fn.Spec.Sym)
 		}
+	}
+	if e.needsNativeDebuggerABIRecord() && !seen[debugabi.NativeRecordSymbol] {
+		syms = append(syms, debugabi.NativeRecordSymbol)
 	}
 	if len(syms) == 0 {
 		return
@@ -689,59 +637,4 @@ func (e *emitter) funcSection(sec lir.SectionAttr) string {
 	default:
 		return ""
 	}
-}
-
-func quoteSym(sym string) string {
-	if isSimpleIdent(sym) {
-		return "@" + sym
-	}
-	return `@"` + escapeLLVMString(sym) + `"`
-}
-
-func isSimpleIdent(s string) bool {
-	if len(s) == 0 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
-		isDigit := c >= '0' && c <= '9'
-		if i == 0 {
-			if !isAlpha {
-				return false
-			}
-		} else if !isAlpha && !isDigit {
-			return false
-		}
-	}
-	return true
-}
-
-func escapeLLVMString(s string) string {
-	return escapeLLVMBytes([]byte(s))
-}
-
-func escapeLLVMBytes(data []byte) string {
-	const hexDigits = "0123456789ABCDEF"
-	var sb strings.Builder
-	sb.Grow(len(data))
-	for _, b := range data {
-		if b >= 0x20 && b <= 0x7E && b != '"' && b != '\\' {
-			sb.WriteByte(b)
-		} else {
-			sb.WriteByte('\\')
-			sb.WriteByte(hexDigits[b>>4])
-			sb.WriteByte(hexDigits[b&0x0F])
-		}
-	}
-	return sb.String()
-}
-
-func isAllZero(data []byte) bool {
-	for _, b := range data {
-		if b != 0 {
-			return false
-		}
-	}
-	return true
 }

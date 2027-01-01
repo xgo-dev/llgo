@@ -104,6 +104,7 @@ func isAllowedPureLeafColdTrapSym(sym string) bool {
 		"runtime.checkSliceBounds",
 		"runtime.panicBoundsCode",
 		"runtime.panicdivide",
+		"runtime.panicoverflow",
 		"runtime.panicshift",
 		"runtime.panicSliceConvert",
 		"runtime.panicunsafeslicelen",
@@ -461,7 +462,7 @@ func (pl *pkgLowerer) emitZeroGuardColdTrapTrampoline(
 					name = "sret"
 				}
 				nid := dst.AddValue(bid, lir.OpParam, v.TypeID, v.AuxInt, name)
-				dst.Value(nid).Flags = v.Flags
+				dst.SetValueFlags(nid, v.Flags)
 				valMap[v.ID] = nid
 				continue
 			}
@@ -491,7 +492,7 @@ func (pl *pkgLowerer) emitZeroGuardColdTrapTrampoline(
 				} else {
 					nid = dst.AddValue(bid, lir.OpCall, pl.tl.voidT, int64(lir.CCC), thunkSym, argBuf...)
 				}
-				dst.Value(nid).AddFlags(lir.FlagCold)
+				dst.AddValueFlags(nid, lir.FlagCold)
 				dst.SetCallSig(nid, thunkSig)
 			} else {
 				if needDefer {
@@ -500,11 +501,11 @@ func (pl *pkgLowerer) emitZeroGuardColdTrapTrampoline(
 				} else {
 					nid = dst.AddValue(bid, v.Op, v.TypeID, v.AuxInt, v.AuxSym, argBuf...)
 				}
-				nv := dst.Value(nid)
-				nv.Flags = v.Flags
+				flags := v.Flags
 				if v.Op == lir.OpCall {
-					nv.AddFlags(lir.FlagNoUnwind)
+					flags |= lir.FlagNoUnwind
 				}
+				dst.SetValueFlags(nid, flags)
 				if cs, ok := rootLIR.CallSig(v.ID); ok {
 					dst.SetCallSig(nid, cs)
 				}

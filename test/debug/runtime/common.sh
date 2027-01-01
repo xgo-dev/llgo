@@ -1,6 +1,11 @@
 #!/bin/bash
 
 LLDB_TEST_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+LLGO=${LLGO:-llgo}
+if [[ "$LLGO" == */* && "$LLGO" != /* ]]; then
+    LLGO="$(cd "$(dirname "$LLGO")" && pwd)/$(basename "$LLGO")"
+fi
+export LLGO
 
 # Function to find LLDB 18+
 find_lldb() {
@@ -20,7 +25,7 @@ find_lldb() {
             local version
             # The launcher supplies Windows LLDB's Python environment only to
             # the debugger child, including this version probe.
-            version=$(llgo lldb -lldb "$lldb_path" -- --version | grep -oE '[0-9]+' | head -1)
+            version=$("$LLGO" lldb -lldb "$lldb_path" -- --version | grep -oE '[0-9]+' | head -1)
             if [[ "$version" =~ ^[0-9]+$ ]] && [ "$version" -ge 18 ]; then
                 echo "$lldb_path"
                 return 0
@@ -35,7 +40,7 @@ find_lldb() {
 # Find LLDB 18+
 LLDB_PATH=$(find_lldb)
 echo "LLDB_PATH: $LLDB_PATH"
-llgo lldb -lldb "$LLDB_PATH" -- --version
+"$LLGO" lldb -lldb "$LLDB_PATH" -- --version
 export LLDB_PATH
 
 # Default package path
@@ -53,7 +58,7 @@ build_project() {
         return 1
     fi
 
-    llgo build "${LLDB_TEST_OPTLEVEL}" -ldflags=-w=false -o "debug.out" . || {
+    "$LLGO" build "${LLDB_TEST_OPTLEVEL}" -g -ldflags=-w=false -o "debug.out" . || {
         local ret=$?
         cd "$current_dir" || return
         return $ret

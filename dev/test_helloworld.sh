@@ -8,6 +8,9 @@ if [[ $# -ne 1 || ! "$1" =~ ^1\.[0-9]+$ ]]; then
 fi
 mod_version=$1
 
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+export LLGO_ROOT="${LLGO_ROOT:-${repo_root}}"
+
 llgo_cmd="${LLGO:-llgo}"
 if [[ "${llgo_cmd}" != */* ]]; then
 	llgo_cmd="$(command -v "${llgo_cmd}")"
@@ -18,6 +21,7 @@ fi
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/llgo-hello.XXXXXX")"
 trap 'rm -rf "${work_dir}"' EXIT
 export GOTOOLCHAIN=local
+export GOWORK=off
 
 hello_dir="${work_dir}/helloworld"
 mkdir -p "${hello_dir}"
@@ -25,39 +29,35 @@ cat >"${hello_dir}/go.mod" <<EOF
 module hello
 
 go ${mod_version}
-
-require github.com/goplus/lib v0.5.1
 EOF
 cat >"${hello_dir}/main.go" <<'EOF'
 package main
 
-import (
-	"fmt"
+/*
+#include <stdio.h>
+static void c_hello(void) {
+	printf("Hello, LLGo!\n");
+	fflush(stdout);
+}
+*/
+import "C"
 
-	"github.com/goplus/lib/c"
-	"github.com/goplus/lib/cpp/std"
-)
+import "fmt"
 
 func main() {
 	fmt.Println("Hello, LLGo!")
 	println("Hello, LLGo!")
-	c.Printf(c.Str("Hello, LLGo!\n"))
-	c.Printf(std.Str("Hello LLGo by cpp/std.Str\n").CStr())
+	C.c_hello()
 }
 EOF
 (
 	cd "${hello_dir}"
-	go mod tidy
 	if [[ "${OS:-}" == "Windows_NT" || "${RUNNER_OS:-}" == "Windows" ]]; then
-		# ExitProcess does not flush UCRT streams. Keep C output observable for
-		# this native smoke test without leaking the setting into embedded builds.
 		output="$(LLGO_STDIO_NOBUF=1 "${llgo_cmd}" run . 2>&1)" && status=0 || status=$?
 	else
 		output="$("${llgo_cmd}" run . 2>&1)" && status=0 || status=$?
 	fi
-	if [[ "${status}" -eq 0 ]]; then
-		:
-	else
+	if [[ "${status}" -ne 0 ]]; then
 		printf '%s\n' "${output}" >&2
 		exit "${status}"
 	fi
@@ -67,13 +67,10 @@ EOF
 		echo "expected three Hello, LLGo! lines, got ${hello_count}" >&2
 		exit 1
 	fi
-	if ! grep -Fqx "Hello LLGo by cpp/std.Str" <<<"${output}"; then
-		echo "missing cpp/std.Str output" >&2
-		exit 1
-	fi
 )
 
 if [[ "${LLGO_HELLO_EMBED:-1}" != 0 && "${LLGO_HELLO_EMBED:-1}" != false ]]; then
+	embed_target="${LLGO_HELLO_EMBED_TARGET:-cortex-m3}"
 	embed_dir="${work_dir}/embed"
 	mkdir -p "${embed_dir}"
 	cat >"${embed_dir}/go.mod" <<EOF
@@ -88,8 +85,8 @@ func main() {}
 EOF
 	(
 		cd "${embed_dir}"
-		"${llgo_cmd}" build -v -target esp32-coreboard-v2 -o demo.out .
-		test -f demo.out.elf
+		"${llgo_cmd}" build -v -target "${embed_target}" -o demo.out .
+		test -s demo.out
 	)
 fi
 

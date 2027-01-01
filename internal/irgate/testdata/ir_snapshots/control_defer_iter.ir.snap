@@ -11,7 +11,7 @@ bb0:
   %v5 = alloca [8 x i8], align 8
   %v6 = alloca [64 x i8], align 8
   %v7 = alloca [8 x i8], align 8
-  %v8 = alloca [56 x i8], align 8
+  %v8 = alloca [56 x i8], align 16
   call void @"llvm.memset.p0.i64"(ptr align 1 %v2, i8 0, i64 16, i1 false)
   store volatile i64 0, ptr %v5, align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
@@ -281,7 +281,7 @@ bb0:
   %v2 = alloca [64 x i8], align 8
   %v3 = alloca [8 x i8], align 8
   %v4 = alloca [8 x i8], align 8
-  %v5 = alloca [48 x i8], align 8
+  %v5 = alloca [48 x i8], align 16
   store volatile i64 0, ptr %v1, align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
   store i64 0, ptr %v0, align 8
@@ -486,7 +486,7 @@ bb0:
 define hidden i64 @"main.ShowcaseSelectGo"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
 bb0:
   %v0 = alloca [8 x i8], align 8
-  %v1 = alloca [40 x i8], align 8
+  %v1 = alloca [40 x i8], align 16
   %v2 = getelementptr i8, ptr %v1, i64 16
   store ptr null, ptr %v2, align 8
   %v3 = getelementptr i8, ptr %v1, i64 24
@@ -567,7 +567,7 @@ bb2:
   call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br i1 %v43, label %bb3, label %bb4
 bb3:
-  %v44 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v44 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 24, ptr @"main.$1$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v45 = getelementptr inbounds i8, ptr %v44, i64 0
   store ptr %v41, ptr %v45, align 8
   %v46 = ptrtoint ptr @"main.ShowcaseSelectGo$resume" to i64

@@ -1,6 +1,8 @@
 package goir
 
 import (
+	"math"
+
 	"github.com/xgo-dev/llgo/internal/bincodec"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
@@ -107,13 +109,13 @@ func decodeFuncBody(
 		out := make([]Edge, n)
 		for i := range n {
 			eb, ei := d.ReadUvarint(), d.ReadUvarint()
-			if d.Err() == nil && eb >= uint64(nBlocks) {
-				d.Failf("%s block %d out of range", kind, eb)
+			if d.Err() == nil && (eb >= uint64(nBlocks) || ei > math.MaxInt32) {
+				d.Failf("%s edge (%d,%d) out of range", kind, eb, ei)
 			}
 			if d.Err() != nil {
 				return nil
 			}
-			out[i] = Edge{b: ssa.BlockID(eb), i: int(ei)}
+			out[i] = Edge{b: ssa.BlockID(eb), i: int32(ei)}
 		}
 		return out
 	}

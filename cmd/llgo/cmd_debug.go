@@ -271,11 +271,15 @@ func runDebug(preWorkDir string, args []string, stdin io.Reader, stdout, stderr 
 		pos = []string{"."}
 	}
 
-	// Default to preserving DWARF unless user explicitly suppressed it.
+	// Default to -O0 and preserving DWARF unless user explicitly overrode them.
 	cfg, err := fl.toBuildConfigWithEnv(wd, false, fileEnv)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo debug: %v\n", err)
 		return 1
+	}
+	if !fl.hasExplicitOpt() {
+		cfg.OptLevel = build.OptO0
+		cfg.OptLevelAutoPGO = false
 	}
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
 	if !ldSpec.StripDebugSet && cfg.DebugArtifact == build.DebugArtifactDefault {

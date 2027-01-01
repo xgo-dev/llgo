@@ -2,10 +2,8 @@
 
 package runtime
 
-import "unsafe"
-
-// Pure-Go sweep, span reclamation, adaptive GOGC trigger pacing, and
-// multi-M cooperative STW GC entrypoints.
+// Unified sweepGen sweep control, idle-span pool management, adaptive GOGC
+// trigger pacing, and GC cycle entrypoints.
 
 const (
 	gcMinTargetNative       uint64 = 4 << 20  // 4 MiB minimum trigger on native (matches Go runtime floor)
@@ -17,7 +15,11 @@ const (
 	gcIdleWarmMinFreestanding   uint64 = 32 << 10  // 32 KiB bounded idle headroom on compact bare metal
 	gcIdleWarmMaxFreestanding   uint64 = 32 << 10  // 32 KiB hard warm cap
 	gcIdleAgedFloorFreestanding uint64 = 8 << 10   // 8 KiB steady-state floor after >=2 idle cycles
-	gcScavBatchCap              uint32 = 32        // Cap per-cycle madvise batch so STW #2 never stalls
+	gcScavGroupCap              uint32 = 32        // Cap per-cycle madvise count to keep latency smooth
+	gcDeadDetachSpans           uint32 = 64        // Compact gcSpanIdx and unmap dead spans in groups of 64 spans
+	gcDeadDetachBytes           uint64 = 4 << 20   // Or every 4 MiB of dead spans
+	gcAssistFullSpanCap         int    = 64        // Max consecutive full spans swept per single refill call
+	gcBgSweepSliceCap           int    = 16        // Spans swept per background worker slice before re-checking runq
 )
 
 var (
@@ -28,9 +30,9 @@ var (
 	gcTotalAllocs     uint64 // Cumulative allocated objects
 	_gcCounterPad     [128]byte
 	gcStatsLock       rtMutex // Leaf lock serializing per-M counter flushes, TLAB rollbacks, and MemStats reads
-	gcFreedObjects    uint64  // Cumulative reclaimed objects
-	gcNumCycles       uint64  // Completed GC cycles
-	gcNumForcedCycles uint64  // Completed forced GC cycles (runtime.GC / debug.FreeOSMemory)
+	gcFreedObjects    uint64  // Atomic cumulative reclaimed objects
+	gcNumCycles       uint64  // Atomic completed GC cycles
+	gcNumForcedCycles uint64  // Atomic completed forced GC cycles (runtime.GC / debug.FreeOSMemory)
 	gcOSHeapBytes     uint64  // Mapped OS bytes across active GC spans
 	gcLiveSpans       uint64  // Active small + large spans
 	gcFreedSpans      uint64  // Cumulative empty spans reclaimed
@@ -41,7 +43,74 @@ var (
 	gcHeapCapacity    uintptr // bare-metal heap window; 0 on hosts/unbounded
 	gcDeadSpans       *gcSpan
 	gcDeadSpanBytes   uint64
+	gcDeadSpanCount   uint32
+
+	// Unified sweepGen concurrent sweep state machine.
+	gcSweepGen            uint32 = 2 // Atomic even generation; flipped += 2 in O(1) inside STW
+	gcUnsweptSmallMask    uint64     // Atomic bitmask over 48 small bins with unswept spans in old parity
+	gcUnsweptLargeFlag    uint32     // Atomic: 1 iff gcLargeAll[oldIdx] is non-empty
+	gcSweepInFlight       uint32     // Atomic count of spans currently being swept outside gcHeapLock
+	gcSweepIdleTrimNeeded uint32     // Atomic: 1 once STW flips sweepGen until end-of-cycle idle trim runs
+	gcSweepBgActive       uint32     // Atomic: 1 while a background sweep worker holds a slice
+	gcMarksClean          uint32     // Atomic: 1 once all spans are swept with markBits == 0
+	gcCycleMarkedBytes    uint64     // Atomic exact marked live bytes accumulated during active mark cycle
 )
+
+//go:nosplit
+func gcSweepCurIdx(sg uint32) int { return int((sg >> 1) & 1) }
+
+//go:nosplit
+func gcSweepOldIdx(sg uint32) int { return int(((sg >> 1) & 1) ^ 1) }
+
+//go:nosplit
+func gcHasPendingSweepWork() bool {
+	return rtAtomicLoadRelaxed64(&gcUnsweptSmallMask) != 0 ||
+		rtAtomicLoadRelaxed32(&gcUnsweptLargeFlag) != 0 ||
+		rtAtomicLoadRelaxed32(&gcSweepInFlight) != 0 ||
+		rtAtomicLoadRelaxed32(&gcSweepIdleTrimNeeded) != 0
+}
+
+//go:nosplit
+func gcHasPendingBgSweep() bool {
+	if rtAtomicLoadRelaxed32(&gcPhase) != gcPhaseOff {
+		return false
+	}
+	if rtAtomicLoadRelaxed32(&gcSweepBgActive) != 0 {
+		return false
+	}
+	return rtAtomicLoadRelaxed64(&gcUnsweptSmallMask) != 0 ||
+		rtAtomicLoadRelaxed32(&gcUnsweptLargeFlag) != 0 ||
+		rtAtomicLoadRelaxed32(&gcSweepIdleTrimNeeded) != 0
+}
+
+//go:nosplit
+func gcIdleWarmBudget() uint64 {
+	pct := gcEffectivePercent()
+	live := rtAtomicLoad64(&gcLiveBytes)
+	var budget uint64
+	if pct > 0 {
+		const maxU64 = ^uint64(0)
+		p := uint64(pct)
+		if live > maxU64/p {
+			budget = gcIdleWarmMaxBytes
+		} else {
+			budget = (live * p) / 100
+		}
+	} else {
+		budget = live >> 1
+	}
+	minWarm, maxWarm := gcIdleWarmMinBytes, gcIdleWarmMaxBytes
+	if gcCompactSmallSpanBytes != 0 {
+		minWarm, maxWarm = gcIdleWarmMinFreestanding, gcIdleWarmMaxFreestanding
+	}
+	if budget < minWarm {
+		budget = minWarm
+	}
+	if budget > maxWarm {
+		budget = maxWarm
+	}
+	return gcMemLimitClampIdleBudgetLocked(budget)
+}
 
 //go:nosplit
 func gcUpdateTrigger() {
@@ -59,7 +128,7 @@ func gcUpdateTrigger() {
 		}
 	} else {
 		base := rtAtomicLoad64(&gcMarkedBytes)
-		if base == 0 && gcNumCycles == 0 {
+		if base == 0 && rtAtomicLoad64(&gcNumCycles) == 0 {
 			base = live
 		}
 		pct := uint64(curPct)
@@ -120,6 +189,7 @@ func gcQueueDeadSpan(sp *gcSpan) {
 	sp.poolNext = gcDeadSpans
 	gcDeadSpans = sp
 	gcDeadSpanBytes += uint64(sp.spanBytes)
+	gcDeadSpanCount++
 }
 
 //go:nosplit
@@ -131,13 +201,9 @@ func gcReleaseSmallSpan(sp *gcSpan) {
 	sp.dirty = 1
 	sp.idleCycles = 0
 	sp.scavenged = 0
-	if !gcIsNativeOS() {
-		if gcCompactSmallSpanBytes == 0 {
-			if sp.spanBytes == gcSmallSpan4K {
-				sp.poolNext = gcIdleSmall4K
-				gcIdleSmall4K = sp
-				gcIdleSmall4KCount++
-			} else if sp.spanBytes == gcSmallSpan16K {
+	if gcCompactSmallSpanBytes == 0 {
+		if !gcIsNativeOS() {
+			if sp.spanBytes == gcSmallSpan16K {
 				sp.poolNext = gcIdleSmall16K
 				gcIdleSmall16K = sp
 				gcIdleSmall16KCount++
@@ -148,19 +214,13 @@ func gcReleaseSmallSpan(sp *gcSpan) {
 			}
 			return
 		}
-		if sp.spanBytes == gcSmallSpan4K && gcIdleSmall4KCount < gcBaremetalIdle4KCap {
-			sp.poolNext = gcIdleSmall4K
-			gcIdleSmall4K = sp
-			gcIdleSmall4KCount++
-			return
-		}
-		if sp.spanBytes == gcSmallSpan16K && gcIdleSmall16KCount < gcBaremetalIdle16KCap {
+		if sp.spanBytes == gcSmallSpan16K && gcIdleSmall16KCount < gcNativeIdle16KCap {
 			sp.poolNext = gcIdleSmall16K
 			gcIdleSmall16K = sp
 			gcIdleSmall16KCount++
 			return
 		}
-		if sp.spanBytes == gcSmallSpan64K && gcIdleSmall64KCount < gcBaremetalIdle64KCap {
+		if sp.spanBytes == gcSmallSpan64K && gcIdleSmall64KCount < gcNativeIdle64KCap {
 			sp.poolNext = gcIdleSmall64K
 			gcIdleSmall64K = sp
 			gcIdleSmall64KCount++
@@ -169,13 +229,19 @@ func gcReleaseSmallSpan(sp *gcSpan) {
 		gcQueueDeadSpan(sp)
 		return
 	}
-	if sp.spanBytes == gcSmallSpan16K && gcIdleSmall16KCount < gcNativeIdle16KCap {
+	if sp.spanBytes == gcSmallSpan4K && gcIdleSmall4KCount < gcBaremetalIdle4KCap {
+		sp.poolNext = gcIdleSmall4K
+		gcIdleSmall4K = sp
+		gcIdleSmall4KCount++
+		return
+	}
+	if sp.spanBytes == gcSmallSpan16K && gcIdleSmall16KCount < gcBaremetalIdle16KCap {
 		sp.poolNext = gcIdleSmall16K
 		gcIdleSmall16K = sp
 		gcIdleSmall16KCount++
 		return
 	}
-	if sp.spanBytes == gcSmallSpan64K && gcIdleSmall64KCount < gcNativeIdle64KCap {
+	if sp.spanBytes == gcSmallSpan64K && gcIdleSmall64KCount < gcBaremetalIdle64KCap {
 		sp.poolNext = gcIdleSmall64K
 		gcIdleSmall64K = sp
 		gcIdleSmall64KCount++
@@ -205,10 +271,12 @@ func gcDetachDeadSpansLocked() *gcSpan {
 	deadList := gcDeadSpans
 	if deadList == nil {
 		gcDeadSpanBytes = 0
+		gcDeadSpanCount = 0
 		return nil
 	}
 	gcDeadSpans = nil
 	gcDeadSpanBytes = 0
+	gcDeadSpanCount = 0
 	gcCompactSpanIdx()
 	for sp := deadList; sp != nil; sp = sp.poolNext {
 		bytes := uint64(sp.spanBytes)
@@ -219,6 +287,28 @@ func gcDetachDeadSpansLocked() *gcSpan {
 		}
 	}
 	return deadList
+}
+
+// gcFreeDetachedSpansNoSTW returns dead spans to the OS outside gcHeapLock
+// without hitting STW safepoints (safe from rtAllocZeroed, ReadMemStats, and
+// pre-handoff allocator paths).
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func gcFreeDetachedSpansNoSTW(deadList *gcSpan) {
+	if deadList == nil {
+		return
+	}
+	var tail *gcSpan
+	for sp := deadList; sp != nil; sp = sp.poolNext {
+		osFreePages(sp.base, sp.spanBytes)
+		tail = sp
+	}
+	gcHeapLock.lock()
+	tail.poolNext = gcFreeSpanHdrs
+	gcFreeSpanHdrs = deadList
+	gcHeapLock.unlock()
 }
 
 // gcFreeDetachedSpansUnlocked returns dead spans to the OS outside gcHeapLock/STW.
@@ -298,11 +388,13 @@ func gcDrainIdleSpans() {
 	gcDrainIdleLargeLocked()
 }
 
-// gcScavengeAllIdleUnlocked drains all idle spans under gcHeapLock and returns
-// their pages to the OS strictly OUTSIDE gcHeapLock (used by debug.FreeOSMemory).
+// gcScavengeAllIdleUnlocked finishes any remaining unswept spans, drains all
+// idle spans under gcHeapLock, and returns their pages to the OS strictly
+// OUTSIDE gcHeapLock (used by debug.FreeOSMemory).
 //
 //go:nosplit
 func gcScavengeAllIdleUnlocked() {
+	gcSweepAllRemainingSTW()
 	gcHeapLock.lock()
 	var deadList *gcSpan
 	if rtAtomicLoad32(&gcPhase) == gcPhaseOff {
@@ -315,11 +407,7 @@ func gcScavengeAllIdleUnlocked() {
 }
 
 // gcTrimIdlePoolLocked applies adaptive warm-headroom trimming and idle-cycle
-// aging to one idle span list during STW sweep. Excess or aged (>= 2 cycles)
-// idle spans are queued onto gcDeadSpans for unlocked osFreePages; single-cycle
-// idle spans beyond the steady-state floor are detached onto scavOut for
-// unlocked osScavengePages. Parameters are passed and returned by value so
-// zero stack variables escape inside //go:nosplit gcSweepAll.
+// aging to one idle span list once a sweep cycle completes.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -348,7 +436,7 @@ func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *
 				agedFloor -= sz
 				warmBudget -= sz
 				sp.idleCycles++
-			} else if gcIsNativeOS() && sp.scavenged == 0 && scavCount < gcScavBatchCap {
+			} else if gcIsNativeOS() && sp.scavenged == 0 && scavCount < gcScavGroupCap {
 				warmBudget -= sz
 				sp.idleCycles++
 				sp.poolNext = scavOut
@@ -377,173 +465,48 @@ func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *
 	return kept, warmBudget, agedFloor, scavOut, scavCount
 }
 
-// gcSweepAll sweeps all small and large spans during STW without performing
-// any OS page-free or madvise syscalls. Returns detached (deadList, scavList)
-// for unlocked OS memory reclamation after gcStartTheWorld.
+// gcStartSweepSTW flips gcSweepGen in O(1) inside STW so all spans from the
+// completed mark cycle become lazily and concurrently sweepable immediately
+// after gcStartTheWorld without scanning, zeroing, or freeing spans inside STW.
 //
 //go:nosplit
 //go:nowritebarrierrec
-func gcSweepAll() (*gcSpan, *gcSpan) {
+func gcStartSweepSTW() {
 	gcFlushAllTLABs()
 	for c := 0; c < gcNumSizeClasses; c++ {
 		gcPartialSpans[c][0] = nil
 		gcPartialSpans[c][1] = nil
 	}
 
-	// 1. Sweep all small spans: fast-reclaim 100%-dead spans without per-slot
-	//    zeroing, scrub only dead slots of surviving partial spans, and push
-	//    partial spans onto the class partial list.
-	for sp := gcSmallSpans; sp != nil; {
-		next := sp.allNext
-		sp.partPrev = nil
-		sp.partNext = nil
-		sp.inPartial = 0
-
-		var anyMarked uint64
-		for w := uint8(0); w < sp.bitmapW; w++ {
-			anyMarked |= sp.markBits[w]
-		}
-		if anyMarked == 0 {
-			if sp.nalloc > 0 {
-				freed := sp.nalloc
-				gcFreedObjects += uint64(freed)
-				freedBytes := uint64(freed) * uint64(sp.elemSize)
-				if gcLiveBytes >= freedBytes {
-					gcLiveBytes -= freedBytes
-				} else {
-					gcLiveBytes = 0
-				}
-				sp.nalloc = 0
-			}
-			for w := uint8(0); w < sp.bitmapW; w++ {
-				sp.allocBits[w] = 0
-			}
-			gcUnlinkSpan(&gcSmallSpans, sp)
-			gcReleaseSmallSpan(sp)
-			if gcLiveSpans > 0 {
-				gcLiveSpans--
-			}
-			gcFreedSpans++
-			sp = next
-			continue
-		}
-
-		var freed uint16
-		firstFreed := sp.nelems
-		for w := uint8(0); w < sp.bitmapW; w++ {
-			marked := sp.markBits[w]
-			dead := sp.allocBits[w] &^ marked
-			sp.allocBits[w] = marked
-			sp.markBits[w] = 0
-			for dead != 0 {
-				bit := gcTrailingZeros64(dead)
-				dead &^= uint64(1) << uint64(bit)
-				slotIdx := (uint16(w) << 6) + bit
-				if sp.noscan == 0 {
-					memclrNoHeapPointers(unsafe.Add(sp.base, uintptr(slotIdx)*sp.elemSize), sp.elemSize)
-				}
-				freed++
-				if slotIdx < firstFreed {
-					firstFreed = slotIdx
-				}
-			}
-		}
-
-		if freed > 0 {
-			if sp.nalloc >= freed {
-				sp.nalloc -= freed
-			} else {
-				sp.nalloc = 0
-			}
-			gcFreedObjects += uint64(freed)
-			freedBytes := uint64(freed) * uint64(sp.elemSize)
-			if gcLiveBytes >= freedBytes {
-				gcLiveBytes -= freedBytes
-			} else {
-				gcLiveBytes = 0
-			}
-		}
-
-		if sp.nalloc == 0 {
-			gcUnlinkSpan(&gcSmallSpans, sp)
-			gcReleaseSmallSpan(sp)
-			if gcLiveSpans > 0 {
-				gcLiveSpans--
-			}
-			gcFreedSpans++
-		} else if sp.nalloc < sp.nelems {
-			if sp.noscan == 0 {
-				if sp.dirty != 0 {
-					if uintptr(sp.bumpCur) < uintptr(sp.bumpEnd) {
-						memclrNoHeapPointers(sp.bumpCur, uintptr(sp.bumpEnd)-uintptr(sp.bumpCur))
-					}
-					sp.dirty = 0
-				}
-			} else if freed > 0 {
-				sp.dirty = 1
-			}
-			sp.bumpCur = nil
-			sp.bumpEnd = nil
-			if freed > 0 && firstFreed < sp.freeCur {
-				sp.freeCur = firstFreed
-			} else if sp.freeCur >= sp.nelems {
-				sp.freeCur = 0
-			}
-			gcPushPartialSpan(sp)
-		}
-		sp = next
+	// Exact post-mark live bytes computed during marking.
+	marked := rtAtomicLoad64(&gcCycleMarkedBytes)
+	curLive := rtAtomicLoad64(&gcLiveBytes)
+	if marked > curLive {
+		marked = curLive
 	}
+	rtAtomicStore64(&gcLiveBytes, marked)
+	rtAtomicStore64(&gcMarkedBytes, marked)
 
-	// 2. Sweep all large spans: recycle eligible dead spans into gcIdleLarge
-	//    and queue oversized/overflow spans for batch unregistration.
-	for sp := gcLargeSpans; sp != nil; {
-		next := sp.allNext
-		marked := (sp.markBits[0] & 1) != 0
-		sp.markBits[0] = 0
-		if !marked {
-			sp.allocBits[0] = 0
-			sp.nalloc = 0
-			gcFreedObjects++
-			bytes := sp.spanBytes
-			if gcLiveBytes >= uint64(bytes) {
-				gcLiveBytes -= uint64(bytes)
-			} else {
-				gcLiveBytes = 0
-			}
-			gcUnlinkSpan(&gcLargeSpans, sp)
-			gcReleaseLargeSpan(sp)
-			if gcLiveSpans > 0 {
-				gcLiveSpans--
-			}
-			gcFreedSpans++
-		}
-		sp = next
-	}
-
-	var scavList *gcSpan
-	if gcShouldTrimIdleSpans() {
-		warmBudget := gcIdleWarmBudget()
-		if gcLiveBytes == 0 || warmBudget == 0 {
-			gcDrainIdleSpans()
-		} else {
-			agedFloor := gcIdleAgedFloorByte
-			if gcCompactSmallSpanBytes != 0 {
-				agedFloor = gcIdleAgedFloorFreestanding
-			}
-			if gcMemLimitUnderPressureLocked() {
-				agedFloor = 0
-			} else if agedFloor > warmBudget {
-				agedFloor = warmBudget
-			}
-			var scavCount uint32
-			warmBudget, agedFloor, scavList, scavCount = gcTrimIdleLargeLocked(warmBudget, agedFloor, scavList, scavCount)
-			gcIdleSmall64KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall64K, warmBudget, agedFloor, scavList, scavCount)
-			gcIdleSmall16KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall16K, warmBudget, agedFloor, scavList, scavCount)
-			gcIdleSmall4KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall4K, warmBudget, agedFloor, scavList, scavCount)
+	nextSG := rtAtomicLoad32(&gcSweepGen) + 2
+	oldIdx := gcSweepOldIdx(nextSG)
+	var mask uint64
+	for b := 0; b < gcNumBins; b++ {
+		if gcSmallAll[oldIdx][b] != nil {
+			mask |= uint64(1) << uint(b)
 		}
 	}
-	rtAtomicStore64(&gcMarkedBytes, gcLiveBytes)
-	return gcDetachDeadSpansLocked(), scavList
+	rtAtomicStore64(&gcUnsweptSmallMask, mask)
+	if gcLargeAll[oldIdx] != nil {
+		rtAtomicStore32(&gcUnsweptLargeFlag, 1)
+	} else {
+		rtAtomicStore32(&gcUnsweptLargeFlag, 0)
+	}
+	rtAtomicStore32(&gcSweepInFlight, 0)
+	rtAtomicStore32(&gcSweepIdleTrimNeeded, 1)
+	rtAtomicStore32(&gcMarksClean, 0)
+	// SeqCst publication establishes release/acquire happens-before from STW
+	// (and all stopped mutators) to every concurrent sweeper loading gcSweepGen.
+	rtAtomicStoreSeq32(&gcSweepGen, nextSG)
 }
 
 // rtGCBeginMarkLocked enters gcPhaseMark assuming gcInProgress == 1 is
@@ -552,10 +515,14 @@ func gcSweepAll() (*gcSpan, *gcSpan) {
 //go:nosplit
 //go:nowritebarrierrec
 func rtGCBeginMarkLocked() {
+	gcSweepAllRemaining()
 	rtSysmonQuiesceForGC()
 	gcFlushAllTLABs()
+	rtAtomicStore64(&gcCycleMarkedBytes, 0)
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseMark)
-	gcClearAllMarks()
+	if rtAtomicXchg32(&gcMarksClean, 0) == 0 {
+		gcClearAllMarks()
+	}
 	gcMarkReset()
 	gcScanAllRoots()
 	gcDrainMarkStack()
@@ -573,11 +540,14 @@ func rtGCBeginMark() {
 	rtGCBeginMarkLocked()
 }
 
-// rtGCEndMarkAndSweep drains write-barrier marks, processes finalizers, sweeps
-// all spans, updates pacer thresholds, and frees detached OS pages unlocked.
+// rtGCEndMarkAndSweep drains write-barrier marks, processes finalizers, starts
+// sweep, updates pacer thresholds, and completes sweep (used by standalone WB tests).
 //
 //go:nosplit
-func rtGCEndMarkAndSweep() { rtGCEndMarkAndSweepImpl(false, 0) }
+func rtGCEndMarkAndSweep() {
+	rtGCEndMarkAndSweepImpl(false, 0)
+	gcSweepAllRemaining()
+}
 
 //go:nosplit
 //go:nowritebarrierrec
@@ -592,20 +562,18 @@ func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
 	gcStackObjReset()
 	gcMProfSweep()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
-	deadList, scavList := gcSweepAll()
+	gcStartSweepSTW()
 	extraMarks := gcMarkDetachExtraChunks()
 	allGPtr, allGOSB := rtAllGDetachOS()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
 	gcRecordCycleEnd(forced)
 	if startNs > 0 {
-		gcLimiterRecordCycle(startNs, osNanotime(), gcNumCycles, forced)
+		gcLimiterRecordCycle(startNs, osNanotime(), rtAtomicLoad64(&gcNumCycles), forced)
 	}
 	gcUpdateTrigger()
 	rtAtomicStoreSeq32(&gcInProgress, 0)
 	gcMarkFreeDetachedChunks(extraMarks)
 	rtAllGFreeDetachedOS(allGPtr, allGOSB)
-	gcFreeDetachedSpansUnlocked(deadList)
-	gcScavengeDetachedSpansUnlocked(scavList)
 }
 
 var (
@@ -638,6 +606,9 @@ func gcCollectImpl(fromExplicit bool) {
 			startNs := osNanotime()
 			rtGCBeginMarkLocked()
 			rtGCEndMarkAndSweepImpl(fromExplicit, startNs)
+			if fromExplicit {
+				gcSweepAllRemaining()
+			}
 			gcScheduleFinalizers()
 			return
 		} else {
@@ -655,6 +626,7 @@ func gcCollect() { gcCollectImpl(false) }
 func rtRunGC() {
 	prevQueued := gcFinQueuedSnapshot()
 	gcCollectImpl(true)
+	gcSweepAllRemainingSTW()
 	for rtAtomicLoadSeq32(&gcScavengeInFlight) != 0 {
 		gcSTWCheck()
 		gcConcYield(rtCurrentM())

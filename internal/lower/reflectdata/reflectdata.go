@@ -72,15 +72,20 @@ type Options struct {
 	// reachable in closed-world IPA so demand-driven UncommonType tables never
 	// emit references to IPA-pruned functions.
 	MethodCallable func(sym string) bool
-	// OpenWorldTypelinks retains all emitted data types in $typelinks (used for
-	// dynamic plugin hosts and direct external reflect.typelinks callers).
+	// OpenWorldTypelinks retains declared named types and reflect-reachable
+	// composites in $typelinks (used for dynamic plugin hosts, shared stdlib
+	// objects, and direct external reflect.typelinks callers).
 	OpenWorldTypelinks bool
+	// SharedStd marks packages compiled under the KeepAllSafeStd shared-stdlib
+	// cache policy (whose object artifacts must stay entry-independent).
+	SharedStd bool
 	// DemandDriven restricts RTTI descriptor and itable emission to types
-	// reachable from LiveFuncs, reflect-visible types, and their transitive
-	// descriptor children (disabled automatically when OpenWorldTypelinks is set).
-	DemandDriven bool
-	LiveFuncs    map[string]bool
-	Target       *target.Spec
+	// reachable from LiveFuncs, package-owned named types (under OpenWorld),
+	// reflect-visible types, and their transitive descriptor children.
+	DemandDriven  bool
+	LiveFuncs     map[string]bool
+	PrunedGlobals map[string]bool
+	Target        *target.Spec
 	// GoVersion selects Go-version-specific RTTI ABI layouts (Go 1.24-1.26 vs
 	// Go 1.27+ abi.MapType and Go 1.24-1.25 KindDirectIface vs Go 1.26+
 	// TFlagDirectIface). Defaults to the host Go minor version when empty.
@@ -120,6 +125,7 @@ const (
 	tflagNamed         uint8 = 1 << 2
 	tflagRegularMemory uint8 = 1 << 3
 	tflagDirectIface   uint8 = 1 << 5 // Used in TFlag on Go 1.26+
+	tflagNotInHeap     uint8 = 1 << 7 // LLGo private high bit (Go 1.24-1.27 uses bits 0..5)
 
 	abiMapGroupSlots     int64  = 8
 	abiMapMaxKeyBytes    int64  = 128
@@ -198,6 +204,7 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 			return err
 		}
 	} else {
+		e.recordExplicitRTTIAuxUses()
 		for i := range pkg.NumTypes() {
 			id := goir.TypeID(i)
 			if t := pkg.Type(id); isDataType(t) {
@@ -263,6 +270,10 @@ type emitter struct {
 	demandQueue          []goir.Type
 	demandHead           int
 	demandQueued         map[goir.TypeID]bool
+	foreignCalledPkgs    map[string]bool
+	typelinkOwned        map[goir.TypeID]bool
+	explicitRTTIAuxUsed  map[goir.TypeID]bool
+	curEnqueueOwned      bool
 	scannedLiveFuncs     map[string]bool
 	liveFuncs            map[string]bool
 	byRecvTypes          map[string][]goir.Type
@@ -294,7 +305,7 @@ func newEmitter(pkg *goir.Package, cgu *lir.CGU, opts Options) *emitter {
 		cgu:               cgu,
 		tm:                opts.Types,
 		opts:              opts,
-		summary:           pkg.Summary(),
+		summary:           pkg.SummaryView(),
 		pkgNames:          pkg.PkgNames(),
 		goMinor:           resolveGoMinor(opts.GoVersion),
 		callConv:          typelayout.LowerCallConv(opts.CallConv),
@@ -449,14 +460,24 @@ func (e *emitter) addGlobalIfNew(g lir.Global) {
 }
 
 func (e *emitter) emitABINameGlobal(_, name, tag string, exported, embedded bool) string {
+	return e.emitABINameGlobalWithPkg(name, tag, "", exported, embedded)
+}
+
+func (e *emitter) emitABINameGlobalWithPkg(name, tag, pkgPath string, exported, embedded bool) string {
 	e.ensureTypes()
-	raw := encodeABIName(name, tag, exported, embedded)
+	raw := encodeABINameWithPkg(name, tag, pkgPath, exported, embedded)
 	sum := sha256.Sum256(raw)
 	sym := "rtti.name." + hex.EncodeToString(sum[:12])
 	if !e.seenGlobals[sym] {
 		e.addGlobalIfNew(lir.Global{
-			Sym: sym, TypeID: e.cgu.AddArrayType(e.i8T, int64(len(raw))),
-			Linkage: lir.LinkOnceODR, Vis: lir.VisHidden, Const: true, Align: 1, Data: raw,
+			Sym:         sym,
+			TypeID:      e.cgu.AddArrayType(e.i8T, int64(len(raw))),
+			Linkage:     lir.LinkOnceODR,
+			Vis:         lir.VisHidden,
+			Const:       true,
+			UnnamedAddr: true,
+			Align:       1,
+			Data:        raw,
 		})
 	}
 	return sym

@@ -11,7 +11,32 @@ import (
 // descriptors (PtrBytes == 0) cannot be treated as identical/assignable to Go
 // closure funcvals (PtrBytes > 0) by reflect.Type.AssignableTo / Value.Set.
 func (fl *funcLowerer) emitReflectEntryHook(bi int, gb goir.Block) {
-	if bi != 0 || fl.pl.pkg.PkgPath() != "reflect" || fl.goFn.Sym() != "reflect.haveIdenticalUnderlyingType" {
+	if bi != 0 || fl.pl.pkg.PkgPath() != "reflect" {
+		return
+	}
+	if fl.goFn.Sym() == "(*reflect.abiSeq).regAssign" &&
+		fl.pl.opts.Target != nil && fl.pl.opts.Target.IsWasm() &&
+		fl.pl.opts.Target.PtrSize() < fl.pl.opts.Target.WordSize() &&
+		!fl.lsig.hasSRet && len(fl.lsig.sig.Results) == 1 && fl.lsig.sig.Results[0] == fl.tl.i1T {
+		// On Wasm32 (PtrSize=4, WordSize=8, intArgRegs=0), unmodified GOROOT
+		// reflect.(*abiSeq).regAssign passes 4-byte //llgo:cdecl func types to
+		// assignIntN(..., size=4, ptrMap=1), which panics before checking
+		// intArgRegs == 0. Because Wasm has zero argument registers, any
+		// non-zero-sized type cannot be register-assigned and must return false.
+		if tParam, ok := fl.findGoParamLIR(gb, 1); ok {
+			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordAlign, "", tParam)
+			zero := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
+			nonZero := fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", sz, zero)
+			bFail := fl.lirFn.AddBlock()
+			bCont := fl.lirFn.AddBlock()
+			fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{nonZero}, []ssa.BlockID{bFail, bCont})
+			falseV := fl.lirFn.AddValue(bFail, lir.OpConstInt, fl.tl.i1T, 0, "")
+			fl.lirFn.SetBlock(bFail, lir.BlockRet, []ssa.ValueID{falseV}, nil)
+			fl.curBlk = bCont
+		}
+		return
+	}
+	if fl.goFn.Sym() != "reflect.haveIdenticalUnderlyingType" {
 		return
 	}
 	if fl.pl.opts.Target != nil && (fl.pl.opts.Target.IsFreestanding() || fl.pl.opts.Target.IsWasm()) {
@@ -46,6 +71,17 @@ func (fl *funcLowerer) emitReflectRetHook(gb goir.Block) {
 		return
 	}
 	if gb.NumControls() < 1 {
+		return
+	}
+	// Never fire on coroutine suspend exits (OpCoroSuspend + OpUndef return):
+	// the function is suspending, not returning a frametype, and passing an
+	// undef/coroFrame register to rtRecordReflectFuncLayout dereferences garbage.
+	for vi := range gb.NumValues() {
+		if gb.Value(vi).Op() == goir.OpCoroSuspend {
+			return
+		}
+	}
+	if ctrl := gb.Control(0); ctrl == ssa.NoValue || fl.goFn.Value(ctrl).Op() == goir.OpUndef {
 		return
 	}
 	ftParam, ok := fl.findGoParamLIR(fl.goFn.BlockAt(0), 0)

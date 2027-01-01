@@ -9,7 +9,15 @@ from dataclasses import dataclass, field, replace
 from typing import List, Optional, Set, Dict, Any
 import lldb
 import llgo_plugin
-from llgo_plugin import log
+
+
+def log(*args, **kwargs):
+    fn = getattr(llgo_plugin, "log", None)
+    if fn is not None:
+        fn(*args, **kwargs)
+    else:
+        kwargs.setdefault("flush", True)
+        print(*args, **kwargs)
 
 
 class LLDBTestException(Exception):
@@ -205,7 +213,7 @@ TEST_CASES = [
         ("text", '"hello"'),
         ("empty", '""'),
         ("binary", r'"a\x00b"'),
-        ("unicodeText", '"世界"'),
+        ("unicodeText", '"\u4e16\u754c"'),
         ("invalid", r'"\xff"'),
         ("nilInts", "[]int{}"),
         ("emptyInts", "[]int{}"),
@@ -214,7 +222,7 @@ TEST_CASES = [
         ("text", '"hello"', "summary"),
         ("empty", '""', "summary"),
         ("binary", r'"a\x00b"', "summary"),
-        ("unicodeText", '"世界"', "summary"),
+        ("unicodeText", '"\u4e16\u754c"', "summary"),
         ("longUnicode", '"' + "a" * 255 + '"...', "summary"),
         ("invalid", r'"\xff"', "summary"),
         ("namedText", '"named"', "summary"),
@@ -435,7 +443,7 @@ class LLDBDebugger:
                 llgo_plugin.inspect_target(self.target) is target_info):
             raise LLDBTestException("Offline LLGo target inspection was cached")
         if (target_info.schema_version != 1 or
-                target_info.runtime_layout_version != 2 or
+                target_info.runtime_layout_version != 4 or
                 target_info.record_version != 1 or
                 target_info.llgo_abi_version != 1):
             raise LLDBTestException(
@@ -1053,7 +1061,7 @@ def print_test_results(results: TestResults) -> None:
 
 
 def print_test_result(result: TestResult, verbose: bool) -> None:
-    status_symbol = "✓" if result.status == 'pass' else "✗"
+    status_symbol = "\u2713" if result.status == 'pass' else "\u2717"
     status_text = "Pass" if result.status == 'pass' else "Fail"
     test = result.test
 

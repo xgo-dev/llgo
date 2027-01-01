@@ -231,7 +231,7 @@ func gcProcessFinalizersImpl() {
 			e := gcFinEntryAt(gcFinPtr, i)
 			if e.kind == gcFinKindFinalizer && e.objBase != nil {
 				if sp, slot, _, ok := gcFindObject(e.objBase); ok && (sp.markBits[slot>>6]&(uint64(1)<<uint64(slot&63))) == 0 {
-					gcScanObjectSlot(sp, slot)
+					gcScanObjectSlot(sp, uint32(slot))
 					scannedChildren = true
 				}
 			}

@@ -427,23 +427,23 @@ func (fl *funcLowerer) scanAndAllocEntrySlots(b0 ssa.BlockID, rpo []ssa.BlockID)
 	fl.finishSingleBodyAggSlotCoalesce(deferredAggLoads, coalescedAggLoad, allocSlot)
 
 	if sharedSRet != ssa.NoValue && maxSharedSRet > 0 {
-		fl.lirFn.Value(sharedSRet).AuxInt = maxSharedSRet
+		fl.lirFn.SetValueAuxInt(sharedSRet, maxSharedSRet)
 		if maxSharedSRetAlign > 1 {
-			fl.lirFn.Value(sharedSRet).AddFlags(lir.EncodeAlignFlag(maxSharedSRetAlign))
+			fl.lirFn.AddValueFlags(sharedSRet, lir.EncodeAlignFlag(maxSharedSRetAlign))
 		}
 	}
 	if sharedBox != ssa.NoValue && maxSharedBox > 0 {
-		fl.lirFn.Value(sharedBox).AuxInt = maxSharedBox
+		fl.lirFn.SetValueAuxInt(sharedBox, maxSharedBox)
 		if maxSharedBoxAlign > fl.tl.wordSize {
-			fl.lirFn.Value(sharedBox).AddFlags(lir.EncodeAlignFlag(maxSharedBoxAlign))
+			fl.lirFn.AddValueFlags(sharedBox, lir.EncodeAlignFlag(maxSharedBoxAlign))
 		}
 	}
 	if sharedCmp[0] != ssa.NoValue && maxSharedCmp > 0 {
-		fl.lirFn.Value(sharedCmp[0]).AuxInt = maxSharedCmp
-		fl.lirFn.Value(sharedCmp[1]).AuxInt = maxSharedCmp
+		fl.lirFn.SetValueAuxInt(sharedCmp[0], maxSharedCmp)
+		fl.lirFn.SetValueAuxInt(sharedCmp[1], maxSharedCmp)
 		if maxSharedCmpAlign > fl.tl.wordSize {
-			fl.lirFn.Value(sharedCmp[0]).AddFlags(lir.EncodeAlignFlag(maxSharedCmpAlign))
-			fl.lirFn.Value(sharedCmp[1]).AddFlags(lir.EncodeAlignFlag(maxSharedCmpAlign))
+			fl.lirFn.AddValueFlags(sharedCmp[0], lir.EncodeAlignFlag(maxSharedCmpAlign))
+			fl.lirFn.AddValueFlags(sharedCmp[1], lir.EncodeAlignFlag(maxSharedCmpAlign))
 		}
 	}
 
@@ -539,7 +539,7 @@ func (fl *funcLowerer) lowerCoroAllocFrame(v goir.Value) {
 		sz = gc.CoroFrameABIForTarget(fl.tl.wordSize, fl.tl.addrSize).HeaderSize
 	}
 	szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, sz, "")
-	callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrame", szVal)
+	callID := fl.emitCoroAllocCall(szVal)
 	fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 	fl.noWBSet[callID] = true
 	resTypes := fl.dataResultTypes(v)
@@ -677,6 +677,10 @@ func (fl *funcLowerer) computeNoInBounds(rpo []ssa.BlockID) {
 // emitHeapTempAlloc allocates a zeroed GC-managed buffer for an oversized
 // aggregate (> maxStackSlotBytes) at the point of use rather than on the stack.
 func (fl *funcLowerer) emitHeapTempAlloc(blk ssa.BlockID, elemT goir.Type, src goir.Value) ssa.ValueID {
+	if elemT.Valid() && elemT.IsNotInHeap() {
+		fl.recordErr(fl.notInHeapAllocErr(elemT))
+		return fl.lirFn.AddValue(blk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+	}
 	szVal := fl.lirFn.AddValue(blk, lir.OpConstInt, fl.tl.wordT, max(elemT.Size(), 1), "")
 	var callID ssa.ValueID
 	if !elemT.HasPointers() {
@@ -705,6 +709,12 @@ func (fl *funcLowerer) resolveSRetSlot(v goir.Value, ls loweredSig) ssa.ValueID 
 	resTypes := fl.dataResultTypes(v)
 	if len(resTypes) == 1 {
 		return fl.emitHeapTempAlloc(fl.curBlk, resTypes[0], v)
+	}
+	for _, rt := range resTypes {
+		if rt.Valid() && rt.IsNotInHeap() {
+			fl.recordErr(fl.notInHeapAllocErr(rt))
+			return fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+		}
 	}
 	rttiSym := fl.pl.internMultiSRetRTTI(resTypes, ls.sretResultOffset, ls.sretSize)
 	szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, max(ls.sretSize, 1), "")

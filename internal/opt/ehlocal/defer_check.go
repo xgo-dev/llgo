@@ -41,13 +41,6 @@ func (ac *analyzeCtx) validateRecoverDefer(fn goir.Func, rec *deferInfo) (anyTID
 		return 0, ssa.NoValue, false
 	}
 
-	inLoop := make(map[ssa.BlockID]bool)
-	for _, L := range d.Loops() {
-		for _, bid := range L.Blocks {
-			inLoop[bid] = true
-		}
-	}
-
 	recCount := 0
 	var firstRecID ssa.ValueID
 	var firstRecBlk ssa.BlockID
@@ -85,7 +78,7 @@ func (ac *analyzeCtx) validateRecoverDefer(fn goir.Func, rec *deferInfo) (anyTID
 	if recCount == 0 || anyTID == 0 {
 		return 0, ssa.NoValue, false
 	}
-	if recCount == 1 && !inLoop[firstRecBlk] {
+	if recCount == 1 && !d.IsInLoop(firstRecBlk) {
 		singleRecID = firstRecID
 	}
 	return anyTID, singleRecID, true

@@ -45,6 +45,7 @@ type ShardPlanEntry struct {
 	extGlobalIndices  []int    // Extern global / cross-shard TLS indices, sorted by symbol
 	extGlobalIsTLSRef []bool   // Parallel to extGlobalIndices: true when synthesized from TLS def
 	debugSubprogIdxs  []int    // Retained DebugInfo.Subprograms indices
+	debugGlobalIdxs   []int    // Retained DebugInfo.Globals indices
 	crossShardRefs    []string // Sorted unique cross-shard symbols referenced by this shard
 }
 
@@ -63,14 +64,19 @@ func (e ShardPlanEntry) GlobalIndices() []int          { return slices.Clone(e.g
 func (e ShardPlanEntry) DebugSubprogramIndices() []int { return slices.Clone(e.debugSubprogIdxs) }
 func (e ShardPlanEntry) CrossShardRefs() []string      { return slices.Clone(e.crossShardRefs) }
 
-// ShardPlan is an immutable, read-only sharding plan over a verified source CGU.
-// Callers inspect per-shard ContentHash values to query L3 object caches first
-// and invoke MaterializeShard only for cache-miss shards.
+// ShardPlan is a sharding plan over a verified source CGU. Callers inspect
+// per-shard ContentHash values to query L3 object caches first and invoke
+// MaterializeShard (non-destructive) or MaterializeShardMove (single-consumer
+// zero-copy ownership transfer) only for cache-miss shards.
 type ShardPlan struct {
-	src         *CGU
-	bypass      bool
-	entries     []ShardPlanEntry
-	promotedSym map[string]bool
+	src               *CGU
+	bypass            bool
+	entries           []ShardPlanEntry
+	promotedSym       map[string]bool
+	promotedFuncSpecs map[int]FuncSpec
+	replicatedSym     map[string]bool
+	claimed           []atomic.Bool
+	moved             atomic.Bool
 }
 
 func (p *ShardPlan) NumShards() int    { return len(p.entries) }
@@ -87,6 +93,12 @@ func (p *ShardPlan) ScheduleWeight(idx int) int64 { return p.entries[idx].Schedu
 // Materialize clones, remaps, verifies, and freezes shard idx on demand.
 func (p *ShardPlan) Materialize(idx int) (*CGU, error) {
 	return MaterializeShard(p, idx)
+}
+
+// MaterializeMove moves owned functions/globals/debug subprograms for shard idx
+// out of plan.src without deep-cloning function bodies.
+func (p *ShardPlan) MaterializeMove(idx int) (*CGU, error) {
+	return MaterializeShardMove(p, idx)
 }
 
 type plannedUnit struct {
@@ -139,8 +151,9 @@ func makeBypassPlan(cgu *CGU, fc FrozenCGU) (*ShardPlan, error) {
 		cgu.freezeVerified(hash)
 	}
 	return &ShardPlan{
-		src:    cgu,
-		bypass: true,
+		src:     cgu,
+		bypass:  true,
+		claimed: make([]atomic.Bool, 1),
 		entries: []ShardPlanEntry{{
 			Index:            0,
 			ID:               cgu.ID,
@@ -333,7 +346,11 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 	}
 
 	if len(ordinaryUnits) > 0 {
-		k := chooseBucketCount(nRealUnits, opts)
+		ordinaryWeight := 0
+		for _, u := range ordinaryUnits {
+			ordinaryWeight += u.weight
+		}
+		k := chooseBucketCount(nRealUnits, ordinaryWeight, opts)
 		bucketIdxs := make([][]int, k)
 		for _, u := range ordinaryUnits {
 			b := shardBucketForUnit(fc.ID(), u.baseSym, k)
@@ -499,6 +516,15 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 	// 6. Assemble read-only entries and compute exact canonical ContentHashes.
 	entries := make([]ShardPlanEntry, len(shards))
 	scratch := newShardHashScratch(cgu)
+	debugGlobalIdxBySym := buildDebugGlobalIndex(cgu)
+	var promotedFuncSpecs map[int]FuncSpec
+	var replicatedSym map[string]bool
+	if len(repFuncIdxBySym) > 0 {
+		replicatedSym = make(map[string]bool, len(repFuncIdxBySym))
+		for sym := range repFuncIdxBySym {
+			replicatedSym[sym] = true
+		}
+	}
 	for sIdx := range shards {
 		rs := &shards[sIdx]
 		e := ShardPlanEntry{
@@ -548,6 +574,12 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 			for _, sym := range declSyms {
 				if dfi, ok := defFuncIdxBySym[sym]; ok {
 					e.declIndices = append(e.declIndices, dfi)
+					if promotedFuncSpecs == nil {
+						promotedFuncSpecs = make(map[int]FuncSpec)
+					}
+					if _, saved := promotedFuncSpecs[dfi]; !saved {
+						promotedFuncSpecs[dfi] = cgu.Funcs[dfi].Spec
+					}
 				} else if xfi, ok := declFuncIdxBySym[sym]; ok {
 					e.declIndices = append(e.declIndices, xfi)
 				}
@@ -556,7 +588,6 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 		if len(shardCrossRefs[sIdx]) > 0 {
 			e.crossShardRefs = sortedMapKeys(shardCrossRefs[sIdx])
 		}
-
 		subprogs, derr := planShardDebugSubprograms(
 			cgu, rs.id, sIdx, funcToShard, repFuncIdxBySym, shardNeedHelper[sIdx], shardNeedDecl[sIdx],
 		)
@@ -564,6 +595,7 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 			return nil, derr
 		}
 		e.debugSubprogIdxs = subprogs
+		e.debugGlobalIdxs = planShardDebugGlobals(cgu, debugGlobalIdxBySym, e.globalIndices)
 		e.Weight = computePlannedShardWeight(fc, &e, cachedFuncWeight)
 		e.ScheduleWeight = computePlannedShardScheduleWeight(fc, &e, cachedFuncWeight)
 		e.ContentHash = hashPlannedShard(cgu, &e, promotedSym, scratch)
@@ -571,127 +603,13 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 	}
 
 	return &ShardPlan{
-		src:         cgu,
-		entries:     entries,
-		promotedSym: promotedSym,
+		src:               cgu,
+		entries:           entries,
+		promotedSym:       promotedSym,
+		promotedFuncSpecs: promotedFuncSpecs,
+		replicatedSym:     replicatedSym,
+		claimed:           make([]atomic.Bool, len(entries)),
 	}, nil
-}
-
-// MaterializeShard clones, remaps, verifies, and freezes ONLY shardIdx from plan.
-// Safe for concurrent calls across distinct (or identical) shard indices.
-// On a bypass plan (single unsharded CGU), returns plan.src zero-copy.
-func MaterializeShard(plan *ShardPlan, shardIdx int) (*CGU, error) {
-	if plan == nil || plan.src == nil {
-		return nil, fmt.Errorf("lir: MaterializeShard nil plan")
-	}
-	if shardIdx < 0 || shardIdx >= len(plan.entries) {
-		return nil, fmt.Errorf("lir: MaterializeShard index %d out of range [0,%d)", shardIdx, len(plan.entries))
-	}
-	if plan.bypass {
-		entry := &plan.entries[0]
-		if !plan.src.IsFrozen() {
-			return nil, fmt.Errorf("lir: bypass shard %q source CGU is no longer frozen", entry.ID)
-		}
-		if plan.src.Hash != entry.ContentHash {
-			return nil, fmt.Errorf("lir: bypass shard %q hash %x != planned hash %x",
-				entry.ID, plan.src.Hash[:8], entry.ContentHash[:8])
-		}
-		return plan.src, nil
-	}
-
-	cgu := plan.src
-	entry := &plan.entries[shardIdx]
-	sc := NewCGU(entry.ID, cgu.AddrSize)
-	sc.llvmWideAlign = cgu.llvmWideAlign
-	trVal := newTypeRemapper(cgu.types, &sc.types, false)
-	tr := &trVal
-
-	// Copy globals owned by this shard.
-	for _, gi := range entry.globalIndices {
-		g := cgu.Globals[gi]
-		g.TypeID = tr.remap(g.TypeID)
-		g.Data = slices.Clone(g.Data)
-		g.Relocs = slices.Clone(g.Relocs)
-		g.Linkage, g.Vis = promotedDefLinkVis(g.Linkage, g.Vis, plan.promotedSym[g.Sym])
-		sc.Globals = append(sc.Globals, g)
-	}
-
-	// Copy referenced replicated LinkOnceODR+Const+UnnamedAddr globals locally.
-	for _, gi := range entry.repGlobalIndices {
-		g := cgu.Globals[gi]
-		g.TypeID = tr.remap(g.TypeID)
-		g.Data = slices.Clone(g.Data)
-		g.Relocs = slices.Clone(g.Relocs)
-		sc.Globals = append(sc.Globals, g)
-	}
-
-	// Copy referenced external global declarations (including cross-shard TLS).
-	for k, gi := range entry.extGlobalIndices {
-		srcG := cgu.Globals[gi]
-		if !entry.extGlobalIsTLSRef[k] {
-			srcG.TypeID = tr.remap(srcG.TypeID)
-			srcG.Data = nil
-			srcG.Relocs = nil
-			sc.Globals = append(sc.Globals, srcG)
-			continue
-		}
-		vis := srcG.Vis
-		if srcG.Linkage == LinkInternal || srcG.Linkage == LinkPrivate {
-			vis = VisHidden
-		}
-		sc.Globals = append(sc.Globals, Global{
-			Sym: srcG.Sym, TypeID: tr.remap(srcG.TypeID), Linkage: LinkExternal,
-			Vis: vis, TLSModel: srcG.TLSModel, ExternDecl: true,
-			Const: srcG.Const, Align: srcG.Align, Section: srcG.Section,
-		})
-	}
-
-	// Copy defined functions owned by this shard.
-	for _, fi := range entry.funcIndices {
-		srcF := cgu.Funcs[fi]
-		spec := remapFuncSpec(srcF.Spec, tr)
-		spec.Linkage, spec.Vis = promotedDefLinkVis(spec.Linkage, spec.Vis, plan.promotedSym[spec.Sym])
-		cloneFuncBody(sc, srcF, spec, tr)
-	}
-
-	// Replicate referenced alwaysinline runtime helpers into this shard.
-	for _, fi := range entry.helperIndices {
-		hf := cgu.Funcs[fi]
-		spec := remapFuncSpec(hf.Spec, tr)
-		cloneFuncBody(sc, hf, spec, tr)
-	}
-
-	// Emit required external declarations in deterministic symbol order.
-	for _, fi := range entry.declIndices {
-		srcF := cgu.Funcs[fi]
-		spec := remapFuncSpec(srcF.Spec, tr)
-		spec.Linkage, spec.Vis = declLinkVis(spec.Linkage, spec.Vis)
-		sc.AddFunc(spec)
-	}
-
-	// Filter and compact optional DWARF DebugInfo.
-	if cgu.Debug != nil {
-		sc.Debug = filterShardDebugFromPlan(cgu, sc, entry.debugSubprogIdxs, tr)
-	} else {
-		compactShardSrcFiles(cgu, sc)
-	}
-
-	if VerifyEnabled() {
-		if err := sc.Verify(); err != nil {
-			return nil, fmt.Errorf("lir: shard %q failed Verify: %w", sc.ID, err)
-		}
-	}
-	if VerifyMaterializedShardHash.Load() || ExplicitVerifyEnabled() {
-		got := sc.ComputeHash()
-		if got != entry.ContentHash {
-			return nil, fmt.Errorf("lir: shard %q materialized hash %x != planned hash %x",
-				sc.ID, got[:8], entry.ContentHash[:8])
-		}
-	}
-	sc.freezeVerified(entry.ContentHash)
-	shardsMaterializedCount.Add(1)
-	funcsMaterializedCount.Add(int64(len(entry.funcIndices) + len(entry.helperIndices)))
-	return sc, nil
 }
 
 func promotedDefLinkVis(link Linkage, vis Visibility, promoted bool) (Linkage, Visibility) {

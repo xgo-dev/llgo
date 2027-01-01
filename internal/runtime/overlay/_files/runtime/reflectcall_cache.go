@@ -59,6 +59,33 @@ func rtReflectComputeDirectRegOnly(info *rtReflectSigInfo) bool {
 	return true
 }
 
+// rtReflectSigCacheStore eagerly inserts (frametype, ftyp) into the lock-free
+// rtReflectSigCache so subsequent reflect.funcLayout hits and the very first
+// runtime.reflectcall avoid rtReflectLayoutMu and map lookups.
+func rtReflectSigCacheStore(key unsafe.Pointer, ft *rtABIFuncType) {
+	rtSetOptionalHook(&gcHookScanReflectRoots, rtFuncVal0Ptr(gcScanReflectSigCacheImpl))
+	s := rtTypeName((*rtABIType)(key))
+	isMethod := rtStrHasPrefix(s, "methodargs(")
+	info := rtReflectPopulateFromFuncType(ft, isMethod)
+	info.directRegOnly = rtReflectComputeDirectRegOnly(&info)
+	h := ((uintptr(key) >> 4) * 2654435761) & (rtReflectSigCacheSize - 1)
+	rtReflectSigCacheLock.lock()
+	for probe := uintptr(0); probe < 8; probe++ {
+		e := &rtReflectSigCache[(h+probe)&(rtReflectSigCacheSize-1)]
+		if e.key == key {
+			rtReflectSigCacheLock.unlock()
+			return
+		}
+		if e.key == nil {
+			e.info = info
+			rtAtomicStorePtrWB(&e.key, key)
+			rtReflectSigCacheLock.unlock()
+			return
+		}
+	}
+	rtReflectSigCacheLock.unlock()
+}
+
 //go:noinline
 func rtReflectSigLookupSlow(key unsafe.Pointer, stackArgsType *_type) rtReflectSigInfo {
 	rtSetOptionalHook(&gcHookScanReflectRoots, rtFuncVal0Ptr(gcScanReflectSigCacheImpl))
@@ -74,7 +101,7 @@ func rtReflectSigLookupSlow(key unsafe.Pointer, stackArgsType *_type) rtReflectS
 		}
 		if e.key == nil {
 			e.info = info
-			rtAtomicStorePtr(&e.key, key)
+			rtAtomicStorePtrWB(&e.key, key)
 			rtReflectSigCacheLock.unlock()
 			return info
 		}
@@ -143,6 +170,9 @@ func rtChooseReflectRetShape(info rtReflectSigInfo, stackRetBytes uint32, regArg
 	if stackRetBytes > 64 || (info.retKnown && info.retTotalBytes > 64) {
 		return rtRetShapeSRet
 	}
+	if info.ftyp != nil && rtFuncUsesExplicitSRet(info.ftyp) {
+		return rtRetShapeSRet
+	}
 	if GOARCH == "amd64" {
 		if info.retKnown {
 			if info.retIntWords > 8 || info.retFloatWords > 8 {
@@ -199,6 +229,41 @@ func rtChooseReflectRetShape(info rtReflectSigInfo, stackRetBytes uint32, regArg
 		}
 		if info.retIntWords == 0 && info.retFloatWords > 4 {
 			return rtRetShapeFloat8
+		}
+		return rtRetShapeDefault
+	}
+	if GOARCH == "386" {
+		// LLVM RetCC_X86_32_C returns <=3 integer words (eax, edx, ecx) and <=2
+		// x87 floats (st0, st1) directly in registers; >3 int words or >2 floats
+		// demote to hidden sret at [esp+0] (ret $4 on SysV Linux, ret on MSVC).
+		if info.retKnown {
+			if info.retIntWords > 3 || info.retFloatWords > 2 {
+				return rtRetShapeSRet
+			}
+		} else if info.retIntWords > 3 || info.retFloatWords > 2 || (info.retFloatWords == 0 && stackRetBytes > 12) {
+			return rtRetShapeSRet
+		}
+		switch info.retFloatWords {
+		case 1:
+			return rtRetShapeFloat1
+		case 2:
+			return rtRetShapeFloat2
+		default:
+			return rtRetShapeDefault
+		}
+	}
+	if GOARCH == "arm" {
+		// LLVM RetCC_ARM_AAPCS_Common returns <=4 integer words (r0..r3)
+		// sequentially (including split i64 halves, without even-register
+		// alignment); >4 int words demote to hidden sret in r0. Keep float
+		// returns on sret (ARM packs float32 pairs into s0/s1 inside d0 rather
+		// than d0/d1; VFP float-register reflectcall dispatch is not wired).
+		if info.retKnown {
+			if info.retIntWords > 4 || info.retFloatWords > 0 {
+				return rtRetShapeSRet
+			}
+		} else if info.retIntWords > 4 || info.retFloatWords > 0 || stackRetBytes > 16 {
+			return rtRetShapeSRet
 		}
 		return rtRetShapeDefault
 	}

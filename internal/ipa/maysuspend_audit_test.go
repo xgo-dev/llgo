@@ -135,6 +135,13 @@ func TestAuditCacheMaySuspend(t *testing.T) {
 		"(*sync.Once).doSlow",
 	}
 	t.Log("=== SAMPLE EXPLAIN CHAINS ===")
+	if extra := os.Getenv("LLGO_AUDIT_SYMS"); extra != "" {
+		for _, sym := range strings.Split(extra, ",") {
+			if sym = strings.TrimSpace(sym); sym != "" {
+				samples = append(samples, sym)
+			}
+		}
+	}
 	for _, sym := range samples {
 		ff := pf.Func(sym)
 		t.Logf("  %s: reach=%v susp=%v base=%v paramMask=0x%x chain=%v",

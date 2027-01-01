@@ -2,6 +2,7 @@ package ipa
 
 import (
 	"go/token"
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -12,11 +13,32 @@ type deferredUnexpEdge struct {
 	types    []string
 }
 
-func (a *analyzeState) isClosedReflectMT() bool {
-	return a.allMTActivated &&
-		!a.isOpenIfaceWorld() &&
+func (a *analyzeState) isOpenIfaceWorld() bool {
+	return a.opts.PluginHostOpenWorld || a.pf.caps.UsesDynamicIfaceMethod
+}
+
+func (a *analyzeState) markConservativeMissingReach(dynamicIfaceMethod bool) {
+	a.anyMissingReach = true
+	a.pf.caps.UsesReflect = true
+	a.pf.caps.UsesDynamicIfaceAssert = true
+	a.pf.caps.UnboundedDynamicIfaceAssert = true
+	if dynamicIfaceMethod {
+		a.pf.caps.UsesDynamicIfaceMethod = true
+	}
+	a.pf.caps.RuntimeInitFlags |= goir.AllRuntimeInit
+	a.activateAllMethodTables()
+	a.maybeEscalateOpenAllMT()
+	a.wakeDeferredMakeMethodVal()
+}
+
+func (a *analyzeState) isClosedLiveMT() bool {
+	return !a.isOpenIfaceWorld() &&
 		!a.anyMissingReach &&
 		!a.pf.caps.UsesDirectTypeLinks
+}
+
+func (a *analyzeState) isClosedReflectMT() bool {
+	return a.allMTActivated && a.isClosedLiveMT()
 }
 
 func (a *analyzeState) ensureReflectTypeGraph() {
@@ -25,10 +47,12 @@ func (a *analyzeState) ensureReflectTypeGraph() {
 	}
 	a.visTypeGraphBuilt = true
 	a.typeChildren = make(map[string][]string)
+	a.unexpOnlyField = make(map[string]map[string]bool)
 	a.methodEdgesByRecv = make(map[string][]goir.MethodTypeEdge)
 	a.methodRecvPkg = make(map[string]string)
 	a.methodsByNamedRecv = make(map[string][]string)
 	a.visConcreteUnexpEdges = make(map[string][]deferredUnexpEdge)
+	a.visConcreteLiveEdges = make(map[string][]deferredUnexpEdge)
 	for _, pkgPath := range a.sortedPkgPaths {
 		s := a.pkgByPath[pkgPath]
 		if s == nil {
@@ -40,6 +64,19 @@ func (a *analyzeState) ensureReflectTypeGraph() {
 			}
 		}
 		for _, edge := range s.MethodTypeChildren {
+			if edge.MethodKey == "unexpfield:" {
+				if edge.Receiver != "" && len(edge.Types) > 0 {
+					m := a.unexpOnlyField[edge.Receiver]
+					if m == nil {
+						m = make(map[string]bool, len(edge.Types))
+						a.unexpOnlyField[edge.Receiver] = m
+					}
+					for _, ct := range edge.Types {
+						m[ct] = true
+					}
+				}
+				continue
+			}
 			if edge.Receiver != "" && (len(edge.Types) > 0 || edge.MethodKey != "") {
 				a.methodEdgesByRecv[edge.Receiver] = append(a.methodEdgesByRecv[edge.Receiver], edge)
 				if _, exists := a.methodRecvPkg[edge.Receiver]; !exists {
@@ -96,10 +133,75 @@ func (a *analyzeState) escalateOpenAllMethodTables() {
 	}
 }
 
+func (a *analyzeState) escalateOpenLiveMethods() {
+	if a.openLiveMTActivated {
+		return
+	}
+	a.openLiveMTActivated = true
+	if a.allMTActivated || len(a.liveMethodNames) == 0 {
+		return
+	}
+	for _, pkgPath := range a.sortedPkgPaths {
+		if a.pkgReachable[pkgPath] {
+			a.markPkgLiveMethodNames(pkgPath)
+		}
+	}
+}
+
 func (a *analyzeState) maybeEscalateOpenAllMT() {
 	if a.allMTActivated && !a.openMTActivated && !a.isClosedReflectMT() {
 		a.escalateOpenAllMethodTables()
 	}
+	if !a.allMTActivated && len(a.liveMethodNames) > 0 && !a.openLiveMTActivated && !a.isClosedLiveMT() {
+		a.escalateOpenLiveMethods()
+	}
+}
+
+func (a *analyzeState) trackClosedVisTypes() bool {
+	return (a.allMTActivated && !a.openMTActivated) ||
+		(len(a.liveMethodNames) > 0 && a.isClosedLiveMT() && !a.openLiveMTActivated)
+}
+
+func (a *analyzeState) ensureClosedVisTypeTracking() {
+	a.ensureReflectTypeGraph()
+	if a.visLiveTypesSeeded {
+		return
+	}
+	a.visLiveTypesSeeded = true
+	for _, pkgPath := range a.sortedPkgPaths {
+		if !a.pkgReachable[pkgPath] {
+			continue
+		}
+		s := a.pkgByPath[pkgPath]
+		if s == nil {
+			continue
+		}
+		for i := range s.Funcs {
+			fs := &s.Funcs[i]
+			if fs.Sym != "" && a.funcReachable[fs.Sym] {
+				for _, tk := range fs.BoxedTypes {
+					a.enqueueVisType(tk)
+				}
+			}
+		}
+		a.forEachReachableGlobalBoxedType(pkgPath, s, nil, a.enqueueVisType)
+	}
+}
+
+func (a *analyzeState) replayDeferredLiveMethodKey(key string) {
+	for _, mSym := range a.visConcreteLiveMethods[key] {
+		a.markFuncReachable(mSym)
+	}
+	delete(a.visConcreteLiveMethods, key)
+	for _, de := range a.visConcreteLiveEdges[key] {
+		if de.ownerPkg != "" {
+			a.markPkgReachable(de.ownerPkg)
+		}
+		for _, mt := range de.types {
+			a.enqueueVisType(mt)
+		}
+	}
+	delete(a.visConcreteLiveEdges, key)
 }
 
 func (a *analyzeState) activateAllMethodTables() {
@@ -117,6 +219,19 @@ func (a *analyzeState) activateAllMethodTables() {
 		return
 	}
 	a.ensureReflectTypeGraph()
+	a.visLiveTypesSeeded = true
+	// Upgrade any types already discovered under closed-world liveMethodNames
+	// mode so all their exported methods and method-signature edges wake up.
+	if len(a.visTypeReachable) > 0 {
+		prevVis := make([]string, 0, len(a.visTypeReachable))
+		for tk := range a.visTypeReachable {
+			prevVis = append(prevVis, tk)
+		}
+		slices.Sort(prevVis)
+		for _, tk := range prevVis {
+			a.processVisType(tk)
+		}
+	}
 	for _, pkgPath := range a.sortedPkgPaths {
 		if !a.pkgReachable[pkgPath] {
 			continue
@@ -141,6 +256,7 @@ func (a *analyzeState) activateAllMethodTables() {
 				}
 			}
 		}
+		a.forEachReachableGlobalBoxedType(pkgPath, s, nil, a.enqueueVisType)
 	}
 }
 
@@ -212,6 +328,8 @@ func (a *analyzeState) isMethodEdgeObservable(edgeKey string, allMethodMeta bool
 
 func (a *analyzeState) processVisType(tk string) {
 	baseKey := strings.TrimPrefix(tk, "*")
+	isPtrTK := strings.HasPrefix(tk, "*")
+	canSynthPtr := a.allMTActivated || a.pf.caps.UsesReflectTypeSynth || a.pf.caps.NeedsTypeLinks
 	for _, mSym := range a.methodsByNamedRecv[baseKey] {
 		rec, ok := a.funcBySym[mSym]
 		if !ok {
@@ -220,11 +338,29 @@ func (a *analyzeState) processVisType(tk string) {
 		if rec.pkgPath == "runtime" && !a.retainAllRuntime() && !isRuntimeReflectMethod(mSym) {
 			continue
 		}
-		_, mName, mok := parseDefinedMethodSym(mSym)
-		if !mok || token.IsExported(mName) {
+		_, mName, isPtrRecv, _, mok := parseMethodSym(mSym)
+		if !a.allMTActivated {
+			if mok && isPtrRecv && !isPtrTK && !canSynthPtr && !a.visTypeReachable["*"+baseKey] {
+				continue
+			}
+			if a.isMethodMatchedByLiveNames(mSym, rec.pkgPath, rec.fs) {
+				a.markFuncReachable(mSym)
+				continue
+			}
+			if mk, hasMK := methodKeyForSym(mSym, rec.pkgPath); hasMK && mk != "" {
+				a.visConcreteLiveMethods[mk] = append(a.visConcreteLiveMethods[mk], mSym)
+			}
+			if rec.fs.MethodSlotKey != "" {
+				a.visConcreteLiveMethods[rec.fs.MethodSlotKey] = append(a.visConcreteLiveMethods[rec.fs.MethodSlotKey], mSym)
+			}
+			continue
+		}
+		_, defName, defOK := parseDefinedMethodSym(mSym)
+		if !defOK || token.IsExported(defName) {
 			a.markFuncReachable(mSym)
 			continue
 		}
+		_ = mName
 		mk, _ := methodKeyForSym(mSym, rec.pkgPath)
 		if a.isUnexpMethodLive(mk, rec.fs.MethodSlotKey) {
 			a.markFuncReachable(mSym)
@@ -232,24 +368,53 @@ func (a *analyzeState) processVisType(tk string) {
 			a.visConcreteUnexpMethods[mk] = append(a.visConcreteUnexpMethods[mk], mSym)
 		}
 	}
+	unexpOnly := a.unexpOnlyField[tk]
 	for _, ch := range a.typeChildren[tk] {
+		if !a.allMTActivated && !canSynthPtr && unexpOnly[ch] {
+			continue
+		}
 		a.enqueueVisType(ch)
 	}
-	if strings.HasPrefix(tk, "*") {
+	if isPtrTK {
 		a.enqueueVisType(baseKey)
-	} else if baseKey != "" {
+	} else if baseKey != "" && canSynthPtr {
 		a.enqueueVisType("*" + baseKey)
 	}
+	allMethodMeta := a.pf.caps.MethodMetadataObservable()
 	processEdges := func(recvKey string) {
 		for _, edge := range a.methodEdgesByRecv[recvKey] {
 			if unexpMK, isIfaceUnexp := strings.CutPrefix(edge.MethodKey, "iface:"); isIfaceUnexp {
 				a.markVisUnexpMethodKey(unexpMK)
 				continue
 			}
-			// Go reflect.Type.Method / MethodByName / NumMethod only expose
-			// exported methods on concrete types; unexported concrete methods
-			// are only observable when matched by an unexported interface method.
-			if edge.MethodKey != "" && !isExportedMethodKey(edge.MethodKey) && !a.isUnexpMethodLive(edge.MethodKey, edge.MethodKey) {
+			if !a.allMTActivated {
+				// Level 1 method-metadata observability (NumMethod/Implements)
+				// requires ownerPkg descriptors (handled by analyzeTypeDomain),
+				// NOT boxing uncalled method param/result types into liveMethodNames
+				// unless type synthesis is active or the method itself is live.
+				liveForValues := a.isMethodEdgeObservable(edge.MethodKey, canSynthPtr && allMethodMeta)
+				if !liveForValues {
+					if allMethodMeta && isExportedMethodKey(edge.MethodKey) {
+						if ownerPkg := a.methodRecvPkg[recvKey]; ownerPkg != "" {
+							a.markPkgReachable(ownerPkg)
+						}
+					}
+					if edge.MethodKey != "" && (len(edge.Types) > 0 || a.methodRecvPkg[recvKey] != "") {
+						de := deferredUnexpEdge{
+							ownerPkg: a.methodRecvPkg[recvKey],
+							types:    edge.Types,
+						}
+						a.visConcreteLiveEdges[edge.MethodKey] = append(a.visConcreteLiveEdges[edge.MethodKey], de)
+						if bare := bareMethodKey(edge.MethodKey); bare != "" && bare != edge.MethodKey {
+							a.visConcreteLiveEdges[bare] = append(a.visConcreteLiveEdges[bare], de)
+						}
+					}
+					continue
+				}
+			} else if edge.MethodKey != "" && !isExportedMethodKey(edge.MethodKey) && !a.isUnexpMethodLive(edge.MethodKey, edge.MethodKey) {
+				// Go reflect.Type.Method / MethodByName / NumMethod only expose
+				// exported methods on concrete types; unexported concrete methods
+				// are only observable when matched by an unexported interface method.
 				if bare := bareMethodKey(edge.MethodKey); bare != "" && (len(edge.Types) > 0 || a.methodRecvPkg[recvKey] != "") {
 					a.visConcreteUnexpEdges[bare] = append(a.visConcreteUnexpEdges[bare], deferredUnexpEdge{
 						ownerPkg: a.methodRecvPkg[recvKey],
@@ -267,7 +432,7 @@ func (a *analyzeState) processVisType(tk string) {
 		}
 	}
 	processEdges(baseKey)
-	if ptrKey := "*" + baseKey; ptrKey != "*" {
+	if ptrKey := "*" + baseKey; ptrKey != "*" && (isPtrTK || canSynthPtr || a.visTypeReachable[ptrKey]) {
 		processEdges(ptrKey)
 	}
 }
@@ -338,6 +503,7 @@ func (a *analyzeState) analyzeTypeDomain() {
 		queue = append(queue, tk)
 	}
 	scannedFuncs := make(map[string]bool)
+	scannedGlobals := make(map[string]bool)
 	seedReachableBoxed := func() {
 		for _, pkgPath := range a.sortedPkgPaths {
 			s := a.pkgByPath[pkgPath]
@@ -354,6 +520,7 @@ func (a *analyzeState) analyzeTypeDomain() {
 					enqueue(tk)
 				}
 			}
+			a.forEachReachableGlobalBoxedType(pkgPath, s, scannedGlobals, enqueue)
 		}
 	}
 
@@ -371,9 +538,17 @@ func (a *analyzeState) analyzeTypeDomain() {
 		for ; head < len(queue); head++ {
 			tk := queue[head]
 			a.expandVisibleType(tk, allMethodMeta, canSynthesizePtr, enqueue, markMethodOwner)
-			if a.allMTActivated && !a.openMTActivated && !a.visTypeReachable[tk] {
-				a.enqueueVisType(tk)
-				discoveredNewPkg = true
+			if (a.allMTActivated && !a.openMTActivated) ||
+				(len(a.liveMethodNames) > 0 && a.isClosedLiveMT() && !a.openLiveMTActivated && canSynthesizePtr) {
+				if !a.visTypeReachable[tk] {
+					a.enqueueVisType(tk)
+					discoveredNewPkg = true
+				}
+				if canSynthesizePtr && !strings.HasPrefix(tk, "*") &&
+					!a.visTypeReachable["*"+tk] && len(a.methodsByNamedRecv[tk]) > 0 {
+					a.enqueueVisType("*" + tk)
+					discoveredNewPkg = true
+				}
 			}
 		}
 		if !discoveredNewPkg {
@@ -384,10 +559,16 @@ func (a *analyzeState) analyzeTypeDomain() {
 		a.finalizeSortedSlotTargets()
 		allMethodMeta = a.pf.caps.MethodMetadataObservable()
 		canSynthesizePtr = a.pf.caps.UsesReflectTypeSynth || a.pf.caps.NeedsTypeLinks
-		if a.allMTActivated && !a.openMTActivated {
+		if (a.allMTActivated && !a.openMTActivated) ||
+			(len(a.liveMethodNames) > 0 && a.isClosedLiveMT() && !a.openLiveMTActivated && canSynthesizePtr) {
 			for tk := range visible {
 				if !a.visTypeReachable[tk] {
 					a.enqueueVisType(tk)
+					discoveredNewPkg = true
+				}
+				if canSynthesizePtr && !strings.HasPrefix(tk, "*") &&
+					!a.visTypeReachable["*"+tk] && len(a.methodsByNamedRecv[tk]) > 0 {
+					a.enqueueVisType("*" + tk)
 					discoveredNewPkg = true
 				}
 			}

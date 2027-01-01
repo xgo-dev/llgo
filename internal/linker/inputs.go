@@ -56,7 +56,7 @@ func (p *Plan) ResolveExternalInputs() []ResolvedInput {
 	var out []ResolvedInput
 	addExplicitFile := func(arg string) {
 		arg = strings.TrimSpace(arg)
-		if arg == "" || arg == "\x00output" || consumeExplicit(arg) {
+		if arg == "" || arg == "\x00output" || arg == darwinNonGlobalStripPlaceholder || consumeExplicit(arg) {
 			return
 		}
 		resolved := resolvePlanPath(p.workDir, arg)
@@ -183,6 +183,7 @@ func (p *Plan) ResolveExternalInputs() []ResolvedInput {
 			"-needed_library", "-weak_library", "-reexport_library",
 			"-upward_library", "-lazy_library",
 			"-exported_symbols_list", "-unexported_symbols_list",
+			"-non_global_symbols_strip_list", "-non_global_symbols_no_strip_list",
 			"--version-script", "--dynamic-list",
 			"--retain-symbols-file", "--just-symbols":
 			if i+1 < len(tokens) {
@@ -421,7 +422,7 @@ func nonInputFlagArity(tok string) int {
 		"-exported_symbol", "-unexported_symbol", "-U",
 		"-init", "-fini", "-bundle_loader",
 		"-seg1addr", "-pagezero_size", "-stack_size",
-		"-max_default_common_align", "-object_path_lto", "-dependency_info",
+		"-max_default_common_align", "-lto_library", "-object_path_lto", "-dependency_info",
 		"-sdk_version", "-macos_version_min", "-ios_version_min",
 		"-macosx_version_min", "-iphoneos_version_min", "-simulator_version_min",
 		"-B", "-fuse-ld", "--ld-path":

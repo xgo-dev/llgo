@@ -59,7 +59,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	}
 
 	unboxDeferOnlyClosures(pkg, facts, opts.SpecFacts)
-	promoteReadOnlyClosureCaptures(pkg, facts)
+	promoteReadOnlyClosureCaptures(pkg, facts, opts.Cache)
 
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
@@ -72,7 +72,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			}
 			fn = pkg.FuncAt(fi)
 		}
-		if sinkColdClosures(pkg, fn) {
+		if sinkColdClosures(pkg, fn, opts.Cache) {
 			fn = pkg.FuncAt(fi)
 		}
 		edits, splitPlans := analyzeFunc(pkg, fn, facts, opts, true)
@@ -104,6 +104,11 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		}
 		pkg.ReplaceFunc(fb)
 	}
+	if goir.VerifyEnabled() {
+		if err := VerifySoundness(pkg, facts, opts.SpecFacts); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -113,7 +118,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		return nil, nil
 	}
 
-	dt := fn.DomTree()
+	dt := fn.DomTreeWithCache(opts.Cache)
 	rpo := goir.ConstReachableRPO(fn, dt.RPO())
 
 	var allocSites []ssa.ValueID
@@ -172,9 +177,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 		}
 	}
 
-	// Build loop membership table for loop-carried and cross-suspend escape detection.
+	// Build loop membership table only when fn contains natural loops.
 	loops := fn.Loops()
-	blockLoops := buildBlockLoops(fn.NumBlocks(), loops)
+	var blockLoops [][]*ssa.Loop
+	if len(loops) > 0 {
+		blockLoops = buildBlockLoops(fn.NumBlocks(), loops)
+	}
 
 	// Track per-source store destination roots (only needed for loop-carried escape)
 	// and per-root stored/loaded pointers so loading a pointer back out of a
@@ -203,14 +211,14 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	}
 
 	recordLoadFrom := func(ptr, loadedVal ssa.ValueID) {
-		if ptr == ssa.NoValue || !fn.Value(loadedVal).Type().HasPointers() {
+		if ptr == ssa.NoValue || !fn.Value(loadedVal).Type().HasAnyPointer() {
 			return
 		}
 		loadSites = append(loadSites, loadSite{ptr: ptr, loadedVal: loadedVal})
 	}
 
 	var lazyUsers [][]ssa.ValueID
-	var nonBlockSelectArgs []ssa.ValueID
+	var selectArgs []ssa.ValueID
 	var contentEscArgs []ssa.ValueID
 	staticDeferNoSusp := facts != nil &&
 		!lookupFuncFacts(pkg, facts, opts.SpecFacts, fn.Sym()).MaySuspend() &&
@@ -270,7 +278,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				if v.NumArgs() > 0 {
 					src := v.Arg(0)
 					dstT := resultDataType(v)
-					if dstT.Valid() && dstT.Kind() == goir.TypeUintptr && src.Type().HasPointers() {
+					if dstT.Valid() && dstT.Kind() == goir.TypeUintptr && src.Type().HasAnyPointer() {
 						if lazyUsers == nil {
 							lazyUsers = goir.BuildValueUsers(fn)
 						}
@@ -307,7 +315,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					argID := v.ArgID(ai)
 					addAlias(argID, vid)
 					argT := v.Arg(ai).Type()
-					if argT.HasPointers() && !isDirectIfaceWordType(argT) {
+					if argT.HasAnyPointer() && !isDirectIfaceWordType(argT) {
 						storedIntoRoot[vid] = append(storedIntoRoot[vid], argID)
 					}
 				}
@@ -339,7 +347,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					addAlias(v.ArgID(0), vid)
 					elemHasPtrs := true
 					if st := v.Arg(0).Type(); st.Kind() == goir.TypeSlice {
-						elemHasPtrs = st.Elem().HasPointers()
+						elemHasPtrs = st.Elem().HasAnyPointer()
 					}
 					if elemHasPtrs {
 						baseOp := v.Arg(0).Op()
@@ -366,7 +374,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					src := v.ArgID(1)
 					mutated[dst] = true
 					srcT := fn.Value(src).Type()
-					if srcT.Kind() != goir.TypePointer || srcT.Elem().HasPointers() {
+					if srcT.Kind() != goir.TypePointer || srcT.Elem().HasAnyPointer() {
 						recordStore(dst, src)
 					}
 				}
@@ -385,7 +393,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 						srcT := fn.Value(src).Type()
 						// Copying between slices with pointer-bearing elements (e.g. copy([]*T, []*T))
 						// transfers stored pointers from src into dst; copying scalar bytes (e.g. string/[]byte) does not.
-						if srcT.Kind() != goir.TypeString && (srcT.Kind() != goir.TypeSlice || srcT.Elem().HasPointers()) {
+						if srcT.Kind() != goir.TypeString && (srcT.Kind() != goir.TypeSlice || srcT.Elem().HasAnyPointer()) {
 							recordStore(dst, src)
 						}
 					}
@@ -418,18 +426,10 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				}
 
 			case goir.OpChanSelect:
-				if v.HasFlag(goir.FlagNonBlock) {
-					for ai := range v.NumArgs() {
-						arg := v.ArgID(ai)
-						mutated[arg] = true
-						nonBlockSelectArgs = append(nonBlockSelectArgs, arg)
-					}
-					continue
-				}
-				// Conservatively treat all blocking select case operands (send values, recv buffers) as escaping and mutated.
 				for ai := range v.NumArgs() {
-					escapes[v.ArgID(ai)] = true
-					mutated[v.ArgID(ai)] = true
+					arg := v.ArgID(ai)
+					mutated[arg] = true
+					selectArgs = append(selectArgs, arg)
 				}
 
 			case goir.OpAtomic:
@@ -440,7 +440,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 						recordLoadFrom(dst, vid)
 					}
 					for ai := 1; ai < v.NumArgs(); ai++ {
-						if v.Arg(ai).Type().HasPointers() {
+						if v.Arg(ai).Type().HasAnyPointer() {
 							recordStore(dst, v.ArgID(ai))
 						}
 					}
@@ -570,11 +570,13 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	// aliased local root (including across OpTypeAssert, OpMakeIface, and
 	// multi-level loads through local pointer containers).
 	connectAliasedLoads(nVals, loadSites, storedIntoRoot, aliasFrom, addAlias)
-	// Non-blocking OpChanSelect (default: present) does not park sudogs or
-	// retain its case descriptor array, so the local cas0 struct may stay on
-	// the stack, while external pointers stored into it (e.g. send payloads)
-	// still escape.
-	for _, arg := range nonBlockSelectArgs {
+	// OpChanSelect (both non-blocking and blocking) does not retain its cas0
+	// descriptor array past runtime.selectgo: blocking selectgo copies every
+	// case's channel/value pointer into selectWaitState before suspending.
+	// Keep the local cas0 struct non-escaping (stack for non-blocking, Per-G
+	// LIFO dstack via FlagCrossSuspend for blocking) while external pointers
+	// stored into it (e.g. send payloads) still escape to the heap.
+	for _, arg := range selectArgs {
 		roots, sinkEsc := resolveStoreRoots(fn, arg)
 		if sinkEsc {
 			escapes[arg] = true

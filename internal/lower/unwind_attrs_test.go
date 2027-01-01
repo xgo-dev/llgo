@@ -317,12 +317,15 @@ func PureLeaf(x int) int {
 		// control loaded on the recovered return block after __llgo_eh_end_catch).
 		deferMaskSlot := ssa.NoValue
 		namedNSlot := ssa.NoValue
+		shadowSlot := ssa.NoValue
 		for bi := range faultFn.NumBlocks() {
 			b := faultFn.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
 				v := faultFn.Value(b.ValueID(vi))
 				if v.Op == lir.OpStackAlloc && v.AuxSym == "defer_mask" {
 					deferMaskSlot = v.ID
+				} else if v.Op == lir.OpStackAlloc && v.AuxSym == "gc_shadow_frame" {
+					shadowSlot = v.ID
 				}
 			}
 			if b.Kind() == lir.BlockRet && b.NumControls() >= 1 {
@@ -336,7 +339,7 @@ func PureLeaf(x int) int {
 			t.Fatalf("failed to locate slots: deferMask=%v namedN=%v", deferMaskSlot, namedNSlot)
 		}
 
-		volMaskOps, volNamedNOps := 0, 0
+		volMaskOps, volNamedNOps, volShadowOps := 0, 0, 0
 		for bi := range faultFn.NumBlocks() {
 			b := faultFn.Block(ssa.BlockID(bi))
 			for vi := range b.NumValues() {
@@ -352,6 +355,8 @@ func PureLeaf(x int) int {
 					volMaskOps++
 				} else if dst == namedNSlot && v.HasFlag(lir.FlagVolatile) {
 					volNamedNOps++
+				} else if shadowSlot != ssa.NoValue && (dst == shadowSlot || (faultFn.Value(dst).Op == lir.OpFieldPtr && faultFn.Value(dst).NumArgs() > 0 && faultFn.Value(dst).Arg(0).ID == shadowSlot)) && v.HasFlag(lir.FlagVolatile) {
+					volShadowOps++
 				}
 			}
 		}
@@ -362,8 +367,16 @@ func PureLeaf(x int) int {
 			if volNamedNOps < 2 {
 				t.Fatalf("expected >=2 volatile ops on named return slot n when SetPanicOnFault reachable, got %d", volNamedNOps)
 			}
-		} else if volNamedNOps != 0 {
-			t.Fatalf("expected 0 volatile ops on named return slot n when SetPanicOnFault unreachable, got %d", volNamedNOps)
+			if shadowSlot != ssa.NoValue && volShadowOps == 0 {
+				t.Fatalf("expected volatile gc_shadow_frame ops when SetPanicOnFault reachable, got 0")
+			}
+		} else {
+			if volNamedNOps != 0 {
+				t.Fatalf("expected 0 volatile ops on named return slot n when SetPanicOnFault unreachable, got %d", volNamedNOps)
+			}
+			if volShadowOps != 0 {
+				t.Fatalf("expected 0 volatile gc_shadow_frame ops when SetPanicOnFault unreachable, got %d", volShadowOps)
+			}
 		}
 
 		for bi := range plainFn.NumBlocks() {
@@ -591,5 +604,102 @@ func TestDualBodyDollarSBResumeUsesOwnerMayPanicAndRuntimeUWTableAsync(t *testin
 	}
 	if got := ehEnterWrapKind(uCGU.Func("main.F$deferUnwind$resume")); got != 0 {
 		t.Fatalf("unmarked user main.F$deferUnwind$resume got ehEnterWrap kind = %d, want 0", got)
+	}
+}
+
+func TestDarwinArm64PanicOnFaultUsesUWTableSync(t *testing.T) {
+	uPkg := goir.NewPackage("example.com/dfault", 8, 8)
+	i64T := uPkg.AddBasicType(goir.TypeInt64)
+	sig := uPkg.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	fb := uPkg.NewFuncBuilder("example.com/dfault.Leaf", sig)
+	b0 := fb.NewBlock()
+	b0.Set(goir.Ret(fb.Param(0)))
+	uPkg.AddFunc(fb)
+	uPkg.Freeze()
+
+	rtPkg := goir.NewPackage("runtime", 8, 8)
+	rtUptr := rtPkg.AddBasicType(goir.TypeUnsafePtr)
+	rtBool := rtPkg.AddBasicType(goir.TypeBool)
+	eqSig := rtPkg.AddFuncType([]goir.TypeID{rtUptr, rtUptr, rtUptr}, []goir.TypeID{rtBool}, directive.CallConvGo, false)
+	fbEq := rtPkg.NewFuncBuilder("runtime.memequal", eqSig)
+	be := fbEq.NewBlock()
+	be.Set(goir.Ret(be.AddConstInt(rtBool, 1).ID()))
+	rtPkg.AddFunc(fbEq)
+	rtPkg.Freeze()
+
+	faultFacts := ipa.Analyze([]*goir.RawSummary{
+		{
+			PkgPath: "example.com/dfault",
+			Funcs:   []goir.FuncSummary{{Sym: "example.com/dfault.Leaf", DirectCalls: []string{"runtime/debug.SetPanicOnFault", "runtime.memequal"}}},
+			Reach:   &goir.ReachSummary{Imports: []string{"runtime/debug"}},
+		},
+		{PkgPath: "runtime", Funcs: []goir.FuncSummary{{Sym: "runtime.memequal"}}},
+	}, ipa.PlanOptions{EntryID: "example.com/dfault", KeepAllSafeStd: []string{"example.com/dfault"}})
+
+	darwinArm64, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	darwinAmd64, err := target.Resolve("darwin", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	linuxArm64, err := target.Resolve("linux", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Darwin ARM64 under HasPanicOnFault gets AttrUWTableSync + uwtable(sync)
+	// (including AttrNoUnwind runtime helpers) while keeping non-runtime funcs
+	// free of AttrNoUnwind.
+	uCGU, err := lower.Run(uPkg, faultFacts, lower.Options{Target: darwinArm64, GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run(darwin/arm64 user): %v", err)
+	}
+	leaf := uCGU.Func("example.com/dfault.Leaf")
+	if leaf == nil || !leaf.Spec.HasAttr(lir.AttrUWTableSync) || leaf.Spec.HasAttr(lir.AttrUWTableAsync) || leaf.Spec.HasAttr(lir.AttrNoUnwind) {
+		t.Fatalf("darwin/arm64 Leaf attrs = %v, want AttrUWTableSync without AttrUWTableAsync/AttrNoUnwind", leaf)
+	}
+	uIR, err := llvm.EmitIR(uCGU, backend.Options{Target: darwinArm64, AsyncUnwind: true, DisableShrinkWrap: true})
+	if err != nil {
+		t.Fatalf("EmitIR(darwin/arm64 user): %v", err)
+	}
+	if !strings.Contains(uIR, "uwtable(sync)") || strings.Contains(uIR, "uwtable(async)") {
+		t.Fatalf("darwin/arm64 user IR want uwtable(sync) without uwtable(async):\n%s", uIR)
+	}
+
+	rtCGU, err := lower.Run(rtPkg, faultFacts, lower.Options{Target: darwinArm64, GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run(darwin/arm64 runtime): %v", err)
+	}
+	eq := rtCGU.Func("runtime.memequal")
+	if eq == nil || !eq.Spec.HasAttr(lir.AttrUWTableSync) || eq.Spec.HasAttr(lir.AttrUWTableAsync) {
+		t.Fatalf("darwin/arm64 runtime.memequal attrs = %v, want AttrUWTableSync without AttrUWTableAsync", eq)
+	}
+	rtIR, err := llvm.EmitIR(rtCGU, backend.Options{Target: darwinArm64, AsyncUnwind: true, DisableShrinkWrap: true})
+	if err != nil {
+		t.Fatalf("EmitIR(darwin/arm64 runtime): %v", err)
+	}
+	if !strings.Contains(rtIR, "nounwind uwtable(sync)") || strings.Contains(rtIR, "uwtable(async)") {
+		t.Fatalf("darwin/arm64 runtime IR want nounwind uwtable(sync) without uwtable(async):\n%s", rtIR)
+	}
+
+	// Non-Darwin-ARM64 targets (darwin/amd64, linux/arm64) retain AttrUWTableAsync + uwtable(async).
+	for _, spec := range []*target.Spec{darwinAmd64, linuxArm64} {
+		cgu, err := lower.Run(uPkg, faultFacts, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps()})
+		if err != nil {
+			t.Fatalf("lower.Run(%s/%s): %v", spec.GOOS, spec.GOARCH, err)
+		}
+		fn := cgu.Func("example.com/dfault.Leaf")
+		if fn == nil || !fn.Spec.HasAttr(lir.AttrUWTableAsync) || fn.Spec.HasAttr(lir.AttrUWTableSync) {
+			t.Fatalf("%s/%s Leaf attrs = %v, want AttrUWTableAsync without AttrUWTableSync", spec.GOOS, spec.GOARCH, fn)
+		}
+		ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, AsyncUnwind: true, DisableShrinkWrap: spec.IsDarwin()})
+		if err != nil {
+			t.Fatalf("EmitIR(%s/%s): %v", spec.GOOS, spec.GOARCH, err)
+		}
+		if !strings.Contains(ir, "uwtable(async)") || strings.Contains(ir, "uwtable(sync)") {
+			t.Fatalf("%s/%s IR want uwtable(async) without uwtable(sync):\n%s", spec.GOOS, spec.GOARCH, ir)
+		}
 	}
 }

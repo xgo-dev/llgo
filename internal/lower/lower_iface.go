@@ -9,6 +9,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -149,10 +150,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 				}
 				isEface := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, isEfaceVal, "")
 				rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), dstT))
-				tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.assertI2ITab", rttiPtr, isEface, srcTab)
-				fl.setValDebug(tabPtr, v)
-				fl.markSafepoint(tabPtr, nil)
-				fl.wrapDeferInvokeIfNeeded(tabPtr)
+				tabPtr = fl.emitCachedAssertI2ITab(rttiPtr, isEface, isEfaceVal, srcTab, v)
 				// Trap cleanly via runtime.panicAssert if a non-nil interface fails
 				// I2I conversion instead of returning a nil itab that later SIGSEGVs.
 				nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
@@ -218,7 +216,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 			// zero stack box slot, and zero runtime.convT call.
 			dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.gcZeroBase")
 			isStaticBox = true
-		} else if isSingleGoPtrKind(argGo.Type()) {
+		} else if goir.IsDirectIface(argGo.Type()) && isSingleGoPtrKind(argGo.Type()) {
 			dataPtr = argVal
 		} else if goir.IsDirectIface(argGo.Type()) {
 			if path, ok := fl.tl.tm.DirectIfaceLeafPath(argGo.Type()); ok {
@@ -252,6 +250,9 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 				// Non-escaping interface boxing: reuse entry-block stack boxSlot directly.
 				dataPtr = boxSlot
 			} else {
+				if srcT.Valid() && srcT.IsNotInHeap() {
+					return fl.notInHeapBoxErr(srcT)
+				}
 				dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.convT", rttiPtr, boxSlot)
 				fl.lirFn.Value(dataPtr).AddFlags(lir.FlagNoUnwind)
 				var ka []ssa.ValueID
@@ -261,6 +262,9 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 				fl.markSafepoint(dataPtr, ka)
 			}
 		} else {
+			if srcT.Valid() && srcT.IsNotInHeap() {
+				return fl.notInHeapBoxErr(srcT)
+			}
 			// Large aggregate boxing: argVal is already a pointer to the value.
 			dataPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.convT", rttiPtr, argVal)
 			fl.lirFn.Value(dataPtr).AddFlags(lir.FlagNoUnwind)
@@ -341,14 +345,7 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 			i1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, 0, "", z, outTab)
 			outIface = fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, int64(fl.tl.ifaceDataFieldIdx), "", i1, data)
 		} else {
-			outTab := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.assertI2ITab", rttiPtr, isEface, tab)
-			fl.markSafepoint(outTab, nil)
-			if fl.hasDefer {
-				bNorm := fl.lirFn.AddBlock()
-				bLPad := fl.getSharedDeferLPad()
-				fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{outTab}, []ssa.BlockID{bNorm, bLPad})
-				fl.curBlk = bNorm
-			}
+			outTab := fl.emitCachedAssertI2ITab(rttiPtr, isEface, isEfaceVal, tab, v)
 			nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 			ok = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", outTab, nullPtr)
 			z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
@@ -460,7 +457,7 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 		if targetT.Size() == 0 {
 			return fl.lirFn.AddValue(blk, lir.OpConstZero, dstPhys, 0, "")
 		}
-		if isSingleGoPtrKind(targetT) {
+		if goir.IsDirectIface(targetT) && isSingleGoPtrKind(targetT) {
 			return data
 		}
 		if goir.IsDirectIface(targetT) {
@@ -600,7 +597,65 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 	if fl.pl.facts != nil && fl.pl.facts.UsesDynamicIfaceMethodForPkg(fl.pl.pkg.PkgPath()) {
 		fl.emitDynamicIfaceClosureCtx(itab, nMethods, methodIdx)
 	}
-	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, true)
+	sp := fl.pl.facts == nil || fl.pl.facts.IfaceSlotForPkg(fl.pl.pkg.PkgPath(), goir.IfaceCallSlotKey(v)).MaySafepoint()
+	return fl.emitGoCall(v, v.SymName(), lir.OpCallIndirect, fnPtr, rawArgs, ls, sretSlot, nil, sp)
+}
+
+func (fl *funcLowerer) enclosingFuncNoPanic() bool {
+	if fl.pl.facts == nil || fl.isResumeFn || isCoroDeferUnwindFunc(fl.pl.pkg, fl.goFn) {
+		return false
+	}
+	cf := fl.pl.facts.Func(fl.goFn.Sym())
+	return cf.Reachable() && !cf.MayPanic()
+}
+
+func (fl *funcLowerer) enclosingFuncNoSafepoint() bool {
+	if fl.pl.facts == nil || fl.isResumeFn || isCoroDeferUnwindFunc(fl.pl.pkg, fl.goFn) {
+		return false
+	}
+	cf := fl.pl.facts.Func(fl.goFn.Sym())
+	return cf.Reachable() && !cf.MaySafepoint()
+}
+
+func (fl *funcLowerer) applyCallNoUnwind(v goir.Value, sym string, op lir.Op, callID ssa.ValueID) {
+	if op == lir.OpCall {
+		if isNoUnwindRuntimeCall(sym) || (!rtcontract.IsDirectPanicSym(sym) && (fl.enclosingFuncNoPanic() || (fl.pl.facts != nil && fl.pl.facts.Func(sym).Reachable() && !fl.pl.facts.Func(sym).MayPanic()))) {
+			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+		}
+		if fl.isResumeFn {
+			if origSym, _, ok := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym()); ok && sym == origSym {
+				fl.lirFn.Value(callID).AddFlags(lir.FlagNoInline)
+			}
+		}
+		return
+	}
+	if op != lir.OpCallIndirect || fl.pl.facts == nil {
+		return
+	}
+	pkgPath := fl.pl.pkg.PkgPath()
+	switch v.Op() {
+	case goir.OpIfaceCall:
+		if fl.enclosingFuncNoPanic() || !fl.pl.facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v)).MayPanic() {
+			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+		}
+	case goir.OpCallIndirect:
+		if !v.HasFlag(goir.FlagDirectCall) && v.NumArgs() > 0 {
+			if pkgPath != "runtime" && (fl.enclosingFuncNoPanic() || !fl.pl.facts.FuncSigMayPanicForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type()))) {
+				fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+			}
+		} else if v.HasFlag(goir.FlagDirectCall) {
+			if fl.isResumeFn {
+				baseSym, _, _ := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym())
+				if cf := fl.pl.facts.Func(baseSym); cf.Reachable() && !cf.MayPanic() {
+					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+				}
+			} else if _, hasMeta := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym()); hasMeta {
+				if cf := fl.pl.facts.Func(fl.goFn.Sym()); cf.Reachable() && !cf.MayPanic() {
+					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+				}
+			}
+		}
+	}
 }
 
 // emitDynamicIfaceClosureCtx propagates the closure context from a dynamic itab

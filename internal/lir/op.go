@@ -40,9 +40,11 @@ const (
 	AttrWrapper           // Compiler-synthesized transparent trampoline (sets objpcln FlagWrapper)
 	AttrStackRealign      // Emit LLVM "stackrealign" for signal-redirected entrypoints (e.g. x86_64 rtPanicFault)
 	AttrUWTableAsync      // Emit LLVM uwtable(async) for arbitrary-instruction fault unwinding (SetPanicOnFault)
+	AttrUWTableSync       // Emit LLVM uwtable(sync) for call-boundary/no-shrink-wrap fault unwinding (Darwin ARM64 SetPanicOnFault)
 	AttrPreserveFPNonLeaf // Emit LLVM "frame-pointer"="non-leaf" (omit FP setup on leaf Go functions)
 	AttrNoRace            // //go:norace: omit LLVM sanitize_thread instrumentation
 	AttrRetNonNull        // Single pointer return value is guaranteed non-null (LLVM `nonnull` return attr)
+	AttrUsed              // Retain symbol via @llvm.used across linker --gc-sections / -dead_strip
 )
 
 type ParamAttr uint16

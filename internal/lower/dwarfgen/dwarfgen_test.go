@@ -197,6 +197,9 @@ func TestEmitConsumesFuncDebugMetaAndExcludesHiddenSRet(t *testing.T) {
 	if err := dwarfgen.Emit(cgu, dwarfgen.Options{}); err != nil {
 		t.Fatalf("dwarfgen.Emit failed: %v", err)
 	}
+	if fn.DebugMeta != nil {
+		t.Fatal("expected dwarfgen.Emit to clear fn.DebugMeta after copying into CGU.Debug.Subprograms")
+	}
 	if err := cgu.Verify(); err != nil {
 		t.Fatalf("CGU.Verify failed: %v", err)
 	}

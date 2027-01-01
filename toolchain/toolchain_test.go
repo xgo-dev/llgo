@@ -317,3 +317,64 @@ esac
 		t.Fatal("expected fingerprint to change after toolchain upgrade")
 	}
 }
+
+func TestResolveNativeDarwinLibLTO(t *testing.T) {
+	if runtime.GOOS == "windows" || runtime.GOARCH == "wasm" {
+		t.Skip("POSIX shell mock test")
+	}
+	prefix := t.TempDir()
+	binDir := filepath.Join(prefix, "bin")
+	libDir := filepath.Join(prefix, "lib")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(libDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	libLTO := filepath.Join(libDir, "libLTO.dylib")
+	if err := os.WriteFile(libLTO, []byte("mock-lto"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	llvmCfg := writeMockTool(t, binDir, "llvm-config", `#!/bin/sh
+case "$1" in
+  --version) echo "23.1.7" ;;
+  --bindir)  echo "`+binDir+`" ;;
+  *) exit 1 ;;
+esac
+`)
+	writeMockTool(t, binDir, "clang", "#!/bin/sh\nexit 0\n")
+	writeMockTool(t, binDir, "clang++", "#!/bin/sh\nexit 0\n")
+	writeMockTool(t, binDir, "ld64.lld", "#!/bin/sh\nexit 0\n")
+	writeMockTool(t, binDir, "ld.lld", "#!/bin/sh\nexit 0\n")
+
+	darwinSpec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ntDarwin, err := toolchain.ResolveNative(toolchain.NativeOptions{
+		Target:     darwinSpec,
+		LLVMConfig: llvmCfg,
+		CacheDir:   t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("ResolveNative(darwin/arm64): %v", err)
+	}
+	if ntDarwin.LibLTO != libLTO {
+		t.Fatalf("darwin LibLTO = %q, want %q", ntDarwin.LibLTO, libLTO)
+	}
+
+	linuxSpec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ntLinux, err := toolchain.ResolveNative(toolchain.NativeOptions{
+		Target:     linuxSpec,
+		LLVMConfig: llvmCfg,
+	})
+	if err != nil {
+		t.Fatalf("ResolveNative(linux/amd64): %v", err)
+	}
+	if ntLinux.LibLTO != "" {
+		t.Fatalf("linux LibLTO = %q, want empty", ntLinux.LibLTO)
+	}
+}

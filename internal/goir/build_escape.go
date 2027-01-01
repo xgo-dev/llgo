@@ -129,7 +129,7 @@ func propagateEscapeProvenance(
 			v := f.Value(vid)
 			switch v.Op() {
 			case OpParam:
-				if idx := int(v.AuxInt()); idx >= 0 && idx < nParams && v.Type().HasPointers() {
+				if idx := int(v.AuxInt()); idx >= 0 && idx < nParams && v.Type().HasAnyPointer() {
 					ep.paramOrigin[vid] = 1 << idx
 				}
 			case OpClosureEnv:
@@ -147,7 +147,7 @@ func propagateEscapeProvenance(
 					}
 				}
 			case OpConvert:
-				if v.NumArgs() > 0 && v.Arg(0).Type().HasPointers() && v.Type().Kind() == TypeUintptr {
+				if v.NumArgs() > 0 && v.Arg(0).Type().HasAnyPointer() && v.Type().Kind() == TypeUintptr {
 					if ep.users == nil {
 						ep.users = BuildValueUsers(f)
 					}
@@ -260,7 +260,7 @@ func propagateEscapeProvenance(
 						dpo = ep.valDerefParam(a0)
 						eo = ep.valEnvOrigin(a0)
 						dstRoot := ep.localRoot[a0]
-						if st := v.Arg(0).Type(); st.Kind() != TypeSlice || st.Elem().HasPointers() {
+						if st := v.Arg(0).Type(); st.Kind() != TypeSlice || st.Elem().HasAnyPointer() {
 							if v.AuxInt() != 0 && v.NumArgs() >= 2 {
 								src := v.ArgID(1)
 								srcElem := ep.valElemParam(src)
@@ -389,7 +389,7 @@ func propagateEscapeProvenance(
 							}
 						}
 					case OpCall:
-						if v.Type().HasPointers() && !(skipUnresolved && isUnresolvedEscapeCall(p, src, knownCallee)) {
+						if v.Type().HasAnyPointer() && !(skipUnresolved && isUnresolvedEscapeCall(p, src, knownCallee)) {
 							if knownCallee != nil {
 								if ce, ok := knownCallee[src.SymName()]; ok {
 									slot := int(v.AuxInt())
@@ -421,7 +421,7 @@ func propagateEscapeProvenance(
 					case OpMapLookup, OpMapIterInit, OpMapIterNext, OpSliceAppend, OpSliceMake,
 						OpMakeClosure, OpAtomic, OpIntrinsic, OpLLVMIntrinsic,
 						OpCallIndirect, OpIfaceCall, OpForeignCall:
-						if v.Type().HasPointers() {
+						if v.Type().HasAnyPointer() {
 							po = ep.paramOrigin[src.ID()]
 							epo = ep.elemParamOrigin[src.ID()]
 							dpo = ep.derefParamOrigin[src.ID()]
@@ -430,7 +430,7 @@ func propagateEscapeProvenance(
 							}
 						}
 					default:
-						if (src.Type().Kind() == TypeStruct || src.Type().Kind() == TypeArray) && v.Type().HasPointers() {
+						if (src.Type().Kind() == TypeStruct || src.Type().Kind() == TypeArray) && v.Type().HasAnyPointer() {
 							po = ep.valDirectParam(src.ID())
 							epo = ep.valElemParam(src.ID())
 							dpo = ep.valDerefParam(src.ID())
@@ -486,7 +486,7 @@ func propagateEscapeProvenance(
 						}
 					}
 				case OpLoad:
-					if v.NumArgs() >= 1 && v.Type().HasPointers() {
+					if v.NumArgs() >= 1 && v.Type().HasAnyPointer() {
 						ptr := v.ArgID(0)
 						if ptrRoot := ep.localRoot[ptr]; ptrRoot != ssa.NoValue {
 							po = ep.allocSlotOrigin[ptrRoot] | ep.elemParamOrigin[ptr]
@@ -546,6 +546,12 @@ type escapeSinkResult struct {
 	retSlots          []uint64
 	hasUnresolvedCall bool
 	edges             []EscapeCallEdge
+}
+
+// AnalyzeLocalEscape computes sound intra-procedural LocalEscape masks over f's
+// SSA graph using knownCallee summaries for direct callees when provided.
+func AnalyzeLocalEscape(p *Package, f Func, knownCallee map[string]LocalEscape) LocalEscape {
+	return analyzeLocalEscape(p, f, knownCallee)
 }
 
 // analyzeLocalEscape computes sound intra-procedural LocalEscape masks over f's

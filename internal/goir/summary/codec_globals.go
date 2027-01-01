@@ -1,5 +1,53 @@
 package summary
 
+func (w *sumWriter) paramCallEdges(edges []ParamCallEdge) {
+	w.WriteCount(len(edges))
+	for i := range edges {
+		w.paramCallEdge(&edges[i])
+	}
+}
+
+func (w *sumWriter) factoryCallSites(sites []FactoryCallSite) {
+	w.WriteCount(len(sites))
+	for i := range sites {
+		w.paramCallEdge(&sites[i].FactoryEdge)
+		w.paramCallEdge(&sites[i].CallArgs)
+	}
+}
+
+func (r *sumReader) paramCallEdges() []ParamCallEdge {
+	n := r.ReadCountMin(3)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]ParamCallEdge, n)
+	for i := range n {
+		out[i] = r.paramCallEdge()
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
+func (r *sumReader) factoryCallSites() []FactoryCallSite {
+	n := r.ReadCountMin(6)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]FactoryCallSite, n)
+	for i := range n {
+		out[i] = FactoryCallSite{
+			FactoryEdge: r.paramCallEdge(),
+			CallArgs:    r.paramCallEdge(),
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
 func (w *sumWriter) ifaceImpls(impls []IfaceImpl) {
 	w.WriteCount(len(impls))
 	for i := range impls {
@@ -94,7 +142,7 @@ func (w *sumWriter) immutableGlobals(gs []ImmutableGlobalBinding) {
 		}
 		w.WriteUint8(tag)
 		switch g.Kind {
-		case ImmutableGlobalFunc:
+		case ImmutableGlobalFunc, ImmutableGlobalIfaceConcrete:
 			w.WriteInternedString(g.StaticSym)
 		case ImmutableGlobalFactory:
 			w.paramCallEdge(&g.FactoryEdge)
@@ -116,7 +164,7 @@ func (r *sumReader) immutableGlobals() []ImmutableGlobalBinding {
 			return nil
 		}
 		kind := ImmutableGlobalKind(tag & 0x03)
-		if r.Err() == nil && kind > ImmutableGlobalFactory {
+		if r.Err() == nil && kind > ImmutableGlobalIfaceConcrete {
 			r.Failf("invalid immutable global kind %d", kind)
 			return nil
 		}
@@ -126,7 +174,7 @@ func (r *sumReader) immutableGlobals() []ImmutableGlobalBinding {
 			IsIface: tag&0x80 != 0,
 		}
 		switch kind {
-		case ImmutableGlobalFunc:
+		case ImmutableGlobalFunc, ImmutableGlobalIfaceConcrete:
 			b.StaticSym = r.ReadInternedString()
 		case ImmutableGlobalFactory:
 			b.FactoryEdge = r.paramCallEdge()
@@ -258,31 +306,88 @@ func (r *sumReader) paramSigs() []ParamSig {
 	return out
 }
 
+func (r *sumReader) readU16() uint16 {
+	v := r.ReadUvarint()
+	if r.Err() != nil {
+		return 0
+	}
+	if v > uint64(^uint16(0)) {
+		r.Failf("u16 overflow %d", v)
+		return 0
+	}
+	return uint16(v)
+}
+
+func (w *sumWriter) paramInvokeEdges(edges []ParamInvokeEdge) {
+	w.WriteCount(len(edges))
+	for i := range edges {
+		w.WriteUint8(edges[i].ParamIdx)
+		w.paramCallEdge(&edges[i].CallArgs)
+	}
+}
+
+func (r *sumReader) paramInvokeEdges() []ParamInvokeEdge {
+	n := r.ReadCountMin(4)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]ParamInvokeEdge, n)
+	for i := range n {
+		out[i] = ParamInvokeEdge{
+			ParamIdx: r.ReadUint8(),
+			CallArgs: r.paramCallEdge(),
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}
+
 func (w *sumWriter) paramIfaceCalls(items []ParamIfaceCall) {
 	w.WriteCount(len(items))
 	for i := range items {
-		pb := items[i].ParamIdx
+		f := uint8(0)
 		if items[i].ViaTypeAssert {
-			pb |= 0x80
+			f |= 1 << 0
 		}
-		w.WriteUint8(pb)
+		if items[i].ViaSliceElem {
+			f |= 1 << 1
+		}
+		if items[i].FieldIdxPlus1 != 0 {
+			f |= 1 << 2
+		}
+		w.WriteUint8(f)
+		w.WriteUint8(items[i].ParamIdx)
 		w.WriteInternedString(items[i].SlotKey)
+		if items[i].FieldIdxPlus1 != 0 {
+			w.WriteUvarint(uint64(items[i].FieldIdxPlus1))
+		}
 	}
 }
 
 func (r *sumReader) paramIfaceCalls() []ParamIfaceCall {
-	n := r.ReadCountMin(2)
+	n := r.ReadCountMin(3)
 	if r.Err() != nil || n == 0 {
 		return nil
 	}
 	out := make([]ParamIfaceCall, n)
 	for i := range n {
-		pb := r.ReadUint8()
-		out[i] = ParamIfaceCall{
-			ParamIdx:      pb & 0x7f,
-			SlotKey:       r.ReadInternedString(),
-			ViaTypeAssert: pb&0x80 != 0,
+		f := r.ReadUint8()
+		if r.Err() == nil && f & ^uint8(0x07) != 0 {
+			r.Failf("invalid param iface call flags 0x%x", f)
+			return nil
 		}
+		c := ParamIfaceCall{
+			ParamIdx:      r.ReadUint8(),
+			SlotKey:       r.ReadInternedString(),
+			ViaTypeAssert: f&(1<<0) != 0,
+			ViaSliceElem:  f&(1<<1) != 0,
+		}
+		if f&(1<<2) != 0 {
+			c.FieldIdxPlus1 = r.readU16()
+		}
+		out[i] = c
 		if r.Err() != nil {
 			return nil
 		}
@@ -351,12 +456,13 @@ func (w *sumWriter) exportedMethodSigs(ms []MethodFuncSig) {
 		w.WriteInternedString(ms[i].NoRecvSigKey)
 		w.WriteInternedString(ms[i].RecvSigKey)
 		w.WriteInternedString(ms[i].RecvFuncSig)
+		w.WriteInternedString(ms[i].TargetSym)
 		w.paramSigs(ms[i].ParamSigs)
 	}
 }
 
 func (r *sumReader) exportedMethodSigs() []MethodFuncSig {
-	n := r.ReadCountMin(5)
+	n := r.ReadCountMin(6)
 	if r.Err() != nil || n == 0 {
 		return nil
 	}
@@ -367,6 +473,7 @@ func (r *sumReader) exportedMethodSigs() []MethodFuncSig {
 			NoRecvSigKey: r.ReadInternedString(),
 			RecvSigKey:   r.ReadInternedString(),
 			RecvFuncSig:  r.ReadInternedString(),
+			TargetSym:    r.ReadInternedString(),
 			ParamSigs:    r.paramSigs(),
 		}
 		if r.Err() != nil {

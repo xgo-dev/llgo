@@ -557,16 +557,33 @@ func finalizeSpec(spec *Spec) {
 	}
 	if spec.Scheduler == "" {
 		if caps.Has(CapEmbedded) && !caps.Has(CapWasm) {
-			spec.Scheduler = "none"
+			gcLower := strings.ToLower(strings.TrimSpace(spec.GC))
+			if gcLower == "" || gcLower == "none" || gcLower == "nogc" || gcLower == "bump" || gcLower == "leaking" {
+				spec.Scheduler = "none"
+			} else {
+				spec.Scheduler = "cooperative"
+			}
 		} else {
 			spec.Scheduler = "stackless"
 		}
 	}
 
+	// LLVM DataLayout ABI alignment for i64/f64 (differs from Go's I64Align on
+	// 32-bit targets whose LLVM DataLayout specifies i64:64 / f64:64:64, such as
+	// ARM32, Windows 386, Thumb, RISC-V 32, and Xtensa).
+	llvmI64Align := int64(8)
+	switch {
+	case ptrSize == 2:
+		llvmI64Align = 1
+	case caps.Has(CapX86_32) && !caps.Has(CapWindows):
+		llvmI64Align = 4
+	}
+
 	spec.info = Info{
-		PtrSize:  ptrSize,
-		WordSize: wordSize,
-		I64Align: i64Align,
-		Caps:     caps,
+		PtrSize:      ptrSize,
+		WordSize:     wordSize,
+		I64Align:     i64Align,
+		LLVMI64Align: llvmI64Align,
+		Caps:         caps,
 	}
 }

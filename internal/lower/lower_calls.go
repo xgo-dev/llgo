@@ -7,46 +7,9 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
-	targetlower "github.com/xgo-dev/llgo/internal/lower/target"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
-
-func (fl *funcLowerer) targetEmitter() targetlower.Emitter {
-	return targetlower.Emitter{
-		Target:         fl.pl.opts.Target,
-		PkgPath:        fl.pl.pkg.PkgPath(),
-		WordSize:       fl.tl.wordSize,
-		AddrSize:       fl.tl.addrSize,
-		GoFnSym:        fl.goFn.Sym(),
-		CGU:            fl.pl.cgu,
-		SeenFuncs:      fl.pl.seenFuncs,
-		LIRFn:          fl.lirFn,
-		CurBlk:         fl.curBlk,
-		VoidT:          fl.tl.voidT,
-		I1T:            fl.tl.i1T,
-		I8T:            fl.tl.i8T,
-		I16T:           fl.tl.i16T,
-		I32T:           fl.tl.i32T,
-		I64T:           fl.tl.i64T,
-		WordT:          fl.tl.wordT,
-		PtrT:           fl.tl.ptrT,
-		F32T:           fl.tl.f32T,
-		F64T:           fl.tl.f64T,
-		GetVal:         fl.getVal,
-		Bind:           fl.bindSingleOrTuple,
-		BindTuple:      func(v goir.Value, vals []ssa.ValueID) { fl.tupleResults[v.ID()] = vals },
-		CoerceToWord:   fl.coerceToWord,
-		DataResultType: fl.dataResultTypes,
-		LowerSSAType:   fl.tl.lowerSSAType,
-		V16I8:          fl.tl.v16i8,
-		V8I16:          fl.tl.v8i16,
-		V4I32:          fl.tl.v4i32,
-		V2I64:          fl.tl.v2i64,
-		U64Pair:        fl.tl.u64Pair,
-		RegisterGCRoot: fl.registerGCRoot,
-	}
-}
 
 func (fl *funcLowerer) isCalleeMaySafepoint(sym string) bool {
 	if rtcontract.HasAttr(sym, rtcontract.AttrNoSafepoint) {
@@ -57,7 +20,7 @@ func (fl *funcLowerer) isCalleeMaySafepoint(sym string) bool {
 			return false
 		}
 	}
-	return true
+	return !fl.enclosingFuncNoSafepoint()
 }
 
 func (fl *funcLowerer) collectCallKeepAlives(v goir.Value, lirArgs []ssa.ValueID) []ssa.ValueID {
@@ -189,40 +152,9 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 	if ls.needsCallSig() {
 		fl.lirFn.SetCallSig(callID, ls.sig)
 	}
-	if op == lir.OpCall {
-		if isNoUnwindRuntimeCall(sym) || (fl.pl.facts != nil && fl.pl.facts.Func(sym).Reachable() && !fl.pl.facts.Func(sym).MayPanic()) {
-			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-		}
-		if fl.isResumeFn {
-			if origSym, _, ok := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym()); ok && sym == origSym {
-				fl.lirFn.Value(callID).AddFlags(lir.FlagNoInline)
-			}
-		}
-	} else if op == lir.OpCallIndirect && fl.pl.facts != nil {
-		pkgPath := fl.pl.pkg.PkgPath()
-		switch v.Op() {
-		case goir.OpIfaceCall:
-			if !fl.pl.facts.IfaceSlotForPkg(pkgPath, goir.IfaceCallSlotKey(v)).MayPanic() {
-				fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-			}
-		case goir.OpCallIndirect:
-			if !v.HasFlag(goir.FlagDirectCall) && v.NumArgs() > 0 {
-				if pkgPath != "runtime" && !fl.pl.facts.FuncSigMayPanicForPkg(pkgPath, goir.CanonicalFuncSigKey(v.Arg(0).Type())) {
-					fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-				}
-			} else if v.HasFlag(goir.FlagDirectCall) {
-				if fl.isResumeFn {
-					baseSym, _, _ := resolveCoroOwnerMeta(fl.pl.pkg, fl.goFn.Sym())
-					if cf := fl.pl.facts.Func(baseSym); cf.Reachable() && !cf.MayPanic() {
-						fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-					}
-				} else if _, hasMeta := fl.pl.pkg.CoroFrameMeta(fl.goFn.Sym()); hasMeta {
-					if cf := fl.pl.facts.Func(fl.goFn.Sym()); cf.Reachable() && !cf.MayPanic() {
-						fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-					}
-				}
-			}
-		}
+	fl.applyCallNoUnwind(v, sym, op, callID)
+	if safepoint && fl.enclosingFuncNoSafepoint() {
+		safepoint = false
 	}
 	if safepoint {
 		fl.markSafepoint(callID, keepAlives)
@@ -329,7 +261,18 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	if sym == "__llgo.coro.ensureFrame" && v.NumArgs() == 2 {
 		inFrame := fl.getVal(v.ArgID(0))
 		szVal := fl.getVal(v.ArgID(1))
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "__llgo.coro.ensureFrame", inFrame, szVal)
+		var callID ssa.ValueID
+		if fl.pl.opts.GCCaps.NeedsShadowRoots {
+			var nodePtr ssa.ValueID
+			if nodeSym := fl.pl.coroDescNodeFor(fl.goFn.Sym()); nodeSym != "" {
+				nodePtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, nodeSym)
+			} else {
+				nodePtr = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+			}
+			callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "__llgo.coro.ensureFrame", inFrame, szVal, nodePtr)
+		} else {
+			callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "__llgo.coro.ensureFrame", inFrame, szVal)
+		}
 		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind | lir.FlagCold)
 		fl.noWBSet[callID] = true
 		fl.pl.needEnsureCoroFrame = true
@@ -389,6 +332,10 @@ func (pl *pkgLowerer) emitCoroEnsureFrameHelper() {
 		return
 	}
 	pl.seenFuncs["__llgo.coro.ensureFrame"] = true
+	params := []lir.ParamSpec{{TypeID: pl.tl.ptrT}, {TypeID: pl.tl.wordT}}
+	if pl.opts.GCCaps.NeedsShadowRoots {
+		params = append(params, lir.ParamSpec{TypeID: pl.tl.ptrT})
+	}
 	fn := pl.cgu.AddFunc(lir.FuncSpec{
 		Sym:     "__llgo.coro.ensureFrame",
 		Linkage: lir.LinkOnceODR,
@@ -396,7 +343,7 @@ func (pl *pkgLowerer) emitCoroEnsureFrameHelper() {
 		Attr:    lir.AttrNoInline | lir.AttrNoUnwind | lir.AttrCold,
 		Sig: lir.FuncSig{
 			CallConv: lir.CCGo,
-			Params:   []lir.ParamSpec{{TypeID: pl.tl.ptrT}, {TypeID: pl.tl.wordT}},
+			Params:   params,
 			Results:  []lir.TypeID{pl.tl.ptrT},
 		},
 	})
@@ -405,11 +352,20 @@ func (pl *pkgLowerer) emitCoroEnsureFrameHelper() {
 	bRet := fn.AddBlock()
 	inFrame := fn.AddValue(b0, lir.OpParam, pl.tl.ptrT, 0, "inFrame")
 	sz := fn.AddValue(b0, lir.OpParam, pl.tl.wordT, 1, "sz")
+	var descNode ssa.ValueID
+	if pl.opts.GCCaps.NeedsShadowRoots {
+		descNode = fn.AddValue(b0, lir.OpParam, pl.tl.ptrT, 2, "descNode")
+	}
 	nullP := fn.AddValue(b0, lir.OpConstNull, pl.tl.ptrT, 0, "")
 	nonNil := fn.AddValue(b0, lir.OpICmp, pl.tl.i1T, lir.ICmpNE, "", inFrame, nullP)
 	fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{nonNil}, []ssa.BlockID{bRet, bAlloc})
 
-	allocCall := fn.AddValue(bAlloc, lir.OpCall, pl.tl.ptrT, 0, "runtime.coroAllocFrame", sz)
+	var allocCall ssa.ValueID
+	if pl.opts.GCCaps.NeedsShadowRoots {
+		allocCall = fn.AddValue(bAlloc, lir.OpCall, pl.tl.ptrT, 0, "runtime.coroAllocFrameDesc", sz, descNode)
+	} else {
+		allocCall = fn.AddValue(bAlloc, lir.OpCall, pl.tl.ptrT, 0, "runtime.coroAllocFrame", sz)
+	}
 	fn.Value(allocCall).AddFlags(lir.FlagTail | lir.FlagNoUnwind)
 	fn.SetBlock(bAlloc, lir.BlockRet, []ssa.ValueID{allocCall}, nil)
 
@@ -510,30 +466,30 @@ func (fl *funcLowerer) lowerMakeClosure(v goir.Value) error {
 		fl.noWBSet[dstackSlot] = true
 		clo = dstackSlot
 	} else if slot, ok := fl.preAllocSlot[v.ID()]; ok {
-		// Non-escaping closure: allocate funcval directly on the stack.
 		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", slot, fnAddr)
 		clo = slot
-	} else if !hasPtrs {
-		// Escaping scalar-only closure: allocate from a NoScan span (zero false
-		// pointer retention and faster bump allocation) and write fnAddr at offset 0.
-		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, totalSz, "")
-		clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAllocNoScan", szVal)
-		fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
-		fl.markSafepoint(clo, nil)
-		_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", clo, fnAddr)
 	} else {
+		if err := checkHeapClosureNotInHeap(fl.goFn.Sym(), v, nCaps); err != nil {
+			return err
+		}
 		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, totalSz, "")
-		clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeClosure", fnAddr, szVal)
-		fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
-		fl.markSafepoint(clo, nil)
+		if !hasPtrs {
+			clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAllocNoScan", szVal)
+			fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
+			fl.markSafepoint(clo, nil)
+			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", clo, fnAddr)
+		} else {
+			clo = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeClosure", fnAddr, szVal)
+			fl.lirFn.Value(clo).AddFlags(lir.FlagNoUnwind)
+			fl.markSafepoint(clo, nil)
+		}
 	}
 	freshHeapClo := fl.pl.opts.GCCaps.NeedsWriteBarrier && !fl.suppressWriteBarrier() &&
 		!fl.stackAllocSet[clo] && !fl.noWBSet[clo] && hasPtrs
 	var (
-		heapCapCount  int
-		heapCapSingle bool
-		minPtrOff     int64
-		maxPtrEnd     int64
+		heapCapCount         int
+		heapCapSingle        bool
+		minPtrOff, maxPtrEnd int64
 	)
 	if freshHeapClo {
 		for i := range nCaps {

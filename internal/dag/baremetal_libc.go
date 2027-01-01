@@ -7,6 +7,7 @@ import (
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/crosscompile"
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/toolchain"
 )
 
 // baremetalLibc carries the libc/rtlib build products that
@@ -28,7 +29,7 @@ type baremetalLibc struct {
 // newlib's crt0/libc and compiler-rt never reach the link line (the link
 // fails with "undefined symbol: _start") and native C units cannot find
 // libc headers (<sys/types.h>).
-func resolveBaremetalLibc(spec *target.Spec, cfg build.Config) (baremetalLibc, error) {
+func resolveBaremetalLibc(spec *target.Spec, cfg build.Config, nativeTC *toolchain.NativeToolchain) (baremetalLibc, error) {
 	if spec == nil || !spec.IsBareMetal() {
 		return baremetalLibc{}, nil
 	}
@@ -45,18 +46,24 @@ func resolveBaremetalLibc(spec *target.Spec, cfg build.Config) (baremetalLibc, e
 		return baremetalLibc{}, err
 	}
 	envCfg := crosscompile.EnvConfig{CacheDir: strings.TrimSpace(cfg.CacheDir)}
-	exp, err := crosscompile.UseSpec(spec, crosscompile.UseOptions{
-		Spec:     spec,
+	opts := crosscompile.BareMetalLibOptions{
 		OptLevel: toCrosscompileOptLevel(cfg.OptLevel),
 		LTO:      lto,
-		Env:      envCfg,
-	})
+	}
+	if nativeTC != nil {
+		opts.ClangPath = nativeTC.EspClang
+		if opts.ClangPath == "" {
+			opts.ClangPath = nativeTC.Clang
+		}
+		opts.LinkerPath = nativeTC.Linker
+	}
+	libs, err := crosscompile.ResolveBareMetalLibs(envCfg, spec, opts)
 	if err != nil {
 		return baremetalLibc{}, fmt.Errorf("dag: crosscompile libc/rtlib for target %s: %w", spec.Name, err)
 	}
 	return baremetalLibc{
-		CFlags:  libcIncludeFlags(exp.CFLAGS),
-		LDFlags: libcLinkFlags(exp.LDFLAGS),
+		CFlags:  libcIncludeFlags(libs.CFlags),
+		LDFlags: libcLinkFlags(libs.LDFlags),
 	}, nil
 }
 

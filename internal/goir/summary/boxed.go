@@ -20,20 +20,12 @@ func (n BoxedTypeNode) Clone() BoxedTypeNode {
 	}
 }
 
-// ForEachFuncBoxedImpl invokes fn for every interface implementation boxed
-// inside fs, combining legacy inline fs.BoxedImpls with the deduplicated
-// package-level BoxedTypeNodes graph reachable from fs.BoxedTypeRoots.
-// Callers running whole-program reachability may pass a shared per-package
-// visited slice of length >= len(s.BoxedTypeNodes) so each graph node is
-// traversed at most once across all functions in s.
-func (s *RawSummary) ForEachFuncBoxedImpl(fs *FuncSummary, visited []bool, fn func(IfaceImpl)) {
-	if fs == nil || fn == nil {
-		return
-	}
-	for _, bi := range fs.BoxedImpls {
-		fn(bi)
-	}
-	if s == nil || len(fs.BoxedTypeRoots) == 0 || len(s.BoxedTypeNodes) == 0 {
+// ForEachBoxedTypeRoots invokes fn for every interface implementation reachable
+// from roots in s.BoxedTypeNodes. Callers running whole-program reachability
+// may pass a shared per-package visited slice of length >= len(s.BoxedTypeNodes)
+// so each graph node is traversed at most once across all functions and globals.
+func (s *RawSummary) ForEachBoxedTypeRoots(roots []uint32, visited []bool, fn func(IfaceImpl)) {
+	if s == nil || fn == nil || len(roots) == 0 || len(s.BoxedTypeNodes) == 0 {
 		return
 	}
 	nNodes := len(s.BoxedTypeNodes)
@@ -42,7 +34,7 @@ func (s *RawSummary) ForEachFuncBoxedImpl(fs *FuncSummary, visited []bool, fn fu
 	}
 	var stack [32]uint32
 	work := stack[:0]
-	for _, root := range fs.BoxedTypeRoots {
+	for _, root := range roots {
 		idx := int(root)
 		if idx < 0 || idx >= nNodes || visited[idx] {
 			continue
@@ -66,6 +58,22 @@ func (s *RawSummary) ForEachFuncBoxedImpl(fs *FuncSummary, visited []bool, fn fu
 			work = append(work, child)
 		}
 	}
+}
+
+// ForEachFuncBoxedImpl invokes fn for every interface implementation boxed
+// inside fs, combining legacy inline fs.BoxedImpls with the deduplicated
+// package-level BoxedTypeNodes graph reachable from fs.BoxedTypeRoots.
+// Callers running whole-program reachability may pass a shared per-package
+// visited slice of length >= len(s.BoxedTypeNodes) so each graph node is
+// traversed at most once across all functions in s.
+func (s *RawSummary) ForEachFuncBoxedImpl(fs *FuncSummary, visited []bool, fn func(IfaceImpl)) {
+	if fs == nil || fn == nil {
+		return
+	}
+	for _, bi := range fs.BoxedImpls {
+		fn(bi)
+	}
+	s.ForEachBoxedTypeRoots(fs.BoxedTypeRoots, visited, fn)
 }
 
 // ResolveFuncBoxedImpls returns the canonical sorted, deduplicated slice of
