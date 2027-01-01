@@ -22,13 +22,12 @@ the 440 Hz tone during the TX phase.
 
 ## Board note (2027-01-01, `/dev/cu.usbmodem2101`)
 
-The codec/I2S control and data paths were verified separately on this
-board: an I2S TX->RX pin loopback returned peak 8000, and setting
-ES8311 `0x44` ADCDAT_SEL=4 (DACL + ADC digital feedback) while playing
-the tone returned peak 8000 on the left channel, proving the codec clock,
-DAC and ASDOUT paths work. The microphone/ADC path returned peak 1 (digital
-silence) with the audited register values read back (`0x0D=0x01`,
-`0x0E=0x02`, `0x14=0x1A`, `0x16=0x04`, `0x17=0xBF`, `0x44=0x08`), so the
-remaining issue is the board's microphone/analog input or bias hardware,
-not the I2S or codec register transport. This probe keeps the normal
-audited init sequence; it does not add diagnostic register overrides.
+The ES8311 analog microphone path is live; its bias/ADC needs about one
+second to settle after RX starts. With a 200 ms wait the capture read
+digital silence (peak 1), while the 1 s wait reads the normal raw noise
+floor (RMS ~10, peak ~45-52, matching the old xiaozhi raw-noise level of
+39-64 before its +18 dB software gain). The audited register table is
+unchanged (`0x14=0x1A` selects the analog MIC1P/MIC1N path,
+`0x16=0x04`, `0x17=0xC8`). An I2S TX->RX loopback and the ES8311
+ADCDAT_SEL=4 DAC digital-feedback probe both returned peak 8000, confirming
+the I2S clock/DMA and codec DAC/ASDOUT paths.

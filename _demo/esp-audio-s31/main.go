@@ -115,12 +115,13 @@ func run() error {
 	if err := rx.Enable(); err != nil {
 		return err
 	}
-	// Let the microphone bias / ADC settle before the first block.
-	bmperf.SpinCycles(200 * 320000) // ~200 ms at S31's 320 MHz cycle counter
-	rxBuf := make([]byte, frameN*2*rxFrames)
+	// The ES8311 analog microphone bias/ADC needs ~1 s to settle; a shorter
+	// wait reads digital silence (peak 1) instead of the ~40-LSB noise floor.
+	bmperf.SpinCycles(1000 * 320000) // ~1 s at S31's 320 MHz cycle counter
+	rbuf := make([]byte, 4096)
 	got := 0
-	for got < len(rxBuf) {
-		n, err := rx.Read(rxBuf[got:])
+	for got < len(rbuf) {
+		n, err := rx.Read(rbuf[got:])
 		if err != nil {
 			println("audio: rx read n=", n, "err=", err.Error())
 			break
@@ -130,11 +131,11 @@ func run() error {
 		}
 		got += n
 	}
+	rms, peak, dc := stats(rbuf[:got])
+	println("audio: rx bytes=", got, "rms=", rms, "peak=", peak, "dc=", dc)
 	if err := rx.Disable(); err != nil {
 		return err
 	}
-	rms, peak, dc := stats(rxBuf[:got])
-	println("audio: rx bytes=", got, "rms=", rms, "peak=", peak, "dc=", dc)
 
 	// Playback: TX owns the clock pins while RX is disabled.
 	if err := tx.Enable(); err != nil {
