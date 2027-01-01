@@ -70,6 +70,14 @@ void espradio_modem_power_domain_on(void) {
     espradio_c3_int_restore(s);
 }
 
+void espradio_modem_power_domain_off(void) {
+    uint32_t s = espradio_c3_int_disable();
+    if (s_modem_power_domain_ref > 0u) {
+        s_modem_power_domain_ref--;
+    }
+    espradio_c3_int_restore(s);
+}
+
 /* Match espradio/radio_esp32c3.go initHardware(). */
 void espradio_c3_init_hardware(void) {
     /* Clear stale g_osi_funcs_p left across soft resets so wifi_osi_funcs_register runs full init. */

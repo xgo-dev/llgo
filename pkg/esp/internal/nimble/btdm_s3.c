@@ -49,6 +49,7 @@ extern void espradio_task_delete(void *task_handle);
 extern void *llgo_current_task(void);
 extern int espradio_hal_read_mac_go(unsigned char *mac, unsigned int iftype);
 extern void espradio_hal_init_clocks_go(void);
+extern void espradio_hal_disable_clocks_go(void);
 extern void espradio_rom_hooks_init(void);
 extern void espradio_coex_adapter_init(void);
 extern void esp_phy_modem_init(void);
@@ -663,12 +664,13 @@ static const struct btdm_osi_funcs_t s_osi_funcs_ro = {
 static struct btdm_osi_funcs_t s_osi_funcs;
 static esp_bt_controller_status_t s_bt_status = ESP_BT_CONTROLLER_STATUS_IDLE;
 
+extern void espradio_modem_power_domain_on(void);
+extern void espradio_modem_power_domain_off(void);
+
 static void bt_hw_power_and_clock_on(void) {
-    /* Power up the BT digital domain and release isolation. */
-    REG32(S3_RTC_DIG_PWC_REG) &= ~S3_DIG_PWC_BT_FORCE_PD;
-    REG32(S3_RTC_DIG_ISO_REG) &= ~(S3_DIG_ISO_FORCE_OFF | S3_DIG_ISO_BT_FORCE_ISO);
     /* Shared WiFi/BT modem power-up (settle delay, full modem reset pulse,
      * common clocks), matching IDF esp_bt_power_domain_on(). */
+    espradio_modem_power_domain_on();
     espradio_hal_init_clocks_go();
     REG32(S3_WIFI_CLK_EN_REG) |= S3_BT_CLK_EN_MASK;
     /* periph_module_reset(PERIPH_BT_MODULE) equivalent: BT BB/MAC/LP resets. */
@@ -696,6 +698,9 @@ esp_err_t esp_bt_controller_init(esp_bt_controller_config_t *cfg) {
 
     memcpy(&s_osi_funcs, &s_osi_funcs_ro, sizeof(s_osi_funcs));
     if (btdm_osi_funcs_register(&s_osi_funcs) != 0) {
+        esp_phy_modem_deinit();
+        espradio_modem_power_domain_off();
+        espradio_hal_disable_clocks_go();
         return ESP_ERR_INVALID_ARG;
     }
 
@@ -712,6 +717,9 @@ esp_err_t esp_bt_controller_init(esp_bt_controller_config_t *cfg) {
     int err = btdm_controller_init(cfg);
     if (err != 0) {
         printf("btdm: btdm_controller_init failed=%d\n", err); fflush(stdout);
+        esp_phy_modem_deinit();
+        espradio_modem_power_domain_off();
+        espradio_hal_disable_clocks_go();
         return ESP_ERR_NO_MEM;
     }
 
@@ -769,6 +777,9 @@ esp_err_t esp_bt_controller_deinit(void) {
     advFilter_stack_enableDupExcListVsCmd(false);
     chanSel_stack_enableSetCsaVsCmd(false);
     btdm_controller_deinit();
+    esp_phy_modem_deinit();
+    espradio_modem_power_domain_off();
+    espradio_hal_disable_clocks_go();
     s_bt_status = ESP_BT_CONTROLLER_STATUS_IDLE;
     return ESP_OK;
 }

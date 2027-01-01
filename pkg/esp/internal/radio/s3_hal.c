@@ -44,16 +44,39 @@ void espradio_c3_int_restore(uint32_t prev) {
     __asm__ volatile("wsr.ps %0\n\trsync" :: "r"(prev) : "memory");
 }
 
+static uint32_t s_modem_power_domain_ref;
+
+/* Shared WiFi/BT modem power-domain bring-up. The reset pulse runs only on
+ * the off -> on transition; repeating it when the second radio initializes
+ * would reset the first radio's baseband/MAC (BLE-before-WiFi on C3/S3). */
+void espradio_modem_power_domain_on(void) {
+    uint32_t s = espradio_c3_int_disable();
+    if (s_modem_power_domain_ref++ == 0u) {
+        REG32(S3_RTC_DIG_PWC_REG) &= ~(S3_DIG_PWC_WIFI_FORCE_PD | S3_DIG_PWC_BT_FORCE_PD);
+        REG32(S3_WIFI_RST_EN_REG) |= S3_MODEM_RESET_FIELD_WHEN_PU;
+        __asm__ volatile("memw" ::: "memory");
+        REG32(S3_WIFI_RST_EN_REG) &= ~S3_MODEM_RESET_FIELD_WHEN_PU;
+        __asm__ volatile("memw" ::: "memory");
+        REG32(S3_RTC_DIG_ISO_REG) &= ~(S3_DIG_ISO_FORCE_OFF | S3_DIG_ISO_WIFI_FORCE_ISO | S3_DIG_ISO_BT_FORCE_ISO);
+        __asm__ volatile("memw" ::: "memory");
+    }
+    espradio_c3_int_restore(s);
+}
+
+void espradio_modem_power_domain_off(void) {
+    uint32_t s = espradio_c3_int_disable();
+    if (s_modem_power_domain_ref > 0u) {
+        s_modem_power_domain_ref--;
+    }
+    espradio_c3_int_restore(s);
+}
+
 /* Clear stale g_osi_funcs_p left across soft resets so wifi_osi_funcs_register
- * runs the full init, then bring the WiFi/BT power and reset domain up. */
+ * runs the full init, then bring the shared WiFi/BT power domain up. */
 void espradio_c3_init_hardware(void) {
     extern wifi_osi_funcs_t *g_osi_funcs_p;
     g_osi_funcs_p = NULL;
-    REG32(S3_RTC_DIG_PWC_REG) &= ~(S3_DIG_PWC_WIFI_FORCE_PD | S3_DIG_PWC_BT_FORCE_PD);
-    REG32(S3_WIFI_RST_EN_REG) |= S3_MODEM_RESET_FIELD_WHEN_PU;
-    REG32(S3_WIFI_RST_EN_REG) &= ~S3_MODEM_RESET_FIELD_WHEN_PU;
-    REG32(S3_RTC_DIG_ISO_REG) &= ~(S3_DIG_ISO_FORCE_OFF | S3_DIG_ISO_WIFI_FORCE_ISO | S3_DIG_ISO_BT_FORCE_ISO);
-    __asm__ volatile("memw" ::: "memory");
+    espradio_modem_power_domain_on();
 }
 
 static uint32_t s_hal_wifi_clock_refcnt;
