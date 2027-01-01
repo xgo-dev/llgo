@@ -438,18 +438,3 @@ func funcHasOpAlloc(fn goir.Func) bool {
 	}
 	return false
 }
-
-func calleeHasExplicitPanic(fn goir.Func) bool {
-	for bi := range fn.NumBlocks() {
-		b := fn.BlockAt(bi)
-		if b.Kind() == goir.BlockExit {
-			return true
-		}
-		for vi := range b.NumValues() {
-			if fn.Value(b.ValueID(vi)).Op() == goir.OpPanic {
-				return true
-			}
-		}
-	}
-	return false
-}

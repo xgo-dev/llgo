@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 20
+const rawSummaryCodecVersion uint32 = 21
 
 func packReachUses(u ReachUses, extraBit bool) uint64 {
 	return bincodec.PackBits(
@@ -381,6 +381,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		fs.LocalRecover,
 		len(fs.BoxedTypeRoots) > 0,
 		fs.IsNoRace,
+		fs.LocalMayNilFault,
 	))
 	if fs.ParamCount > 0 {
 		w.WriteUint8(fs.ParamCount)
@@ -626,7 +627,7 @@ func (r *sumReader) localEscape() LocalEscape {
 func (r *sumReader) funcSummary(fs *FuncSummary) {
 	ru, hasBodyHash := r.readReachUses()
 	flags := r.ReadUvarint()
-	if r.Err() == nil && flags & ^uint64(0x1ffffff) != 0 {
+	if r.Err() == nil && flags & ^uint64(0x3ffffff) != 0 {
 		r.Failf("invalid func summary flags 0x%x", flags)
 		return
 	}
@@ -660,6 +661,7 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 	fs.LocalRecover = flags&(1<<22) != 0
 	hasBoxedTypeRoots := flags&(1<<23) != 0
 	fs.IsNoRace = flags&(1<<24) != 0
+	fs.LocalMayNilFault = flags&(1<<25) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()

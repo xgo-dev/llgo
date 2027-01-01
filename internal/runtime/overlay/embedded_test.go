@@ -31,22 +31,22 @@ func TestBareMetalRuntimeOverlayResolutionAndABIAudit(t *testing.T) {
 			name:        "minimal_nogc_sched_none",
 			gcProfile:   "none",
 			scheduler:   "none",
-			wantFiles:   []string{"os_baremetal.go", "alloc_bump.go", "sched_baremetal.go", "atomic_baremetal.go", "eh_stub.go", "freestanding.go", "memstats_freestanding.go", "tables_freestanding.go"},
-			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_dwarf.go", "gc_heap.go", "gc_mark.go", "gc_sweep.go", "gc_stw.go", "sched.go", "sched_m.go", "sched_runq.go", "atomic.go", "netpoll.go", "netpoll_batch.go", "netpoll_linux.go", "netpoll_darwin.go", "netpoll_other.go", "tables_default.go"},
+			wantFiles:   []string{"os_baremetal.go", "alloc_bump.go", "sched_baremetal.go", "atomic_baremetal.go", "eh_retflag_core.go", "eh_retflag_bare.go", "freestanding.go", "memstats_freestanding.go", "tables_freestanding.go"},
+			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_bridge_unix.go", "eh_bridge_windows.go", "gc_heap.go", "gc_mark.go", "gc_sweep.go", "gc_stw.go", "sched.go", "sched_m.go", "sched_runq.go", "atomic.go", "netpoll.go", "netpoll_batch.go", "netpoll_linux.go", "netpoll_darwin.go", "netpoll_other.go", "tables_default.go"},
 		},
 		{
 			name:        "nogc_cooperative",
 			gcProfile:   "none",
 			scheduler:   "cooperative",
-			wantFiles:   []string{"os_baremetal.go", "alloc_bump.go", "sched.go", "sched_m.go", "sched_maxp_single.go", "atomic.go", "eh_stub.go", "freestanding.go", "memstats_freestanding.go", "tables_freestanding.go"},
-			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_dwarf.go", "gc_heap.go", "gc_mark.go", "gc_sweep.go", "gc_stw.go", "sched_baremetal.go", "sched_maxp_multi.go", "atomic_baremetal.go", "tables_default.go"},
+			wantFiles:   []string{"os_baremetal.go", "alloc_bump.go", "sched.go", "sched_m.go", "sched_maxp_single.go", "atomic.go", "eh_retflag_core.go", "eh_retflag_sched.go", "freestanding.go", "memstats_freestanding.go", "tables_freestanding.go"},
+			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_bridge_unix.go", "eh_bridge_windows.go", "gc_heap.go", "gc_mark.go", "gc_sweep.go", "gc_stw.go", "sched_baremetal.go", "sched_maxp_multi.go", "atomic_baremetal.go", "tables_default.go"},
 		},
 		{
 			name:        "compact_gc_cooperative",
 			gcProfile:   "compact",
 			scheduler:   "cooperative",
-			wantFiles:   []string{"os_baremetal.go", "alloc.go", "gc_heap.go", "gc_stw.go", "sched.go", "sched_m.go", "sched_maxp_single.go", "atomic.go", "eh_stub.go", "freestanding.go", "memstats_freestanding.go", "tables_freestanding.go"},
-			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_dwarf.go", "alloc_bump.go", "sched_baremetal.go", "sched_maxp_multi.go", "atomic_baremetal.go", "netpoll_linux.go", "netpoll_darwin.go", "tables_default.go"},
+			wantFiles:   []string{"os_baremetal.go", "alloc.go", "gc_heap.go", "gc_stw.go", "sched.go", "sched_m.go", "sched_maxp_single.go", "atomic.go", "eh_retflag_core.go", "eh_retflag_sched.go", "freestanding.go", "memstats_freestanding.go", "tables_freestanding.go"},
+			forbidFiles: []string{"os_linux.go", "os_darwin.go", "os_windows.go", "os_wasip1.go", "os_freestanding_other.go", "eh_bridge_unix.go", "eh_bridge_windows.go", "alloc_bump.go", "sched_baremetal.go", "sched_maxp_multi.go", "atomic_baremetal.go", "netpoll_linux.go", "netpoll_darwin.go", "tables_default.go"},
 		},
 	}
 
@@ -130,7 +130,7 @@ func TestLegacyBoardJSONMasksHostOSTags(t *testing.T) {
 	}
 	for _, sf := range ps.Sources {
 		switch sf.Name {
-		case "os_linux.go", "netpoll_linux.go", "eh_dwarf.go", "core.go":
+		case "os_linux.go", "netpoll_linux.go", "eh_bridge_unix.go", "core.go":
 			t.Fatalf("legacy bare-metal spec pulled in forbidden host OS file %q", sf.Name)
 		}
 	}

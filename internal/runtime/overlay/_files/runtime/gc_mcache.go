@@ -616,7 +616,16 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool, mode uintptr) unsa
 		}
 		return p
 	}
-	return gcAllocLargeWithTrigger(mp, size, noscan, mode|(uintptr(extraSkip)<<2), nil)
+	p, spanBytes, dirty := gcAllocLargeCore(mp, size, noscan, mode, nil)
+	if rate := gcMProfRate(); rate > 0 {
+		if profSize := gcMProfSize(size, spanBytes, noscan); gcMProfCharge(mp, profSize, rate, false) {
+			gcMProfSample(mp, p, profSize, rate, extraSkip)
+		}
+	}
+	if mode == 2 && dirty {
+		return unsafe.Pointer(uintptr(p) | 1)
+	}
+	return p
 }
 
 // gcAllocObject is the lock-free per-M TLAB fast path for small (<= 512 B)

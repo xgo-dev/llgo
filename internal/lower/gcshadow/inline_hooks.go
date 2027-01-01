@@ -12,11 +12,12 @@ import (
 
 // InlineHookOptions configures target-dependent inline runtime hooks.
 type InlineHookOptions struct {
-	UseNativeTLS bool       // Emit TLSInitialExec on external runtime.gTLS decl.
-	OptimizeSize bool       // -Os/-Oz: outline non-loop write barriers while keeping loop WBs inlined.
-	MinSize      bool       // -Oz: outline all write barriers.
-	SkipVerify   bool       // Skip redundant cgu.Verify+ComputeHash when caller verifies immediately after.
-	Cache        *ssa.Cache // Optional caller-owned scratch cache reused across functions.
+	UseNativeTLS          bool       // Emit TLSInitialExec on external runtime.gTLS decl.
+	OptimizeSize          bool       // -Os/-Oz: outline heavy runtime hooks (dstack/coroSuspend) and non-loop WBs.
+	OutlineDenseNonLoopWB bool       // -O2: outline non-loop WBs in $resume bodies and WB-dense functions (>= 8 non-loop WBs) via preserve_mostcc *Check thunks.
+	MinSize               bool       // -Oz: outline all write barriers.
+	SkipVerify            bool       // Skip redundant cgu.Verify+ComputeHash when caller verifies immediately after.
+	Cache                 *ssa.Cache // Optional caller-owned scratch cache reused across functions.
 }
 
 // AttachRuntimeInlineHooks attaches alwaysinline LIR fast-path bodies onto a
@@ -57,13 +58,19 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		}
 	}
 
+	type coalescedWBRun struct {
+		fn    *lir.Func
+		bid   ssa.BlockID
+		wbIDs []ssa.ValueID
+	}
 	wantHooks := make(map[string]bool)
 	wantLocalHooks := make(map[string]bool)
 	domCache := opts.Cache
-	if domCache == nil && opts.OptimizeSize {
+	if domCache == nil && (opts.OptimizeSize || opts.OutlineDenseNonLoopWB) {
 		domCache = new(ssa.Cache)
 	}
 	var wbCalls []*lir.Value
+	var coalescedRuns []coalescedWBRun
 	var localHookCalls []*lir.Value
 	for _, fn := range cgu.Funcs {
 		if fn.NumBlocks() == 0 {
@@ -119,11 +126,61 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		}
 		if len(fnWBCalls) > 0 {
 			var loopBlks []bool
-			if opts.OptimizeSize {
+			outlineNonLoop := opts.OptimizeSize
+			if opts.OptimizeSize || opts.OutlineDenseNonLoopWB {
 				loopBlks = computeLIRLoopBlocks(fn, domCache)
 			}
+			if !outlineNonLoop && opts.OutlineDenseNonLoopWB {
+				if strings.HasSuffix(fn.Spec.Sym, "$resume") {
+					outlineNonLoop = true
+				} else {
+					nonLoopWBs := 0
+					for _, bid := range fnWBBlks {
+						if !loopBlks[bid] {
+							nonLoopWBs++
+						}
+					}
+					outlineNonLoop = nonLoopWBs >= 8
+				}
+			}
+			inlineSet := make(map[ssa.ValueID]bool, len(fnWBCalls))
 			for i, v := range fnWBCalls {
-				if loopBlks != nil && !loopBlks[fnWBBlks[i]] {
+				if outlineNonLoop && !loopBlks[fnWBBlks[i]] {
+					continue
+				}
+				inlineSet[v.ID] = true
+			}
+			// Coalesce safepoint-free runs of >= 2 inline WBs in any block so
+			// all stores in the run share one runtime.gcPhase load & branch.
+			coalescedSet := make(map[ssa.ValueID]bool)
+			for bi := range fn.NumBlocks() {
+				bid := ssa.BlockID(bi)
+				b := fn.Block(bid)
+				var run []ssa.ValueID
+				flushRun := func() {
+					if len(run) >= 2 {
+						coalescedRuns = append(coalescedRuns, coalescedWBRun{fn: fn, bid: bid, wbIDs: run})
+						for _, wid := range run {
+							coalescedSet[wid] = true
+							wantHooks[fn.Value(wid).AuxSym+"Cond"] = true
+						}
+					}
+					run = nil
+				}
+				for vi := range b.NumValues() {
+					v := fn.Value(b.ValueID(vi))
+					if inlineSet[v.ID] {
+						run = append(run, v.ID)
+						continue
+					}
+					if v.Op == lir.OpCall || v.Op == lir.OpCallIndirect || v.Op == lir.OpInlineAsm {
+						flushRun()
+					}
+				}
+				flushRun()
+			}
+			for _, v := range fnWBCalls {
+				if !inlineSet[v.ID] || coalescedSet[v.ID] {
 					continue
 				}
 				wbCalls = append(wbCalls, v)
@@ -156,6 +213,30 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	wordT := i32T
 	if wordSize == 8 {
 		wordT = cgu.AddType(lir.PhysI64, 8, 8)
+	}
+
+	for _, cr := range coalescedRuns {
+		b := cr.fn.Block(cr.bid)
+		firstID := cr.wbIDs[0]
+		pos := -1
+		for vi := range b.NumValues() {
+			if b.ValueID(vi) == firstID {
+				pos = vi
+				break
+			}
+		}
+		if pos < 0 {
+			continue
+		}
+		gcStateAddr := cr.fn.InsertValueAt(cr.bid, pos, lir.OpSymAddr, ptrT, 0, "runtime.gcPhase")
+		gcState := cr.fn.InsertValueAt(cr.bid, pos+1, lir.OpLoad, i32T, 4, "", gcStateAddr)
+		wbOn := cr.fn.InsertValueAt(cr.bid, pos+2, lir.OpTrunc, i1T, 0, "", gcState)
+		for _, wid := range cr.wbIDs {
+			w := cr.fn.Value(wid)
+			a0, a1 := w.ArgID(0), w.ArgID(1)
+			w.SetAuxSym("__llgo.inline." + w.AuxSym[len("runtime."):] + "Cond")
+			cr.fn.SetValueArgs(w.ID, wbOn, a0, a1)
+		}
 	}
 
 	// When any attached inline hook directly references runtime.gTLS, emit an
@@ -374,10 +455,17 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 			_ = fn.AddValue(b0, lir.OpStore, voidT, ptrAlign, "", tls, prev)
 			fn.SetBlock(b0, lir.BlockRet, nil, nil)
 
-		case "runtime.gcWriteBarrier":
-			inlineSym := "__llgo.inline.gcWriteBarrier"
+		case "runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange":
+			isRange := sym == "runtime.gcWriteBarrierRange"
+			inlineSym := "__llgo.inline." + sym[len("runtime."):]
 			if defined[inlineSym] {
 				continue
+			}
+			arg1T := ptrT
+			arg1Name := "val"
+			if isRange {
+				arg1T = wordT
+				arg1Name = "sz"
 			}
 			fn := cgu.AddFunc(lir.FuncSpec{
 				Sym:     inlineSym,
@@ -385,33 +473,39 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 				Vis:     lir.VisHidden,
 				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
 				Sig: lir.FuncSig{
-					Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}},
+					Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: arg1T}},
 				},
 			})
-			fn.DebugMeta = &lir.FuncDebugMeta{
-				Name:   inlineSym,
-				IsGlue: true,
-			}
+			fn.DebugMeta = &lir.FuncDebugMeta{Name: inlineSym, IsGlue: true}
 			b0 := fn.AddBlock()
 			bSlow := fn.AddBlock()
 			bDone := fn.AddBlock()
 			dst := fn.AddValue(b0, lir.OpParam, ptrT, 0, "dst")
-			val := fn.AddValue(b0, lir.OpParam, ptrT, 1, "val")
-			phaseAddr := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gcPhase")
+			a1 := fn.AddValue(b0, lir.OpParam, arg1T, 1, arg1Name)
+			gcStateAddr := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gcPhase")
 			// Plain load is sound because STW synchronizes all Ms before writing gcPhase.
-			phase := fn.AddValue(b0, lir.OpLoad, i32T, 4, "", phaseAddr)
-			c1 := fn.AddValue(b0, lir.OpConstInt, i32T, 1, "")
-			on := fn.AddValue(b0, lir.OpICmp, i1T, lir.ICmpEQ, "", phase, c1)
+			// gcPhase is 0 (Off), 1 (Mark), or 2 (Sweep): bit 0 is set iff Mark.
+			gcState := fn.AddValue(b0, lir.OpLoad, i32T, 4, "", gcStateAddr)
+			on := fn.AddValue(b0, lir.OpTrunc, i1T, 0, "", gcState)
 			cFalse := fn.AddValue(b0, lir.OpConstInt, i1T, 0, "")
 			unlikelyOn := fn.AddValue(b0, lir.OpLLVMIntrinsic, i1T, 0, "llvm.expect.i1", on, cFalse)
 			fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{unlikelyOn}, []ssa.BlockID{bSlow, bDone})
-			slow := fn.AddValue(bSlow, lir.OpCall, voidT, 0, "runtime.gcWriteBarrier", dst, val)
+			slow := fn.AddValue(bSlow, lir.OpCall, voidT, 0, sym, dst, a1)
 			fn.Value(slow).AddFlags(lir.FlagTail | lir.FlagNoUnwind)
 			fn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bDone})
 			fn.SetBlock(bDone, lir.BlockRet, nil, nil)
 
-		case "runtime.gcWriteBarrierRange":
-			inlineSym := "__llgo.inline.gcWriteBarrierRange"
+		case "runtime.gcWriteBarrierCond", "runtime.gcWriteBarrierRangeCond":
+			isRange := sym == "runtime.gcWriteBarrierRangeCond"
+			targetSym := "runtime.gcWriteBarrier"
+			arg1T := ptrT
+			arg1Name := "val"
+			if isRange {
+				targetSym = "runtime.gcWriteBarrierRange"
+				arg1T = wordT
+				arg1Name = "sz"
+			}
+			inlineSym := "__llgo.inline." + sym[len("runtime."):]
 			if defined[inlineSym] {
 				continue
 			}
@@ -421,27 +515,20 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 				Vis:     lir.VisHidden,
 				Attr:    lir.AttrAlwaysInline | lir.AttrNoUnwind,
 				Sig: lir.FuncSig{
-					Params: []lir.ParamSpec{{TypeID: ptrT}, {TypeID: wordT}},
+					Params: []lir.ParamSpec{{TypeID: i1T}, {TypeID: ptrT}, {TypeID: arg1T}},
 				},
 			})
-			fn.DebugMeta = &lir.FuncDebugMeta{
-				Name:   inlineSym,
-				IsGlue: true,
-			}
+			fn.DebugMeta = &lir.FuncDebugMeta{Name: inlineSym, IsGlue: true}
 			b0 := fn.AddBlock()
 			bSlow := fn.AddBlock()
 			bDone := fn.AddBlock()
-			dst := fn.AddValue(b0, lir.OpParam, ptrT, 0, "dst")
-			sz := fn.AddValue(b0, lir.OpParam, wordT, 1, "sz")
-			phaseAddr := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gcPhase")
-			// Plain load is sound because STW synchronizes all Ms before writing gcPhase.
-			phase := fn.AddValue(b0, lir.OpLoad, i32T, 4, "", phaseAddr)
-			c1 := fn.AddValue(b0, lir.OpConstInt, i32T, 1, "")
-			on := fn.AddValue(b0, lir.OpICmp, i1T, lir.ICmpEQ, "", phase, c1)
+			on := fn.AddValue(b0, lir.OpParam, i1T, 0, "wbOn")
+			dst := fn.AddValue(b0, lir.OpParam, ptrT, 1, "dst")
+			a1 := fn.AddValue(b0, lir.OpParam, arg1T, 2, arg1Name)
 			cFalse := fn.AddValue(b0, lir.OpConstInt, i1T, 0, "")
 			unlikelyOn := fn.AddValue(b0, lir.OpLLVMIntrinsic, i1T, 0, "llvm.expect.i1", on, cFalse)
 			fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{unlikelyOn}, []ssa.BlockID{bSlow, bDone})
-			slow := fn.AddValue(bSlow, lir.OpCall, voidT, 0, "runtime.gcWriteBarrierRange", dst, sz)
+			slow := fn.AddValue(bSlow, lir.OpCall, voidT, 0, targetSym, dst, a1)
 			fn.Value(slow).AddFlags(lir.FlagTail | lir.FlagNoUnwind)
 			fn.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bDone})
 			fn.SetBlock(bDone, lir.BlockRet, nil, nil)

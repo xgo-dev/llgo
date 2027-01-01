@@ -269,6 +269,27 @@ func NonPanicRuntimeSyms() []string {
 	return rtcontract.NoPanicRuntimeSyms()
 }
 
+// valueLocalMayNilFault reports whether a single GoIR instruction can lower to
+// an implicit page-0 hardware nil-check fault on targets that support it.
+func valueLocalMayNilFault(v Value) bool {
+	if v.HasFlag(FlagNonNil) {
+		return false
+	}
+	switch v.Op() {
+	case OpNilCheck:
+		if v.NumArgs() == 0 {
+			return false
+		}
+		k := v.Arg(0).Type().Kind()
+		return k == TypePointer || k == TypeUnsafePtr
+	case OpCallIndirect:
+		return !v.HasFlag(FlagDirectCall) && v.NumArgs() > 0 && !v.Arg(0).Type().IsNativeFunc()
+	case OpIfaceCall:
+		return true
+	}
+	return false
+}
+
 // valueLocalMayPanic reports whether a single GoIR instruction can directly
 // initiate a Go panic / DWARF unwind (excluding transitive calls handled by IPA).
 func valueLocalMayPanic(p *Package, f Func, v Value) bool {

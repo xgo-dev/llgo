@@ -90,6 +90,7 @@ func (pl *pkgLowerer) emitCFenceWrapper(
 		}
 	}
 
+	fn.Value(callID).AddFlags(lir.FlagNativeEH)
 	bNorm := fn.AddBlock()
 	bUnw := fn.AddBlock()
 	fn.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bUnw})
@@ -134,7 +135,8 @@ func (pl *pkgLowerer) emitCFenceWrapper(
 		fn.SetBlock(bRet, lir.BlockRet, nil, nil)
 	}
 
-	ex := fn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
+	rawEx := fn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
+	fn.Value(rawEx).AddFlags(lir.FlagNativeEH)
 	if savedGCFrame != ssa.NoValue {
 		_ = fn.AddValue(bUnw, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", tlsVal, savedGCFrame)
 	}
@@ -161,6 +163,8 @@ func (pl *pkgLowerer) emitCFenceWrapper(
 	suspPtr := fn.AddValue(bUnwDone, lir.OpFieldPtr, pl.tl.ptrT, tlsLayout.SuspFrameOffset, "tls.suspFrame", tlsVal)
 	nullPtr := fn.AddValue(bUnwDone, lir.OpConstNull, pl.tl.ptrT, 0, "")
 	_ = fn.AddValue(bUnwDone, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", suspPtr, nullPtr)
+	ex := fn.AddValue(bUnwDone, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehBridgeCatchNative", rawEx)
+	fn.Value(ex).AddFlags(lir.FlagNoUnwind)
 	_ = fn.AddValue(bUnwDone, lir.OpResume, pl.tl.voidT, 0, "", ex)
 	fn.SetBlock(bUnwDone, lir.BlockUnreachable, nil, nil)
 }

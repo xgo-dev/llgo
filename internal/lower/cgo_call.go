@@ -32,6 +32,20 @@ func (pl *pkgLowerer) canElideCCallState() bool {
 	return (caps.RuntimeInitFlags & goir.UsesGoSpawn) == 0
 }
 
+// needsNativeCCallEH reports whether blocking C/C++ calls require a Tier-3
+// native invoke/landingpad boundary (callback-capable or open-world builds on
+// DWARF/SEH targets, or conservative facts == nil fallback). Pure closed-world
+// C-only calls (!HasCCallback && !PluginHostOpenWorld) emit 0 landingpads.
+func (pl *pkgLowerer) needsNativeCCallEH() bool {
+	if !targetUsesNativeEH(pl.opts.Target) {
+		return false
+	}
+	if pl.facts == nil {
+		return true
+	}
+	return pl.facts.HasCCallback() || pl.facts.ProgramCaps().PluginHostOpenWorld
+}
+
 // targetSupportsAsymCBarrier reports whether spec has OS process-wide
 // asymmetric memory-barrier support (Linux sys_membarrier(PRIVATE_EXPEDITED)
 // or Windows FlushProcessWriteBuffers) on 64-bit threaded builds.
@@ -398,30 +412,24 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 
 	// Fast path 2: Closed-world single-goroutine executable with no C callbacks
 	// (!UsesGoSpawn && !HasCCallback && !PluginHostOpenWorld && !shared stdlib) ->
-	// elide m.cState / exitsyscall transitions while keeping GC keepAlives and
-	// defer unwind landingpads (in case a foreign C++ exception unwinds).
+	// elide m.cState / exitsyscall and emit plain OpCall + FlagNoUnwind (0 LP).
 	keepAlives := fl.collectCallKeepAlivesFrom(v, argStart)
 	if fl.pl.canElideCCallState() {
 		callID := emitDirectOrIndirect(fl.curBlk)
+		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 		fl.markSafepoint(callID, keepAlives)
-		if !fl.hasDefer && !fl.ownsDStackFrame {
-			return fl.bindCallResults(v, ls, callID, sretSlot)
-		}
-		bNorm := fl.lirFn.AddBlock()
-		bUnw := fl.getUnwindLPad()
-		fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bUnw})
-		fl.curBlk = bNorm
 		return fl.bindCallResults(v, ls, callID, sretSlot)
 	}
 
 	// Blocking / non-allowlisted C call.
 	needEnter := !v.HasFlag(goir.FlagNoEnterC)
 	needExit := !v.HasFlag(goir.FlagNoExitC)
+	nativeEH := fl.pl.needsNativeCCallEH()
 	cfenceActive := v.HasFlag(goir.FlagCWrapSafe)
 	if fl.pl.facts != nil {
 		cfenceActive = fl.pl.facts.HasCCallback() || fl.pl.facts.ProgramCaps().PluginHostOpenWorld
 	}
-	needsCFence := !v.HasFlag(goir.FlagNoCFence) && (isIndirect || !directive.IsNoCFenceC(cSym)) && cfenceActive
+	needsCFence := nativeEH && !v.HasFlag(goir.FlagNoCFence) && (isIndirect || !directive.IsNoCFenceC(cSym)) && cfenceActive
 	asymTarget := targetSupportsAsymCBarrier(fl.pl.opts.Target)
 
 	tlsLayout := gc.TLSLayoutForTarget(fl.tl.wordSize, fl.tl.addrSize)
@@ -438,22 +446,14 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 
 	bJoin := fl.lirFn.AddBlock()
 
-	// Helper to emit the unwind exit transition for a blocking C invoke that
-	// entered cInC (exitsyscall on asymmetric targets or CAS 1->0 + cold
-	// exitsyscall otherwise, clear tls.suspFrame, and balanced exRootSlot
-	// handoff when NeedsShadowRoots is active).
+	// Helper to emit the Tier-3 native unwind boundary for a blocking C/C++
+	// invoke: restore CStateGo (exitsyscall), clear tls.suspFrame, and bridge
+	// the unwound native exception into Tier-2 Return-Flag via
+	// runtime.ehBridgeCatchNative.
 	emitFastUnwind := func(bUnw ssa.BlockID) (unwBlks []ssa.BlockID, unwNoSPCalls []ssa.ValueID) {
 		unwBlks = append(unwBlks, bUnw)
-		ex := fl.lirFn.AddValue(bUnw, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
-		if fl.pl.opts.GCCaps.NeedsShadowRoots {
-			exData := fl.lirFn.AddValue(bUnw, lir.OpCall, fl.tl.ptrT, 0, "runtime.ehPayloadData", ex)
-			fl.lirFn.Value(exData).AddFlags(lir.FlagNoUnwind)
-			exSlotPtr := fl.lirFn.AddValue(bUnw, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.shadowHeaderSize(), "", fl.exRootSlot)
-			_ = fl.lirFn.AddValue(bUnw, lir.OpStore, fl.tl.voidT, fl.tl.wordSize, "", exSlotPtr, exData)
-			pushEx := fl.lirFn.AddValue(bUnw, lir.OpCall, fl.tl.voidT, 0, "runtime.gcPush1", tlsVal, fl.exRootSlot)
-			fl.lirFn.Value(pushEx).AddFlags(lir.FlagNoUnwind)
-			unwNoSPCalls = append(unwNoSPCalls, exData, pushEx)
-		}
+		rawEx := fl.lirFn.AddValue(bUnw, lir.OpLandingPad, fl.tl.ptrT, 0, "__llgo_eh_personality")
+		fl.lirFn.Value(rawEx).AddFlags(lir.FlagNativeEH)
 
 		bHandoff := fl.lirFn.AddBlock()
 		if needExit {
@@ -478,20 +478,16 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 			fl.lirFn.SetBlock(bUnw, lir.BlockPlain, nil, []ssa.BlockID{bHandoff})
 		}
 
-		// Clear tls.suspFrame after reacquiring P and before any Go defer/resume.
+		// Clear tls.suspFrame after reacquiring P and bridge native unwind into Tier-2.
 		suspPtr := fl.lirFn.AddValue(bHandoff, lir.OpFieldPtr, fl.tl.ptrT, tlsLayout.SuspFrameOffset, "tls.suspFrame", tlsVal)
 		nullPtr := fl.lirFn.AddValue(bHandoff, lir.OpConstNull, fl.tl.ptrT, 0, "")
 		_ = fl.lirFn.AddValue(bHandoff, lir.OpStore, fl.tl.voidT, fl.tl.addrSize, "", suspPtr, nullPtr)
 
+		ex := fl.lirFn.AddValue(bHandoff, lir.OpCall, fl.tl.ptrT, 0, "runtime.ehBridgeCatchNative", rawEx)
+		fl.lirFn.Value(ex).AddFlags(lir.FlagNoUnwind)
 		if fl.hasDefer {
 			ent := fl.lirFn.AddValue(bHandoff, lir.OpCall, fl.tl.voidT, 0, "__llgo_eh_enter_lpad", fl.ehSlot, ex)
 			fl.lirFn.Value(ent).AddFlags(lir.FlagNoUnwind)
-		}
-		if fl.pl.opts.GCCaps.NeedsShadowRoots {
-			popEx := fl.lirFn.AddValue(bHandoff, lir.OpCall, fl.tl.voidT, 0, "runtime.gcPop", tlsVal, fl.exRootSlot)
-			fl.lirFn.Value(popEx).AddFlags(lir.FlagNoUnwind)
-		}
-		if fl.hasDefer {
 			fl.routeUnwindToDeferDrain(bHandoff, ex)
 		} else {
 			fl.emitDStackUnwindFromSlot(bHandoff)
@@ -519,7 +515,10 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 			return
 		}
 		holdBlks := make([]ssa.BlockID, 0, 2+len(exitBlks)+len(unwBlks))
-		holdBlks = append(holdBlks, bCall, bNorm)
+		holdBlks = append(holdBlks, bCall)
+		if bNorm != bCall {
+			holdBlks = append(holdBlks, bNorm)
+		}
 		holdBlks = append(holdBlks, exitBlks...)
 		holdBlks = append(holdBlks, unwBlks...)
 		for _, sp := range enterSPs {
@@ -537,6 +536,15 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 		bCall, enterSPs, enterInCBlks := emitCCallEnter(fl.lirFn, fl.tl, fl.curBlk, cStatePtr, cInCVal, asymOn, needEnter, asymTarget)
 		callID := emitDirectOrIndirect(bCall)
 
+		if !nativeEH {
+			fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
+			_, exitBlks, exitCalls := emitCCallExit(fl.lirFn, fl.tl, bCall, bJoin, cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn, needExit, asymTarget)
+			recordInCSafepoints(enterSPs, enterInCBlks, bCall, bCall, callID, exitBlks, exitCalls, nil, nil)
+			fl.curBlk = bJoin
+			return fl.bindCallResults(v, ls, callID, sretSlot)
+		}
+
+		fl.lirFn.Value(callID).AddFlags(lir.FlagNativeEH)
 		bNorm := fl.lirFn.AddBlock()
 		bUnw := fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(bCall, lir.BlockInvoke, []ssa.ValueID{callID}, []ssa.BlockID{bNorm, bUnw})
@@ -592,9 +600,10 @@ func (fl *funcLowerer) lowerCCall(v goir.Value, rawSym string, cc directive.Call
 	bCold := fl.lirFn.AddBlock()
 	fl.lirFn.SetBlock(fl.curBlk, lir.BlockIf, []ssa.ValueID{fastOK}, []ssa.BlockID{bFast, bCold})
 
-	// Fast path: 0 setjmp, balanced inCSince entry + invoke + exit.
+	// Fast path: 0 setjmp, balanced inCSince entry + Tier-3 native invoke + exit.
 	bFastCall, fastEnterSPs, fastEnterInCBlks := emitCCallEnter(fl.lirFn, fl.tl, bFast, cStatePtr, cInCVal, asymOn, needEnter, asymTarget)
 	fastCallID := emitDirectOrIndirect(bFastCall)
+	fl.lirFn.Value(fastCallID).AddFlags(lir.FlagNativeEH)
 
 	bFastNorm := fl.lirFn.AddBlock()
 	bFastUnw := fl.lirFn.AddBlock()

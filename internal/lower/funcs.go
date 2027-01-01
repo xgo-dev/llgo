@@ -22,24 +22,24 @@ func isGenericInstSym(sym string) bool {
 }
 
 type pkgLowerer struct {
-	pkg                      *goir.Package
-	cgu                      *lir.CGU
-	facts                    *ipa.ProgramFacts
-	opts                     Options
-	tl                       *typeLowerer
-	seenGlobals              map[string]bool
-	seenFuncs                map[string]bool
-	strLitSyms, constBoxSyms map[string]string
-	funcValSyms              map[string]string
-	trampolineSyms           map[string]string
-	pendingTrampolines       []pendingCCallbackTrampoline
-	srcFileMap               map[uint32]uint32
-	debugTypeMap             map[goir.TypeID]lir.DebugTypeID
-	synthDebugTypes          map[string]lir.DebugTypeID
-	mayRecover               map[string]bool
-	cfenceSiteCount          int
-	needEnsureCoroFrame      bool
-	coroDescs                *coroDescTable
+	pkg                                       *goir.Package
+	cgu                                       *lir.CGU
+	facts                                     *ipa.ProgramFacts
+	opts                                      Options
+	tl                                        *typeLowerer
+	seenGlobals, seenFuncs, cCallbackWrappers map[string]bool
+	cCallbackTargets                          map[string]bool
+	strLitSyms, constBoxSyms                  map[string]string
+	funcValSyms                               map[string]string
+	trampolineSyms                            map[string]string
+	pendingTrampolines                        []pendingCCallbackTrampoline
+	srcFileMap                                map[uint32]uint32
+	debugTypeMap                              map[goir.TypeID]lir.DebugTypeID
+	synthDebugTypes                           map[string]lir.DebugTypeID
+	mayRecover                                map[string]bool
+	cfenceSiteCount                           int
+	needEnsureCoroFrame                       bool
+	coroDescs                                 *coroDescTable
 }
 
 func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opts Options, tl *typeLowerer) *pkgLowerer {
@@ -52,19 +52,21 @@ func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opt
 		sf[f.Spec.Sym] = true
 	}
 	return &pkgLowerer{
-		pkg:             pkg,
-		cgu:             cgu,
-		facts:           facts,
-		opts:            opts,
-		tl:              tl,
-		seenGlobals:     sg,
-		seenFuncs:       sf,
-		strLitSyms:      make(map[string]string),
-		funcValSyms:     make(map[string]string),
-		trampolineSyms:  make(map[string]string),
-		srcFileMap:      make(map[uint32]uint32),
-		debugTypeMap:    make(map[goir.TypeID]lir.DebugTypeID),
-		synthDebugTypes: make(map[string]lir.DebugTypeID),
+		pkg:               pkg,
+		cgu:               cgu,
+		facts:             facts,
+		opts:              opts,
+		tl:                tl,
+		seenGlobals:       sg,
+		seenFuncs:         sf,
+		cCallbackWrappers: make(map[string]bool),
+		cCallbackTargets:  collectCCallbackTargets(pkg),
+		strLitSyms:        make(map[string]string),
+		funcValSyms:       make(map[string]string),
+		trampolineSyms:    make(map[string]string),
+		srcFileMap:        make(map[uint32]uint32),
+		debugTypeMap:      make(map[goir.TypeID]lir.DebugTypeID),
+		synthDebugTypes:   make(map[string]lir.DebugTypeID),
 	}
 }
 
@@ -174,20 +176,19 @@ func (pl *pkgLowerer) internStringLit(s string) string {
 // funcLowerMeta carries Go-semantic GC root and TLS metadata from Stage 6.2/6.3
 // into Stage 6.4 (gc_shadow.go) without coupling internal/liveness to goir.
 type funcLowerMeta struct {
-	rootInput           liveness.RootInput
-	rootType            map[ssa.ValueID]goir.TypeID
-	noSafepointCalls    map[ssa.ValueID]bool
-	safepointHoldBlocks map[ssa.ValueID][]ssa.BlockID
-	noEdgeSyncBlocks    map[ssa.BlockID]bool
-	tlsCalls            []ssa.ValueID
-	stackRanges         []gcshadow.StackRange
-	hasDefer            bool
-	hasEHWrap           bool
-	ehSlot              ssa.ValueID
-	deferDrainBlk       ssa.BlockID
-	deferDrainExPhi     ssa.ValueID
-	deferMaskSlot       ssa.ValueID
-	deferLiveSlots      []ssa.ValueID
+	rootInput                                 liveness.RootInput
+	rootType                                  map[ssa.ValueID]goir.TypeID
+	noSafepointCalls                          map[ssa.ValueID]bool
+	safepointHoldBlocks                       map[ssa.ValueID][]ssa.BlockID
+	noEdgeSyncBlocks                          map[ssa.BlockID]bool
+	tlsCalls                                  []ssa.ValueID
+	stackRanges                               []gcshadow.StackRange
+	hasDefer, hasEHWrap, usedImplicitNilCheck bool
+	ehSlot                                    ssa.ValueID
+	deferDrainBlk                             ssa.BlockID
+	deferDrainExPhi                           ssa.ValueID
+	deferMaskSlot                             ssa.ValueID
+	deferLiveSlots                            []ssa.ValueID
 }
 
 type deferEntry struct {
@@ -250,32 +251,32 @@ type funcLowerer struct {
 	transientRetSlots     map[ssa.ValueID]bool
 
 	// Pre-allocated b0 slots keyed by GoIR ValueID
-	preAllocSlot    map[ssa.ValueID]ssa.ValueID
-	preSRetSlot     map[ssa.ValueID]ssa.ValueID
-	preBoxSlot      map[ssa.ValueID]ssa.ValueID
-	preWordSlot     map[ssa.ValueID]ssa.ValueID
-	preMapSlots     map[ssa.ValueID]mapOpSlots
-	preChanSlot     map[ssa.ValueID]ssa.ValueID
-	preCmpSlot      map[ssa.ValueID][2]ssa.ValueID
-	fusedMakeSlice  map[ssa.ValueID]bool
-	fusedAppendMake map[ssa.ValueID]ssa.ValueID
-	nextGoWrap      int
-	itabCacheSeq    int
-	blockTLS        map[ssa.BlockID]ssa.ValueID
-	uintptrBaseOf   map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
-	slicePtrCache   map[ssa.ValueID]ssa.ValueID // slice LIR value -> canonical dominating data-ptr OpSelectN
-	goUseCounts     []int                       // Lazy per-value use counts for single-use FMA contraction
-	goNoInBounds    []bool                      // GoIR values whose derived GEPs must omit LLVM inbounds
-	coldBlocks      []bool                      // Reachable GoIR blocks terminating strictly in panic/trap/unreachable
-	inColdBlock     bool                        // True while lowering a block in coldBlocks
-	curGoBlk        ssa.BlockID
-	goLoopInfo      goir.LoopInfo // Strongly-held per-function read-only loop handle for WB guard outlining
-	goLoopInfoReady bool
-	constGlobals    map[string]bool              // Package Const globals for static non-heap WB elision
-	freshSkipWB     map[ssa.ValueID]bool         // OpStore IDs skipping WB (static/coalesced fresh alloc)
-	freshPostOnlyWB map[ssa.ValueID]bool         // OpStore IDs needing only post-store Dijkstra range WB
-	freshRangeFlush map[ssa.ValueID]freshRangeWB // OpStore IDs emitting a coalesced trailing range WB
-	elidedNilCheck  map[ssa.ValueID]bool         // Dominator-proved non-nil checks/calls
+	preAllocSlot                     map[ssa.ValueID]ssa.ValueID
+	preSRetSlot                      map[ssa.ValueID]ssa.ValueID
+	preBoxSlot                       map[ssa.ValueID]ssa.ValueID
+	preWordSlot                      map[ssa.ValueID]ssa.ValueID
+	preMapSlots                      map[ssa.ValueID]mapOpSlots
+	preChanSlot                      map[ssa.ValueID]ssa.ValueID
+	preCmpSlot                       map[ssa.ValueID][2]ssa.ValueID
+	fusedMakeSlice                   map[ssa.ValueID]bool
+	fusedAppendMake                  map[ssa.ValueID]ssa.ValueID
+	nextGoWrap                       int
+	itabCacheSeq                     int
+	blockTLS                         map[ssa.BlockID]ssa.ValueID
+	uintptrBaseOf                    map[ssa.ValueID]ssa.ValueID // uintptr SSA value -> originating Go pointer LIR value
+	slicePtrCache                    map[ssa.ValueID]ssa.ValueID // slice LIR value -> canonical dominating data-ptr OpSelectN
+	goUseCounts                      []int                       // Lazy per-value use counts for single-use FMA contraction
+	goNoInBounds                     []bool                      // GoIR values whose derived GEPs must omit LLVM inbounds
+	coldBlocks                       []bool                      // Reachable GoIR blocks terminating strictly in panic/trap/unreachable
+	inColdBlock                      bool                        // True while lowering a block in coldBlocks
+	curGoBlk                         ssa.BlockID
+	goLoopInfo                       goir.LoopInfo // Strongly-held per-function read-only loop handle for WB guard outlining
+	goLoopInfoReady                  bool
+	constGlobals                     map[string]bool              // Package Const globals for static non-heap WB elision
+	freshSkipWB                      map[ssa.ValueID]bool         // OpStore IDs skipping WB (static/coalesced fresh alloc)
+	freshPostOnlyWB                  map[ssa.ValueID]bool         // OpStore IDs needing only post-store Dijkstra range WB
+	freshRangeFlush                  map[ssa.ValueID]freshRangeWB // OpStore IDs emitting a coalesced trailing range WB
+	elidedNilCheck, implicitNilGuard map[ssa.ValueID]bool         // Dominator-proved and HW-guarded nil checks/calls
 
 	// Defer / EH state
 	hasDefer             bool
@@ -442,15 +443,14 @@ func (fl *funcLowerer) run() error {
 		}
 	}
 
-	// 2. Detect single-use `append(s, make([]T, n)...)` fusion pairs, then
-	// perform a single linear pass over reachable blocks (RPO) to discover
-	// defers/blocking C calls and emit entry-block OpStackAlloc slots.
+	// 2. Detect single-use `append(s, make([]T, n)...)` fusion pairs, scan entry
+	// slots/defers/dstack, and run dominator + implicit-HW nil-check elision.
 	fl.scanFusedAppendMakes(rpo)
-	fl.elidedNilCheck = fl.computeElidedNilChecks(rpo)
 	if err := fl.scanAndAllocEntrySlots(b0, rpo); err != nil {
 		return err
 	}
 	fl.initDStackEntry(b0, rpo)
+	fl.elidedNilCheck, fl.implicitNilGuard = fl.computeElidedNilChecks(rpo)
 
 	// Initialize defer bitmask to 0 in b0 if the function uses defers.
 	if fl.hasDefer {

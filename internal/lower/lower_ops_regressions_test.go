@@ -573,16 +573,16 @@ func TestLowerOversizedHeapTempDeferNilAndIfaceNilCheck(t *testing.T) {
 			continue
 		}
 		for vi := range blk.NumValues() {
-			if v := blk.Value(vi); v.Op == lir.OpCall && v.AuxSym == "runtime.checkNil" {
+			if v := blk.Value(vi); v.Op == lir.OpCall && v.AuxSym == "runtime.panicNil" {
 				sawCheckNilInvoke = true
 			}
 		}
 	}
 	if !sawCheckNilInvoke {
-		t.Fatal("DeferNilFunc missing BlockInvoke runtime.checkNil")
+		t.Fatal("DeferNilFunc missing BlockInvoke runtime.panicNil")
 	}
-	if countCallSym(cgu.Func("example.com/bigtemp.CallIndirectNonNil"), "runtime.checkNil") != 0 {
-		t.Fatal("CallIndirectNonNil unexpectedly emitted runtime.checkNil")
+	if countCallSym(cgu.Func("example.com/bigtemp.CallIndirectNonNil"), "runtime.panicNil") != 0 {
+		t.Fatal("CallIndirectNonNil unexpectedly emitted runtime.panicNil")
 	}
 
 	ef := cgu.Func("example.com/bigtemp.Exercise")
@@ -602,8 +602,8 @@ func TestLowerOversizedHeapTempDeferNilAndIfaceNilCheck(t *testing.T) {
 			}
 		}
 	}
-	if !sawNoScan || !sawScan || countCallSym(ef, "runtime.itabType") != 0 || countCallSym(ef, "runtime.checkNil") != 1 {
-		t.Fatalf("Exercise unexpected counts: noScan=%v scan=%v itabType=%d checkNil=%d",
-			sawNoScan, sawScan, countCallSym(ef, "runtime.itabType"), countCallSym(ef, "runtime.checkNil"))
+	if !sawNoScan || !sawScan || countCallSym(ef, "runtime.itabType") != 0 || countCallSym(ef, "runtime.panicNil") != 1 {
+		t.Fatalf("Exercise unexpected counts: noScan=%v scan=%v itabType=%d panicNil=%d",
+			sawNoScan, sawScan, countCallSym(ef, "runtime.itabType"), countCallSym(ef, "runtime.panicNil"))
 	}
 }

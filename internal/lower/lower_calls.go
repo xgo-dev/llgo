@@ -411,9 +411,9 @@ func (fl *funcLowerer) lowerCallIndirect(v goir.Value) error {
 		if !v.HasFlag(goir.FlagNonNil) && !fl.elidedNilCheck[v.ID()] {
 			fl.emitNilCheckPtr(fnVal, v)
 		}
+		codePtr = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", fnVal)
 		setCtx := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.setClosureCtx", fnVal)
 		fl.lirFn.Value(setCtx).AddFlags(lir.FlagNoUnwind)
-		codePtr = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", fnVal)
 	}
 	return fl.emitGoCall(v, "", lir.OpCallIndirect, codePtr, rawArgs, ls, sretSlot, nil, true)
 }

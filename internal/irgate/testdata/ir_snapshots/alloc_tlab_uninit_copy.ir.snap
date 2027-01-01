@@ -296,26 +296,35 @@ bb0:
   %v4 = extractvalue { ptr, i64, i64 } %arg0, 0
   %v5 = getelementptr i8, ptr %v0, i64 16
   store ptr %v4, ptr %v5, align 8
-  %v6 = call ptr @"runtime.makeslice"(ptr @"rtti.llgo.noscan.1", i64 %v3, i64 %v3, ptr swiftself nonnull dereferenceable(64) %arg1)
-  %v7 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v6, 0
-  %v8 = insertvalue { ptr, i64, i64 } %v7, i64 %v3, 1
-  %v9 = insertvalue { ptr, i64, i64 } %v8, i64 %v3, 2
-  %v10 = extractvalue { ptr, i64, i64 } %v9, 0
-  %v11 = extractvalue { ptr, i64, i64 } %v9, 1
-  %v12 = extractvalue { ptr, i64, i64 } %arg0, 0
-  %v13 = extractvalue { ptr, i64, i64 } %arg0, 1
-  %v14 = icmp slt i64 %v11, %v13
-  %v15 = select i1 %v14, i64 %v11, i64 %v13
-  %v16 = icmp sgt i64 %v15, 0
-  %v17 = icmp ne ptr %v10, %v12
-  %v18 = and i1 %v16, %v17
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br i1 %v18, label %bb1, label %bb2
+  %v6 = notail call ptr @"runtime.makeslice"(ptr @"rtti.llgo.noscan.1", i64 %v3, i64 %v3, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v7 = getelementptr i8, ptr %arg1, i64 60
+  %v8 = load i32, ptr %v7, align 4
+  %v9 = icmp ne i32 %v8, 0
+  %v10 = call i1 @"llvm.expect.i1"(i1 %v9, i1 false)
+  br i1 %v10, label %bb4, label %bb3
 bb1:
-  call void @"llvm.memmove.p0.p0.i64"(ptr align 1 %v10, ptr align 1 %v12, i64 %v15, i1 false)
+  call void @"llvm.memmove.p0.p0.i64"(ptr align 1 %v11, ptr align 1 %v12, i64 %v13, i1 false)
   br label %bb2
 bb2:
-  ret { ptr, i64, i64 } %v9
+  ret { ptr, i64, i64 } %v14
+bb3:
+  %v15 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v6, 0
+  %v16 = insertvalue { ptr, i64, i64 } %v15, i64 %v3, 1
+  %v14 = insertvalue { ptr, i64, i64 } %v16, i64 %v3, 2
+  %v11 = extractvalue { ptr, i64, i64 } %v14, 0
+  %v17 = extractvalue { ptr, i64, i64 } %v14, 1
+  %v12 = extractvalue { ptr, i64, i64 } %arg0, 0
+  %v18 = extractvalue { ptr, i64, i64 } %arg0, 1
+  %v19 = icmp slt i64 %v17, %v18
+  %v13 = select i1 %v19, i64 %v17, i64 %v18
+  %v20 = icmp sgt i64 %v13, 0
+  %v21 = icmp ne ptr %v11, %v12
+  %v22 = and i1 %v20, %v21
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br i1 %v22, label %bb1, label %bb2
+bb4:
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret { ptr, i64, i64 } zeroinitializer
 }
 
 define hidden { { ptr, i64, i64 }, i8 } @"main.ShowcaseGuardInterveningRead"({ ptr, i64, i64 } %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
@@ -328,24 +337,21 @@ bb0:
   %v3 = extractvalue { ptr, i64, i64 } %arg0, 0
   %v4 = getelementptr i8, ptr %v0, i64 16
   store ptr %v3, ptr %v4, align 8
-  %v5 = call ptr @"runtime.makeslice"(ptr @"rtti.llgo.noscan.1", i64 %v2, i64 %v2, ptr swiftself nonnull dereferenceable(64) %arg1)
-  %v6 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v5, 0
-  %v7 = insertvalue { ptr, i64, i64 } %v6, i64 %v2, 1
-  %v8 = insertvalue { ptr, i64, i64 } %v7, i64 %v2, 2
-  %v9 = extractvalue { ptr, i64, i64 } %v8, 1
-  %v10 = icmp sgt i64 %v9, 0
-  %v11 = extractvalue { ptr, i64, i64 } %v8, 0
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br i1 %v10, label %bb1, label %bb2
+  %v5 = notail call ptr @"runtime.makeslice"(ptr @"rtti.llgo.noscan.1", i64 %v2, i64 %v2, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v6 = getelementptr i8, ptr %arg1, i64 60
+  %v7 = load i32, ptr %v6, align 4
+  %v8 = icmp ne i32 %v7, 0
+  %v9 = call i1 @"llvm.expect.i1"(i1 %v8, i1 false)
+  br i1 %v9, label %bb6, label %bb5
 bb1:
-  %v12 = extractvalue { ptr, i64, i64 } %v8, 1
-  %v13 = getelementptr inbounds i8, ptr %v11, i64 0
-  %v14 = load i8, ptr %v13, align 1
+  %v10 = extractvalue { ptr, i64, i64 } %v11, 1
+  %v12 = getelementptr inbounds i8, ptr %v13, i64 0
+  %v14 = load i8, ptr %v12, align 1
   br label %bb2
 bb2:
-  %v15 = phi i8 [ 0, %bb0 ], [ %v14, %bb1 ]
-  %v16 = extractvalue { ptr, i64, i64 } %v8, 0
-  %v17 = extractvalue { ptr, i64, i64 } %v8, 1
+  %v15 = phi i8 [ %v14, %bb1 ], [ 0, %bb5 ]
+  %v16 = extractvalue { ptr, i64, i64 } %v11, 0
+  %v17 = extractvalue { ptr, i64, i64 } %v11, 1
   %v18 = extractvalue { ptr, i64, i64 } %arg0, 0
   %v19 = extractvalue { ptr, i64, i64 } %arg0, 1
   %v20 = icmp slt i64 %v17, %v19
@@ -358,9 +364,23 @@ bb3:
   call void @"llvm.memmove.p0.p0.i64"(ptr align 1 %v16, ptr align 1 %v18, i64 %v21, i1 false)
   br label %bb4
 bb4:
-  %v25 = insertvalue { { ptr, i64, i64 }, i8 } poison, { ptr, i64, i64 } %v8, 0
+  %v25 = insertvalue { { ptr, i64, i64 }, i8 } poison, { ptr, i64, i64 } %v11, 0
   %v26 = insertvalue { { ptr, i64, i64 }, i8 } %v25, i8 %v15, 1
   ret { { ptr, i64, i64 }, i8 } %v26
+bb5:
+  %v27 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v5, 0
+  %v28 = insertvalue { ptr, i64, i64 } %v27, i64 %v2, 1
+  %v11 = insertvalue { ptr, i64, i64 } %v28, i64 %v2, 2
+  %v29 = extractvalue { ptr, i64, i64 } %v11, 1
+  %v30 = icmp sgt i64 %v29, 0
+  %v13 = extractvalue { ptr, i64, i64 } %v11, 0
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br i1 %v30, label %bb1, label %bb2
+bb6:
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v31 = insertvalue { { ptr, i64, i64 }, i8 } poison, { ptr, i64, i64 } zeroinitializer, 0
+  %v32 = insertvalue { { ptr, i64, i64 }, i8 } %v31, i8 0, 1
+  ret { { ptr, i64, i64 }, i8 } %v32
 }
 
 define hidden { ptr, i64, i64 } @"main.ShowcaseGuardPointerElem"({ ptr, i64, i64 } %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
@@ -373,28 +393,39 @@ bb0:
   %v3 = extractvalue { ptr, i64, i64 } %arg0, 0
   %v4 = getelementptr i8, ptr %v0, i64 16
   store ptr %v3, ptr %v4, align 8
-  %v5 = call ptr @"runtime.makeslice"(ptr @"rtti.llgo.gc.<hash>", i64 %v2, i64 %v2, ptr swiftself nonnull dereferenceable(64) %arg1)
-  %v6 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v5, 0
-  %v7 = insertvalue { ptr, i64, i64 } %v6, i64 %v2, 1
-  %v8 = insertvalue { ptr, i64, i64 } %v7, i64 %v2, 2
-  %v9 = extractvalue { ptr, i64, i64 } %v8, 0
-  %v10 = extractvalue { ptr, i64, i64 } %v8, 1
-  %v11 = extractvalue { ptr, i64, i64 } %arg0, 0
-  %v12 = extractvalue { ptr, i64, i64 } %arg0, 1
-  %v13 = icmp slt i64 %v10, %v12
-  %v14 = select i1 %v13, i64 %v10, i64 %v12
-  %v15 = icmp sgt i64 %v14, 0
-  %v16 = icmp ne ptr %v9, %v11
-  %v17 = and i1 %v15, %v16
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br i1 %v17, label %bb1, label %bb2
+  %v5 = notail call ptr @"runtime.makeslice"(ptr @"rtti.llgo.gc.<hash>", i64 %v2, i64 %v2, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v6 = getelementptr i8, ptr %arg1, i64 60
+  %v7 = load i32, ptr %v6, align 4
+  %v8 = icmp ne i32 %v7, 0
+  %v9 = call i1 @"llvm.expect.i1"(i1 %v8, i1 false)
+  br i1 %v9, label %bb4, label %bb3
 bb1:
-  %v18 = mul i64 %v14, 8
-  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v9, i64 %v18, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  call void @"llvm.memmove.p0.p0.i64"(ptr align 8 %v9, ptr align 8 %v11, i64 %v18, i1 false)
-  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v9, i64 %v18, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v10 = mul i64 %v11, 8
+  %v12 = load i32, ptr @"runtime.gcPhase", align 4
+  %v13 = trunc i32 %v12 to i1
+  call void @"__llgo.inline.gcWriteBarrierRangeCond"(i1 %v13, ptr %v14, i64 %v10, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call void @"llvm.memmove.p0.p0.i64"(ptr align 8 %v14, ptr align 8 %v15, i64 %v10, i1 false)
+  call void @"__llgo.inline.gcWriteBarrierRangeCond"(i1 %v13, ptr %v14, i64 %v10, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb2
 bb2:
-  ret { ptr, i64, i64 } %v8
+  ret { ptr, i64, i64 } %v16
+bb3:
+  %v17 = insertvalue { ptr, i64, i64 } zeroinitializer, ptr %v5, 0
+  %v18 = insertvalue { ptr, i64, i64 } %v17, i64 %v2, 1
+  %v16 = insertvalue { ptr, i64, i64 } %v18, i64 %v2, 2
+  %v14 = extractvalue { ptr, i64, i64 } %v16, 0
+  %v19 = extractvalue { ptr, i64, i64 } %v16, 1
+  %v15 = extractvalue { ptr, i64, i64 } %arg0, 0
+  %v20 = extractvalue { ptr, i64, i64 } %arg0, 1
+  %v21 = icmp slt i64 %v19, %v20
+  %v11 = select i1 %v21, i64 %v19, i64 %v20
+  %v22 = icmp sgt i64 %v11, 0
+  %v23 = icmp ne ptr %v14, %v15
+  %v24 = and i1 %v22, %v23
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br i1 %v24, label %bb1, label %bb2
+bb4:
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret { ptr, i64, i64 } zeroinitializer
 }
 

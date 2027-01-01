@@ -160,7 +160,7 @@ func TestAttachRuntimeInlineHooksMarksIsGlue(t *testing.T) {
 	if err := AttachRuntimeInlineHooks(cgu, 8); err != nil {
 		t.Fatalf("AttachRuntimeInlineHooks: %v", err)
 	}
-	for _, sym := range []string{"runtime.tlsPtr", "__llgo.inline.gcWriteBarrier", "__llgo.inline.gcWriteBarrierRange"} {
+	for _, sym := range []string{"runtime.tlsPtr", "__llgo.inline.gcWriteBarrierCond", "__llgo.inline.gcWriteBarrierRangeCond"} {
 		hf := cgu.Func(sym)
 		if hf == nil {
 			t.Fatalf("missing attached hook %q", sym)

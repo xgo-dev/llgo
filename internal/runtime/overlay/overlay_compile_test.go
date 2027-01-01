@@ -313,7 +313,7 @@ func TestTLSLayoutMatchesSchedGo(t *testing.T) {
 			"p":           want.CurPOffset,
 			"mcache":      want.MCacheOffset,
 			"preemptFlag": want.PreemptFlagOffset,
-			"_pad":        want.PreemptFlagOffset + 4,
+			"ehPending":   want.EHPendingOffset,
 		}
 		if len(fields) != len(wantFields) {
 			t.Fatalf("ws=%d: sched.go tlsState has %d fields, want %d", ws, len(fields), len(wantFields))
@@ -341,6 +341,9 @@ func TestTLSLayoutMatchesSchedGo(t *testing.T) {
 		}
 		if off, ok := mByName["cSlow"]; !ok || off != want.MCSlowOffset {
 			t.Fatalf("ws=%d: sched.go mState.cSlow offset = %d (present=%v), want %d", ws, off, ok, want.MCSlowOffset)
+		}
+		if off, ok := mByName["ehCallDepth"]; !ok || off != want.MEHCallDepthOffset {
+			t.Fatalf("ws=%d: sched.go mState.ehCallDepth offset = %d (present=%v), want %d", ws, off, ok, want.MEHCallDepthOffset)
 		}
 	}
 }

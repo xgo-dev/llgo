@@ -1,15 +1,18 @@
 package overlay_test
 
 import (
+	"bytes"
 	"go/ast"
 	"go/parser"
 	"go/token"
 	gotypes "go/types"
+	"os/exec"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 )
 
@@ -54,8 +57,8 @@ func TestWindowsFaultVEHOverlayRoutingAndLayout(t *testing.T) {
 		if got := slices.Contains(names, "fault_other.go"); got != tc.wantOther {
 			t.Fatalf("%s/%s fs=%v: fault_other.go present=%v, want %v", tc.goos, tc.goarch, tc.freestanding, got, tc.wantOther)
 		}
-		if got := slices.Contains(names, "eh_windows_amd64.go"); got != tc.wantWinEH {
-			t.Fatalf("%s/%s fs=%v: eh_windows_amd64.go present=%v, want %v", tc.goos, tc.goarch, tc.freestanding, got, tc.wantWinEH)
+		if got := slices.Contains(names, "eh_bridge_windows.go"); got != tc.wantWinEH {
+			t.Fatalf("%s/%s fs=%v: eh_bridge_windows.go present=%v, want %v", tc.goos, tc.goarch, tc.freestanding, got, tc.wantWinEH)
 		}
 	}
 
@@ -99,7 +102,7 @@ func TestWindowsFaultVEHOverlayRoutingAndLayout(t *testing.T) {
 	}
 
 	var decls []ast.Decl
-	decls = append(decls, extractDecls("eh_windows_amd64.go", map[string]bool{
+	decls = append(decls, extractDecls("eh_bridge_windows.go", map[string]bool{
 		"winM128A":   true,
 		"winContext": true,
 	})...)
@@ -200,5 +203,60 @@ func TestWindowsFaultVEHCompilerInvariants(t *testing.T) {
 	installFn := out.cgu.Func("runtime.rtFaultInstall")
 	if !slices.Contains(collectLIRCalls(installFn), "AddVectoredExceptionHandler") {
 		t.Errorf("runtime.rtFaultInstall missing AddVectoredExceptionHandler call: %v", collectLIRCalls(installFn))
+	}
+
+	// Verify Win64 VEH -> rtPanicFault(addr, kind, leafPC) passes leafPC in R8
+	// (CONTEXT.R8 at offset 184) so frameless leaf faults retain the faulting PC
+	// and statement line in runtime.Callers / runtime.Stack.
+	irArt := getSharedRuntimeIR(t, spec, fullClosedO2Config(), backend.OptO2)
+	ir := irArt.ir
+	panicBody, ok := extractMProfIRFunc(ir, "runtime.rtPanicFault")
+	if !ok {
+		t.Fatal("missing runtime.rtPanicFault in windows/amd64 -O2 IR")
+	}
+	firstLine, _, _ := strings.Cut(panicBody, "\n")
+	if !strings.Contains(firstLine, `@"runtime.rtPanicFault"(i64 `) || !strings.Contains(firstLine, `, i32 `) || strings.Count(firstLine, "i64 ") < 2 {
+		t.Errorf("runtime.rtPanicFault Win64 signature mismatch (need rcx=addr, edx=kind, r8=leafPC): %s", firstLine)
+	}
+	if !strings.Contains(panicBody, `@"runtime.ehRaiseFaultVal"`) {
+		t.Errorf("runtime.rtPanicFault missing call to runtime.ehRaiseFaultVal")
+	}
+	vehBody, ok := extractMProfIRFunc(ir, "runtime.rtWinVEHHandler")
+	if !ok {
+		t.Fatal("missing runtime.rtWinVEHHandler in windows/amd64 -O2 IR")
+	}
+	if !strings.Contains(vehBody, "i64 184") {
+		t.Errorf("runtime.rtWinVEHHandler missing CONTEXT.R8 (offset 184) write for leafPC handoff")
+	}
+	if be, err := llvm.New(llvm.Config{}); err == nil {
+		defer be.Close()
+		if be.SupportsIR21Clang() && be.ClangPath() != "" {
+			cmd := exec.Command(be.ClangPath(), "--target=x86_64-pc-windows-msvc", "-x", "ir", "-O2", "-S", "-Wno-override-module", "-", "-o", "-")
+			cmd.Stdin = strings.NewReader(ir)
+			var asmBuf, stderr bytes.Buffer
+			cmd.Stdout = &asmBuf
+			cmd.Stderr = &stderr
+			if err := cmd.Run(); err != nil {
+				if !strings.Contains(stderr.String(), "unable to create target") && !strings.Contains(stderr.String(), "unknown target") {
+					t.Fatalf("windows/amd64 clang -O2 -S failed: %v\n%s", err, stderr.String())
+				}
+			} else {
+				asm := asmBuf.String()
+				idx := strings.Index(asm, `"runtime.rtPanicFault":`)
+				if idx < 0 {
+					idx = strings.Index(asm, "runtime.rtPanicFault:")
+				}
+				if idx < 0 {
+					t.Fatal("missing runtime.rtPanicFault in windows/amd64 -O2 ASM")
+				}
+				body := asm[idx:]
+				if end := strings.Index(body, ".seh_endproc"); end > 0 {
+					body = body[:end]
+				}
+				if !strings.Contains(body, "%r8") {
+					t.Errorf("runtime.rtPanicFault Win64 ASM does not consume leafPC from %%r8:\n%s", body)
+				}
+			}
+		}
 	}
 }

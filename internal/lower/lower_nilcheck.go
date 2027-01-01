@@ -23,12 +23,12 @@ import (
 //     continues past them when the checked pointer/interface is non-nil).
 //  6. Single-predecessor conditional branch edges refining `p != nil`,
 //     `!(p == nil)`, `iface != nil`, `OpIfaceType(iface) != nil`, and inverses.
-func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID]bool {
+func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueID]bool, map[ssa.ValueID]bool) {
 	fn := fl.goFn
 	nBlks := fn.NumBlocks()
 	nVals := fn.NumValues()
 	if nBlks == 0 || nVals == 0 || len(rpo) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	hasCheck := false
@@ -56,7 +56,7 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 		}
 	}
 	if !hasCheck {
-		return nil
+		return nil, nil
 	}
 
 	dt := fn.DomTree()
@@ -427,12 +427,25 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 	}
 
 	var elided map[ssa.ValueID]bool
+	var implicitGuards map[ssa.ValueID]bool
 	markElided := func(id ssa.ValueID) {
 		if elided == nil {
 			elided = make(map[ssa.ValueID]bool)
 		}
 		elided[id] = true
 	}
+	markImplicitGuard := func(id ssa.ValueID) {
+		if implicitGuards == nil {
+			implicitGuards = make(map[ssa.ValueID]bool)
+		}
+		implicitGuards[id] = true
+	}
+
+	canUseImplicitNil := supportsImplicitNilCheck(fl.pl.opts) &&
+		!fl.pl.pkg.Policy().IsRuntimePkg() &&
+		!fl.goFn.Sig().IsNativeFunc() &&
+		!fl.pl.cCallbackTargets[fl.goFn.Sym()] &&
+		!fl.hasDefer && !fl.ownsDStackFrame
 
 	var dfs func(bid ssa.BlockID)
 	dfs = func(bid ssa.BlockID) {
@@ -501,6 +514,13 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 				} else if isPtrLike(argV) {
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilPtr(argID, bid, pos, 0) {
 						markElided(vid)
+					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil {
+						if guardID, ok := fl.findGuaranteedZeroPageAccess(gb, pos, v, argID, elided); ok {
+							markElided(vid)
+							markImplicitGuard(guardID)
+							fl.meta.usedImplicitNilCheck = true
+						}
+						markPtr(argID)
 					} else {
 						markPtr(argID)
 					}
@@ -514,6 +534,11 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 				if isPtrLike(fv) {
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilPtr(fvID, bid, pos, 0) {
 						markElided(vid)
+					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil && !fv.Type().IsNativeFunc() {
+						markElided(vid)
+						markImplicitGuard(vid)
+						fl.meta.usedImplicitNilCheck = true
+						markPtr(fvID)
 					} else {
 						markPtr(fvID)
 					}
@@ -526,6 +551,13 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 				if isIfaceVal(v.Arg(0)) {
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilIface(iid, bid, pos) {
 						markElided(vid)
+					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil {
+						if funOff, _, _ := fl.ifaceCallFunOffset(v); funOff+fl.tl.wordSize <= implicitNilPageBytes {
+							markElided(vid)
+							markImplicitGuard(vid)
+							fl.meta.usedImplicitNilCheck = true
+						}
+						markIface(iid)
 					} else {
 						markIface(iid)
 					}
@@ -550,5 +582,5 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 	}
 
 	dfs(0)
-	return elided
+	return elided, implicitGuards
 }

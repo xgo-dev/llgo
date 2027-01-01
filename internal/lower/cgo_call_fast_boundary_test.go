@@ -146,8 +146,9 @@ func main() {
 			t.Fatalf("CallWork (no defer): expected 0 BlockInvoke, got %d", got)
 		}
 
-		// With defer: still 0 m.cState/exitsyscall, while keeping BlockInvoke
-		// + landingpad for foreign C++ unwind compatibility.
+		// With defer in !HasCCallback single-goroutine build: 0 m.cState/exitsyscall
+		// AND 0 BlockInvoke/OpLandingPad (Tier-3 boundary emitted only when callbacks
+		// or open-world plugins exist).
 		fnDef := cgu.Func("main.CallWorkWithDefer")
 		if fnDef == nil {
 			t.Fatal("missing main.CallWorkWithDefer")
@@ -158,8 +159,8 @@ func main() {
 		if got := countCallSym(fnDef, "runtime.exitsyscall"); got != 0 {
 			t.Fatalf("CallWorkWithDefer: expected 0 exitsyscall calls, got %d", got)
 		}
-		if got := countBlockKind(fnDef, lir.BlockInvoke); got == 0 {
-			t.Fatal("CallWorkWithDefer: expected BlockInvoke to remain for defer unwind safety")
+		if got := countBlockKind(fnDef, lir.BlockInvoke); got != 0 {
+			t.Fatalf("CallWorkWithDefer (!HasCCallback): expected 0 BlockInvoke, got %d", got)
 		}
 
 		// Native C funcval wrapper ($gowrap): also elides m.cState atomics.
@@ -677,8 +678,8 @@ func main() {
 				if got := countFieldSym(fn, "m.cSlow"); got != 0 {
 					t.Fatalf("non-asym target should emit 0 m.cSlow refs, got %d", got)
 				}
-				if got := countAtomicOpOrder(fn, lir.OpAtomicCmpXchg, lir.AtomicSeqCst); got != 2 {
-					t.Fatalf("non-asym target expected 2 SeqCst CAS (normal+unwind), got %d", got)
+				if got := countAtomicOpOrder(fn, lir.OpAtomicCmpXchg, lir.AtomicSeqCst); got != 1 {
+					t.Fatalf("non-asym !HasCCallback target expected 1 SeqCst CAS (normal exit only, 0 unwind LP), got %d", got)
 				}
 			}
 

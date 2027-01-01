@@ -31,7 +31,7 @@ type tlsState struct {
 	p           unsafe.Pointer
 	mcache      unsafe.Pointer
 	preemptFlag uint32
-	_pad        uint32
+	ehPending   uint32
 }
 
 type coroFrameHeader struct {

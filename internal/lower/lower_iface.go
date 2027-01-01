@@ -3,7 +3,6 @@ package lower
 import (
 	"encoding/binary"
 	"strconv"
-	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -548,29 +547,8 @@ func (fl *funcLowerer) lowerIfaceCall(v goir.Value) error {
 	if !v.HasFlag(goir.FlagNonNil) && !fl.elidedNilCheck[v.ID()] {
 		fl.emitNilCheckPtr(itab, v)
 	}
-	methodIdx := int64(0)
-	nMethods := int64(1)
-	if ifcT := v.Arg(0).Type(); ifcT.Kind() == goir.TypeInterface {
-		if nm := ifcT.NumMethods(); nm > 0 {
-			nMethods = int64(nm)
-		}
-		if ifcT.NumMethods() > 1 {
-			want := v.SymName()
-			if paren := strings.IndexByte(want, '('); paren >= 0 {
-				want = want[:paren]
-			}
-			if dot := strings.LastIndexByte(want, '.'); dot >= 0 {
-				want = want[dot+1:]
-			}
-			for mi := range ifcT.NumMethods() {
-				if ifcT.Method(mi).Name == want {
-					methodIdx = int64(mi)
-					break
-				}
-			}
-		}
-	}
-	funSlot := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.itabFunOffset()+methodIdx*fl.tl.wordSize, "itab.fun", itab)
+	funOff, methodIdx, nMethods := fl.ifaceCallFunOffset(v)
+	funSlot := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, funOff, "itab.fun", itab)
 	fnPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", funSlot)
 
 	resTypes := fl.dataResultTypes(v)

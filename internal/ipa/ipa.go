@@ -187,6 +187,7 @@ type FuncFacts struct {
 	maySuspend        bool
 	maySafepoint      bool
 	mayPanic          bool
+	mayNilFault       bool
 	mayRecover        bool
 	mayAlloc          bool
 	noNormalSafepoint bool
@@ -201,6 +202,7 @@ func (f FuncFacts) Reachable() bool          { return f.reachable }
 func (f FuncFacts) MaySuspend() bool         { return f.maySuspend }
 func (f FuncFacts) MaySafepoint() bool       { return f.maySafepoint }
 func (f FuncFacts) MayPanic() bool           { return f.mayPanic }
+func (f FuncFacts) MayNilFault() bool        { return f.mayNilFault }
 func (f FuncFacts) MayRecover() bool         { return f.mayRecover }
 func (f FuncFacts) MayAlloc() bool           { return f.mayAlloc }
 func (f FuncFacts) IsPureLeaf() bool         { return f.noNormalSafepoint }
@@ -317,6 +319,7 @@ var unknownFuncFacts = FuncFacts{
 	maySuspend:     true,
 	maySafepoint:   true,
 	mayPanic:       true,
+	mayNilFault:    true,
 	mayRecover:     true,
 	mayAlloc:       true,
 	baseMaySuspend: true,

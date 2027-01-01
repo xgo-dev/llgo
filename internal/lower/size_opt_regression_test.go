@@ -112,8 +112,8 @@ func MultiInvokeDefer(a, b, c int) int {
 	if fnNil == nil {
 		t.Fatal("missing MultiDeref")
 	}
-	if n := countCallSym(fnNil, "runtime.checkNil"); n > 1 {
-		t.Fatalf("MultiDeref emitted %d runtime.checkNil calls, want <= 1", n)
+	if n := countCallSym(fnNil, "runtime.checkNil") + countCallSym(fnNil, "runtime.panicNil"); n > 1 {
+		t.Fatalf("MultiDeref emitted %d nil checks, want <= 1", n)
 	}
 }
 
@@ -150,8 +150,27 @@ func Run() {
 	if fn == nil {
 		t.Fatal("missing Run$func1")
 	}
-	if got := countCallSym(fn, "runtime.checkNil"); got < 2 {
-		t.Fatalf("Run$func1 emitted %d runtime.checkNil calls, want >= 2 (receiver + embedded *E)", got)
+	// On darwin/arm64, both outer's load of *E and the embedded *E dereference
+	// (offset 0 < 4096) use FlagVolatile implicit HW nil-check loads (never DCE'd).
+	volLoads := 0
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if v := b.Value(vi); v.Op == lir.OpLoad && v.HasFlag(lir.FlagVolatile) {
+				volLoads++
+			}
+		}
+	}
+	if volLoads < 2 {
+		t.Fatalf("Run$func1 emitted %d volatile nil-guard loads on darwin/arm64, want >= 2 (receiver + embedded *E)", volLoads)
+	}
+	// Under Sanitizer (no implicit HW nil checks), BOTH checks remain explicit.
+	cguSan, err := lower.Run(work, nil, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps(), InlineRuntimeHooks: true, Sanitizer: true})
+	if err != nil {
+		t.Fatalf("lower.Run(Sanitizer): %v", err)
+	}
+	if got := countCallSym(cguSan.Func("example.com/promnil.Run$func1"), "runtime.panicNil"); got < 2 {
+		t.Fatalf("Run$func1(Sanitizer) emitted %d runtime.panicNil calls, want >= 2 (receiver + embedded *E)", got)
 	}
 }
 

@@ -143,12 +143,14 @@ func TestBitsDivRemIntrinsicSnapshotAndAsmGate(t *testing.T) {
 			!strings.Contains(div32Fn.raw, "math/bits.Div32") &&
 			!strings.Contains(rem32Fn.raw, "math/bits.Rem32"),
 		"BitsDiv32/BitsRem32 must lower inline to widened i64 udiv/urem")
-	add("bits_div_rem:amd64_defer_recover_invokes_traps",
+	add("bits_div_rem:amd64_defer_recover_retflag_traps",
 		recFn != nil &&
-			strings.Contains(recFn.raw, "landingpad") &&
-			strings.Contains(recFn.raw, `invoke void @"runtime.panicdivide"`) &&
-			strings.Contains(recFn.raw, `invoke void @"runtime.panicoverflow"`),
-		"BitsDiv64Recover must wire BlockInvoke + landingpad for panicdivide and panicoverflow")
+			!strings.Contains(recFn.raw, `invoke void @"runtime.panicdivide"`) &&
+			!strings.Contains(recFn.raw, `invoke void @"runtime.panicoverflow"`) &&
+			strings.Contains(recFn.raw, `call void @"runtime.panicdivide"`) &&
+			strings.Contains(recFn.raw, `call void @"runtime.panicoverflow"`) &&
+			strings.Contains(recFn.raw, `runtime.ehTakeUnwind`),
+		"BitsDiv64Recover must route panicdivide and panicoverflow via Tier-2 Return-Flag calls (not invoke) to ehTakeUnwind")
 
 	snap := buildFullIRSnapshot(linMod, []string{
 		"main.BitsDiv64",

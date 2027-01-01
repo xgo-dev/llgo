@@ -562,7 +562,7 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 		(*g)(prevG).gcFrame = prevGC
 		prevLockedThread = mp.lockedThread
 	} else {
-		_, _ = ehSaveAndClear()
+		ehResetRoot(mp)
 		ehWrapReset(mp)
 	}
 	mp.activeLoop = true
@@ -616,6 +616,7 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 		if !gp.hasFlag(gFlagStarted) {
 			gp.setFlag(gFlagStarted)
 			rtStepGRunInitial(gp)
+			mp.schedResumeFP = 0
 			susp := t.suspFrame
 			if gp.hasFlag(gFlagGoexitForceKill) {
 				t.suspFrame = nil
@@ -642,6 +643,7 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 			}
 			for {
 				rtStepGResume(mp, t, gp, done, chainMax, startMultiM)
+				mp.schedResumeFP = 0
 				gp = (*g)(t.curG)
 				status := mp.scratchResumeStatus
 				if status == coroChainCommitted {
@@ -709,10 +711,7 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 		if chainedNext {
 			continue
 		}
-		if !mp.isMain && mp.exitAfterG != 0 {
-			break
-		}
-		if hops+1 >= maxHops {
+		if (!mp.isMain && mp.exitAfterG != 0) || hops+1 >= maxHops {
 			break
 		}
 		next, def := rtChainPopNext(mp, t, done, startMultiM)
@@ -741,6 +740,7 @@ doneChain:
 		ehWrapRestoreFence(mp, prevWrapFence)
 		ehRestore(prevEHPanic, prevEHSlot)
 	} else {
+		ehResetRoot(mp)
 		ehWrapReset(mp)
 		t.curG, t.gcFrame, t.closureCtx = nil, nil, nil
 	}

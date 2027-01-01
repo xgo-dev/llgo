@@ -353,13 +353,18 @@ func stringSliceChanWithDefer(a, b string, rs []rune, bs []byte, n int, x any) (
 			if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
 				invokeCtrl = b.Control(0)
 			}
+			hasRetFlagCheck := b.Kind() == lir.BlockIf && b.NumControls() == 1 && b.NumSuccs() == 2
+			if hasRetFlagCheck {
+				cond := fn.Value(b.Control(0))
+				hasRetFlagCheck = cond.Op == lir.OpICmp && cond.AuxInt == lir.ICmpNE && cond.NumArgs() == 2
+			}
 			for vi := range b.NumValues() {
 				v := b.Value(vi)
 				if v.Op != lir.OpCall {
 					continue
 				}
 				sym := v.AuxSym
-				if isDeferFixture && v.ID == invokeCtrl {
+				if isDeferFixture && !v.HasFlag(lir.FlagNoUnwind) && (v.ID == invokeCtrl || hasRetFlagCheck) {
 					deferInvokeSeen[sym] = true
 				}
 				if v.HasFlag(lir.FlagNoUnwind) {
@@ -393,7 +398,7 @@ func stringSliceChanWithDefer(a, b string, rs []rune, bs []byte, n int, x any) (
 			t.Errorf("lowered pipeline fixture marked panicking helper %s with FlagNoUnwind", sym)
 		}
 		if !deferInvokeSeen[sym] {
-			t.Errorf("lowered pipeline fixture did not emit BlockInvoke for %s inside defer-bearing function", sym)
+			t.Errorf("lowered pipeline fixture did not emit Return-Flag unwind check for %s inside defer-bearing function", sym)
 		}
 	}
 

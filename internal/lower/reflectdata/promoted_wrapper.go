@@ -90,7 +90,7 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 		bTrap := fn.NewBlock()
 		bOK := fn.NewBlock()
 		cur.Set(lir.BlockIf, []lir.ValueID{isNil}, []lir.BlockID{bTrap.BlockID(), bOK.BlockID()})
-		bTrap.AddValue(lir.OpCall, e.voidT, int64(lir.CCGo), "runtime.checkNil", ptr)
+		bTrap.AddValue(lir.OpCall, e.voidT, int64(lir.CCGo), "runtime.panicNil")
 		bTrap.Set(lir.BlockUnreachable, nil, nil)
 		cur = bOK
 	}

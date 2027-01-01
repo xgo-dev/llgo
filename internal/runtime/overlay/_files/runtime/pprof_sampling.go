@@ -63,15 +63,6 @@ var gcMProfLog2Tab = [64]uint16{
 	52911, 53751, 54584, 55410, 56229, 57040, 57845, 58643, 59434, 60219, 60997, 61769, 62534, 63294, 64047, 64794,
 }
 
-// rtFrameAddress returns the enclosing function's hardware frame pointer once
-// Stage 6 targetlower replaces the call site with llvm.frameaddress.p0(0).
-// Marked //go:noinline (and registered in rtcontract.HasStage6HardwareIntrinsic)
-// so Stage 4 Go-IR inlining preserves the call until Stage 6 lowering.
-//
-//go:noinline
-//go:nosplit
-func rtFrameAddress() uintptr { return 0 }
-
 //go:nosplit
 func gcMProfEnabled() bool {
 	return true

@@ -17,13 +17,14 @@ import "unsafe"
 
 const (
 	ehWrapNoTok     uint32  = ^uint32(0)
-	ehWrapInlineCap uint32  = 4
+	ehWrapInlineCap uint32  = 1
 	ehWrapKindMask  uintptr = 7
 
 	ehWrapKindDeferUnwind     uint32 = 1
 	ehWrapKindCoroRecoverWrap uint32 = 2
 	ehWrapKindSingleBody      uint32 = 3
 	ehWrapKindTransparent     uint32 = 4
+	ehWrapKindCoroStop        uint32 = 5
 )
 
 //go:nosplit

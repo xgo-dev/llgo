@@ -150,6 +150,7 @@ func (a *analyzeState) propagateCallFacts() {
 			maySuspend:        ms,
 			maySafepoint:      sp,
 			mayPanic:          b&spBitPanic != 0,
+			mayNilFault:       b&spBitNilFault != 0,
 			mayRecover:        b&spBitRecover != 0,
 			mayAlloc:          b&spBitAlloc != 0,
 			noNormalSafepoint: pureLeaf,
@@ -220,7 +221,9 @@ const (
 	spBitPanic
 	spBitRecover
 	spBitAlloc
-	spBitAll = spBitSafepoint | spBitPanic | spBitRecover | spBitAlloc
+	spBitNilFault
+	spNumBits = 5
+	spBitAll  = spBitSafepoint | spBitPanic | spBitRecover | spBitAlloc | spBitNilFault
 )
 
 type safepointResult struct {
@@ -232,7 +235,7 @@ type safepointResult struct {
 type safepointSolver struct {
 	cr            *callResolution
 	baseBits      []uint8
-	actualArgBits [][4]uint64
+	actualArgBits [][spNumBits]uint64
 	totalBits     []uint8
 	slotBits      []uint8
 	sigBits       []uint8
@@ -244,7 +247,7 @@ func (a *analyzeState) solveSafepointAndPanic(cr *callResolution) safepointResul
 	s := &safepointSolver{
 		cr:            cr,
 		baseBits:      make([]uint8, numFuncs),
-		actualArgBits: make([][4]uint64, numFuncs),
+		actualArgBits: make([][spNumBits]uint64, numFuncs),
 		totalBits:     make([]uint8, numFuncs),
 		slotBits:      make([]uint8, len(cr.calledSlots)),
 		sigBits:       make([]uint8, len(cr.funcSigIdx.sigs)),
@@ -315,7 +318,7 @@ func (s *safepointSolver) addActualArg(uid int, pIdx uint8, bits uint8, tag, det
 	}
 	pBit := uint64(1) << pIdx
 	var added uint8
-	for i := range 4 {
+	for i := range spNumBits {
 		mask := uint8(1) << i
 		if bits&mask != 0 && s.actualArgBits[uid][i]&pBit == 0 {
 			s.actualArgBits[uid][i] |= pBit
@@ -338,7 +341,7 @@ func (s *safepointSolver) forwardActualArg(srcUID int, srcParam uint8, dstUID in
 	srcBit := uint64(1) << srcParam
 	dstBit := uint64(1) << dstParam
 	var added uint8
-	for i := range 4 {
+	for i := range spNumBits {
 		if s.actualArgBits[srcUID][i]&srcBit != 0 && s.actualArgBits[dstUID][i]&dstBit == 0 {
 			s.actualArgBits[dstUID][i] |= dstBit
 			added |= uint8(1) << i
@@ -358,7 +361,7 @@ func (s *safepointSolver) maskBits(uid int, mask uint64) uint8 {
 		return 0
 	}
 	var out uint8
-	for i := range 4 {
+	for i := range spNumBits {
 		if mask&s.actualArgBits[uid][i] != 0 {
 			out |= uint8(1) << i
 		}
@@ -391,7 +394,7 @@ func (s *safepointSolver) initSeeds() {
 			if a.anyMissingReach {
 				s.addSlotBits(si, spBitAll, "missing reach summary on empty slot", "", "")
 			} else {
-				s.addSlotBits(si, spBitPanic, "no closed-world concrete target", "", "")
+				s.addSlotBits(si, spBitPanic|spBitNilFault, "no closed-world concrete target", "", "")
 			}
 			continue
 		}
@@ -451,7 +454,10 @@ func (s *safepointSolver) initSeeds() {
 		if fs.LocalMayPanic {
 			s.addBase(uid, spBitPanic, "local panic/trap/check", "", "")
 		} else if pkg == nil || pkg.Reach == nil {
-			s.addBase(uid, spBitPanic, "missing package reach summary", "", "")
+			s.addBase(uid, spBitPanic|spBitNilFault, "missing package reach summary", "", "")
+		}
+		if fs.LocalMayNilFault {
+			s.addBase(uid, spBitNilFault, "local implicit nil fault", "", "")
 		}
 		if fs.LocalRecover {
 			s.addBase(uid, spBitRecover, "local recover", "", "")

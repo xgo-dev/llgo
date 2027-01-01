@@ -40,18 +40,18 @@ type Types struct {
 // Input carries per-function GC root, safepoint, TLS, and defer/EH metadata
 // from Stage 6.2/6.3 into Stage 6.4 shadow-stack lowering.
 type Input struct {
-	RootInput              liveness.RootInput
-	SafepointHoldBlocks    map[ssa.ValueID][]ssa.BlockID
-	NoEdgeSyncBlocks       map[ssa.BlockID]bool
-	TLSCalls               []ssa.ValueID
-	StackRanges            []StackRange
-	HasDefer               bool
-	RestoreShadowTopOnLPad bool
-	DisableResumeTLSParam  bool
-	EHSlot                 ssa.ValueID
-	DeferDrainBlk          ssa.BlockID
-	DeferDrainExPhi        ssa.ValueID
-	ExtractPaths           func(val ssa.ValueID) [][]int
+	RootInput                  liveness.RootInput
+	SafepointHoldBlocks        map[ssa.ValueID][]ssa.BlockID
+	NoEdgeSyncBlocks           map[ssa.BlockID]bool
+	TLSCalls                   []ssa.ValueID
+	StackRanges                []StackRange
+	HasDefer, HasImplicitFault bool
+	RestoreShadowTopOnLPad     bool
+	DisableResumeTLSParam      bool
+	EHSlot                     ssa.ValueID
+	DeferDrainBlk              ssa.BlockID
+	DeferDrainExPhi            ssa.ValueID
+	ExtractPaths               func(val ssa.ValueID) [][]int
 }
 
 // IsNoHeapArgTrapCall reports whether v is a non-returning runtime trap call
@@ -250,7 +250,7 @@ func Apply(
 	// whenever a !HasDefer function has a safepoint-free entry-to-return spine).
 	var sp shadowPlan
 	if needShadow {
-		sp = computeShadowPlan(preFn, dt, rpo, reachable, &in, plan, activeRanges, zeroRangeSlots)
+		sp = computeShadowPlan(preFn, dt, rpo, reachable, &in, plan, activeRanges, zeroRangeSlots, hasReachableLPad)
 		if len(sp.regions) == 0 {
 			needShadow = false
 			needSlots = false

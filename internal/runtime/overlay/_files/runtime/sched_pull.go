@@ -246,6 +246,7 @@ func rtGoreadyCoroSingleM(gp *g, next bool) {
 //go:nosplit
 //go:nowritebarrier
 func rtCoroRunInitial(c *coro) {
+	_ = ehEnterWrap(ehWrapKindCoroStop)
 	defer ehCatchGoexit()
 	if fn := c.fn; fn != nil {
 		fn(c)
@@ -261,6 +262,7 @@ func rtCoroRunInitial(c *coro) {
 //go:nosplit
 //go:nowritebarrier
 func rtCoroRunResume(mp *mState, t *tlsState, gp *g) {
+	_ = ehEnterWrap(ehWrapKindCoroStop)
 	mp.scratchResumeStatus = coroDone
 	mp.scratchResumeIsRoot = true
 	defer ehCatchGoexit()

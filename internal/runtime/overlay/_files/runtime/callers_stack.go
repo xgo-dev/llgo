@@ -467,6 +467,9 @@ func rtFindRunningMForG(gp *g, self *mState) *mState {
 // survive intact.
 var rtLocalSymProbeAnchor uintptr = 0x51a7c0de
 
+//go:noinline
+func rtLocalSymProbeAddr() uintptr { return uintptr(unsafe.Pointer(&rtLocalSymProbeAnchor)) }
+
 //go:nosplit
 //go:nowritebarrierrec
 func rtSnapRecordG(
@@ -644,7 +647,7 @@ func rtFormatStackAll(out []byte, maxLen int) int {
 	// (LinkInternal) symbols. When false (stripped -s -w, c-shared strip -x, or
 	// ELF without local dynsyms), drop marked $sb$resume frames directly inside
 	// STW so they never consume dst/pcUsed budget or get misnamed by dladdr.
-	probeAddr := uintptr(unsafe.Pointer(&rtLocalSymProbeAnchor))
+	probeAddr := rtLocalSymProbeAddr()
 	sName, sEnt := osSymbolNameViewForPC(probeAddr)
 	hasLocalSyms := probeAddr != 0 && sEnt == probeAddr && sName == "runtime.rtLocalSymProbeAnchor"
 	dropMarked := !hasLocalSyms

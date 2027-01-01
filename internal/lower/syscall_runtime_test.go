@@ -256,8 +256,8 @@ func TestLowerLinuxSyscallAndRuntimeNoSplitNoRecursion(t *testing.T) {
 		if n := countCallSym(normalFn, "runtime.gcWriteBarrier"); n != 1 {
 			t.Fatalf("non-nosplit runtime function emitted %d runtime.gcWriteBarrier calls, want 1", n)
 		}
-		if n := countCallSym(normalFn, "runtime.checkNil"); n != 1 {
-			t.Fatalf("non-nosplit runtime function emitted %d runtime.checkNil calls, want 1", n)
+		if n := countCallSym(normalFn, "runtime.panicNil"); n != 1 {
+			t.Fatalf("non-nosplit runtime function emitted %d runtime.panicNil calls, want 1", n)
 		}
 	})
 }

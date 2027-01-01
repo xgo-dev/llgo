@@ -291,7 +291,7 @@ func coroDeferMayRecover(pkg *goir.Package, facts *ipa.ProgramFacts, deferUnwind
 func isKnownNoRecoverDeferSym(sym string) bool {
 	if strings.HasPrefix(sym, "runtime.") {
 		switch sym {
-		case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
+		case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect",
 			"runtime.reflectcall", "runtime.reflectcall$resume",
 			"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
 			"runtime.rtReflectCallDispatchWide", "runtime.rtReflectCallDispatchWide$resume",

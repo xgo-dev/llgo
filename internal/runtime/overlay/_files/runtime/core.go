@@ -35,7 +35,10 @@ type errorString string
 func (e errorString) RuntimeError() {}
 func (e errorString) Error() string { return "runtime error: " + string(e) }
 
-func rtRuntimeErrorPanic(msg string) { gopanic(errorString(msg)) }
+func rtRuntimeErrorPanic(msg string) {
+	var e any = errorString(msg)
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&e)))
+}
 
 func rtRangeFuncPanic(code int) {
 	switch code {

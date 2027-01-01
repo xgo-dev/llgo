@@ -55,6 +55,7 @@ type LowerOptions struct {
 	OptimizeSize                    bool
 	FastO0                          bool
 	Race                            bool
+	Sanitizer                       bool
 	DebugInfo                       bool
 	LineTablesOnly                  bool
 	StringOverrides                 map[string]string
@@ -63,7 +64,6 @@ type LowerOptions struct {
 	DisableInline                   bool
 	DisableOpt                      bool
 	MinSize                         bool
-	Sanitizer                       bool
 	DisableMemProfile               bool
 	DisableSingleThreadCCallElision bool
 	SaturatingFloatToInt            bool

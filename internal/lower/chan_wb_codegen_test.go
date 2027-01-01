@@ -191,7 +191,7 @@ func TestLowerMultiPtrHeapStoreSingleGCGuard(t *testing.T) {
 						gcGuardLoads++
 					}
 				}
-				if v.Op == lir.OpICmp && v.HasFlag(lir.FlagUnlikely) {
+				if (v.Op == lir.OpICmp || v.Op == lir.OpTrunc) && v.HasFlag(lir.FlagUnlikely) {
 					unlikelyChecks++
 				}
 				if v.Op == tc.writeOp {

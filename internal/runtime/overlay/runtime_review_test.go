@@ -233,12 +233,12 @@ func TestPanicNilErrorCompatVersionGating(t *testing.T) {
 }
 
 // TestCallersAndEHDwarfReviewFixes guards against regressions in PR #3411 review
-// items for callers.go and eh_dwarf.go:
+// items for callers.go and eh_bridge_unix.go:
 //  1. No fabricated pc[0] = 1 when !ehBacktraceSupported().
 //  2. Caller does not call rtResolveFrame (zero wasted *Func alloc / dladdr).
 //  3. Stack bounds output to len(buf) via buf[:0:len(buf)] and avoids hardcoded "goroutine 1".
 //  4. Per-PC memoized cache synchronized with internal/runtime/atomic (no racy linear ring).
-//  5. No package-global mutable ehBacktraceScratch / ehStopScratch in eh_dwarf.go.
+//  5. No package-global mutable ehBacktraceScratch / ehStopScratch in eh_bridge_unix.go.
 func TestCallersAndEHDwarfReviewFixes(t *testing.T) {
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:  &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
@@ -247,35 +247,25 @@ func TestCallersAndEHDwarfReviewFixes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Resolve: %v", err)
 	}
-	var callersSrc, ehDwarfSrc string
+	var callersSrc, ehBridgeSrc string
 	for _, sf := range ps.Sources {
 		switch sf.Name {
 		case "callers.go":
 			callersSrc = string(sf.Src)
-		case "eh_dwarf.go":
-			ehDwarfSrc = string(sf.Src)
+		case "eh_bridge_unix.go":
+			ehBridgeSrc = string(sf.Src)
 		}
 	}
-	if callersSrc == "" || ehDwarfSrc == "" {
-		t.Fatalf("missing callers.go (%d) or eh_dwarf.go (%d)", len(callersSrc), len(ehDwarfSrc))
+	if callersSrc == "" || ehBridgeSrc == "" {
+		t.Fatalf("missing callers.go (%d) or eh_bridge_unix.go (%d)", len(callersSrc), len(ehBridgeSrc))
 	}
-	if strings.Contains(callersSrc, "pc[0] = 1") {
-		t.Fatal("callers.go must not fabricate pc[0] = 1 when backtrace is unsupported")
+	if strings.Contains(callersSrc, "pc[0] = 1") || !strings.Contains(callersSrc, "buf[:0:len(buf)]") ||
+		strings.Contains(callersSrc, `"goroutine 1 [running]:`) || !strings.Contains(callersSrc, "rtPCCacheLock rtMutex") ||
+		strings.Contains(callersSrc, "rtPCNext") {
+		t.Fatal("callers.go failed review invariants")
 	}
-	if !strings.Contains(callersSrc, "buf[:0:len(buf)]") {
-		t.Fatal("callers.go Stack must bound output slice capacity to len(buf)")
-	}
-	if strings.Contains(callersSrc, `"goroutine 1 [running]:`) {
-		t.Fatal("callers.go Stack must not hardcode goroutine 1")
-	}
-	if !strings.Contains(callersSrc, "rtPCCacheLock rtMutex") {
-		t.Fatal("callers.go must synchronize PC cache accesses with rtMutex")
-	}
-	if strings.Contains(callersSrc, "rtPCNext") {
-		t.Fatal("callers.go must replace racy linear rtPCNext ring with O(1) memoized PC cache")
-	}
-	if strings.Contains(ehDwarfSrc, "ehBacktraceScratch") || strings.Contains(ehDwarfSrc, "ehStopScratch") {
-		t.Fatal("eh_dwarf.go must not use mutable package-global scratch funcvars")
+	if strings.Contains(ehBridgeSrc, "ehBacktraceScratch") || strings.Contains(ehBridgeSrc, "ehStopScratch") {
+		t.Fatal("eh_bridge_unix.go must not use mutable package-global scratch funcvars")
 	}
 
 	// Parse callers.go to verify func Caller does not invoke rtResolveFrame.
@@ -331,6 +321,10 @@ func TestCompilerEmittedPanicSymbolsRegisteredInABIContract(t *testing.T) {
 				// Exempt only the two non-helper panic-ring data globals listed in gc_roots_runtime_registry.go.
 				if ent.Name() == "gc_roots_runtime_registry.go" &&
 					(m[1] == "rtPanicRing" || m[1] == "rtPanicOverflowRing") {
+					continue
+				}
+				if ent.Name() == "lower_eh_retflag_rules.go" &&
+					(m[1] == "panicDeferResume" || m[1] == "rtPanicFault") {
 					continue
 				}
 				emitted[m[1]] = true
