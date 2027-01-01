@@ -268,7 +268,7 @@ func emitAMD64ReturnLoad(sb *strings.Builder, retTy string) {
 
 func emitReflectMakeFunc386(sb *strings.Builder, funcSyms []string, liveTargets map[string]bool) {
 	emitReflectCommonDecls(sb, true, true, funcSyms, liveTargets)
-	const retTy = "{ i32, i32 }"
+	const retTy = "{ i32, i32, i32 }"
 	for _, sym := range funcSyms {
 		callSym, isMethod, known := reflectMakeFuncTarget(sym)
 		if !known || !reflectTargetEnabled(callSym, liveTargets) {
@@ -286,12 +286,31 @@ func emitReflectMakeFunc386(sb *strings.Builder, funcSyms []string, liveTargets 
 		sb.WriteString("  %astk = getelementptr i8, ptr %rawArgs, i32 100\n")
 		sb.WriteString("  store ptr %stk, ptr %astk, align 4\n")
 		fmt.Fprintf(sb, "  call void @\"runtime.rtReflectMakeFuncCall\"(ptr %%rawArgs, ptr %%rawRets, ptr @%q, ptr @\"reflect.moveMakeFuncArgPtrs\", i1 %v)\n", callSym, isMethod)
+		sb.WriteString("  %fcp = getelementptr i8, ptr %rawRets, i32 28\n")
+		sb.WriteString("  %fc = load i32, ptr %fcp, align 4\n")
+		sb.WriteString("  %hasF1 = icmp uge i32 %fc, 1\n")
+		sb.WriteString("  br i1 %hasF1, label %load_fp, label %done\n")
+		sb.WriteString("load_fp:\n")
+		sb.WriteString("  %hasF2 = icmp uge i32 %fc, 2\n")
+		sb.WriteString("  br i1 %hasF2, label %load_f2, label %load_f1\n")
+		sb.WriteString("load_f2:\n")
+		sb.WriteString("  %fp1 = getelementptr i8, ptr %rawRets, i32 40\n")
+		sb.WriteString("  call void asm sideeffect \"fldl ($0)\", \"r\"(ptr %fp1)\n")
+		sb.WriteString("  br label %load_f1\n")
+		sb.WriteString("load_f1:\n")
+		sb.WriteString("  %fp0 = getelementptr i8, ptr %rawRets, i32 32\n")
+		sb.WriteString("  call void asm sideeffect \"fldl ($0)\", \"r\"(ptr %fp0)\n")
+		sb.WriteString("  br label %done\n")
+		sb.WriteString("done:\n")
 		sb.WriteString("  %rv0 = load i32, ptr %rawRets, align 4\n")
 		sb.WriteString("  %ri1 = getelementptr i8, ptr %rawRets, i32 4\n")
 		sb.WriteString("  %rv1 = load i32, ptr %ri1, align 4\n")
-		sb.WriteString("  %agg0 = insertvalue { i32, i32 } zeroinitializer, i32 %rv0, 0\n")
-		sb.WriteString("  %agg1 = insertvalue { i32, i32 } %agg0, i32 %rv1, 1\n")
-		sb.WriteString("  ret { i32, i32 } %agg1\n}\n")
+		sb.WriteString("  %ri2 = getelementptr i8, ptr %rawRets, i32 8\n")
+		sb.WriteString("  %rv2 = load i32, ptr %ri2, align 4\n")
+		sb.WriteString("  %agg0 = insertvalue { i32, i32, i32 } zeroinitializer, i32 %rv0, 0\n")
+		sb.WriteString("  %agg1 = insertvalue { i32, i32, i32 } %agg0, i32 %rv1, 1\n")
+		sb.WriteString("  %agg2 = insertvalue { i32, i32, i32 } %agg1, i32 %rv2, 2\n")
+		sb.WriteString("  ret { i32, i32, i32 } %agg2\n}\n")
 	}
 	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
 }

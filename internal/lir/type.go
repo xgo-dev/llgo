@@ -148,6 +148,11 @@ func (t PhysType) LLVMNaturalAlign() int64 {
 			}
 		}
 		return maxAl
+	case PhysI64, PhysF64:
+		if t.cgu.LLVMI64Align > 0 {
+			return t.cgu.LLVMI64Align
+		}
+		return max(r.align, 1)
 	default:
 		return max(r.align, 1)
 	}

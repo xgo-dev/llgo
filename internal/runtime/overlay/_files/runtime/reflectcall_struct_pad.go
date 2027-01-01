@@ -61,6 +61,27 @@ func rtStructHasHostLayout(st *rtABIStructType) bool {
 	return false
 }
 
+// rtLLVMScalarAlign returns the LLVM DataLayout ABI alignment for scalar type t.
+// On 32-bit ARM and Windows/386, LLVM's DataLayout aligns i64/double to 8 bytes
+// even though Go aligns them to 4 bytes (mirroring target.Info.LLVMI64Align).
+//
+//go:nosplit
+func rtLLVMScalarAlign(t *rtABIType) uintptr {
+	if t == nil {
+		return 1
+	}
+	switch abi.Kind(t.kind & abiKindMask) {
+	case abi.Int64, abi.Uint64, abi.Float64, abi.Complex128:
+		if unsafe.Sizeof(uintptr(0)) == 4 && (GOARCH == "arm" || (GOARCH == "386" && GOOS == "windows")) {
+			return 8
+		}
+	}
+	if al := uintptr(t.align); al > 1 {
+		return al
+	}
+	return 1
+}
+
 // rtStructCCGoPadding mirrors lowerStructMemType's explicit `[N x i8]` padding
 // decision for struct type t:
 //   - packed == true: every interior gap (f.offset > curOff) and trailing gap
@@ -90,9 +111,7 @@ func rtStructCCGoPadding(t *rtABIType) (packed bool, tailPad uintptr) {
 		var fs, fa uintptr = 0, 1
 		if f.typ != nil {
 			fs = f.typ.size
-			if uintptr(f.typ.align) > 1 {
-				fa = uintptr(f.typ.align)
-			}
+			fa = rtLLVMAlign(f.typ)
 		}
 		if fa > maxFA {
 			maxFA = fa
@@ -104,7 +123,7 @@ func rtStructCCGoPadding(t *rtABIType) (packed bool, tailPad uintptr) {
 		natOff = aligned + fs
 	}
 	if naturalOK && align >= maxFA && t.size%align == 0 {
-		natSize := rtReflectAlignUp(natOff, align)
+		natSize := rtReflectAlignUp(natOff, maxFA)
 		if natSize == t.size {
 			return false, 0
 		}
@@ -147,11 +166,7 @@ func rtLLVMAlign(t *rtABIType) uintptr {
 		}
 		return maxAl
 	default:
-		al := uintptr(t.align)
-		if al < 1 {
-			return 1
-		}
-		return al
+		return rtLLVMScalarAlign(t)
 	}
 }
 
@@ -216,10 +231,10 @@ func rtReflectReadFloat32Reg(floatRegs []uint64, fi *int) (uint32, bool) {
 	if !ok {
 		return 0, false
 	}
-	// On amd64, LLVM RetCC_X86_64_C returns float slots 2 and 3 via x87
-	// st(0)/st(1), which the trampoline pops as float64 (fstpl). Narrowing
+	// On amd64 (slots >= 2) and 386 (all x87 slots), LLVM returns floats via
+	// x87 st(0)/st(1), which the trampoline pops as float64 (fstpl). Narrowing
 	// back to float32 losslessly recovers the exact IEEE-754 float32 bits.
-	if GOARCH == "amd64" && slot >= 2 {
+	if (GOARCH == "amd64" && slot >= 2) || GOARCH == "386" {
 		f32 := float32(rtReflectBitsToFloat64(v))
 		return *(*uint32)(unsafe.Pointer(&f32)), true
 	}
@@ -261,6 +276,9 @@ func rtReflectReadCCGoRegsToMem(t *rtABIType, dst unsafe.Pointer, intRegs []uint
 		*(*uint32)(dst) = uint32(v)
 	case abi.Int64, abi.Uint64:
 		if ws == 4 {
+			// Both RetCC_X86_32_C and RetCC_ARM_AAPCS_Common assign split i64
+			// return halves sequentially (unlike CC_ARM_AAPCS arguments, ARM
+			// returns do not align i64 to an even register pair).
 			lo, ok1 := rtReflectReadIntReg(intRegs, ii)
 			hi, ok2 := rtReflectReadIntReg(intRegs, ii)
 			if !ok1 || !ok2 {

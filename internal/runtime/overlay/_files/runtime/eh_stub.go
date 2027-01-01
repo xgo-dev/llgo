@@ -4,11 +4,12 @@ package runtime
 
 import "unsafe"
 
-// Freestanding return-flag panic / defer / recover runtime for WebAssembly
-// (wasip1/wasm, js/wasm) and bare-metal embedded targets (Cortex-M, RISC-V,
-// AArch64-none, AVR). Works without libunwind, DWARF unwind tables, C++ ABI
-// personalities, or Wasm EH proposals; non-freestanding targets without DWARF
-// EH fall back to direct panic-and-exit when ehReturnFlagEnabled is false.
+// Return-flag panic / defer / recover runtime for targets where
+// target.Spec.UsesReturnFlagEH() is true: WebAssembly (wasip1/wasm, js/wasm),
+// bare-metal embedded targets (Cortex-M, RISC-V, AArch64-none, AVR), and
+// non-amd64 Windows (windows/386, windows/arm64). Works without libunwind,
+// DWARF unwind tables, C++ ABI personalities, or Wasm EH proposals; targets
+// where ehReturnFlagEnabled is false fall back to direct panic-and-exit.
 
 const (
 	ehFlagRecovered    uint8 = 1 << 0

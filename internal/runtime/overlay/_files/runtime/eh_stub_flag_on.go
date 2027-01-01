@@ -1,4 +1,4 @@
-//go:build llgo && (embedded || wasm)
+//go:build llgo && (embedded || wasm || (windows && !amd64))
 
 package runtime
 

@@ -39,11 +39,14 @@ const (
 
 // llgoUnwindException starts with the standard 32-byte Itanium
 // _Unwind_Exception header followed by the Go panic / Goexit payload.
+// On 32-bit targets (i386), libgcc's __attribute__((__aligned__)) pads
+// struct _Unwind_Exception to 32 bytes (20B header + 12B trailing pad).
 type llgoUnwindException struct {
 	exceptionClass   uint64
 	exceptionCleanup uintptr
 	private1         uintptr
 	private2         uintptr
+	privatePad       [32 - 8 - 3*unsafe.Sizeof(uintptr(0))]byte
 	panicVal         efaceWord
 	prevInFlight     *llgoUnwindException // GC anchor chain across nested panic/defer unwinds
 	prevPanic        *llgoUnwindException // prior active/recovered panic in nested defer chain
@@ -283,6 +286,21 @@ func ehReadEncoded(p uintptr, enc byte) (uintptr, uintptr) {
 	return val, p
 }
 
+// ehReturnDataRegs returns the DWARF register numbers matching LLVM/GCC
+// __builtin_eh_return_data_regno(0) (exception pointer) and (1) (selector).
+//
+//go:nosplit
+func ehReturnDataRegs() (exReg, selReg int32) {
+	switch GOARCH {
+	case "386":
+		return 0, 2 // eax, edx (DWARF reg 1 is ecx / EH_RETURN_STACKADJ)
+	case "riscv64":
+		return 10, 11 // a0, a1
+	default:
+		return 0, 1 // amd64: rax/rdx, arm64: x0/x1, arm: r0/r1
+	}
+}
+
 //go:linkname ehPersonality __llgo_eh_personality
 //go:nosplit
 func ehPersonality(version int32, actions int32, exClass uint64, ex unsafe.Pointer, ctx unsafe.Pointer) int32 {
@@ -363,8 +381,9 @@ func ehPersonality(version int32, actions int32, exClass uint64, ex unsafe.Point
 				e.atOutermost = 1
 			}
 		}
-		unwindSetGR(ctx, 0, uintptr(ex))
-		unwindSetGR(ctx, 1, 0)
+		exReg, selReg := ehReturnDataRegs()
+		unwindSetGR(ctx, exReg, uintptr(ex))
+		unwindSetGR(ctx, selReg, 0)
 		unwindSetIP(ctx, lp)
 		return urcInstallContext
 	}

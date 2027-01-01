@@ -169,7 +169,7 @@ func hashPlannedShard(src *CGU, entry *ShardPlanEntry, promotedSym map[string]bo
 	h.fileMap = s.dbg.fileMap
 	h.dbgTypeMap = s.dbg.dbgTypeMap
 
-	h.writeHeader(entry.ID, src.AddrSize, s.vtypes)
+	h.writeHeader(entry.ID, src.AddrSize, src.LLVMI64Align, s.vtypes)
 
 	totalGlobals := len(entry.globalIndices) + len(entry.repGlobalIndices) + len(entry.extGlobalIndices)
 	h.bh.writeU64(uint64(totalGlobals))
