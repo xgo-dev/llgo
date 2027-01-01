@@ -318,6 +318,16 @@ func (d *Driver) buildWithGraph(
 	preloaded *packages.Graph,
 	patterns ...string,
 ) (*build.Result, *BuildMetrics, error) {
+	return d.buildWithGraphAndDiag(ctx, cfg, preloaded, nil, patterns...)
+}
+
+func (d *Driver) buildWithGraphAndDiag(
+	ctx context.Context,
+	cfg build.Config,
+	preloaded *packages.Graph,
+	diagReq *buildDiagRequest,
+	patterns ...string,
+) (*build.Result, *BuildMetrics, error) {
 	if d == nil || d.closed.Load() {
 		return nil, nil, errors.New("dag: driver is nil or closed")
 	}
@@ -655,6 +665,11 @@ func (d *Driver) buildWithGraph(
 	}
 	linkKey := LinkKey(linkCfgDigest, inputDigests)
 	pkgRefs = nil
+	if diagReq != nil {
+		if derr := d.populateBuildDiag(ctx, cfg, prepared, diskCache, diskWriter, sched.maxWorkers, diagReq); derr != nil {
+			return nil, metrics, derr
+		}
+	}
 	releasePreparedForLink(prepared)
 	diskWriter.Go(func() { _ = d.statIndex.SaveFile(statIndexPath) })
 

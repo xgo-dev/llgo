@@ -68,6 +68,10 @@ type Options struct {
 
 	// Warnings attaches non-fatal diagnostics to the report.
 	Warnings []string
+
+	// IncludeDetails populates Report.Sections and per-symbol Report.Symbols
+	// for deep attribution commands such as `llgo size --why`.
+	IncludeDetails bool
 }
 
 // FormatOptions configures report rendering in Format.
@@ -96,12 +100,13 @@ const (
 )
 
 type sectionInfo struct {
-	Index   int
-	Name    string
-	Segment string
-	Address uint64
-	Size    uint64
-	Kind    sectionKind
+	Index    int
+	Name     string
+	Segment  string
+	Category string
+	Address  uint64
+	Size     uint64
+	Kind     sectionKind
 }
 
 type symbolInfo struct {
@@ -144,6 +149,8 @@ type Report struct {
 	Level     string
 	FileSize  uint64
 	Wasm      *WasmDetails
+	Sections  []Section
+	Symbols   []Symbol
 	Artifacts []Artifact
 	Warnings  []string
 }
@@ -260,21 +267,21 @@ func Analyze(path string, opts Options) (*Report, error) {
 			var raw []byte
 			raw, err = readWasmSizeBytes(f, info.Size())
 			if err == nil {
-				report, err = collectWasmSize(path, raw, opts.Packages, level, opts.WasmNames)
+				report, err = collectWasmSizeWithDetails(path, raw, opts.Packages, level, opts.WasmNames, opts.IncludeDetails)
 			}
 		}
 	case string(magic[:]) == "\x7fELF":
 		format = "elf"
-		report, err = collectELFSize(path, opts.Packages, level)
+		report, err = collectELFSizeWithDetails(path, opts.Packages, level, opts.IncludeDetails)
 	case string(magic[:2]) == "MZ":
 		format = "pe"
-		report, err = collectPESize(path, opts.Packages, level)
+		report, err = collectPESizeWithDetails(path, opts.Packages, level, opts.IncludeDetails)
 	case isThinMachOMagic(magic):
 		format = "macho"
-		report, err = collectMachOSize(path, opts.Packages, level)
+		report, err = collectMachOSize(path, opts.Packages, level, opts.IncludeDetails)
 	case isFatMachOMagic(magic):
 		format = "macho"
-		report, err = collectMachOFatSize(path, opts.Packages, level)
+		report, err = collectMachOFatSize(path, opts.Packages, level, opts.IncludeDetails)
 	default:
 		return nil, ErrUnsupportedFormat
 	}
@@ -339,11 +346,19 @@ func classifySection(name, segment string) sectionKind {
 }
 
 func buildSizeReport(path string, data *readelfData, pkgs []Package, level string) *Report {
+	return buildSizeReportWithDetails(path, data, pkgs, level, false)
+}
+
+func buildSizeReportWithDetails(path string, data *readelfData, pkgs []Package, level string, includeDetails bool) *Report {
 	report := &Report{Binary: path, Modules: make(map[string]*Module)}
 	if data == nil {
 		return report
 	}
 	res := newNameResolver(level, pkgs)
+	var symAcc *symAccumulator
+	if includeDetails {
+		symAcc = newSymAccumulator(res)
+	}
 	var recognized bool
 	for idx, sec := range data.sections {
 		if sec == nil || sec.Size == 0 {
@@ -353,6 +368,10 @@ func buildSizeReport(path string, data *readelfData, pkgs []Package, level strin
 			continue
 		}
 		recognized = true
+		cat := sec.Category
+		if cat == "" {
+			cat = classifySectionCategory(sec.Name, sec.Segment, sec.Kind, false)
+		}
 		end := sec.Address + sec.Size
 		syms := data.symbols[idx]
 		if len(syms) == 0 {
@@ -375,11 +394,11 @@ func buildSizeReport(path string, data *readelfData, pkgs []Package, level strin
 			if addr < sec.Address {
 				addr = sec.Address
 			}
-			// Group aliases that share the same address and pick the most
-			// informative symbol. Linkers insert mapping symbols like "$x"
+			// Group aliases that share the same effective address and pick the
+			// most informative symbol. Linkers insert mapping symbols like "$x"
 			// (text) / "$d" (data), so prefer any real symbol over those.
 			j := i + 1
-			for j < len(syms) && syms[j].Address == syms[i].Address {
+			for j < len(syms) && syms[j].Address <= addr {
 				j++
 			}
 			primary := syms[i]
@@ -403,8 +422,12 @@ func buildSizeReport(path string, data *readelfData, pkgs []Package, level strin
 				next = end
 			}
 			if next > addr {
+				sz := next - addr
 				mod := res.resolve(primary.Name)
-				report.add(mod, sec.Kind, next-addr)
+				report.add(mod, sec.Kind, sz)
+				if symAcc != nil {
+					symAcc.add(primary.Name, sec.Name, cat, sz)
+				}
 				cursor = next
 			}
 			i = j
@@ -416,6 +439,9 @@ func buildSizeReport(path string, data *readelfData, pkgs []Package, level strin
 	}
 	if !recognized {
 		return nil
+	}
+	if symAcc != nil {
+		report.Symbols = symAcc.sorted()
 	}
 	return report
 }

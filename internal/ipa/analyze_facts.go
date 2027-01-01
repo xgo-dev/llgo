@@ -460,12 +460,31 @@ func (a *analyzeState) finalizePackagesAndCaps() {
 // assembly, or cross-package inlining.
 func (a *analyzeState) markPkgInternalFuncs() {
 	if a.pf.caps.PluginHostOpenWorld || a.anyMissingReach {
+		if a.diag != nil {
+			why := "missing-reach-summary"
+			if a.pf.caps.PluginHostOpenWorld {
+				why = "open-world"
+			}
+			for sym := range a.funcReachable {
+				a.diag.recordPkgInternalReason(sym, why)
+			}
+		}
 		return
 	}
 	extRef := make(map[string]bool)
-	mark := func(sym string) {
-		if sym != "" {
-			extRef[sym] = true
+	var extReason map[string]string
+	if a.diag != nil {
+		extReason = make(map[string]string)
+	}
+	mark := func(sym, prefix, detail string) {
+		if sym == "" {
+			return
+		}
+		extRef[sym] = true
+		if extReason != nil {
+			if _, exists := extReason[sym]; !exists {
+				extReason[sym] = prefix + detail
+			}
 		}
 	}
 	for _, pkgPath := range a.sortedPkgPaths {
@@ -478,12 +497,12 @@ func (a *analyzeState) markPkgInternalFuncs() {
 				return
 			}
 			if rec, ok := a.funcBySym[ref]; ok && rec.pkgPath != pkgPath {
-				mark(ref)
+				mark(ref, "cross-pkg-ref:", pkgPath)
 			}
 		}
 		if r := s.Reach; r != nil {
 			for _, sym := range r.AsmRefs {
-				mark(sym)
+				mark(sym, "asm-ref:", pkgPath)
 			}
 			for _, refs := range r.SymbolRefs {
 				for _, ref := range refs {
@@ -515,7 +534,7 @@ func (a *analyzeState) markPkgInternalFuncs() {
 					return
 				}
 				if publishedInl {
-					mark(ref)
+					mark(ref, "inline-candidate-ref:", fs.Sym)
 					return
 				}
 				markIfCrossPkg(ref)
@@ -539,27 +558,64 @@ func (a *analyzeState) markPkgInternalFuncs() {
 		}
 	}
 	for sym, rec := range a.funcBySym {
-		if !a.funcReachable[sym] || extRef[sym] {
+		if !a.funcReachable[sym] {
+			continue
+		}
+		if extRef[sym] {
+			if a.diag != nil {
+				a.diag.recordPkgInternalReason(sym, extReason[sym])
+			}
 			continue
 		}
 		if rec.pkgPath == "" || rec.pkgPath == "runtime" || strings.HasPrefix(rec.pkgPath, "internal/runtime/") {
+			if a.diag != nil {
+				a.diag.recordPkgInternalReason(sym, "runtime-pkg")
+			}
 			continue
 		}
 		if !strings.HasPrefix(sym, rec.pkgPath+".") {
+			if a.diag != nil {
+				why := "non-pkg-symbol"
+				if rec.fs.MethodSlotKey != "" || isMethodFuncSym(sym) {
+					why = "method"
+				}
+				a.diag.recordPkgInternalReason(sym, why)
+			}
 			continue
 		}
 		if a.effectiveSharedStd[rec.pkgPath] || a.pkgSeedAll[rec.pkgPath] {
+			if a.diag != nil {
+				a.diag.recordPkgInternalReason(sym, "shared-or-seed-all-pkg")
+			}
 			continue
 		}
 		if rec.fs.IsRoot || rec.fs.IsDecl || rec.fs.MethodSlotKey != "" || rec.fs.InlineCandidate {
+			if a.diag != nil {
+				why := "inline-candidate"
+				switch {
+				case rec.fs.IsRoot:
+					why = "entry-root"
+				case rec.fs.IsDecl:
+					why = "external-decl"
+				case rec.fs.MethodSlotKey != "":
+					why = "method"
+				}
+				a.diag.recordPkgInternalReason(sym, why)
+			}
 			continue
 		}
 		if _, published := a.pf.inlineSummaries[sym]; published {
+			if a.diag != nil {
+				a.diag.recordPkgInternalReason(sym, "inline-candidate")
+			}
 			continue
 		}
 		if ff, ok := a.pf.funcs[sym]; ok && ff.reachable {
 			ff.pkgInternal = true
 			a.pf.funcs[sym] = ff
+			if a.diag != nil {
+				a.diag.recordPkgInternalReason(sym, "internal-linkage")
+			}
 		}
 	}
 }

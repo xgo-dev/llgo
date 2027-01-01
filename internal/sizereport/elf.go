@@ -14,6 +14,10 @@ import (
 // collectELFSize reads the final ELF directly: section flags/types determine
 // whether bytes are loaded, and sized symbols determine byte ownership.
 func collectELFSize(path string, pkgs []Package, level string) (*Report, error) {
+	return collectELFSizeWithDetails(path, pkgs, level, false)
+}
+
+func collectELFSizeWithDetails(path string, pkgs []Package, level string, includeDetails bool) (*Report, error) {
 	f, err := elf.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading ELF size: %w", err)
@@ -28,7 +32,7 @@ func collectELFSize(path string, pkgs []Package, level string) (*Report, error) 
 	if err != nil && !errors.Is(err, elf.ErrNoSymbols) {
 		return nil, fmt.Errorf("reading ELF dynamic symbols: %w", err)
 	}
-	report := buildELFSizeReport(path, f, append(symbols, dynamic...), pkgs, level)
+	report := buildELFSizeReportWithDetails(path, f, append(symbols, dynamic...), pkgs, level, includeDetails)
 	if len(report.Modules) == 0 {
 		return nil, fmt.Errorf("size report: no allocatable sections found in %s", path)
 	}
@@ -58,9 +62,19 @@ type elfSizeEvent struct {
 }
 
 func buildELFSizeReport(path string, f *elf.File, symbols []elf.Symbol, pkgs []Package, level string) *Report {
+	return buildELFSizeReportWithDetails(path, f, symbols, pkgs, level, false)
+}
+
+func buildELFSizeReportWithDetails(path string, f *elf.File, symbols []elf.Symbol, pkgs []Package, level string, includeDetails bool) *Report {
 	report := &Report{Binary: path, Modules: make(map[string]*Module)}
 	resolver := newNameResolver(level, pkgs)
 	events := make(map[elf.SectionIndex][]elfSizeEvent)
+	var symEvents map[elf.SectionIndex][]elfSizeEvent
+	var symAcc *symAccumulator
+	if includeDetails {
+		symEvents = make(map[elf.SectionIndex][]elfSizeEvent)
+		symAcc = newSymAccumulator(resolver)
+	}
 	for _, sym := range symbols {
 		if sym.Size == 0 || sym.Name == "" || sym.Section == elf.SHN_UNDEF ||
 			int(sym.Section) >= len(f.Sections) || sym.Section >= elf.SHN_LORESERVE {
@@ -87,15 +101,78 @@ func buildELFSizeReport(path string, f *elf.File, symbols []elf.Symbol, pkgs []P
 		owner := resolver.resolve(sym.Name)
 		events[sym.Section] = append(events[sym.Section],
 			elfSizeEvent{offset, owner, 1}, elfSizeEvent{offset + size, owner, -1})
+		if symEvents != nil {
+			symEvents[sym.Section] = append(symEvents[sym.Section],
+				elfSizeEvent{offset, sym.Name, 1}, elfSizeEvent{offset + size, sym.Name, -1})
+		}
 	}
+	var allSecs []Section
 	for i, sec := range f.Sections {
+		if sec == nil || sec.Size == 0 || sec.Type == elf.SHT_NULL {
+			continue
+		}
 		kind := elfSectionKind(sec)
-		if kind == sectionUnknown || sec.Size == 0 {
+		cat := classifySectionCategory(sec.Name, "", kind, false)
+		if includeDetails {
+			allSecs = append(allSecs, Section{
+				Name:     sec.Name,
+				Category: cat,
+				Size:     sec.Size,
+				Alloc:    kind != sectionUnknown,
+			})
+		}
+		if kind == sectionUnknown {
 			continue
 		}
 		addELFSectionSizes(report, sec.Name, kind, sec.Size, events[elf.SectionIndex(i)])
+		if symAcc != nil && len(symEvents[elf.SectionIndex(i)]) > 0 {
+			addELFSectionSymbols(symAcc, sec.Name, cat, sec.Size, symEvents[elf.SectionIndex(i)])
+		}
+	}
+	if includeDetails {
+		report.Sections = sortSections(allSecs)
+		report.Symbols = symAcc.sorted()
 	}
 	return report
+}
+
+func addELFSectionSymbols(acc *symAccumulator, section, category string, size uint64, events []elfSizeEvent) {
+	sort.Slice(events, func(i, j int) bool { return events[i].offset < events[j].offset })
+	owners := make(map[string]int)
+	addRange := func(n uint64) {
+		if n == 0 || len(owners) == 0 {
+			return
+		}
+		if len(owners) == 1 {
+			for name := range owners {
+				acc.add(name, section, category, n)
+			}
+			return
+		}
+		// Pick deterministic lexical owner for exact-alias symbols at the same range.
+		best := ""
+		for name := range owners {
+			if best == "" || name < best {
+				best = name
+			}
+		}
+		acc.add(best, section, category, n)
+	}
+	var cursor uint64
+	for i := 0; i < len(events); {
+		offset := events[i].offset
+		addRange(offset - cursor)
+		for i < len(events) && events[i].offset == offset {
+			event := events[i]
+			owners[event.owner] += event.delta
+			if owners[event.owner] == 0 {
+				delete(owners, event.owner)
+			}
+			i++
+		}
+		cursor = offset
+	}
+	addRange(size - cursor)
 }
 
 func isELFMappingSymbol(name string) bool {
