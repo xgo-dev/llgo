@@ -41,7 +41,7 @@ type byValCellPlan struct {
 // the closure body. Instead of passing a *T heap cell into OpMakeClosure and
 // dereferencing it via OpClosureEnv, the value T is stored directly in the
 // closure environment struct.
-func promoteReadOnlyClosureCaptures(pkg *goir.Package, facts *ipa.ProgramFacts) {
+func promoteReadOnlyClosureCaptures(pkg *goir.Package, facts *ipa.ProgramFacts, cache *ssa.Cache) {
 	if pkg.PkgPath() == "runtime" {
 		return
 	}
@@ -143,7 +143,7 @@ func promoteReadOnlyClosureCaptures(pkg *goir.Package, facts *ipa.ProgramFacts) 
 		if len(callees) == 0 {
 			continue
 		}
-		plans, promoFieldsBySym := planCallerByValCells(pkg, caller, callees)
+		plans, promoFieldsBySym := planCallerByValCells(pkg, caller, callees, cache)
 		if len(plans) == 0 {
 			continue
 		}
@@ -329,13 +329,13 @@ func planCallerByValCells(
 	pkg *goir.Package,
 	fn goir.Func,
 	callees map[string]*byValCalleeInfo,
+	cache *ssa.Cache,
 ) ([]byValCellPlan, map[string]map[int]goir.TypeID) {
-	dt := fn.DomTree()
+	dt := fn.DomTreeWithCache(cache)
 	rpo := dt.RPO()
 	if len(rpo) == 0 {
 		return nil, nil
 	}
-	blockLoops := buildBlockLoops(fn.NumBlocks(), fn.Loops())
 	excluded := goir.ResultSlotExclusions(fn)
 	useIdx := goir.BuildUseIndex(fn, rpo)
 	users, usedInCtrl, valPos := useIdx.Users, useIdx.UsedInCtrl, useIdx.ValPos
@@ -432,7 +432,7 @@ func planCallerByValCells(
 				// Ensure the single OpStore executes at most once per dynamic
 				// instance of allocID and strictly dominates every closure
 				// creation and load of the cell.
-				if !dt.Dominates(bid, storeBlk) || !sameOrOuterLoops(blockLoops, bid, storeBlk) {
+				if !dt.Dominates(bid, storeBlk) || !fn.SameOrOuterLoops(bid, storeBlk) {
 					continue
 				}
 				for _, cu := range cloUses {

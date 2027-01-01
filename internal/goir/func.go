@@ -13,7 +13,10 @@ type domCacheSlot struct {
 }
 
 type loopCacheEntry struct {
-	loops []*ssa.Loop
+	loops      []*ssa.Loop
+	blockDepth []int32
+	loopHeader []ssa.BlockID
+	hasCycle   bool
 }
 
 type loopCacheSlot struct {
@@ -249,8 +252,18 @@ func computeFuncFeatures(rec *funcData) FuncFeatures {
 // reuse the same *ssa.DomTree while idle frozen cached packages release it on GC.
 // Callers must treat the returned *ssa.DomTree and its slice views as read-only.
 func (f Func) DomTree() *ssa.DomTree {
+	return f.DomTreeWithCache(nil)
+}
+
+// DomTreeWithCache behaves like DomTree while reusing caller-owned scratch
+// slices from cache when computing a fresh dominator tree on cache miss.
+// The returned *ssa.DomTree never aliases cache.
+func (f Func) DomTreeWithCache(cache *ssa.Cache) *ssa.DomTree {
 	if !f.rec.committed {
-		return ssa.BuildDomTree(f)
+		if cache != nil {
+			cache.Reset()
+		}
+		return ssa.BuildDomTreeWithCache(f, cache)
 	}
 	slot := f.rec.domCache.Load()
 	if slot != nil {
@@ -258,7 +271,10 @@ func (f Func) DomTree() *ssa.DomTree {
 			return dt
 		}
 	}
-	dt := ssa.BuildDomTree(f)
+	if cache != nil {
+		cache.Reset()
+	}
+	dt := ssa.BuildDomTreeWithCache(f, cache)
 	next := &domCacheSlot{wp: weak.Make(dt)}
 	if f.rec.domCache.CompareAndSwap(slot, next) {
 		return dt
@@ -278,16 +294,40 @@ func (f Func) HasLoops() bool {
 		return false
 	}
 	if lc := f.rec.cachedLoops(); lc != nil {
-		return len(lc.loops) > 0
+		return lc.hasCycle
 	}
+	return f.hasDirectedCycle()
+}
+
+func (f Func) hasDirectedCycle() bool {
 	n := len(f.rec.blocks)
+	if n == 0 {
+		return false
+	}
+	if n == 1 {
+		for _, s := range f.rec.blocks[0].succs {
+			if s.b == 0 {
+				return true
+			}
+		}
+		return false
+	}
 	// 0 = unvisited, 1 = on DFS stack, 2 = finished.
-	state := make([]uint8, n)
 	type frame struct {
 		b    ssa.BlockID
 		succ int
 	}
-	stack := make([]frame, 0, min(n, 32))
+	var stateBuf [32]uint8
+	var stackBuf [32]frame
+	var state []uint8
+	var stack []frame
+	if n <= len(stateBuf) {
+		state = stateBuf[:n]
+		stack = stackBuf[:0]
+	} else {
+		state = make([]uint8, n)
+		stack = make([]frame, 0, min(n, 64))
+	}
 	state[0] = 1
 	stack = append(stack, frame{b: 0})
 	for len(stack) > 0 {
@@ -315,30 +355,139 @@ func (f Func) HasLoops() bool {
 	return false
 }
 
+func buildLoopCacheEntry(f Func, cache *ssa.Cache) *loopCacheEntry {
+	if f.rec == nil || len(f.rec.blocks) == 0 {
+		return &loopCacheEntry{}
+	}
+	if !f.hasDirectedCycle() {
+		return &loopCacheEntry{}
+	}
+	loops := f.DomTreeWithCache(cache).Loops(f)
+	if len(loops) == 0 {
+		return &loopCacheEntry{hasCycle: true}
+	}
+	n := len(f.rec.blocks)
+	depth := make([]int32, n)
+	header := make([]ssa.BlockID, n)
+	for i := range header {
+		header[i] = ssa.NoBlock
+	}
+	for _, l := range loops {
+		d := int32(l.Depth)
+		for _, bid := range l.Blocks {
+			if uint64(bid) < uint64(n) && d > depth[bid] {
+				depth[bid] = d
+				header[bid] = l.Header
+			}
+		}
+	}
+	return &loopCacheEntry{
+		loops:      loops,
+		blockDepth: depth,
+		loopHeader: header,
+		hasCycle:   true,
+	}
+}
+
+func (f Func) loopEntry(cache *ssa.Cache) *loopCacheEntry {
+	if f.rec == nil || len(f.rec.blocks) == 0 {
+		return nil
+	}
+	if !f.rec.committed {
+		return buildLoopCacheEntry(f, cache)
+	}
+	slot := f.rec.loopCache.Load()
+	if slot != nil {
+		if lc := slot.wp.Value(); lc != nil {
+			return lc
+		}
+	}
+	lc := buildLoopCacheEntry(f, cache)
+	next := &loopCacheSlot{wp: weak.Make(lc)}
+	if f.rec.loopCache.CompareAndSwap(slot, next) {
+		return lc
+	}
+	if cur := f.rec.loopCache.Load(); cur != nil {
+		if existing := cur.wp.Value(); existing != nil {
+			return existing
+		}
+	}
+	return lc
+}
+
+// IsInLoop reports whether block b belongs to at least one natural loop in f
+// without cloning the cached loop forest.
+func (f Func) IsInLoop(b ssa.BlockID) bool {
+	return f.LoopDepth(b) > 0
+}
+
+// LoopDepth returns the maximum natural-loop nesting depth of block b in f
+// (0 when b is not inside any natural loop) without cloning the loop forest.
+func (f Func) LoopDepth(b ssa.BlockID) int {
+	if f.rec == nil || uint64(b) >= uint64(len(f.rec.blocks)) {
+		return 0
+	}
+	lc := f.loopEntry(nil)
+	if lc == nil || uint64(b) >= uint64(len(lc.blockDepth)) {
+		return 0
+	}
+	return int(lc.blockDepth[b])
+}
+
+// LoopHeader returns the header of the innermost natural loop containing block
+// b in f without cloning the cached loop forest.
+func (f Func) LoopHeader(b ssa.BlockID) (ssa.BlockID, bool) {
+	if f.rec == nil || uint64(b) >= uint64(len(f.rec.blocks)) {
+		return ssa.NoBlock, false
+	}
+	lc := f.loopEntry(nil)
+	if lc == nil || uint64(b) >= uint64(len(lc.loopHeader)) {
+		return ssa.NoBlock, false
+	}
+	h := lc.loopHeader[b]
+	if h == ssa.NoBlock {
+		return ssa.NoBlock, false
+	}
+	return h, true
+}
+
+// SameOrOuterLoops reports whether every natural loop containing targetBlk
+// also contains srcBlk without cloning the cached loop forest.
+func (f Func) SameOrOuterLoops(srcBlk, targetBlk ssa.BlockID) bool {
+	if f.rec == nil || uint64(targetBlk) >= uint64(len(f.rec.blocks)) {
+		return true
+	}
+	lc := f.loopEntry(nil)
+	if lc == nil || len(lc.blockDepth) == 0 {
+		return true
+	}
+	tDepth := lc.blockDepth[targetBlk]
+	if tDepth == 0 {
+		return true
+	}
+	if uint64(srcBlk) >= uint64(len(lc.blockDepth)) || lc.blockDepth[srcBlk] < tDepth {
+		return false
+	}
+	if srcBlk == targetBlk {
+		return true
+	}
+	for _, l := range lc.loops {
+		if l.Contains(targetBlk) && !l.Contains(srcBlk) {
+			return false
+		}
+	}
+	return true
+}
+
 // Loops returns natural loops in f, lazily computed and weakly cached on
 // committed functions so GC can reclaim cached loop forests on idle frozen
 // packages. To preserve read-only immutability on frozen Packages, Loops
 // returns a defensive deep copy of the slice, *ssa.Loop structs, and Parent
 // links so callers cannot mutate or race on shared cache state.
 func (f Func) Loops() []*ssa.Loop {
-	if !f.rec.committed {
-		return f.DomTree().Loops(f)
-	}
-	slot := f.rec.loopCache.Load()
-	if slot != nil {
-		if lc := slot.wp.Value(); lc != nil {
-			return cloneLoops(lc.loops)
-		}
-	}
-	lc := &loopCacheEntry{loops: f.DomTree().Loops(f)}
-	next := &loopCacheSlot{wp: weak.Make(lc)}
-	if f.rec.loopCache.CompareAndSwap(slot, next) {
-		return cloneLoops(lc.loops)
-	}
-	if cur := f.rec.loopCache.Load(); cur != nil {
-		if existing := cur.wp.Value(); existing != nil {
-			return cloneLoops(existing.loops)
-		}
+	lc := f.loopEntry(nil)
+	if lc == nil {
+		return nil
 	}
 	return cloneLoops(lc.loops)
 }

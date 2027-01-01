@@ -396,10 +396,10 @@ func funcHasWriteBarrierOp(fn goir.Func) bool {
 	return false
 }
 
-func countNonLoopDirectCalls(caller goir.Func, dt *ssa.DomTree, liveBlks []bool, loopDepth []int) map[string]int {
+func countNonLoopDirectCalls(caller goir.Func, dt *ssa.DomTree, liveBlks []bool) map[string]int {
 	var counts map[string]int
 	for _, bid := range dt.RPO() {
-		if !liveBlks[bid] || loopDepth[bid] > 0 {
+		if !liveBlks[bid] || caller.IsInLoop(bid) {
 			continue
 		}
 		b := caller.Block(bid)

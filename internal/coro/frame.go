@@ -202,7 +202,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	if !fn.Valid() || !fn.IsDefined() || !fn.HasFeature(goir.FeatHasSuspendOp) {
 		return nil, nil
 	}
-	dt := fn.DomTree()
+	dt := fn.DomTreeWithCache(opts.Cache)
 	rpo := dt.RPO()
 	if len(rpo) == 0 {
 		return nil, nil
@@ -226,14 +226,6 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 	// 2. Natural loop analysis (HasLoopSuspend + post-suspend loop/body policy).
 	loops := fn.Loops()
-	inLoopBlock := make([]bool, nBlocks)
-	for _, L := range loops {
-		for _, b := range L.Blocks {
-			if int(b) < nBlocks {
-				inLoopBlock[b] = true
-			}
-		}
-	}
 
 	postSuspendBlocks := computePostSuspendBlocks(fn, sites, reachable)
 	postSuspendHasLoop := false
@@ -447,7 +439,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 			StateID:    int32(si + 1),
 			CallValue:  sites[si].callVal,
 			Block:      sites[si].block,
-			inLoop:     inLoopBlock[sites[si].block],
+			inLoop:     fn.IsInLoop(sites[si].block),
 			LiveAcross: siteLiveLists[si],
 		}
 	}

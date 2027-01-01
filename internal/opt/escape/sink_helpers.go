@@ -68,6 +68,9 @@ func buildBlockLoops(nBlocks int, loops []*ssa.Loop) [][]*ssa.Loop {
 // sameOrOuterLoops reports whether every loop containing targetBlk also
 // contains srcBlk (ensuring sinking never moves an allocation into a deeper loop).
 func sameOrOuterLoops(blockLoops [][]*ssa.Loop, srcBlk, targetBlk ssa.BlockID) bool {
+	if len(blockLoops) == 0 {
+		return true
+	}
 	tLoops := blockLoops[targetBlk]
 	if len(tLoops) == 0 {
 		return true

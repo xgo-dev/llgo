@@ -161,3 +161,214 @@ func TestFuncDomTreeAndLoopsLazyCacheAndConcurrency(t *testing.T) {
 		t.Fatalf("post-commit DomTree served stale pre-mutation RPO=%d, want 2", got)
 	}
 }
+
+func TestFuncReadOnlyLoopQueriesMatchLoopsAndConcurrentMutation(t *testing.T) {
+	pkg := goir.NewPackage("example.com/loopquery", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	sig := pkg.AddFuncType([]goir.TypeID{i64, boolT}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	// 1. Nested 2-level loop + sibling loop.
+	nestedFB := pkg.NewFuncBuilder("example.com/loopquery.NestedAndSibling", sig)
+	b0 := nestedFB.NewBlock()
+	bOuter := nestedFB.NewBlock()
+	bInner := nestedFB.NewBlock()
+	bInnerBody := nestedFB.NewBlock()
+	bOuterLatch := nestedFB.NewBlock()
+	bSib := nestedFB.NewBlock()
+	bSibBody := nestedFB.NewBlock()
+	bExit := nestedFB.NewBlock()
+
+	n := nestedFB.Param(0)
+	c0 := b0.AddConstInt(i64, 0)
+	c1 := b0.AddConstInt(i64, 1)
+	b0.Set(goir.Plain(bOuter.BlockID()))
+
+	iPhi := bOuter.AddPhi(i64, c0.ID())
+	oCond := bOuter.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, iPhi.ID(), n)
+	bOuter.Set(goir.If(oCond.ID(), bInner.BlockID(), bSib.BlockID()))
+
+	jPhi := bInner.AddPhi(i64, c0.ID())
+	iCond := bInner.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, jPhi.ID(), n)
+	bInner.Set(goir.If(iCond.ID(), bInnerBody.BlockID(), bOuterLatch.BlockID()))
+
+	jNext := bInnerBody.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, jPhi.ID(), c1.ID())
+	bInnerBody.Set(goir.Plain(bInner.BlockID(), goir.PhiIncoming{Phi: jPhi.ID(), Value: jNext.ID()}))
+
+	iNext := bOuterLatch.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, iPhi.ID(), c1.ID())
+	bOuterLatch.Set(goir.Plain(bOuter.BlockID(), goir.PhiIncoming{Phi: iPhi.ID(), Value: iNext.ID()}))
+
+	kPhi := bSib.AddPhi(i64, c0.ID())
+	sCond := bSib.AddOp(goir.OpCmpLT, boolT, 0, 0, 0, 0, kPhi.ID(), n)
+	bSib.Set(goir.If(sCond.ID(), bSibBody.BlockID(), bExit.BlockID()))
+
+	kNext := bSibBody.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, kPhi.ID(), c1.ID())
+	bSibBody.Set(goir.Plain(bSib.BlockID(), goir.PhiIncoming{Phi: kPhi.ID(), Value: kNext.ID()}))
+	bExit.Set(goir.Ret(kPhi.ID()))
+	fnNested := pkg.AddFunc(nestedFB)
+
+	// 2. Acyclic diamond function.
+	acycFB := pkg.NewFuncBuilder("example.com/loopquery.Acyclic", sig)
+	a0 := acycFB.NewBlock()
+	aT := acycFB.NewBlock()
+	aF := acycFB.NewBlock()
+	aM := acycFB.NewBlock()
+	ac1 := aT.AddConstInt(i64, 1)
+	ac2 := aF.AddConstInt(i64, 2)
+	a0.Set(goir.If(acycFB.Param(1), aT.BlockID(), aF.BlockID()))
+	aT.Set(goir.Plain(aM.BlockID()))
+	aF.Set(goir.Plain(aM.BlockID()))
+	aPhi := aM.AddPhi(i64, ac1.ID(), ac2.ID())
+	aM.Set(goir.Ret(aPhi.ID()))
+	fnAcyc := pkg.AddFunc(acycFB)
+
+	// 3. Single-block self-loop body (b0 -> b1 -> b1).
+	selfFB := pkg.NewFuncBuilder("example.com/loopquery.SelfLoop", sig)
+	s0 := selfFB.NewBlock()
+	s1 := selfFB.NewBlock()
+	s0.Set(goir.Plain(s1.BlockID()))
+	s1.Set(goir.Plain(s1.BlockID()))
+	fnSelf := pkg.AddFunc(selfFB)
+
+	// 4. Irreducible two-entry cycle: b0 -> (b1, b2), b1 <-> b2, b1 -> bExit.
+	irredFB := pkg.NewFuncBuilder("example.com/loopquery.Irreducible", sig)
+	r0 := irredFB.NewBlock()
+	r1 := irredFB.NewBlock()
+	r2 := irredFB.NewBlock()
+	rExit := irredFB.NewBlock()
+	rc := r0.AddConstInt(i64, 7)
+	r0.Set(goir.If(irredFB.Param(1), r1.BlockID(), r2.BlockID()))
+	r1.Set(goir.If(irredFB.Param(1), r2.BlockID(), rExit.BlockID()))
+	r2.Set(goir.Plain(r1.BlockID()))
+	rExit.Set(goir.Ret(rc.ID()))
+	fnIrred := pkg.AddFunc(irredFB)
+
+	if err := pkg.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze: %v", err)
+	}
+
+	verifyParity := func(name string, fn goir.Func) {
+		t.Helper()
+		var cache ssa.Cache
+		dtCached := fn.DomTreeWithCache(&cache)
+		if dtCached != fn.DomTree() {
+			t.Fatalf("%s: DomTreeWithCache returned distinct pointer from DomTree", name)
+		}
+		loops := fn.Loops()
+		nBlks := fn.NumBlocks()
+		wantDepth := make([]int, nBlks)
+		wantHdr := make([]ssa.BlockID, nBlks)
+		for i := range wantHdr {
+			wantHdr[i] = ssa.NoBlock
+		}
+		blockLoops := make([][]*ssa.Loop, nBlks)
+		for _, lp := range loops {
+			for _, bid := range lp.Blocks {
+				blockLoops[bid] = append(blockLoops[bid], lp)
+				if lp.Depth > wantDepth[bid] {
+					wantDepth[bid] = lp.Depth
+					wantHdr[bid] = lp.Header
+				}
+			}
+		}
+		for bi := range nBlks {
+			bid := ssa.BlockID(bi)
+			if got := fn.LoopDepth(bid); got != wantDepth[bi] {
+				t.Fatalf("%s b%d: LoopDepth=%d, want %d", name, bi, got, wantDepth[bi])
+			}
+			if got := fn.IsInLoop(bid); got != (wantDepth[bi] > 0) {
+				t.Fatalf("%s b%d: IsInLoop=%v, want %v", name, bi, got, wantDepth[bi] > 0)
+			}
+			gotHdr, gotOK := fn.LoopHeader(bid)
+			if wantOK := wantHdr[bi] != ssa.NoBlock; gotOK != wantOK || gotHdr != wantHdr[bi] {
+				t.Fatalf("%s b%d: LoopHeader=(%v,%v), want (%v,%v)", name, bi, gotHdr, gotOK, wantHdr[bi], wantOK)
+			}
+			for bj := range nBlks {
+				dst := ssa.BlockID(bj)
+				wantSameOrOuter := true
+				for _, tl := range blockLoops[bj] {
+					found := false
+					for _, sl := range blockLoops[bi] {
+						if sl == tl {
+							found = true
+							break
+						}
+					}
+					if !found {
+						wantSameOrOuter = false
+						break
+					}
+				}
+				if got := fn.SameOrOuterLoops(bid, dst); got != wantSameOrOuter {
+					t.Fatalf("%s SameOrOuterLoops(b%d, b%d)=%v, want %v", name, bi, bj, got, wantSameOrOuter)
+				}
+			}
+		}
+		if fn.IsInLoop(ssa.NoBlock) || fn.LoopDepth(ssa.BlockID(nBlks+5)) != 0 {
+			t.Fatalf("%s: out-of-range block must return false/0", name)
+		}
+		if h, ok := fn.LoopHeader(ssa.NoBlock); ok || h != ssa.NoBlock {
+			t.Fatalf("%s: out-of-range LoopHeader = (%v,%v), want (NoBlock,false)", name, h, ok)
+		}
+	}
+
+	verifyParity("nested", fnNested)
+	verifyParity("acyclic", fnAcyc)
+	verifyParity("self", fnSelf)
+	verifyParity("irred", fnIrred)
+
+	// Irreducible cycle has 0 natural loops, yet HasLoops() must stay true
+	// even after LoopDepth/IsInLoop/Loops populated loopCache.
+	if !fnIrred.HasLoops() {
+		t.Fatal("irreducible cycle lost HasLoops()==true after loopCache population")
+	}
+	if fnAcyc.HasLoops() {
+		t.Fatal("acyclic function reported HasLoops()==true")
+	}
+	if fnSelf.IsInLoop(0) || !fnSelf.IsInLoop(1) || fnSelf.LoopDepth(1) != 1 {
+		t.Fatalf("self-loop expected IsInLoop(0)=false IsInLoop(1)=true depth=1, got %v/%v/%d", fnSelf.IsInLoop(0), fnSelf.IsInLoop(1), fnSelf.LoopDepth(1))
+	}
+
+	// Verify 0 allocations on warm read-only queries.
+	var sinkBool bool
+	var sinkInt int
+	var sinkBlk ssa.BlockID
+	if allocs := testing.AllocsPerRun(100, func() {
+		sinkBool = fnNested.IsInLoop(bInnerBody.BlockID())
+		sinkInt = fnNested.LoopDepth(bInnerBody.BlockID())
+		sinkBlk, _ = fnNested.LoopHeader(bInnerBody.BlockID())
+		sinkBool = fnNested.SameOrOuterLoops(bInnerBody.BlockID(), bOuter.BlockID())
+	}); allocs != 0 {
+		t.Fatalf("read-only loop queries allocated %v allocs/op, want 0", allocs)
+	}
+	_, _, _ = sinkBool, sinkInt, sinkBlk
+
+	// Concurrent Loops() mutation alongside read-only queries must be race-free
+	// and never corrupt cached loop metadata.
+	const workers = 16
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(idx int) {
+			defer wg.Done()
+			for range 50 {
+				if idx%2 == 0 {
+					ls := fnNested.Loops()
+					if len(ls) != 3 {
+						t.Errorf("worker %d: len(Loops)=%d, want 3", idx, len(ls))
+						return
+					}
+					ls[0].Depth = 999
+					ls[0].Blocks = append(ls[0].Blocks, ssa.BlockID(99))
+					ls[0] = nil
+				} else {
+					if fnNested.LoopDepth(bInnerBody.BlockID()) != 2 || !fnNested.IsInLoop(bSibBody.BlockID()) || fnNested.IsInLoop(bExit.BlockID()) {
+						t.Errorf("worker %d observed corrupted read-only loop query", idx)
+						return
+					}
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+}

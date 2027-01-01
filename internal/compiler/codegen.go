@@ -21,8 +21,29 @@ import (
 	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
+
+const maxPooledSSACacheCap = 65536
+
+var ssaCachePool = sync.Pool{
+	New: func() any { return new(ssa.Cache) },
+}
+
+func acquireSSACache() *ssa.Cache {
+	c := ssaCachePool.Get().(*ssa.Cache)
+	c.Reset()
+	return c
+}
+
+func releaseSSACache(c *ssa.Cache) {
+	if c == nil || c.Oversized(maxPooledSSACacheCap) {
+		return
+	}
+	c.Reset()
+	ssaCachePool.Put(c)
+}
 
 // LowerOptions contains only semantic options. In particular, SSA scratch
 // arenas are local to the compiler executing the operation.
@@ -256,8 +277,11 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 	work := r.Package.Derive()
 	path := work.PkgPath()
 	o := r.Options
+	ssaCache := acquireSSACache()
+	defer releaseSSACache(ssaCache)
 	opts := opt.Options{
 		Target:        o.Target,
+		Cache:         ssaCache,
 		DisableInline: o.DisableInline || o.DisableOpt,
 		OptimizeSize:  o.OptimizeSize,
 		FastO0:        o.FastO0,
@@ -285,8 +309,10 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ssaCache.Reset()
 	if err := coro.LowerInto(work, r.Facts, coro.Options{
 		Mode:          o.CoroMode,
+		Cache:         ssaCache,
 		OptimizeSize:  o.OptimizeSize,
 		DisableOpt:    o.DisableOpt || o.FastO0,
 		DisableDStack: o.DisableDStack,
@@ -300,8 +326,9 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	ssaCache.Reset()
 	unit, err := lower.Run(work, r.Facts, lower.Options{
-		Target: o.Target, GoVersion: o.GoVersion, GCCaps: o.GCCaps, DebugInfo: o.DebugInfo,
+		Target: o.Target, GoVersion: o.GoVersion, GCCaps: o.GCCaps, Cache: ssaCache, DebugInfo: o.DebugInfo,
 		LineTablesOnly: o.LineTablesOnly, StringOverrides: o.StringOverrides,
 		HideInternalSymbols: o.HideInternalSymbols, InlineRuntimeHooks: o.InlineRuntimeHooks,
 		DisableInline: o.DisableInline, DisableOpt: o.DisableOpt,

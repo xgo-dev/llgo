@@ -19,17 +19,16 @@ type closureSinkPlan struct {
 // local closure inlining) and sinks escaping OpMakeClosure instructions into
 // the lowest common dominating block of all their uses (such as the slow path
 // of inlined sync.Once.Do(x.method)), respecting loop depth and BeforeFork.
-func sinkColdClosures(pkg *goir.Package, fn goir.Func) bool {
+func sinkColdClosures(pkg *goir.Package, fn goir.Func, cache *ssa.Cache) bool {
 	if !fn.HasFeature(goir.FeatHasAllocSite) || hasBeforeFork(fn) {
 		return false
 	}
-	dt := fn.DomTree()
+	dt := fn.DomTreeWithCache(cache)
 	rpo := dt.RPO()
 	if len(rpo) == 0 {
 		return false
 	}
 
-	blockLoops := buildBlockLoops(fn.NumBlocks(), fn.Loops())
 	useIdx := goir.BuildUseIndex(fn, rpo)
 	origInMem := goir.ComputeBlockInMem(fn, rpo)
 
@@ -69,7 +68,7 @@ func sinkColdClosures(pkg *goir.Package, fn goir.Func) bool {
 			if targetBlk == ssa.NoBlock || targetBlk == bid || !dt.Dominates(bid, targetBlk) {
 				continue
 			}
-			if !sameOrOuterLoops(blockLoops, bid, targetBlk) {
+			if !fn.SameOrOuterLoops(bid, targetBlk) {
 				continue
 			}
 			if targetBlk != 0 && origInMem[targetBlk] == ssa.NoValue {
