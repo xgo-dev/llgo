@@ -3045,15 +3045,17 @@ const unsigned char s_phy_init_flash[4096] = {
 };
 
 /* [S31-RX probe] phy_change_channel wrap: the per-channel retune gate.
- * The scan state machine calls this through chm_phy_change_channel on
- * every channel switch; if the count stays zero the channel write is
- * being skipped upstream, and a nonzero failure rc points inside the
- * PHY's own gating. Print rc and the current channel word so a silent
- * partial retune is visible too. */
-extern int __real_phy_change_channel(uint8_t chan, uint8_t second, uint8_t mode);
+ * The v6.1.1 S31 PHY takes four register arguments: the blob's
+ * chm_phy_change_channel passes (freq, 1, 0, arg3) and phy_change_channel
+ * forwards its fourth argument to phy_set_chanfreq.  Keep all four in the
+ * wrapper: a three-argument prototype lets the compiler reuse a3 as scratch
+ * for the call counter and corrupts the channel-switch mode. */
+extern int __real_phy_change_channel(uint32_t freq, uint32_t a1, uint32_t a2,
+                                      uint32_t a3);
 unsigned llgo_chm_chan_calls;
 
-int __wrap_phy_change_channel(uint8_t chan, uint8_t second, uint8_t mode) {
+int __wrap_phy_change_channel(uint32_t freq, uint32_t a1, uint32_t a2,
+                              uint32_t a3) {
     llgo_chm_chan_calls++;
-    return __real_phy_change_channel(chan, second, mode);
+    return __real_phy_change_channel(freq, a1, a2, a3);
 }

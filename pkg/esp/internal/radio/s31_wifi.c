@@ -852,12 +852,12 @@ int32_t llgo_bss_direct_connect(const uint8_t *bssid6, int32_t channel) {
                    (unsigned)ent[0],
                    (unsigned)*(volatile uint32_t *)(uintptr_t)((uint8_t *)ent + 52u));
     }
-    extern int phy_change_channel(uint32_t, uint32_t, uint32_t);
+    extern int phy_change_channel(uint32_t, uint32_t, uint32_t, uint32_t);
     extern void *chm_get_chan_info(uint8_t);
     extern void chm_set_current_channel(void *);
     extern void *chm_get_current_channel(void);
     uint32_t freq = (channel == 14) ? 2484u : 2407u + 5u * (uint32_t)channel;
-    phy_change_channel(freq, 1u, 0u);
+    phy_change_channel(freq, 1u, 0u, 3u);
     chm_set_current_channel(chm_get_chan_info((uint8_t)channel));
     S31LOG("[dc] pre-csa ch=%d cur=%d\n", (int)channel,
                (int)*(volatile uint8_t *)chm_get_current_channel());
