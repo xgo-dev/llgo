@@ -24,3 +24,20 @@ func (p *PtrBase) Inc(d int) int {
 func (p *PtrBase) Val() int {
 	return p.V
 }
+
+type Coder interface {
+	Encode(v string) string
+}
+
+type RawCoder struct{}
+
+func (RawCoder) Encode(v string) string { return "raw:" + v }
+
+type PrefixCoder struct {
+	Prefix string
+	Coder
+}
+
+func (p PrefixCoder) Encode(v string) string {
+	return p.Prefix + ":" + p.Coder.Encode(v)
+}

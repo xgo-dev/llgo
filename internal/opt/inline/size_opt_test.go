@@ -208,3 +208,129 @@ func TestSizeOptSingleUsePrivateAndDevirtWrapper(t *testing.T) {
 		t.Fatalf("-Os must NOT inline caller-supplied MaySuspend paramIfaceWrapper:\n%s", irC1)
 	}
 }
+
+func TestSizeOptFastPathClosureGuard(t *testing.T) {
+	// Models cross-package sync.Once.Do under -Os:
+	//   - FastPathDo checks a non-suspending flag and only invokes suspending
+	//     doSlow(f) on the cold branch (f is untouched on the fast path).
+	//   - UncondDo always invokes suspending doSlow(f) (no fast path).
+	// Under -Os:
+	//   - CallerWithClosure passing local OpMakeClosure to FastPathDo MUST inline
+	//     FastPathDo (enabling cold closure/cell sinking and eliminating fast-path allocs).
+	//   - CallerWithFuncAddr passing static OpFuncAddr to FastPathDo MUST keep
+	//     FastPathDo out-of-line (zero size bloat for non-allocating callers).
+	//   - CallerUncond passing local OpMakeClosure to UncondDo MUST NOT inline.
+	lib := goir.NewPackage("example.com/once", 8, 8)
+	boolT := lib.AddBasicType(goir.TypeBool)
+	i64 := lib.AddBasicType(goir.TypeInt64)
+	ptrI64 := lib.AddPointerType(i64)
+	uptr := lib.AddBasicType(goir.TypeUnsafePtr)
+	fn0Sig := lib.AddFuncType(nil, nil, directive.CallConvGo, false)
+	loadSig := lib.AddFuncType([]goir.TypeID{ptrI64}, []goir.TypeID{boolT}, directive.CallConvGo, false)
+	doSig := lib.AddFuncType([]goir.TypeID{ptrI64, uptr, fn0Sig}, nil, directive.CallConvGo, false)
+
+	// Non-suspending fast-path check.
+	fbLoad := lib.NewFuncBuilder("example.com/once.fastDone", loadSig)
+	fbLoad.SetPolicy(goir.PolicyNoInline)
+	bl := fbLoad.NewBlock()
+	lv := bl.AddOp(goir.OpLoad, i64, fbLoad.InitMem(), 0, 0, 0, fbLoad.Param(0))
+	bl.Set(goir.Ret(bl.AddOp(goir.OpCmpNE, boolT, 0, 0, 0, 0, lv.ID(), bl.AddConstInt(i64, 0).ID()).ID()))
+	lib.AddFunc(fbLoad)
+	symLoad := lib.AddSymbol("example.com/once.fastDone")
+
+	// Suspending slow path.
+	fbSlow := lib.NewFuncBuilder("example.com/once.doSlow", doSig)
+	fbSlow.SetPolicy(goir.PolicyNoInline)
+	bs := fbSlow.NewBlock()
+	_, m1 := bs.AddMemOp(goir.OpChanRecv, fbSlow.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fbSlow.Param(1))
+	_, _ = bs.AddMemOp(goir.OpCallIndirect, m1.ID(), 0, 0, 0, nil, fbSlow.Param(2))
+	bs.Set(goir.Ret())
+	lib.AddFunc(fbSlow)
+	symSlow := lib.AddSymbol("example.com/once.doSlow")
+
+	// FastPathDo: if !fastDone(p) { doSlow(p, ch, f) }.
+	fbFast := lib.NewFuncBuilder("example.com/once.FastPathDo", doSig)
+	bf0 := fbFast.NewBlock()
+	bfSlow := fbFast.NewBlock()
+	bfRet := fbFast.NewBlock()
+	doneRes, mf1 := bf0.AddCall(fbFast.InitMem(), symLoad, []goir.TypeID{boolT}, fbFast.Param(0))
+	notDone := bf0.AddOp(goir.OpNot, boolT, 0, 0, 0, 0, doneRes[0].ID())
+	bf0.Set(goir.If(notDone.ID(), bfSlow.BlockID(), bfRet.BlockID()))
+	_, mf2 := bfSlow.AddCall(mf1.ID(), symSlow, nil, fbFast.Param(0), fbFast.Param(1), fbFast.Param(2))
+	bfSlow.Set(goir.Plain(bfRet.BlockID()))
+	bfRet.AddPhi(lib.MemType(), mf1.ID(), mf2.ID())
+	bfRet.Set(goir.Ret())
+	lib.AddFunc(fbFast)
+
+	// UncondDo: unconditional suspending doSlow(p, ch, f).
+	fbUncond := lib.NewFuncBuilder("example.com/once.UncondDo", doSig)
+	bu0 := fbUncond.NewBlock()
+	_, _ = bu0.AddCall(fbUncond.InitMem(), symSlow, nil, fbUncond.Param(0), fbUncond.Param(1), fbUncond.Param(2))
+	bu0.Set(goir.Ret())
+	lib.AddFunc(fbUncond)
+	lib.Freeze()
+
+	callerPkg := goir.NewPackage("example.com/app", 8, 8)
+	cI64 := callerPkg.AddBasicType(goir.TypeInt64)
+	cPtrI64 := callerPkg.AddPointerType(cI64)
+	cUPtr := callerPkg.AddBasicType(goir.TypeUnsafePtr)
+	cFn0Sig := callerPkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	cDoSig := callerPkg.AddFuncType([]goir.TypeID{cPtrI64, cUPtr, cFn0Sig}, nil, directive.CallConvGo, false)
+	cCallerSig := callerPkg.AddFuncType([]goir.TypeID{cPtrI64, cUPtr}, nil, directive.CallConvGo, false)
+	callerPkg.NewFunc("example.com/once.FastPathDo", cDoSig)
+	callerPkg.NewFunc("example.com/once.UncondDo", cDoSig)
+	symFastDo := callerPkg.AddSymbol("example.com/once.FastPathDo")
+	symUncondDo := callerPkg.AddSymbol("example.com/once.UncondDo")
+
+	fbCloBody := callerPkg.NewFuncBuilder("example.com/app.body", cFn0Sig)
+	fbCloBody.NewBlock().Set(goir.Ret())
+	callerPkg.AddFunc(fbCloBody)
+	symBody := callerPkg.AddSymbol("example.com/app.body")
+
+	fbWithClo := callerPkg.NewFuncBuilder("example.com/app.CallerWithClosure", cCallerSig)
+	bc0 := fbWithClo.NewBlock()
+	clo, mc1 := bc0.AddMemOp(goir.OpMakeClosure, fbWithClo.InitMem(), 0, symBody, 0, []goir.TypeID{cFn0Sig}, fbWithClo.Param(0))
+	_, _ = bc0.AddCall(mc1.ID(), symFastDo, nil, fbWithClo.Param(0), fbWithClo.Param(1), clo[0].ID())
+	bc0.Set(goir.Ret())
+	callerPkg.AddFunc(fbWithClo)
+
+	fbWithFunc := callerPkg.NewFuncBuilder("example.com/app.CallerWithFuncAddr", cCallerSig)
+	bfn0 := fbWithFunc.NewBlock()
+	faddr := bfn0.AddOp(goir.OpFuncAddr, cFn0Sig, 0, 0, symBody, 0)
+	_, _ = bfn0.AddCall(fbWithFunc.InitMem(), symFastDo, nil, fbWithFunc.Param(0), fbWithFunc.Param(1), faddr.ID())
+	bfn0.Set(goir.Ret())
+	callerPkg.AddFunc(fbWithFunc)
+
+	fbCallerUncond := callerPkg.NewFuncBuilder("example.com/app.CallerUncond", cCallerSig)
+	bcu0 := fbCallerUncond.NewBlock()
+	uclo, mcu1 := bcu0.AddMemOp(goir.OpMakeClosure, fbCallerUncond.InitMem(), 0, symBody, 0, []goir.TypeID{cFn0Sig}, fbCallerUncond.Param(0))
+	_, _ = bcu0.AddCall(mcu1.ID(), symUncondDo, nil, fbCallerUncond.Param(0), fbCallerUncond.Param(1), uclo[0].ID())
+	bcu0.Set(goir.Ret())
+	callerPkg.AddFunc(fbCallerUncond)
+	callerPkg.Freeze()
+
+	sumLib := goir.ComputeSummary(lib)
+	sumApp := goir.ComputeSummary(callerPkg)
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{sumLib, sumApp}, [32]byte{12})
+
+	work := callerPkg.Derive()
+	readLib := func(sym string) (goir.Func, bool) {
+		f := lib.Func(sym)
+		return f, f.Valid() && f.IsDefined()
+	}
+	if err := inline.Run(work, facts, inline.Options{OptimizeSize: true, ReadBody: readLib}); err != nil {
+		t.Fatalf("inline.Run(-Os): %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify: %v", err)
+	}
+	if ir := work.Func("example.com/app.CallerWithClosure").String(); strings.Contains(ir, "FastPathDo") {
+		t.Fatalf("-Os expected FastPathDo inlined at local OpMakeClosure site:\n%s", ir)
+	}
+	if ir := work.Func("example.com/app.CallerWithFuncAddr").String(); !strings.Contains(ir, "FastPathDo") {
+		t.Fatalf("-Os must NOT inline FastPathDo at static OpFuncAddr site:\n%s", ir)
+	}
+	if ir := work.Func("example.com/app.CallerUncond").String(); !strings.Contains(ir, "UncondDo") {
+		t.Fatalf("-Os must NOT inline unconditional suspending UncondDo:\n%s", ir)
+	}
+}
