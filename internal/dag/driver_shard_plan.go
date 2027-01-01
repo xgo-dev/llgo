@@ -116,7 +116,7 @@ func (d *Driver) planPackageShards(
 
 // compileAndCachePlannedShard acquires codegenSem, materializes shardIdx from
 // lease (releasing the underlying ShardPlan as soon as the final missed shard
-// materializes), compiles it with d.backend, records tracing/timing metrics,
+// materializes), emits it through the compiler, records tracing/timing metrics,
 // and stores the artifact under storeKey (optionally aliasing aliasKey on
 // single-shard packages). Shared by single-shard and multi-shard codegen tasks
 // so both paths stay consistent.
@@ -160,7 +160,7 @@ func (d *Driver) compileAndCachePlannedShard(
 		shardID = shardCGU.ID
 	}
 	llvmStart := time.Now()
-	out, cerr := d.backend.CompileCGU(shardCGU, backendOpts)
+	out, cerr := d.emitCGU(tCtx, shardCGU, backendOpts)
 	shardCGU = nil
 	if cerr != nil {
 		if singleShard {

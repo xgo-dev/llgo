@@ -15,6 +15,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -28,6 +29,8 @@ import (
 // Concrete backend implementations (e.g. internal/backend/llvm) are injected
 // through Backend so internal/dag stays cleanly decoupled from LLVM/CGo.
 type DriverConfig struct {
+	ActionTrace     *ActionTrace
+	Compiler        compiler.Compiler // nil selects direct calls. The driver owns Close.
 	Backend         backend.Backend
 	CacheDir        string
 	Memory          MemoryBudget
@@ -52,10 +55,14 @@ type StageDurations struct {
 	LLVM           time.Duration
 	Link           time.Duration
 	Total          time.Duration
+
+	// GoIR materialization, action setup and IPC outside Stages 4–6.
+	CodegenOverhead time.Duration
 }
 
 // BuildMetrics exposes cache-hit and stage-timing observability for a build.
 type BuildMetrics struct {
+	CompilerStats            *compiler.ExecStats
 	PlanCacheHit             bool
 	DepSummariesDecoded      int
 	PackagesLoaded           int
@@ -83,19 +90,21 @@ type PackageArtifact struct {
 // StatIndex, L1/L2 in-memory caches, Stage 3 PlanCache, L3/L4 DiskCache,
 // ArtifactFlight single-flight deduplication, and bounded DAG scheduling.
 type Driver struct {
-	backend     backend.Backend
-	memory      MemoryBudget
-	diskCache   *DiskCache
-	statIndex   *StatIndex
-	l1Cache     *ByteCache[[32]byte, *l1Entry]
-	l2Cache     *ByteCache[[32]byte, *l2Entry]
-	planCache   *ipa.PlanCache
-	objFlight   ArtifactFlight
-	frontFlight frontFlight
-	pkgFlight   sharedFlight[pkgCodegenFlightKey, pkgCodegenFlightResult]
-	asmFlight   sharedFlight[asmCodegenFlightKey, asmCodegenFlightResult]
-	clangPath   string
-	shardOpts   lir.ShardOptions
+	compiler         compiler.Compiler
+	externalCompiler [32]byte
+	backend          backend.Backend
+	memory           MemoryBudget
+	diskCache        *DiskCache
+	statIndex        *StatIndex
+	l1Cache          *ByteCache[[32]byte, *l1Entry]
+	l2Cache          *ByteCache[[32]byte, *l2Entry]
+	planCache        *ipa.PlanCache
+	objFlight        ArtifactFlight
+	frontFlight      frontFlight
+	pkgFlight        sharedFlight[pkgCodegenFlightKey, pkgCodegenFlightResult]
+	asmFlight        sharedFlight[asmCodegenFlightKey, asmCodegenFlightResult]
+	clangPath        string
+	shardOpts        lir.ShardOptions
 
 	tcMu       sync.Mutex
 	goTC       *toolchain.GoToolchain
@@ -118,6 +127,13 @@ type Driver struct {
 
 	parseHook atomic.Pointer[func(string)]
 	closed    atomic.Bool
+}
+
+func (d *Driver) compilerAPI() compiler.Compiler {
+	if d.compiler != nil {
+		return d.compiler
+	}
+	return &compiler.Local{Backend: d.backend}
 }
 
 var _ build.Driver = (*Driver)(nil)
@@ -157,26 +173,41 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 			return nil, err
 		}
 	}
+	var external [32]byte
+	if cfg.Compiler == nil {
+		cfg.Compiler = &compiler.Local{Backend: cfg.Backend}
+	} else if cc, ok := cfg.Compiler.(*compiler.Exec); ok {
+		var err error
+		external, err = externalCompilerID(cc.Path)
+		if err != nil {
+			return nil, fmt.Errorf("dag: identify compiler: %w", err)
+		}
+	}
 	dc, err := OpenDiskCache(cacheDir, DiskCacheOptions{Verify: cfg.VerifyCache})
 	if err != nil {
 		return nil, err
 	}
 
 	d := &Driver{
-		backend:     cfg.Backend,
-		memory:      mem,
-		diskCache:   dc,
-		statIndex:   NewStatIndex(DefaultStatTickMargin, nil),
-		l1Cache:     NewByteCache[[32]byte, *l1Entry](l1Budget),
-		l2Cache:     NewByteCache[[32]byte, *l2Entry](l2Budget),
-		planCache:   ipa.NewPlanCache(planBudget),
-		clangPath:   strings.TrimSpace(cfg.ClangPath),
-		shardOpts:   cfg.ShardOptions,
-		goTC:        cfg.GoToolchain,
-		nativeByID:  make(map[string]*toolchain.NativeToolchain),
-		overlayMaps: make(map[string]cachedOverlay),
-		gorootImps:  make(map[string]*gorootSourceImporter),
-		trimmedDirs: make(map[string]bool),
+		compiler:         cfg.Compiler,
+		externalCompiler: external,
+		backend:          cfg.Backend,
+		memory:           mem,
+		diskCache:        dc,
+		statIndex:        NewStatIndex(DefaultStatTickMargin, nil),
+		l1Cache:          NewByteCache[[32]byte, *l1Entry](l1Budget),
+		l2Cache:          NewByteCache[[32]byte, *l2Entry](l2Budget),
+		planCache:        ipa.NewPlanCache(planBudget),
+		clangPath:        strings.TrimSpace(cfg.ClangPath),
+		shardOpts:        cfg.ShardOptions,
+		goTC:             cfg.GoToolchain,
+		nativeByID:       make(map[string]*toolchain.NativeToolchain),
+		overlayMaps:      make(map[string]cachedOverlay),
+		gorootImps:       make(map[string]*gorootSourceImporter),
+		trimmedDirs:      make(map[string]bool),
+	}
+	if cfg.ActionTrace != nil {
+		d.compiler = &recordingCompiler{Compiler: d.compilerAPI(), trace: *cfg.ActionTrace, backend: d.backend}
 	}
 	if cfg.NativeToolchain != nil {
 		d.nativeByID["default"] = cfg.NativeToolchain
@@ -245,7 +276,7 @@ func (d *Driver) Test(ctx context.Context, cfg build.Config, patterns ...string)
 	return testrun.Run(ctx, &testRunHost{d: d}, cfg, patterns...)
 }
 
-// Close waits for any in-flight background DiskCache.Trim work and closes the Backend.
+// Close waits for any in-flight background DiskCache.Trim work and closes the compiler and backend.
 func (d *Driver) Close() error {
 	if d == nil {
 		return nil
@@ -257,10 +288,11 @@ func (d *Driver) Close() error {
 		return nil
 	}
 	d.trimWG.Wait()
+	err := d.compilerAPI().Close()
 	if d.backend != nil {
-		return d.backend.Close()
+		return errors.Join(err, d.backend.Close())
 	}
-	return nil
+	return err
 }
 
 func (d *Driver) newSessionScheduler(jobs int) *Scheduler {
@@ -301,7 +333,8 @@ func (d *Driver) buildWithGraph(
 	defer pushBuildVerifyIR(cfg.VerifyIR)()
 
 	totalStart := time.Now()
-	metrics := &BuildMetrics{}
+	metrics := &BuildMetrics{CompilerStats: new(compiler.ExecStats)}
+	ctx = compiler.WithExecStats(ctx, metrics.CompilerStats)
 
 	diskCache, err := d.effectiveDiskCacheForConfig(cfg)
 	if err != nil {
@@ -377,7 +410,10 @@ func (d *Driver) buildWithGraph(
 	}
 	disableShrinkWrap := shouldDisableShrinkWrap(prepared)
 	ltoEnabled = effectiveLTOForShrinkWrap(cfg, ltoEnabled, disableShrinkWrap)
-	baseCodegenCfg := mixCodegenFaultOpts(computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest), disableShrinkWrap, shouldEnableAsyncUnwind(prepared))
+	baseCodegenCfg := computeCodegenConfigDigestWithPGO(prepared.spec, cfg, gcName, coroMode, prepared.pgoDigest, prepared.disableDStack)
+	baseCodegenCfg = mixCodegenFaultOpts(baseCodegenCfg, disableShrinkWrap, shouldEnableAsyncUnwind(prepared))
+	// Synthetic runtime and entry objects bypass the source and IPA caches.
+	baseCodegenCfg = d.compilerKey(baseCodegenCfg)
 	backendOpts := makeBackendOptions(prepared.spec, cfg, ltoEnabled, false, true)
 	applyPreparedFaultBackendOpts(&backendOpts, prepared)
 
@@ -531,7 +567,7 @@ func (d *Driver) buildWithGraph(
 
 	if !emitMain {
 		initSyms := collectInitSyms(prepared, gcProf, synthRuntimeHasInit)
-		libInitRef, err := d.getOrBuildLibraryInit(
+		libInitRef, err := d.getOrBuildLibraryInit(ctx,
 			diskCache, prepared.spec, cfg.Mode, initSyms, baseCodegenCfg, backendOpts,
 		)
 		if err != nil {
@@ -545,7 +581,7 @@ func (d *Driver) buildWithGraph(
 		initSyms, entryOpts := planExeEntryMain(prepared, diskCache, cfg, gcProf, synthRuntimeHasInit, hasNativeOrCgo)
 		// Skip synthesizing C `main` if the entry package already exports its own C `main`.
 		if entryL2 := prepared.l2ByPkg[prepared.entryPkgPath]; entryL2 == nil || !entryL2.definesMain {
-			entryRef, err := d.getOrBuildEntryMain(
+			entryRef, err := d.getOrBuildEntryMain(ctx,
 				diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", entryOpts, baseCodegenCfg, backendOpts,
 			)
 			if err != nil {

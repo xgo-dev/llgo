@@ -2,6 +2,8 @@ package overlay_test
 
 import (
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -96,106 +98,139 @@ func TestRuntimePreHandoffSafepointAudit(t *testing.T) {
 		{"js", "wasm", true},
 	}
 
-	for _, tc := range targets {
-		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
-			t.Parallel()
-			spec := resolveSpec(t, tc.goos, tc.goarch)
-			art := getSharedRuntimePipeline(t, spec, fullOpenWorldConfig(backend.OptO2))
-			cgu := art.cgu
+	allRules := lower.DefaultRuntimePreHandoffRules()
+	var seenMu sync.Mutex
+	seenAudited := make(map[string]bool, len(allRules))
+	var ranTargets atomic.Int32
 
-			// 1. Run the unified CFG + transitive call-graph pre-handoff verifier.
-			if err := lower.VerifyPreHandoffSafepoints(cgu); err != nil {
-				t.Fatalf("%s/%s: %v", tc.goos, tc.goarch, err)
-			}
+	t.Run("targets", func(t *testing.T) {
+		for _, tc := range targets {
+			t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+				t.Parallel()
+				ranTargets.Add(1)
+				spec := resolveSpec(t, tc.goos, tc.goarch)
+				art := getSharedRuntimePipeline(t, spec, fullOpenWorldConfig(backend.OptO2))
+				cgu := art.cgu
 
-			// 2. Non-vacuity: verify all target-required audited entrypoints exist
-			//    as defined LIR functions in the compiled runtime CGU.
-			required := nativeRequired
-			if tc.isWasm {
-				required = wasmRequired
-			}
-			for _, sym := range required {
-				fn := cgu.Func(sym)
-				if fn == nil || fn.NumBlocks() == 0 {
-					t.Errorf("%s/%s: missing defined audited runtime function %s", tc.goos, tc.goarch, sym)
+				// 1. Run the unified CFG + transitive call-graph pre-handoff verifier.
+				if err := lower.VerifyPreHandoffSafepoints(cgu); err != nil {
+					t.Fatalf("%s/%s: %v", tc.goos, tc.goarch, err)
 				}
-			}
 
-			// 3. Verify non-triggering allocator (rtAllocZeroed / gcAllocObjectNoTrigger)
-			//    is actively used on the real pre-handoff path without false failure.
-			noTriggerOwner := "runtime.rtReflectMakeFuncCall"
-			if tc.isWasm {
-				noTriggerOwner = "runtime.rtWasmPrepareMakeFuncFrame"
-			}
-			if !lirFuncCallsAnyTransitively(cgu, noTriggerOwner, map[string]bool{
-				"runtime.rtAllocZeroed":               true,
-				"runtime.gcAllocObjectNoTrigger":      true,
-				"runtime.gcAllocSmall":                true,
-				"runtime.gcAllocSmallRefillNoTrigger": true,
-				"runtime.gcAllocLarge":                true,
-			}) {
-				t.Errorf("%s/%s: %s expected to use non-triggering allocator path (rtAllocZeroed/gcAllocObjectNoTrigger)",
-					tc.goos, tc.goarch, noTriggerOwner)
-			}
-
-			// 4. Verify platform-specific signal/fault handlers are present and covered.
-			switch tc.goos {
-			case "linux":
-				for _, sym := range []string{"runtime.rtProfSigHandler", "runtime.rtLinuxFaultSigHandler"} {
-					if fn := cgu.Func(sym); fn == nil || fn.NumBlocks() == 0 {
-						t.Errorf("%s/%s: missing defined handler %s", tc.goos, tc.goarch, sym)
+				seenMu.Lock()
+				for _, rule := range allRules {
+					if rule.OnlyWhenSymDefined != "" {
+						guard := cgu.Func(rule.OnlyWhenSymDefined)
+						if guard == nil || guard.NumBlocks() == 0 {
+							continue
+						}
+					}
+					if fn := cgu.Func(rule.Sym); fn != nil && fn.NumBlocks() > 0 {
+						seenAudited[rule.Sym] = true
 					}
 				}
-			case "darwin":
-				for _, sym := range []string{"runtime.rtProfSigHandler", "runtime.rtDarwinFaultSigHandler"} {
-					if fn := cgu.Func(sym); fn == nil || fn.NumBlocks() == 0 {
-						t.Errorf("%s/%s: missing defined handler %s", tc.goos, tc.goarch, sym)
+				seenMu.Unlock()
+
+				// 2. Non-vacuity: verify all target-required audited entrypoints exist
+				//    as defined LIR functions in the compiled runtime CGU.
+				required := nativeRequired
+				if tc.isWasm {
+					required = wasmRequired
+				}
+				for _, sym := range required {
+					fn := cgu.Func(sym)
+					if fn == nil || fn.NumBlocks() == 0 {
+						t.Errorf("%s/%s: missing defined audited runtime function %s", tc.goos, tc.goarch, sym)
 					}
 				}
-			case "windows":
-				if fn := cgu.Func("runtime.rtWinVEHHandler"); fn == nil || fn.NumBlocks() == 0 {
-					t.Errorf("%s/%s: missing defined handler runtime.rtWinVEHHandler", tc.goos, tc.goarch)
-				}
-			}
 
-			// 5. Verify AttrNeedsUnwindTable runtime stack-walk / panic boundary
-			//    entrypoints always disable tail calls so LLVM never erases frames
-			//    like runtime.gopanic from runtime.Callers / runtime.Caller.
-			for _, sym := range []string{
-				"runtime.gopanic",
-				"runtime.Goexit",
-				"runtime.ehRaisePanicVal",
-				"runtime.ehRaiseGoexit",
-				"runtime.ehBacktrace",
-				"runtime.ehBacktraceWithFP",
-				"runtime.Callers",
-				"runtime.Caller",
-				"runtime.Stack",
-			} {
-				if fn := cgu.Func(sym); fn != nil && fn.NumBlocks() > 0 && !fn.Spec.HasAttr(lir.AttrNoTailCalls) {
-					t.Errorf("%s/%s: %s missing lir.AttrNoTailCalls", tc.goos, tc.goarch, sym)
+				// 3. Verify non-triggering allocator (rtAllocZeroed / gcAllocObjectNoTrigger)
+				//    is actively used on the real pre-handoff path without false failure.
+				noTriggerOwner := "runtime.rtReflectMakeFuncCall"
+				if tc.isWasm {
+					noTriggerOwner = "runtime.rtWasmPrepareMakeFuncFrame"
 				}
-			}
+				if !lirFuncCallsAnyTransitively(cgu, noTriggerOwner, map[string]bool{
+					"runtime.rtAllocZeroed":               true,
+					"runtime.gcAllocObjectNoTrigger":      true,
+					"runtime.gcAllocSmall":                true,
+					"runtime.gcAllocSmallRefillNoTrigger": true,
+					"runtime.gcAllocLarge":                true,
+				}) {
+					t.Errorf("%s/%s: %s expected to use non-triggering allocator path (rtAllocZeroed/gcAllocObjectNoTrigger)",
+						tc.goos, tc.goarch, noTriggerOwner)
+				}
 
-			// 6. On Wasm, also confirm reflectcall itself makes zero direct calls to
-			//    GC-triggering allocators (cold signature lookup stays in helpers).
-			if tc.isWasm {
-				if rc := cgu.Func("runtime.reflectcall"); rc != nil {
-					for _, callee := range collectLIRCalls(rc) {
-						if strings.HasPrefix(callee, "runtime.gcAlloc") && callee != "runtime.gcAllocObjectNoTrigger" &&
-							callee != "runtime.gcAllocSmall" && callee != "runtime.gcAllocSmallRefillNoTrigger" && callee != "runtime.gcAllocLarge" {
-							t.Errorf("%s/%s: runtime.reflectcall directly calls GC-triggering allocator %s", tc.goos, tc.goarch, callee)
+				// 4. Verify platform-specific signal/fault handlers are present and covered.
+				switch tc.goos {
+				case "linux":
+					for _, sym := range []string{"runtime.rtProfSigHandler", "runtime.rtLinuxFaultSigHandler"} {
+						if fn := cgu.Func(sym); fn == nil || fn.NumBlocks() == 0 {
+							t.Errorf("%s/%s: missing defined handler %s", tc.goos, tc.goarch, sym)
+						}
+					}
+				case "darwin":
+					for _, sym := range []string{"runtime.rtProfSigHandler", "runtime.rtDarwinFaultSigHandler"} {
+						if fn := cgu.Func(sym); fn == nil || fn.NumBlocks() == 0 {
+							t.Errorf("%s/%s: missing defined handler %s", tc.goos, tc.goarch, sym)
+						}
+					}
+				case "windows":
+					if fn := cgu.Func("runtime.rtWinVEHHandler"); fn == nil || fn.NumBlocks() == 0 {
+						t.Errorf("%s/%s: missing defined handler runtime.rtWinVEHHandler", tc.goos, tc.goarch)
+					}
+				}
+
+				// 5. Verify AttrNeedsUnwindTable runtime stack-walk / panic boundary
+				//    entrypoints always disable tail calls so LLVM never erases frames
+				//    like runtime.gopanic from runtime.Callers / runtime.Caller.
+				for _, sym := range []string{
+					"runtime.gopanic",
+					"runtime.Goexit",
+					"runtime.ehRaisePanicVal",
+					"runtime.ehRaiseGoexit",
+					"runtime.ehBacktrace",
+					"runtime.ehBacktraceWithFP",
+					"runtime.Callers",
+					"runtime.Caller",
+					"runtime.Stack",
+				} {
+					if fn := cgu.Func(sym); fn != nil && fn.NumBlocks() > 0 && !fn.Spec.HasAttr(lir.AttrNoTailCalls) {
+						t.Errorf("%s/%s: %s missing lir.AttrNoTailCalls", tc.goos, tc.goarch, sym)
+					}
+				}
+
+				// 6. On Wasm, also confirm reflectcall itself makes zero direct calls to
+				//    GC-triggering allocators (cold signature lookup stays in helpers).
+				if tc.isWasm {
+					if rc := cgu.Func("runtime.reflectcall"); rc != nil {
+						for _, callee := range collectLIRCalls(rc) {
+							if strings.HasPrefix(callee, "runtime.gcAlloc") && callee != "runtime.gcAllocObjectNoTrigger" &&
+								callee != "runtime.gcAllocSmall" && callee != "runtime.gcAllocSmallRefillNoTrigger" && callee != "runtime.gcAllocLarge" {
+								t.Errorf("%s/%s: runtime.reflectcall directly calls GC-triggering allocator %s", tc.goos, tc.goarch, callee)
+							}
 						}
 					}
 				}
-			}
 
-			t.Logf("%s/%s pre-handoff safepoint LIR audit PASSED (%d required entrypoints verified)", tc.goos, tc.goarch, len(required))
-		})
+				t.Logf("%s/%s pre-handoff safepoint LIR audit PASSED (%d required entrypoints verified)", tc.goos, tc.goarch, len(required))
+			})
+		}
+	})
+
+	// 7. Guard against stale or renamed symbols silently dropping rules from
+	//    DefaultRuntimePreHandoffRules: every rule must be compiled and audited
+	//    on at least one of the 6 primary targets.
+	if int(ranTargets.Load()) == len(targets) {
+		for _, rule := range allRules {
+			if !seenAudited[rule.Sym] {
+				t.Errorf("DefaultRuntimePreHandoffRules entry %q was never compiled and audited on any of the %d primary targets", rule.Sym, len(targets))
+			}
+		}
 	}
 }
 
-// TestRuntimePreHandoffSafepointControlMutants exercises all 4 mandatory
+// TestRuntimePreHandoffSafepointControlMutants exercises all 5 mandatory
 // negative/positive control mutants directly against lower.VerifyPreHandoffSafepoints
 // over compiled runtime LIR CGUs to prove end-to-end sensitivity and precision.
 func TestRuntimePreHandoffSafepointControlMutants(t *testing.T) {

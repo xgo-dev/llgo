@@ -43,19 +43,20 @@ func Run(pkg *goir.Package, opts Options) error {
 		}
 	}
 
+	nonNilRetFuncs := computeNonNilRetFuncs(pkg, externWeakGlobals)
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
 		if !fn.IsDefined() {
 			continue
 		}
-		if err := proveFunc(pkg, fn, externWeakGlobals, opts); err != nil {
+		if err := proveFunc(pkg, fn, externWeakGlobals, nonNilRetFuncs, opts); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]bool, opts Options) error {
+func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFuncs map[string]bool, opts Options) error {
 	// O(1) feature fast-skip: functions without checks, memory/index ops, or
 	// nil-checked indirect/interface calls skip DomTree/Loops zero-clone.
 	if !fn.HasFeature(goir.FeatHasCheckOrMem | goir.FeatHasIfaceCall | goir.FeatHasIndirectCall) {
@@ -107,6 +108,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 
 	loops := fn.Loops()
 	ivFacts := findLoopIndVars(fn, dt, loops)
+	bsFacts := findBSearchLoopBounds(fn, dt, loops)
 	irred := goir.FindIrreducibleCycleEntries(fn, dt)
 	loopHeaders := make(map[ssa.BlockID]bool, len(loops)+len(irred))
 	for _, L := range loops {
@@ -182,6 +184,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 				ft.addRel(ivf.iv, ivf.maxRelVal, true, false)
 			}
 		}
+		for _, bf := range bsFacts[bid] {
+			ft.applyBSearchLoopFact(fn, dt, bid, bf)
+		}
 
 		b := fn.Block(bid)
 		for vi := range b.NumValues() {
@@ -228,6 +233,10 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 						}
 					case goir.OpMakeIface:
 						if v.AuxInt() == 0 && ft.isNonNil(src.ID()) {
+							ft.markNonNil(vid)
+						}
+					case goir.OpCall:
+						if v.AuxInt() == 0 && nonNilRetFuncs[src.SymName()] {
 							ft.markNonNil(vid)
 						}
 					case goir.OpSliceMake:
@@ -399,15 +408,15 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 						}
 						ft.addRel(vid, srcID, false, true)
 						ft.addRel(srcID, vid, false, true)
-					case isUnsignedKind(sk) && isSignedIntKind(dk) && dstT.Size() > srcT.Size():
-						if ur, ok := ft.getUintRange(srcID); ok && ur.max <= math.MaxInt64 {
+					case isUnsignedKind(sk) && isSignedIntKind(dk) && dstT.Size() >= srcT.Size():
+						if ur, ok := ft.getUintRange(srcID); ok && ur.max <= uint64(maxSignedForType(dstT)) {
 							ft.tightenRange(vid, int64(ur.min), int64(ur.max))
 							ft.tightenUintRange(vid, ur.min, ur.max)
+							ft.addRel(vid, srcID, false, true)
+							ft.addRel(srcID, vid, false, true)
+							ft.addRel(vid, srcID, false, false)
+							ft.addRel(srcID, vid, false, false)
 						}
-						ft.addRel(vid, srcID, false, true)
-						ft.addRel(srcID, vid, false, true)
-						ft.addRel(vid, srcID, false, false)
-						ft.addRel(srcID, vid, false, false)
 					case isSignedIntKind(sk) && isUnsignedKind(dk) && dstT.Size() >= srcT.Size():
 						if r, ok := ft.getRange(srcID); ok && r.min >= 0 {
 							ft.tightenUintRange(vid, uint64(r.min), uint64(r.max))
@@ -417,6 +426,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 						}
 					}
 				}
+
+			case goir.OpShr:
+				ft.applyShrFacts(v)
 
 			case goir.OpAdd:
 				if v.NumArgs() == 2 && isSignedIntKind(v.Type().Kind()) {
@@ -687,10 +699,11 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals map[string]boo
 		}
 
 		// Recurse into dominator-tree children, attaching branch facts when an edge
-		// from bid uniquely dominates child.
+		// from bid uniquely dominates child (allowing natural-loop back-edges whose
+		// sources are dominated by child).
 		for _, child := range dt.Children(bid) {
 			childMark := ft.push()
-			if b.Kind() == goir.BlockIf && b.Succ(0) != b.Succ(1) && hasSingleReachablePred(fn, dt, child, bid) {
+			if b.Kind() == goir.BlockIf && b.Succ(0) != b.Succ(1) && hasUniqueEntryPredFrom(fn, dt, child, bid) {
 				if b.Succ(0) == child {
 					ft.applyCond(b.Control(0), true)
 				} else if b.Succ(1) == child {

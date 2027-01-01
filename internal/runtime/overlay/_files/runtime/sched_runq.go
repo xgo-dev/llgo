@@ -36,6 +36,9 @@ func globRunqPush(gp *g) {
 	if rtSchedStatsOn {
 		rtSchedStatIncRunqPutGlobal()
 	}
+	if rtDSimOn {
+		dsimOnGReady(gp)
+	}
 }
 
 //go:nosplit
@@ -45,6 +48,16 @@ func globRunqPushBatch(head, tail *g, n uint32) {
 		return
 	}
 	tail.schedNext = nil
+	if rtDSimOn {
+		cur := head
+		for i := uint32(0); i < n && cur != nil; i++ {
+			dsimOnGReady(cur)
+			if cur == tail {
+				break
+			}
+			cur = cur.schedNext
+		}
+	}
 	rtSchedLock.lock()
 	if rtSched.globTail != nil {
 		rtSched.globTail.schedNext = head
@@ -189,6 +202,9 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 	}
 	if rtSchedStatsOn {
 		rtSchedStatIncRunqPutLocal()
+	}
+	if rtDSimOn {
+		dsimOnGReady(gp)
 	}
 	if next {
 		rtAtomicStore32(&pp.runnextGen, pp.runnextGen+1)
@@ -463,6 +479,9 @@ func pRunqSteal(dst, victim *pState, stealRunNext bool) *g {
 						if rtSchedStatsOn {
 							rtSchedStatIncRunqSteal()
 						}
+						if rtDSimOn {
+							dsimOnSteal(dst, victim, (*g)(rn))
+						}
 						return (*g)(rn)
 					}
 				}
@@ -487,6 +506,9 @@ func pRunqSteal(dst, victim *pState, stealRunNext bool) *g {
 			}
 			if rtSchedStatsOn {
 				rtSchedStatIncRunqSteal()
+			}
+			if rtDSimOn {
+				dsimOnSteal(dst, victim, last)
 			}
 			return last
 		}

@@ -102,6 +102,55 @@ func gcNewSpanBloomHas(addr uintptr) bool {
 	return (w & (uint64(1) << uint64(p&63))) != 0
 }
 
+// gcExpandHeapBoundsLocked monotonically widens [gcHeapMinAddr, gcHeapMaxAddr)
+// using release stores BEFORE publishing any pointer into [start, limit).
+// Caller holds gcHeapLock (or STW).
+//
+//go:nosplit
+//go:nowritebarrierrec
+func gcExpandHeapBoundsLocked(start, limit uintptr) {
+	s64, l64 := uint64(start), uint64(limit)
+	if s64 < rtAtomicLoadRelaxed64(&gcHeapMinAddr) {
+		rtAtomicStore64(&gcHeapMinAddr, s64)
+	}
+	if l64 > rtAtomicLoadRelaxed64(&gcHeapMaxAddr) {
+		rtAtomicStore64(&gcHeapMaxAddr, l64)
+	}
+}
+
+// gcSTWRangeBounds loads the current heap and stack-object [min, min+len)
+// intervals for fast register-only non-heap rejection during STW scanning.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func gcSTWRangeBounds() (minAddr, rangeLen uint64, soMin, soLen uintptr) {
+	minAddr = rtAtomicLoadRelaxed64(&gcHeapMinAddr)
+	if maxAddr := rtAtomicLoadRelaxed64(&gcHeapMaxAddr); maxAddr > minAddr {
+		rangeLen = maxAddr - minAddr
+	}
+	soMin = gcStackObjMinAddr
+	if soMax := gcStackObjMaxAddr; soMax > soMin {
+		soLen = soMax - soMin
+	}
+	return minAddr, rangeLen, soMin, soLen
+}
+
+//go:nosplit
+func gcScanRootEntries(base unsafe.Pointer, count uintptr) {
+	const rootPtrSz = unsafe.Sizeof(unsafe.Pointer(nil))
+	for i := uintptr(0); i < count; i++ {
+		e := (*gcRootEntry)(unsafe.Add(base, i*unsafe.Sizeof(gcRootEntry{})))
+		if e.addr == nil || e.size < rootPtrSz {
+			continue
+		}
+		if e.ptrMask != nil {
+			gcScanMaskWords(e.addr, e.size, e.ptrMask, 0)
+		} else {
+			gcShadeRangeWords(e.addr, e.size)
+		}
+	}
+}
+
 // gcRegisterNewSpanDuringMarkLocked publishes a freshly mapped OS span without
 // mutating gcSpanIdx while concurrent mark workers read gcSpanIdx lock-free.
 // Caller holds gcHeapLock.
@@ -111,6 +160,7 @@ func gcNewSpanBloomHas(addr uintptr) bool {
 func gcRegisterNewSpanDuringMarkLocked(sp *gcSpan) {
 	sp.registered = 0
 	sp.dead = 0
+	gcExpandHeapBoundsLocked(sp.start, sp.limit)
 	s64, l64 := uint64(sp.start), uint64(sp.limit)
 	if curMin := rtAtomicLoad64(&gcNewSpanMinAddr); curMin == 0 || s64 < curMin {
 		rtAtomicStore64(&gcNewSpanMinAddr, s64)

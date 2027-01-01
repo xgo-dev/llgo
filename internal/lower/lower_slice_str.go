@@ -475,6 +475,9 @@ func (fl *funcLowerer) lowerIntrinsic(v goir.Value) error {
 		}
 		return nil
 
+	case "__llgo.eh.disarmDefer":
+		return fl.lowerDisarmDefer(v)
+
 	case "unsafe.String":
 		p := fl.getVal(v.ArgID(0))
 		l := fl.lowerUnsafeLenCheck(v, p, 1, "runtime.panicunsafestringlen", "runtime.panicunsafestringnilptr")

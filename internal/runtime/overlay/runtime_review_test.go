@@ -320,7 +320,7 @@ func TestCompilerEmittedPanicSymbolsRegisteredInABIContract(t *testing.T) {
 			t.Fatalf("ReadDir(%s): %v", dir, err)
 		}
 		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") || ent.Name() == "gc_roots_runtime_registry.go" {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".go") || strings.HasSuffix(ent.Name(), "_test.go") {
 				continue
 			}
 			data, rerr := os.ReadFile(filepath.Join(dir, ent.Name()))
@@ -328,6 +328,11 @@ func TestCompilerEmittedPanicSymbolsRegisteredInABIContract(t *testing.T) {
 				t.Fatalf("ReadFile(%s): %v", ent.Name(), rerr)
 			}
 			for _, m := range re.FindAllStringSubmatch(string(data), -1) {
+				// Exempt only the two non-helper panic-ring data globals listed in gc_roots_runtime_registry.go.
+				if ent.Name() == "gc_roots_runtime_registry.go" &&
+					(m[1] == "rtPanicRing" || m[1] == "rtPanicOverflowRing") {
+					continue
+				}
 				emitted[m[1]] = true
 			}
 		}

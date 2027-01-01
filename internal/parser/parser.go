@@ -46,6 +46,19 @@ func ParseFile(
 	goos, goarch string,
 	scope directive.PackageScope,
 ) (*ParsedFile, error) {
+	return ParseFileWithMode(fset, filename, src, goos, goarch, scope, 0)
+}
+
+// ParseFileWithMode accepts additional go/parser flags. Directive extraction
+// always requires comments, regardless of mode.
+func ParseFileWithMode(
+	fset *token.FileSet,
+	filename string,
+	src []byte,
+	goos, goarch string,
+	scope directive.PackageScope,
+	mode goparser.Mode,
+) (*ParsedFile, error) {
 	if fset == nil {
 		fset = token.NewFileSet()
 	}
@@ -58,7 +71,7 @@ func ParseFile(
 	}
 
 	sha := sha256.Sum256(src)
-	file, parseErr := goparser.ParseFile(fset, filename, src, goparser.ParseComments)
+	file, parseErr := goparser.ParseFile(fset, filename, src, goparser.ParseComments|mode)
 	if file == nil {
 		return nil, parseErr
 	}

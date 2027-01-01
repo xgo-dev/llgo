@@ -42,6 +42,7 @@ const (
 	AttrUWTableAsync      // Emit LLVM uwtable(async) for arbitrary-instruction fault unwinding (SetPanicOnFault)
 	AttrPreserveFPNonLeaf // Emit LLVM "frame-pointer"="non-leaf" (omit FP setup on leaf Go functions)
 	AttrNoRace            // //go:norace: omit LLVM sanitize_thread instrumentation
+	AttrRetNonNull        // Single pointer return value is guaranteed non-null (LLVM `nonnull` return attr)
 )
 
 type ParamAttr uint16
@@ -233,6 +234,8 @@ const (
 	OpInlineAsm
 	OpLandingPad // Must be first non-phi instruction in unwind target block
 	OpResume     // Re-propagate uncaught foreign/Go exception
+
+	numOps // Keep last.
 )
 
 // Value flags stored in Value.Flags.

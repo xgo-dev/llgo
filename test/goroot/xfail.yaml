@@ -149,7 +149,7 @@ timeouts:
     directive: runoutput
     case: rangegen.go
     timeout: 10m
-    reason: rangegen generates a 6.4 MB compiler torture test; allow bounded build time while its 3 GiB heap target stays under the 4 GiB host guard
+    reason: rangegen generates a 6.4 MB compiler torture test; bound the Go heap to 1 GiB and cap parallel codegen workers to stay under the 4 GiB host guard on high-core runners
   - platform: linux/arm64
     directive: runoutput
     case: rangegen.go

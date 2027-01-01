@@ -79,6 +79,11 @@ const (
 	// shrink-wrapped leaf fault on x86_64 and therefore require LLVM
 	// "stackrealign" alongside "frame-pointer"="all".
 	AttrStackRealign
+
+	// AttrRetNonNull marks pointer-returning runtime allocators proven never
+	// to return nil (aborts via rtOOM on exhaustion; returns &gcZeroBase on 0B),
+	// enabling LLVM nonnull return propagation to elide caller nil checks.
+	AttrRetNonNull
 )
 
 // Has reports whether a contains every flag in mask.
@@ -92,13 +97,14 @@ var symTable = map[string]SymAttr{
 	"runtime.tlsPtr":                AttrNoPanic | AttrNoSafepoint,
 	"runtime.keepAlive":             AttrNoPanic | AttrNoSafepoint,
 	"runtime.ehPayloadData":         AttrNoPanic | AttrNoSafepoint,
+	"runtime.ehPanicNilError":       AttrNoPanic | AttrNoSafepoint | AttrCold,
 	"runtime.ehLeaveWrap":           AttrNoPanic | AttrNoSafepoint,
 	"runtime.cgocallbackEnter":      AttrNoPanic,
 	"runtime.cgocallbackExit":       AttrNoPanic | AttrNoSafepoint,
 	"runtime.cgocallbackUnwind":     AttrNoPanic | AttrNoSafepoint,
 	"runtime.coroFreeFrame":         AttrNoPanic | AttrNoSafepoint,
 	"runtime.rtFreeCoroChain":       AttrNoPanic | AttrNoSafepoint,
-	"runtime.coroAllocFrame":        AttrNoPanic,
+	"runtime.coroAllocFrame":        AttrNoPanic | AttrRetNonNull,
 	"runtime.coroSuspend":           AttrNoPanic,
 	"runtime.dstackPush":            AttrNoPanic | AttrNoSafepoint,
 	"runtime.dstackPushOff":         AttrNoPanic | AttrNoSafepoint,
@@ -140,9 +146,14 @@ var symTable = map[string]SymAttr{
 
 	// Allocation, GC shadow-stack, write-barrier, and finalizer helpers.
 	"runtime.convT":                           AttrNoPanic,
-	"runtime.makeClosure":                     AttrNoPanic | AttrAlloc,
-	"runtime.gcAlloc":                         AttrNoPanic | AttrAlloc | AttrLocalSafepoint,
-	"runtime.gcAllocNoScan":                   AttrNoPanic | AttrAlloc | AttrLocalSafepoint,
+	"runtime.makeClosure":                     AttrNoPanic | AttrAlloc | AttrRetNonNull,
+	"runtime.gcAlloc":                         AttrNoPanic | AttrAlloc | AttrLocalSafepoint | AttrRetNonNull,
+	"runtime.gcAllocNoScan":                   AttrNoPanic | AttrAlloc | AttrLocalSafepoint | AttrRetNonNull,
+	"runtime.gcAllocNoScanUninit":             AttrNoPanic | AttrRetNonNull,
+	"runtime.gcAllocObject":                   AttrNoPanic | AttrRetNonNull,
+	"runtime.gcAllocObjectSlow":               AttrNoPanic | AttrRetNonNull,
+	"runtime.gcAllocObjectNoTrigger":          AttrNoPanic | AttrRetNonNull,
+	"runtime.rtAllocZeroed":                   AttrNoPanic | AttrRetNonNull,
 	"runtime.growslice":                       AttrAlloc,
 	"runtime.growsliceNoScan":                 AttrAlloc,
 	"runtime.makemap":                         AttrAlloc,

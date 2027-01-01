@@ -9,7 +9,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
@@ -47,7 +47,9 @@ func (f *sharedFlight[K, V]) Do(ctx context.Context, key K, fn func(context.Cont
 		f.mu.Unlock()
 		return f.wait(ctx, c, true)
 	}
-	callCtx, callCancel := context.WithCancel(context.Background())
+	// Keep the initiating build's compiler metrics. Cancellation is driven
+	// by the waiter count, so one caller cannot abort the shared work.
+	callCtx, callCancel := context.WithCancel(context.WithoutCancel(ctx))
 	c := &sharedFlightCall[V]{
 		done:    make(chan struct{}),
 		cancel:  callCancel,
@@ -240,7 +242,7 @@ func (d *Driver) compileGoPkgWithFlight(
 	midGuard *prioritySem,
 	cpuSem *prioritySem,
 	gcProf gc.Profile,
-	coroMode coro.Mode,
+	coroMode compiler.CoroMode,
 	backendOpts backend.Options,
 	estBytes int64,
 	pkgAffinity int,
@@ -278,17 +280,22 @@ func (d *Driver) compileGoPkgWithFlight(
 			return pkgCodegenFlightResult{}, aerr
 		}
 
+		pkgBackendOpts := backendOpts
+		if localPl.disableOpt {
+			pkgBackendOpts.OptLevel = backend.OptO0
+		}
 		br := d.makeBodyReader(runCtx, cfg, prep, diskCache)
 		midLane := trace.acquireLane()
-		cgu, midDur, lowDur, err := d.lowerPackageToCGU(runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, false, midLane, trace)
+		cgu, timing, err := d.lowerPackageToCGU(runCtx, cfg, prep, pPath, diskCache, coroMode, gcProf, br, pkgBackendOpts, false, midLane, trace)
 		trace.releaseLane(midLane)
 		if err != nil {
 			releaseCPU()
 			releaseMidGuard()
 			return pkgCodegenFlightResult{}, err
 		}
-		counters.midEndNS.Add(midDur.Nanoseconds())
-		counters.lowerNS.Add(lowDur.Nanoseconds())
+		counters.overheadNS.Add(timing.overhead.Nanoseconds())
+		counters.midEndNS.Add(timing.midEnd.Nanoseconds())
+		counters.lowerNS.Add(timing.lower.Nanoseconds())
 
 		l2 := prep.l2ByPkg[pPath]
 		if pPath == prep.entryPkgPath {
@@ -321,10 +328,6 @@ func (d *Driver) compileGoPkgWithFlight(
 		)
 		addTask := func(weight int64, fn func(context.Context) error) {
 			tasks = append(tasks, weightedCodegenTask{weight: weight, run: fn})
-		}
-		pkgBackendOpts := backendOpts
-		if localPl.disableOpt {
-			pkgBackendOpts.OptLevel = backend.OptO0
 		}
 		onSpan := func(ref traceSpanRef) {
 			if ref.end.IsZero() {
@@ -449,8 +452,7 @@ func (d *Driver) compileAsmPkgWithFlight(
 			return nil
 		}
 	}
-	irCompiler, ok := d.backend.(backend.IRCompiler)
-	if !ok {
+	if _, ok := d.backend.(backend.IRCompiler); !ok {
 		return fmt.Errorf("dag: backend %q does not implement backend.IRCompiler required for plan9asm", d.backend.ID())
 	}
 
@@ -545,7 +547,7 @@ func (d *Driver) compileAsmPkgWithFlight(
 						// __tsan_func_entry/__tsan_func_exit into post-clone child syscalls.
 						asmOpts := backendOpts
 						asmOpts.Race = false
-						out, cerr := irCompiler.CompileIR(asmFile.IR, asmOpts)
+						out, cerr := d.emit(tCtx, nil, asmFile.IR, asmOpts)
 						if cerr != nil {
 							trace.releaseLane(cgLane)
 							return ArtifactRef{}, fmt.Errorf("dag: llvm plan9asm %s (%s): %w", pPath, asmFile.Name, cerr)

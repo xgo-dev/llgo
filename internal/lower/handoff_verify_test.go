@@ -11,9 +11,9 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-// TestPreHandoffSafepointGateMutants verifies the Stage 6 LIR CFG + transitive
+// TestPreHandoffSafepointGateMutants verifies the LIR CFG + transitive
 // call-graph pre-handoff safepoint verifier (LLGO0180) end-to-end through
-// lower.Run with all mandatory negative and positive control mutants:
+// lower.Run with all negative and positive control mutants:
 //   - Mutant 1: multi-layer non-alloc safepoint (helperA -> helperB -> gcSTWPark)
 //     before the handoff barrier MUST FAIL and report the exact call chain.
 //   - Mutant 2: multi-layer alloc safepoint (helperA -> helperB -> gcAllocNoScan)
@@ -27,8 +27,15 @@ import (
 //     MUST FAIL with the exact call chain.
 //   - Mutant 6: detached-M syscall window (rtProfWaitWake) hitting a safepoint
 //     between entersyscallblock and exitsyscall MUST FAIL with exact chain.
-//   - VerifyMode check: skipped in production fast mode (-1), enforced under
-//     lir.PushVerify() (-verify).
+//   - Mutant 7: safepoint inside gcAllocSmallRefillNoTrigger transitively
+//     reached from rtAllocZeroed MUST FAIL with the exact call chain.
+//   - Mutant 8: safepoint on a non-barrier early-return path before the
+//     handoff barrier MUST FAIL with the exact call chain.
+//   - Mutant 9: pre-handoff call to runtime.coroSuspend rewritten by
+//     AttachRuntimeInlineHooksWithOptions into __llgo.inline.coroSuspend MUST
+//     FAIL with LLGO0180.
+//   - Unconditional enforcement: enforced for package runtime even when
+//     lir.VerifyEnabled() is false (-1), as well as under lir.PushVerify().
 func TestPreHandoffSafepointGateMutants(t *testing.T) {
 	spec, err := target.Resolve("wasip1", "wasm", "")
 	if err != nil {
@@ -299,7 +306,40 @@ func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, raw
 		}
 	})
 
-	t.Run("verify_mode_push_verify_enforces_gate", func(t *testing.T) {
+	t.Run("mutant9_inlined_coro_suspend_before_barrier_fails", func(t *testing.T) {
+		src := commonDecls + `
+//go:noinline
+//go:nosplit
+func coroSuspend(reason int32, payload unsafe.Pointer) {
+	_, _ = reason, payload
+}
+
+//go:noinline
+//go:nosplit
+func helperSuspend() {
+	coroSuspend(0, nil)
+}
+
+func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, rawRet *uint64, isMethod bool) {
+	_, _, _ = rawArgs, nRawArgs, isMethod
+	frame := rtAllocZeroed(64)
+	helperSuspend()
+	rtWasmInvokeReflectCallback(ctx, ctx, frame, nil, unsafe.Pointer(rawRet))
+}
+`
+		pkg := buildGoIRFromSource(t, "runtime", src, spec, directive.ScopeRuntime)
+		_, err := lower.Run(pkg, nil, opts)
+		if err == nil {
+			t.Fatal("expected LLGO0180 error for pre-handoff __llgo.inline.coroSuspend call")
+		}
+		msg := err.Error()
+		wantChain := "runtime.rtWasmMakeFuncCall -> runtime.helperSuspend -> __llgo.inline.coroSuspend"
+		if !strings.Contains(msg, "LLGO0180") || !strings.Contains(msg, wantChain) {
+			t.Fatalf("expected LLGO0180 with exact chain %q, got:\n%s", wantChain, msg)
+		}
+	})
+
+	t.Run("enforced_unconditionally_without_verify_mode", func(t *testing.T) {
 		src := commonDecls + `
 //go:noinline
 //go:nosplit
@@ -312,14 +352,14 @@ func osSleepNs(ns int64) {
 		lir.SetVerifyModeForTest(-1)
 		defer lir.SetVerifyModeForTest(0)
 
-		if _, err := lower.Run(pkg, nil, opts); err != nil {
-			t.Fatalf("production fast mode (-1) should skip internal LLGO0180 check, got: %v", err)
+		if _, err := lower.Run(pkg, nil, opts); err == nil || !strings.Contains(err.Error(), "LLGO0180") {
+			t.Fatalf("package runtime must enforce LLGO0180 unconditionally even when VerifyEnabled() is false, got: %v", err)
 		}
 
 		lir.PushVerify()
 		defer lir.PopVerify()
 		if _, err := lower.Run(pkg, nil, opts); err == nil || !strings.Contains(err.Error(), "LLGO0180") {
-			t.Fatalf("PushVerify (-verify) must enforce LLGO0180, got: %v", err)
+			t.Fatalf("PushVerify (-verify) must also enforce LLGO0180, got: %v", err)
 		}
 	})
 }

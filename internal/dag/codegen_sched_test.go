@@ -232,14 +232,14 @@ func TestRuntimeUnitCrossDriverManifestLock(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		refs1, _, err1 = drv1.getOrBuildRuntimeUnit(
-			context.Background(), drv1.diskCache, spec, nil, build.Config{},
+			context.Background(), drv1.diskCache, spec, nil, nil, build.Config{},
 			gc.ProfilePrecise, coro.ModeStackless, baseCfg, backend.Options{}, 4, nil,
 		)
 	}()
 	go func() {
 		defer wg.Done()
 		refs2, _, err2 = drv2.getOrBuildRuntimeUnit(
-			context.Background(), drv2.diskCache, spec, nil, build.Config{},
+			context.Background(), drv2.diskCache, spec, nil, nil, build.Config{},
 			gc.ProfilePrecise, coro.ModeStackless, baseCfg, backend.Options{}, 4, nil,
 		)
 	}()
@@ -279,7 +279,7 @@ func TestRuntimeUnitRespectsSharedCodegenSem(t *testing.T) {
 	defer releaseHeld()
 
 	refs, _, err := drv.getOrBuildRuntimeUnit(
-		context.Background(), drv.diskCache, spec, nil, build.Config{},
+		context.Background(), drv.diskCache, spec, nil, nil, build.Config{},
 		gc.ProfilePrecise, coro.ModeStackless, sha256.Sum256([]byte("rt-sem-test")), backend.Options{}, 4, sem,
 	)
 	if err != nil {
