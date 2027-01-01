@@ -44,6 +44,7 @@ type preParseSlot struct {
 	dur     time.Duration
 	bytes   int64
 	done    chan struct{}
+	cancel  context.CancelFunc
 }
 
 // frontendPreParser performs miss-triggered, bounded parallel parsing of
@@ -52,6 +53,7 @@ type preParseSlot struct {
 type frontendPreParser struct {
 	d           *Driver
 	ctx         context.Context
+	cancel      context.CancelFunc
 	spec        *target.Spec
 	overlay     map[string][]byte
 	topo        []*packages.GraphNode
@@ -110,9 +112,11 @@ func newFrontendPreParser(
 	trace *traceRecorder,
 ) *frontendPreParser {
 	n := len(topo)
+	ppCtx, ppCancel := context.WithCancel(frontCtx)
 	p := &frontendPreParser{
 		d:           d,
-		ctx:         frontCtx,
+		ctx:         ppCtx,
+		cancel:      ppCancel,
 		spec:        spec,
 		overlay:     overlay,
 		topo:        topo,
@@ -135,7 +139,7 @@ func newFrontendPreParser(
 		}
 		p.unclaimed++
 	}
-	p.stopCancel = context.AfterFunc(frontCtx, func() {
+	p.stopCancel = context.AfterFunc(ppCtx, func() {
 		p.mu.Lock()
 		p.closed = true
 		p.cond.Broadcast()
@@ -153,6 +157,9 @@ func (p *frontendPreParser) MarkDone(idx int) {
 		p.unclaimed--
 	case preParseInFlight:
 		slot.discard = true
+		if slot.cancel != nil {
+			slot.cancel()
+		}
 	case preParseReady:
 		slot.parsed = nil
 		p.bufferedBytes -= slot.bytes
@@ -256,7 +263,7 @@ func (p *frontendPreParser) worker() {
 				return
 			}
 		}
-		idx, retry, estRaw, done := p.claimNextCandidate()
+		idx, retry, estRaw, done, slotCtx, slotCancel := p.claimNextCandidate()
 		if idx < 0 {
 			if release != nil {
 				release()
@@ -266,7 +273,7 @@ func (p *frontendPreParser) worker() {
 			}
 			return
 		}
-		p.parseOne(idx, estRaw, done)
+		p.parseOne(idx, estRaw, done, slotCtx, slotCancel)
 		if release != nil {
 			release()
 		}
@@ -294,50 +301,58 @@ func (p *frontendPreParser) waitBudgetAndPeekPrio() (int64, bool) {
 	}
 }
 
-func (p *frontendPreParser) claimNextCandidate() (int, bool, int64, chan struct{}) {
+func (p *frontendPreParser) claimNextCandidate() (int, bool, int64, chan struct{}, context.Context, context.CancelFunc) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed || p.ctx.Err() != nil {
-		return -1, false, 0, nil
+		return -1, false, 0, nil, nil, nil
 	}
 	for p.cursor < len(p.order) && p.slots[p.order[p.cursor]].state != preParseNone {
 		p.cursor++
 	}
 	if p.cursor >= len(p.order) {
-		return -1, false, 0, nil
+		return -1, false, 0, nil, nil, nil
 	}
 	if p.bufferedBytes >= maxPreParseBufferBytes {
-		return -1, true, 0, nil
+		return -1, true, 0, nil, nil, nil
 	}
 	idx := p.order[p.cursor]
 	p.cursor++
 	estRaw := p.estRawBytes[idx]
 	done := make(chan struct{})
+	slotCtx, slotCancel := context.WithCancel(p.ctx)
 	p.slots[idx].state = preParseInFlight
 	p.slots[idx].bytes = estRaw
 	p.slots[idx].done = done
+	p.slots[idx].cancel = slotCancel
 	p.bufferedBytes += estRaw
 	p.unclaimed--
-	return idx, false, estRaw, done
+	return idx, false, estRaw, done, slotCtx, slotCancel
 }
 
-func (p *frontendPreParser) parseOne(idx int, estRaw int64, done chan struct{}) {
+func (p *frontendPreParser) parseOne(idx int, estRaw int64, done chan struct{}, slotCtx context.Context, slotCancel context.CancelFunc) {
 	var (
 		parsed *parsedNodeFiles
 		dur    time.Duration
 	)
 	defer func() {
-		_ = recover()
-		p.finishCandidate(idx, estRaw, parsed, dur, done)
+		if r := recover(); r != nil && p.trace != nil {
+			now := time.Now()
+			p.trace.recordSpan("parse-panic:"+p.pkgPaths[idx], "stage1", 0, now, now, map[string]any{
+				"pkg":   p.pkgPaths[idx],
+				"panic": fmt.Sprint(r),
+			})
+		}
+		p.finishCandidate(idx, estRaw, parsed, dur, done, slotCancel)
 	}()
-	if p.ctx.Err() != nil {
+	if slotCtx.Err() != nil {
 		return
 	}
 	node := p.topo[idx]
 	pkgPath := p.pkgPaths[idx]
 	lane := p.trace.acquireLane()
 	start := time.Now()
-	pf, perr := p.d.parseNodeGoFilesCtx(p.ctx, node, p.spec, p.overlay)
+	pf, perr := p.d.parseNodeGoFilesCtx(slotCtx, node, p.spec, p.overlay)
 	end := time.Now()
 	p.trace.releaseLane(lane)
 	// Only keep complete error-free parses; on syntax/read errors let Stage 1
@@ -351,9 +366,10 @@ func (p *frontendPreParser) parseOne(idx int, estRaw int64, done chan struct{}) 
 	}
 }
 
-func (p *frontendPreParser) finishCandidate(idx int, estRaw int64, parsed *parsedNodeFiles, dur time.Duration, done chan struct{}) {
+func (p *frontendPreParser) finishCandidate(idx int, estRaw int64, parsed *parsedNodeFiles, dur time.Duration, done chan struct{}, slotCancel context.CancelFunc) {
 	p.mu.Lock()
 	slot := &p.slots[idx]
+	slot.cancel = nil
 	if parsed != nil && !slot.discard && !p.closed && p.ctx.Err() == nil {
 		actualBytes := parsed.rawBytes
 		p.bufferedBytes += actualBytes - estRaw
@@ -370,6 +386,9 @@ func (p *frontendPreParser) finishCandidate(idx int, estRaw int64, parsed *parse
 	close(done)
 	p.cond.Broadcast()
 	p.mu.Unlock()
+	if slotCancel != nil {
+		slotCancel()
+	}
 }
 
 func (p *frontendPreParser) Close() {
@@ -378,6 +397,7 @@ func (p *frontendPreParser) Close() {
 		p.closed = true
 		p.cond.Broadcast()
 		p.mu.Unlock()
+		p.cancel()
 		p.wg.Wait()
 		if p.stopCancel != nil {
 			p.stopCancel()
@@ -465,7 +485,9 @@ func (d *Driver) runFrontendDAG(
 	errLatch := newDAGErrLatch(ctx, cancelFront)
 
 	var preParser *frontendPreParser
+	var pkgMissed []atomic.Bool
 	if decoupleFront {
+		pkgMissed = make([]atomic.Bool, len(topo))
 		entryIdx := -1
 		if entryParsed != nil && entryParsed.node != nil {
 			for i, node := range topo {
@@ -496,9 +518,13 @@ func (d *Driver) runFrontendDAG(
 			entryParsed = nil
 		}
 		depActIDs := make([]string, 0, len(pkgNode.Imports))
+		depIdxs := make([]int, 0, len(pkgNode.Imports))
 		for _, depID := range pkgNode.Imports {
 			if depPath, ok := pkgPathByID[depID]; ok && depPath != pkgPath {
 				depActIDs = append(depActIDs, "front:"+depPath)
+				if depIdx, ok := idxByPkg[depPath]; ok && depIdx != pkgIdx {
+					depIdxs = append(depIdxs, depIdx)
+				}
 			}
 		}
 
@@ -561,17 +587,36 @@ func (d *Driver) runFrontendDAG(
 						l2Results[pkgIdx] = hitL2
 						return nil
 					}
+					pkgMissed[pkgIdx].Store(true)
 					if localPreParsed == nil {
 						localPreParsed, preParseDur = preParser.Claim(runCtx, pkgIdx)
 						if err := runCtx.Err(); err != nil {
 							return err
 						}
 					}
-					preParser.Trigger()
+					// Trigger speculative pre-parse only on cold roots (no deps)
+					// or cascading invalidation (a direct dep also missed), so a
+					// single warm body-only edit with early cutoff wastes zero parses.
+					triggerPreParse := len(depIdxs) == 0
+					if !triggerPreParse {
+						for _, dIdx := range depIdxs {
+							if pkgMissed[dIdx].Load() {
+								triggerPreParse = true
+								break
+							}
+						}
+					}
+					if triggerPreParse {
+						preParser.Trigger()
+					}
 				}
 
 				if !decoupleFront || !hasDependents[pkgIdx] {
-					builtL1, builtL2, pkgDiags, tms, compiled, err := d.getOrCompileFrontPkg(
+					compileFn := d.getOrCompileFrontPkg
+					if decoupleFront {
+						compileFn = d.compileFrontPkgAfterMiss
+					}
+					builtL1, builtL2, pkgDiags, tms, compiled, err := compileFn(
 						runCtx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIndex,
 						pkgNode, pkgPath, srcDigest, l1Key, l2Key, srcBytes, depLookup, localPreParsed, frontSem, exportPrio, trace,
 					)

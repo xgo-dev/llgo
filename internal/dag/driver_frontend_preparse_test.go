@@ -7,9 +7,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -281,8 +283,14 @@ func TestPreParseOverlayAndSourceEditInvalidation(t *testing.T) {
 	if ovPrep.l2ByPkg["example.com/preparsechain/c"].summaryDigest != baseCSum {
 		t.Fatalf("overlay body-only edit unexpectedly changed package c summary digest")
 	}
-	if got := ovCounts()[filepath.Clean(files["b"])]; got != 1 {
-		t.Fatalf("overlay body-only edit parse count for b = %d, want 1", got)
+	counts := ovCounts()
+	if got := counts[filepath.Clean(files["b"])]; got != 1 {
+		t.Fatalf("overlay body-only edit parse count for b = %d, want 1 (all=%v)", got, counts)
+	}
+	for _, untouched := range []string{"a", "c", "main"} {
+		if got := counts[filepath.Clean(files[untouched])]; got != 0 {
+			t.Fatalf("overlay body-only edit on b unexpectedly pre-parsed %s (%d times; all=%v)", untouched, got, counts)
+		}
 	}
 
 	// 2. Signature-changing overlay edit on package b: invalidates b, c, and main
@@ -301,5 +309,90 @@ func TestPreParseOverlayAndSourceEditInvalidation(t *testing.T) {
 	}
 	if sigPrep.l1ByPkg["example.com/preparsechain/b"].exportHash == baseBHash {
 		t.Fatalf("overlay signature edit did not update L1 ExportHash of package b")
+	}
+}
+
+func TestPreParseCancelInFlightOnMarkDoneAndClose(t *testing.T) {
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name         string
+		cancelByMark bool
+	}{
+		{"mark_done_cancels_slot", true},
+		{"close_cancels_inflight", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			f1 := writeUnitFile(t, dir, "f1.go", "package p\nfunc A() int { return 1 }\n")
+			f2 := writeUnitFile(t, dir, "f2.go", "package p\nfunc B() int { return 2 }\n")
+			node := &packages.GraphNode{
+				ID:      "example.com/cancelpp",
+				PkgPath: "example.com/cancelpp",
+				Name:    "p",
+				Dir:     dir,
+				GoFiles: []string{f1, f2},
+			}
+			drv, err := NewDriver(DriverConfig{
+				Backend:  &stubUnitBackend{},
+				CacheDir: filepath.Join(t.TempDir(), "cache"),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer drv.Close()
+
+			f1Hit := make(chan struct{})
+			unblockF1 := make(chan struct{})
+			var mu sync.Mutex
+			var parsedFiles []string
+			hook := func(filename string) {
+				clean := filepath.Clean(filename)
+				mu.Lock()
+				parsedFiles = append(parsedFiles, clean)
+				mu.Unlock()
+				if clean == filepath.Clean(f1) {
+					close(f1Hit)
+					<-unblockF1
+				}
+			}
+			drv.parseHook.Store(&hook)
+			defer drv.parseHook.Store(nil)
+
+			// Parent frontCtx remains active throughout the test to prove
+			// MarkDone/Close cancel in-flight parses independently of frontCtx.
+			frontCtx := context.Background()
+			pp := newFrontendPreParser(
+				drv, frontCtx, spec, nil, newOverlayIndex(nil),
+				[]*packages.GraphNode{node},
+				map[string]string{node.ID: node.PkgPath},
+				[]int64{1024}, -1, 4, nil, nil,
+			)
+			pp.Trigger()
+			<-f1Hit
+			if tc.cancelByMark {
+				pp.MarkDone(0)
+				close(unblockF1)
+				pp.Close()
+			} else {
+				closeDone := make(chan struct{})
+				go func() {
+					pp.Close()
+					close(closeDone)
+				}()
+				// Unblock f1 once Close has canceled pp.ctx; f2 must be skipped.
+				<-pp.ctx.Done()
+				close(unblockF1)
+				<-closeDone
+			}
+			mu.Lock()
+			got := append([]string(nil), parsedFiles...)
+			mu.Unlock()
+			if len(got) != 1 || got[0] != filepath.Clean(f1) {
+				t.Fatalf("parsed files = %v, want only [%s] (f2 should have been canceled)", got, filepath.Clean(f1))
+			}
+		})
 	}
 }
