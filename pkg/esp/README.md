@@ -25,6 +25,7 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `rmt` | C3, S3, S31 | RMT transmit/receive driver |
 | `pcnt` | S3, S31 | Pulse counter; C3 returns `ErrUnsupported` |
 | `chipinfo` | C3, S3, S31 | eFuse model/revision/MAC and SPI flash JEDEC ID via RDID |
+| `wallclock` | C3, S3, S31 | Settable bare-metal wall clock anchored via `runtime.SetWallTime` (SNTP/TLS) |
 | `dac` | S3, S31 | 8-bit DAC API (S3 RTC DAC on GPIO17/18; S31 LP_DAC) |
 | `wifi` | C3 flash | Experimental Wi-Fi radio binding and setup probe; no IP stack yet (C `internal/radio` glue + ESP-IDF C3 blobs) |
 | `bmperf` | C3, S3, S31 | Bare-metal cycle counter and spin helpers |

@@ -38,6 +38,12 @@ var (
 	bmHeapInited bool
 	bmFreeHead   uintptr
 	bmRandState  uint64 = 0x9e3779b97f4a7c15
+	// Bare-metal wall clock anchor. When bmWallSet is true,
+	// osWalltimeNs returns bmWallBase + the current monotonic reading;
+	// otherwise it keeps the historical epoch-less monotonic fallback.
+	// Scalar globals only, so the precise GC root audit needs no entries.
+	bmWallBase int64
+	bmWallSet  bool
 )
 
 //go:linkname bmWriteHook C.llgo_baremetal_write
@@ -221,6 +227,17 @@ func osAsymBarrier(initOnly bool) bool {
 //go:nosplit
 func osScavengePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
 
+// SetWallTime re-anchors the bare-metal wall clock so subsequent time.Now
+// calls report unixNs plus the monotonic time elapsed since this call.
+// Monotonic consumers (time.Since, timers, time.Sleep) keep using
+// osNanotime and are unaffected by wall-clock jumps. It may be called any
+// number of times. The scalar anchor is updated without yielding on the
+// single-hart cooperative scheduler.
+func SetWallTime(unixNs int64) {
+	bmWallBase = unixNs - osNanotime()
+	bmWallSet = true
+}
+
 //go:nosplit
 func osNanotime() int64 { return bmNanotimeHook() }
 
@@ -230,7 +247,13 @@ func osNanotime() int64 { return bmNanotimeHook() }
 func osSignalNanotime() int64 { return osNanotime() }
 
 //go:nosplit
-func osWalltimeNs() int64 { return bmNanotimeHook() }
+func osWalltimeNs() int64 {
+	mono := osNanotime()
+	if bmWallSet {
+		return bmWallBase + mono
+	}
+	return mono
+}
 
 func osGetRandom(dst *byte, n uintptr) {
 	s := bmRandState
