@@ -1,12 +1,12 @@
-//go:build llgo && baremetal && (esp32c3flash || esp32s31)
+//go:build llgo && baremetal && (esp32c3flash || esp32s31 || esp32s3)
 
 /* Bare-metal C glue between pkg/esp/espnow and ESP-IDF v6.1.1 libespnow.a.
  *
- * Sibling C compiled for the C3 flash target; callbacks execute in the WiFi
+ * Sibling C compiled for the ESP32 targets; callbacks execute in the WiFi
  * driver task context and only copy into a fixed static SPSC ring (zero
- * allocation, no Go callbacks, RV32 fence-based release/acquire without RMW).
+ * allocation, no Go callbacks, target fence-based release/acquire without RMW).
  */
-#if defined(__riscv)
+#if defined(__riscv) || defined(__XTENSA__)
 
 #include <stddef.h>
 #include <stdint.h>
@@ -246,4 +246,4 @@ int32_t llgo_espnow_poll(int32_t *kind, uint8_t *mac, int32_t *aux,
     return 0;
 }
 
-#endif /* __riscv */
+#endif /* __riscv || __XTENSA__ */

@@ -1,4 +1,4 @@
-//go:build !llgo || !baremetal || (!esp32c3flash && !esp32s31)
+//go:build !llgo || !baremetal || (!esp32c3flash && !esp32s31 && !esp32s3)
 
 // Host and non-ESP-NOW bare-metal builds: the vendor esp_now glue is not linked,
 // so every binding returns errUnsupported (or a zero value) and vTaskDelay is a
