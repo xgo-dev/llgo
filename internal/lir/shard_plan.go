@@ -602,6 +602,7 @@ func MaterializeShard(plan *ShardPlan, shardIdx int) (*CGU, error) {
 	cgu := plan.src
 	entry := &plan.entries[shardIdx]
 	sc := NewCGU(entry.ID, cgu.AddrSize)
+	sc.LLVMI64Align = cgu.LLVMI64Align
 	trVal := newTypeRemapper(cgu.types, &sc.types, false)
 	tr := &trVal
 

@@ -96,6 +96,15 @@ func rtWasmFuncCounts(ft *rtABIFuncType) (nIn, nOut int) {
 	return int(ft.inCount), int(ft.outCount & ((1 << 15) - 1))
 }
 
+// rtWasmIsNativePtr reports whether pointer-like type t occupies a bare 4-byte
+// physical Wasm32 pointer in memory (e.g. //llgo:cdecl native function pointer)
+// rather than an 8-byte GoPtrMemT ({ ptr, i32 }) slot.
+//
+//go:nosplit
+func rtWasmIsNativePtr(t *rtABIType) bool {
+	return rtWasmAddr32 && t != nil && t.size == 4
+}
+
 // rtWasmLLVMMetrics returns the exact (size, llvmNaturalAlign) produced by
 // typelayout.Mapper.LowerSSAType (topLevel=true) or LowerMemType (topLevel=false).
 //
@@ -119,7 +128,7 @@ func rtWasmLLVMMetrics(t *rtABIType, topLevel bool) (size, natAlign uintptr) {
 		return 16, 8
 	case abiKindPointer, abiKindFunc, abiKindMap, abiKindChan, abiKindUnsafePtr:
 		if rtWasmAddr32 {
-			if topLevel {
+			if topLevel || rtWasmIsNativePtr(t) {
 				return 4, 4
 			}
 			// GoPtrMemT = { ptr, i32 } -> size 8, LLVM natural align 4.
@@ -226,7 +235,7 @@ func rtWasmFlattenType(t *rtABIType, topLevel bool, dst *rtWasmSigBuf) {
 	case abiKindPointer, abiKindFunc, abiKindMap, abiKindChan, abiKindUnsafePtr:
 		if rtWasmAddr32 {
 			dst.appendByte('i')
-			if !topLevel {
+			if !topLevel && !rtWasmIsNativePtr(t) {
 				dst.appendByte('i')
 			}
 			return
@@ -433,6 +442,10 @@ func rtWasmUnpackToGo(t *rtABIType, topLevel bool, rawArgs *uint64, nRawArgs int
 	case abiKindPointer, abiKindFunc, abiKindMap, abiKindChan, abiKindUnsafePtr:
 		if rtWasmAddr32 {
 			lo := uint32(rtWasmNextU64(rawArgs, nRawArgs, argIdx))
+			if rtWasmIsNativePtr(t) {
+				*(*uint32)(dst) = lo
+				return
+			}
 			if !topLevel {
 				_ = rtWasmNextU64(rawArgs, nRawArgs, argIdx) // high pad i32 of GoPtrMemT
 			}
@@ -534,7 +547,7 @@ func rtWasmPackFromGo(t *rtABIType, topLevel bool, src unsafe.Pointer, rawArgs *
 	case abiKindPointer, abiKindFunc, abiKindMap, abiKindChan, abiKindUnsafePtr:
 		if rtWasmAddr32 {
 			rtWasmPushU64(rawArgs, maxArgs, argIdx, uint64(*(*uint32)(src)))
-			if !topLevel {
+			if !topLevel && !rtWasmIsNativePtr(t) {
 				rtWasmPushU64(rawArgs, maxArgs, argIdx, 0)
 			}
 		} else {
@@ -674,7 +687,11 @@ func rtWasmCopyResultSRetToGo(ft *rtABIFuncType, sretPtr unsafe.Pointer, explici
 				src := unsafe.Add(sretPtr, srcOff)
 				k := rt.kind & abiKindMask
 				if rtWasmAddr32 && (k == abiKindPointer || k == abiKindFunc || k == abiKindMap || k == abiKindChan || k == abiKindUnsafePtr) {
-					*(*uint64)(dst) = uint64(*(*uint32)(src))
+					if rtWasmIsNativePtr(rt) {
+						*(*uint32)(dst) = *(*uint32)(src)
+					} else {
+						*(*uint64)(dst) = uint64(*(*uint32)(src))
+					}
 				} else {
 					memmove(dst, src, lsz)
 				}

@@ -182,6 +182,7 @@ func present[T any](w *cguCodec, p **T) bool {
 func (w *cguCodec) unit(c *CGU) {
 	w.string(&c.ID)
 	number(w, &c.AddrSize)
+	number(w, &c.LLVMI64Align)
 	if w.reading {
 		w.raw(c.Hash[:])
 	} else {

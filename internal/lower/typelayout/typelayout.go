@@ -108,6 +108,9 @@ func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
 	} else if as == 2 {
 		i64Align = 1
 	}
+	if spec != nil && cgu.LLVMI64Align == 0 && spec.Info().LLVMI64Align > 0 {
+		cgu.LLVMI64Align = spec.Info().LLVMI64Align
+	}
 	wordAlign := min(ws, i64Align)
 	ptrAlign := min(as, i64Align)
 

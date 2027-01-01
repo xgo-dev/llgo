@@ -16,7 +16,7 @@ const (
 )
 
 func ehSlotSizeForTarget(spec *target.Spec, wordSize, addrSize int64) int64 {
-	if spec != nil && spec.IsFreestanding() && wordSize <= 4 {
+	if spec != nil && spec.UsesReturnFlagEH() && wordSize <= 4 {
 		if addrSize == 2 {
 			return 16
 		}
@@ -26,8 +26,9 @@ func ehSlotSizeForTarget(spec *target.Spec, wordSize, addrSize int64) int64 {
 }
 
 // lowerFreestandingEH rewrites all DWARF/Itanium EH constructs (BlockInvoke,
-// OpLandingPad, OpResume) and unwinding calls on freestanding targets (Wasm
-// and bare-metal) into portable return-flag unwinding backed by the globals
+// OpLandingPad, OpResume) and unwinding calls on targets where
+// target.Spec.UsesReturnFlagEH() is true (Wasm, bare-metal, and non-amd64
+// Windows) into portable return-flag unwinding backed by the globals
 // runtime.ehUnwindPtr and runtime.ehCallDepth.
 //
 // Functions proven not to unwind and not participating in recover() frame
@@ -41,7 +42,7 @@ func lowerFreestandingEH(
 	opts Options,
 	mayRecover map[string]bool,
 ) {
-	if cgu == nil || opts.Target == nil || !opts.Target.IsFreestanding() {
+	if cgu == nil || opts.Target == nil || !opts.Target.UsesReturnFlagEH() {
 		return
 	}
 	types := ensureFreestandingEHTypes(cgu)
