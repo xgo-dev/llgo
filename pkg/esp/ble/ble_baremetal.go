@@ -1,6 +1,7 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
-// Bare-metal C3 flash build: llgo_ble_* C ABI resolved by NimBLE.
+// Bare-metal ESP32 flash build: llgo_ble_* C ABI resolved by the target's
+// BLE backend (NimBLE on C3, Bluedroid on S31).
 package ble
 
 import (
@@ -10,18 +11,6 @@ import (
 
 //go:linkname cInitHost C.llgo_ble_init
 func cInitHost() int32
-
-//go:linkname cStartHost C.llgo_ble_start
-func cStartHost() int32
-
-func preInitHost() int32 {
-	bleEnsureBoot()
-	return cInitHost()
-}
-
-func initHost() int32 {
-	return cStartHost()
-}
 
 //go:linkname deinitHost C.llgo_ble_deinit
 func deinitHost() int32

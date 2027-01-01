@@ -42,7 +42,7 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `internal/flash` | C3, S3, S31 | Cache-safe SPI flash read/write/erase (ROM primitives in sibling C) and ESP-IDF partition table lookup |
 | `ota` | C3 flash, S31 flash | OTA application update: partition/otadata handling, streaming image validation (chip, flash mode, checksum, SHA-256) and HTTP(S) download via `pkg/esp/net`/`tls`; host-testable fake flash and connections |
 | `espnow` | C3 flash | ESP-NOW peer/send/receive binding over the C3 vendor `libespnow.a` stack; static C ring + Go pump, host-testable state machine; S31/S3/host builds use the honest stub |
-| `ble` | C3 flash | NimBLE BLE central/peripheral API (scan, connect, GATT client/server, advertising); C3 NimBLE glue, host-testable state machines; S31/S3/host builds use the honest stub |
+| `ble` | C3 flash, S31 (`esp32s31-f-flash`) | BLE central/peripheral API (scan, connect, GATT client/server, advertising); C3 uses NimBLE, S31 uses Bluedroid, host-testable state machines; S3/host builds use the honest stub |
 | `internal/nimble` | C3 flash (sources/headers) | Vendored ESP-IDF v6.1.1 NimBLE host, tinycrypt and C3 BTDM controller/VHCI/NPL glue; links `libbtdm_app_flash.a`/`libbtbb.a` |
 | `nvs` | C3, S3, S31 | NVS v2 key-value store on a flash partition (pure-Go store engine, fixed default offsets when no partition table entry names an NVS partition) |
 | `fs` | C3, S3, S31 | Copy-on-write flash filesystem: Format/Mount on a partition or explicit offset, Open/Read/Write/Seek/Stat/Remove/Rename/Mkdir/ReadDir |
