@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/target"
@@ -169,21 +168,4 @@ func EnsureLinuxSysroot(cfg EnvConfig, dl LinuxSysrootSpec) (LinuxSysroot, error
 		return LinuxSysroot{}, err
 	}
 	return LinuxSysroot{Path: canonical, Triple: triple, Cached: true}, nil
-}
-
-// ApplyLinuxSysrootFlags appends --sysroot=<path> to export's CCFLAGS and
-// LDFLAGS and records the resolved sysroot path on export.
-func ApplyLinuxSysrootFlags(export *Export, sysroot LinuxSysroot) {
-	if export == nil || sysroot.Path == "" {
-		return
-	}
-	flag := "--sysroot=" + sysroot.Path
-	if !slices.Contains(export.CCFLAGS, flag) {
-		export.CCFLAGS = append(export.CCFLAGS, flag)
-	}
-	if !slices.Contains(export.LDFLAGS, flag) {
-		export.LDFLAGS = append(export.LDFLAGS, flag)
-	}
-	export.Sysroot = sysroot.Path
-	export.SDKPath = sysroot.Path
 }

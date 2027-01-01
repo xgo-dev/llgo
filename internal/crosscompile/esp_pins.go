@@ -31,7 +31,12 @@ type espClangPayload struct {
 	SHA256 string `json:"sha256"`
 }
 
-var espPins = mustParseESPPins(espJSON)
+var (
+	espPins         = mustParseESPPins(espJSON)
+	espClangBaseUrl = "https://github.com/" + espPins.Repository + "/releases/download"
+	espClangVersion = espPins.Release
+	espClangSHA256  = espClangChecksums()
+)
 
 func mustParseESPPins(data []byte) (pins espToolchainPins) {
 	if err := json.Unmarshal(data, &pins); err != nil {

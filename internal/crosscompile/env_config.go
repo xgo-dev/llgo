@@ -246,32 +246,6 @@ func (m LTOMode) ClangFlag() string {
 	}
 }
 
-// DeviceConfig contains flashing and debugging metadata extracted from a target Spec.
-type DeviceConfig struct {
-	Serial     string
-	SerialPort []string
-	Flash      FlashConfig
-	MSD        MSDConfig
-	OpenOCD    OpenOCDConfig
-}
-
-type FlashConfig struct {
-	Method            string
-	Command           string
-	Flash1200BpsReset bool
-}
-
-type MSDConfig struct {
-	VolumeName   []string
-	FirmwareName string
-}
-
-type OpenOCDConfig struct {
-	Interface string
-	Transport string
-	Target    string
-}
-
 // BuildEnvMap creates the template variable map for target flag/emulator expansion.
 func BuildEnvMap(llgoRoot string) map[string]string {
 	return map[string]string{
@@ -299,59 +273,4 @@ func ExpandTemplate(tmpl string, envs map[string]string, defaultValue ...string)
 		}
 	}
 	return result
-}
-
-// ExpandTemplateSlice expands template placeholders across a slice of strings.
-func ExpandTemplateSlice(templates []string, envs map[string]string, defaultValue ...string) []string {
-	if len(templates) == 0 {
-		return templates
-	}
-	result := make([]string, len(templates))
-	for i, tmpl := range templates {
-		result[i] = ExpandTemplate(tmpl, envs, defaultValue...)
-	}
-	return result
-}
-
-// TargetTripleWithGOARM returns the canonical LLVM target triple for a Go
-// GOOS/GOARCH/GOARM tuple, aligning with dev's target.Spec.EffectiveTriple().
-func TargetTripleWithGOARM(goos, goarch, goarm string) string {
-	if goos == "" {
-		goos = runtime.GOOS
-	}
-	if goarch == "" {
-		goarch = runtime.GOARCH
-	}
-	if goarch == "arm" && goos == "linux" && strings.TrimSpace(goarm) != "" {
-		return armLinuxTriple(goarm)
-	}
-	spec := &target.Spec{GOOS: goos, GOARCH: goarch}
-	if triple := spec.EffectiveTriple(); triple != "" {
-		return triple
-	}
-	return goarch + "-unknown-" + goos
-}
-
-func armLinuxTriple(goarm string) string {
-	version := "7"
-	softFloat := false
-	for _, tok := range strings.Split(strings.TrimSpace(goarm), ",") {
-		switch strings.ToLower(strings.TrimSpace(tok)) {
-		case "5":
-			version = "5"
-		case "6":
-			version = "6"
-		case "7":
-			version = "7"
-		case "softfloat":
-			softFloat = true
-		case "hardfloat":
-			softFloat = false
-		}
-	}
-	env := "gnueabihf"
-	if softFloat {
-		env = "gnueabi"
-	}
-	return "armv" + version + "-unknown-linux-" + env
 }

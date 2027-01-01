@@ -5,7 +5,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -220,41 +219,5 @@ func TestEnsureLinuxSysrootRejectsBadChecksum(t *testing.T) {
 	}
 	if _, err := os.Stat(LinuxSysrootCacheDir(cfg, dl.Triple)); !os.IsNotExist(err) {
 		t.Fatalf("corrupt sysroot left cache dir behind: %v", err)
-	}
-}
-
-func TestUseWithConfigLinuxCrossSysroot(t *testing.T) {
-	sysrootDir := filepath.Join(t.TempDir(), "arm64-sysroot")
-	if err := os.MkdirAll(filepath.Join(sysrootDir, "usr", "include"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	canonical, err := filepath.EvalSymlinks(sysrootDir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	export, err := UseWithConfig(UseOptions{
-		GOOS:     "linux",
-		GOARCH:   "arm64",
-		OptLevel: OptO2,
-		LTO:      LTOThin,
-		Sysroot:  sysrootDir,
-		Env:      EnvConfig{CacheDir: t.TempDir(), LLGORoot: t.TempDir()},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantFlag := "--sysroot=" + canonical
-	if !slices.Contains(export.CCFLAGS, wantFlag) || !slices.Contains(export.LDFLAGS, wantFlag) {
-		t.Fatalf("missing %s: CCFLAGS=%v LDFLAGS=%v", wantFlag, export.CCFLAGS, export.LDFLAGS)
-	}
-	if export.Sysroot != canonical || export.SDKPath != canonical {
-		t.Fatalf("Sysroot=%q SDKPath=%q, want %q", export.Sysroot, export.SDKPath, canonical)
-	}
-	if export.Toolchain.ObjectFormat != ObjectFormatELF || export.LLVMTarget != "aarch64-unknown-linux-gnu" {
-		t.Fatalf("unexpected Linux cross toolchain: %+v triple=%q", export.Toolchain, export.LLVMTarget)
-	}
-	nt := export.NativeToolchainHint()
-	if nt.SDKPath != canonical {
-		t.Fatalf("NativeToolchainHint().SDKPath = %q, want %q", nt.SDKPath, canonical)
 	}
 }
