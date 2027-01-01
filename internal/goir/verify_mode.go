@@ -1,10 +1,10 @@
 package goir
 
 import (
+	"flag"
 	"os"
 	"strings"
 	"sync/atomic"
-	"testing"
 )
 
 var (
@@ -33,10 +33,17 @@ func VerifyEnabled() bool {
 	if ov := verifyOverride.Load(); ov != 0 {
 		return ov > 0
 	}
-	if testing.Testing() {
+	if runningUnderGoTest() {
 		return true
 	}
 	return envVerifyTruthy(os.Getenv("LLGO_VERIFY"))
+}
+
+// runningUnderGoTest detects `go test` binaries without importing "testing"
+// into production binaries. Go's generated testmain invokes testing.Init()
+// before TestMain/Test*, registering -test.v on flag.CommandLine lazily.
+func runningUnderGoTest() bool {
+	return flag.CommandLine != nil && flag.Lookup("test.v") != nil
 }
 
 func envVerifyTruthy(v string) bool {

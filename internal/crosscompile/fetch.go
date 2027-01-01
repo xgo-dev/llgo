@@ -20,32 +20,6 @@ import (
 
 const espClangLicenseFile = "XGo-LLVM-Apache-2.0-WITH-LLVM-exception.txt"
 
-// checkDownloadAndExtractWasiSDK downloads and extracts WASI SDK.
-func checkDownloadAndExtractWasiSDK(dir string) (wasiSdkRoot string, err error) {
-	wasiSdkRoot = filepath.Join(dir, wasiMacosSubdir)
-
-	// Check if already exists.
-	if _, err := os.Stat(wasiSdkRoot); err == nil {
-		return wasiSdkRoot, nil
-	}
-
-	// Lock the parent directory since extraction publishes into dir.
-	lockPath := dir + ".lock"
-	lockFile, err := acquireLock(lockPath)
-	if err != nil {
-		return "", fmt.Errorf("failed to acquire lock: %w", err)
-	}
-	defer releaseLock(lockFile)
-
-	// Double-check after acquiring lock.
-	if _, err := os.Stat(wasiSdkRoot); err == nil {
-		return wasiSdkRoot, nil
-	}
-
-	err = downloadAndExtractArchive(wasiSdkUrl, dir, "WASI SDK")
-	return wasiSdkRoot, err
-}
-
 // checkDownloadAndExtractESPClang downloads and extracts ESP Clang binaries and libraries.
 func checkDownloadAndExtractESPClang(baseURL, asset, expectedSHA256, dir string) error {
 	return checkDownloadAndExtractESPClangWithConfig(EnvConfig{}, baseURL, asset, expectedSHA256, dir, runtime.GOOS)

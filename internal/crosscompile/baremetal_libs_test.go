@@ -29,6 +29,39 @@ func TestBareMetalClangTripleNormalization(t *testing.T) {
 	}
 }
 
+func TestBareMetalArchAndArchiveNameHelpers(t *testing.T) {
+	archCases := []struct {
+		triple string
+		want   string
+	}{
+		{"arm64-apple-darwin", "aarch64"},
+		{"armv7-none-eabi", "arm"},
+		{"thumbv6m-unknown-unknown-eabi", "arm"},
+		{"mipsel-unknown-linux-gnu", "mips"},
+		{"riscv32-esp-elf", "riscv32"},
+		{"xtensa-esp32-elf", "xtensa"},
+	}
+	for _, tc := range archCases {
+		if got := getCanonicalArchName(tc.triple); got != tc.want {
+			t.Errorf("getCanonicalArchName(%q) = %q, want %q", tc.triple, got, tc.want)
+		}
+	}
+
+	libCases := []struct {
+		file string
+		want string
+	}{
+		{"libc-thumbv6m.a", "c-thumbv6m"},
+		{"libclang_builtins-xtensa.a", "clang_builtins-xtensa"},
+		{"custom.a", "custom"},
+	}
+	for _, tc := range libCases {
+		if got := ldFlagsFromFileName(tc.file); got != tc.want {
+			t.Errorf("ldFlagsFromFileName(%q) = %q, want %q", tc.file, got, tc.want)
+		}
+	}
+}
+
 func TestResolveBareMetalLibsNoOpGuards(t *testing.T) {
 	cfg := EnvConfig{CacheDir: t.TempDir()}
 
