@@ -268,3 +268,84 @@ done:
 		t.Fatalf("warm Plan9Asm output = %q, want %q", got, want)
 	}
 }
+
+// TestOverlaySingleFileEditInvalidatesOnlyTouchedPackage verifies that passing
+// -overlay with a 1-comment edit to one file invalidates only that package
+// instead of invalidating the entire build graph, while a semantic edit in an
+// overlaid dependency propagates cleanly to the built binary.
+func TestOverlaySingleFileEditInvalidatesOnlyTouchedPackage(t *testing.T) {
+	t.Parallel()
+	spec, _ := requireNativeToolchain(t)
+	drv := sharedTestDriver(t)
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	modDir := t.TempDir()
+
+	writeTestFile(t, modDir, "go.mod", "module example.com/ovinc\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "dep/dep.go", "package dep\n\nfunc Value() string { return \"orig\" }\n")
+	mainBody := "package main\n\nimport \"example.com/ovinc/dep\"\n\nfunc main() { println(dep.Value()) }\n"
+	writeTestFile(t, modDir, "main.go", mainBody)
+
+	binPath := filepath.Join(t.TempDir(), "ovinc")
+	baseCfg := build.Config{
+		Dir:        modDir,
+		CacheDir:   cacheDir,
+		OutputPath: binPath,
+		Target:     spec,
+		OptLevel:   build.OptO2,
+	}
+	resCold, _, err := drv.BuildWithMetrics(context.Background(), baseCfg, ".")
+	if err != nil {
+		t.Fatalf("cold build failed: %v", err)
+	}
+	if got := runNativeBinary(t, resCold.OutputPath); got != "orig" {
+		t.Fatalf("cold output = %q, want %q", got, "orig")
+	}
+
+	// Touch 1 comment in main.go via -overlay: only main should recompile.
+	touchedMain := filepath.Join(t.TempDir(), "main_comment.go")
+	if err := os.WriteFile(touchedMain, []byte(mainBody+"// overlay comment\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ovComment := filepath.Join(modDir, "overlay_comment.json")
+	if err := os.WriteFile(ovComment, []byte(fmt.Sprintf(`{"Replace": {"main.go": %q}}`, touchedMain)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ovCfg := baseCfg
+	ovCfg.OverlayFile = ovComment
+	resComment, mComment, err := drv.BuildWithMetrics(context.Background(), ovCfg, ".")
+	if err != nil {
+		t.Fatalf("comment overlay build failed: %v", err)
+	}
+	if mComment.PackagesCompiledStage2 != 1 {
+		t.Fatalf("1-comment -overlay edit compiled %d packages, want strictly 1 (main only)", mComment.PackagesCompiledStage2)
+	}
+	if !mComment.PlanCacheHit || mComment.DepSummariesDecoded != 0 {
+		t.Fatalf("1-comment -overlay edit expected PlanCacheHit=true and DepSummariesDecoded=0, got hit=%v decoded=%d",
+			mComment.PlanCacheHit, mComment.DepSummariesDecoded)
+	}
+	if got := runNativeBinary(t, resComment.OutputPath); got != "orig" {
+		t.Fatalf("comment overlay output = %q, want %q", got, "orig")
+	}
+
+	// Change dep/dep.go value via -overlay: must rebuild dep and update output.
+	touchedDep := filepath.Join(t.TempDir(), "dep_edit.go")
+	if err := os.WriteFile(touchedDep, []byte("package dep\n\nfunc Value() string { return \"overlaid\" }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ovDep := filepath.Join(modDir, "overlay_dep.json")
+	if err := os.WriteFile(ovDep, []byte(fmt.Sprintf(`{"Replace": {"dep/dep.go": %q}}`, touchedDep)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ovDepCfg := baseCfg
+	ovDepCfg.OverlayFile = ovDep
+	resDep, mDep, err := drv.BuildWithMetrics(context.Background(), ovDepCfg, ".")
+	if err != nil {
+		t.Fatalf("dep overlay build failed: %v", err)
+	}
+	if mDep.PackagesCompiledStage2 != 1 {
+		t.Fatalf("dep body -overlay edit compiled %d packages, want 1 (dep only)", mDep.PackagesCompiledStage2)
+	}
+	if got := runNativeBinary(t, resDep.OutputPath); got != "overlaid" {
+		t.Fatalf("dep overlay output = %q, want %q", got, "overlaid")
+	}
+}

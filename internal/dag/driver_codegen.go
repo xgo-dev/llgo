@@ -43,6 +43,8 @@ type pkgCodegenPlan struct {
 	asmKeys             [][32]byte
 	asmRefs             []ArtifactRef
 	wasmCallSigs        []string
+	waitGo              func(context.Context) error
+	abortGo             func()
 }
 
 type loweringTime struct {
@@ -192,21 +194,9 @@ func runBoundedTasks(ctx context.Context, maxParallel int, tasks []func(context.
 
 	var (
 		nextIdx  atomic.Int64
-		errMu    sync.Mutex
-		firstErr error
 		wg       sync.WaitGroup
+		errLatch = newDAGErrLatch(ctx, cancel)
 	)
-	setErr := func(err error) {
-		if err == nil {
-			return
-		}
-		errMu.Lock()
-		if firstErr == nil {
-			firstErr = err
-			cancel()
-		}
-		errMu.Unlock()
-	}
 
 	wg.Add(workers)
 	for range workers {
@@ -221,15 +211,15 @@ func runBoundedTasks(ctx context.Context, maxParallel int, tasks []func(context.
 					return
 				}
 				if err := tasks[idx](tCtx); err != nil {
-					setErr(err)
+					errLatch.Record(err)
 					return
 				}
 			}
 		}()
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return firstErr
+	if err := errLatch.Err(); err != nil {
+		return err
 	}
 	return ctx.Err()
 }
@@ -277,8 +267,8 @@ func (d *Driver) buildReachableCodegenActionsWithPool(
 	trace *traceRecorder,
 ) ([]Action, []pkgCodegenPlan) {
 	return d.buildCodegenActionsForIndices(
-		cfg, prep, diskCache, maxWorkers, midGuard, cpuSem, pkgAffinity, gcProf, coroMode,
-		baseCodegenCfg, backendOpts, counters, trace, nil, nil,
+		cfg, prep, diskCache, maxWorkers, nil, midGuard, cpuSem, pkgAffinity, gcProf, coroMode,
+		baseCodegenCfg, backendOpts, nil, counters, trace, nil, nil,
 	)
 }
 
@@ -287,6 +277,7 @@ func (d *Driver) buildCodegenActionsForIndices(
 	prep *preparedBuild,
 	diskCache *DiskCache,
 	maxWorkers int,
+	pendingPlansSem *prioritySem,
 	midGuard *prioritySem,
 	cpuSem *prioritySem,
 	pkgAffinity int,
@@ -294,6 +285,7 @@ func (d *Driver) buildCodegenActionsForIndices(
 	coroMode compiler.CoroMode,
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
+	onAsyncErr func(error),
 	counters *codegenCounters,
 	trace *traceRecorder,
 	existingPlans []pkgCodegenPlan,
@@ -307,13 +299,16 @@ func (d *Driver) buildCodegenActionsForIndices(
 	if indices != nil {
 		nTarget = len(indices)
 	}
-	actions := make([]Action, 0, nTarget*2)
+	actions := make([]Action, 0, nTarget*3)
 	workerCap := max(maxWorkers, 1)
 	if cpuSem == nil {
 		cpuSem = newPrioritySem(workerCap)
 	}
-	if midGuard == nil {
+	if midGuard == nil && !d.isExecCompiler() {
 		midGuard = newPrioritySem(midendGuardCap(workerCap))
+	}
+	if pendingPlansSem == nil {
+		pendingPlansSem = newPrioritySem(pendingPlanCap(workerCap))
 	}
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	var relTracker *pkgReleaseTracker
@@ -324,19 +319,21 @@ func (d *Driver) buildCodegenActionsForIndices(
 	addIndex := func(idx int) {
 		pPath := prep.reachableOrder[idx]
 		l2 := prep.l2ByPkg[pPath]
-		estBytes := estimatePkgCodegenWorkBytes(prep.nodeByPkg[pPath], l2, prep.effectiveOverlay)
+		plans[idx].pkgPath = pPath
+		memEstBytes := estimatePkgCodegenWorkBytes(prep.nodeByPkg[pPath], l2, prep.effectiveOverlay)
+		goWorkCost := estimateGoPkgCodegenWorkCost(prep.nodeByPkg[pPath], l2, prep.effectiveOverlay)
 
 		actions = append(actions, Action{
 			ID:       "midend:" + pPath,
 			Stage:    "midend",
 			Priority: PriorityMidEnd,
-			EstBytes: estBytes,
+			EstBytes: memEstBytes,
+			WorkCost: goWorkCost,
 			Run: func(runCtx context.Context) error {
 				if err := runCtx.Err(); err != nil {
 					return err
 				}
 				pl := &plans[idx]
-				pl.pkgPath = pPath
 				pkgShardOpts := resolvePkgShardOptsWithL2(d.shardOpts, pPath, prep.nodeByPkg[pPath], l2, prep.effectiveOverlay)
 				if pl.preObjKey == ([32]byte{}) {
 					pkgGC, gcErr := resolvePkgGCFlags(cfg, prep, pPath)
@@ -355,24 +352,15 @@ func (d *Driver) buildCodegenActionsForIndices(
 				}
 
 				if len(pl.goReady) == 0 && (cfg.ForceRebuild || !tryLoadCachedPkgObjs(prep, diskCache, pPath, needPCLN, pl, counters)) {
-					if err := d.compileGoPkgWithFlight(
+					if err := d.startGoPkgWithFlight(
 						runCtx, cfg, prep, diskCache, pl, pPath, pkgShardOpts, needPCLN,
-						workerCap, midGuard, cpuSem, gcProf, coroMode, backendOpts,
-						estBytes, pkgAffinity, counters, trace,
+						workerCap, pendingPlansSem, midGuard, cpuSem, gcProf, coroMode, backendOpts,
+						memEstBytes, goWorkCost, pkgAffinity, onAsyncErr, counters, trace,
 					); err != nil {
 						return err
 					}
 				}
 				relTracker.done(pPath)
-
-				if l2.hasAsm && !pl.asmHit {
-					if err := d.compileAsmPkgWithFlight(
-						runCtx, cfg, prep, diskCache, pl, pPath, l2, workerCap, cpuSem,
-						baseCodegenCfg, backendOpts, pkgAffinity, counters, trace,
-					); err != nil {
-						return err
-					}
-				}
 				return nil
 			},
 		})
@@ -380,13 +368,34 @@ func (d *Driver) buildCodegenActionsForIndices(
 		actions = append(actions, Action{
 			ID:       "codegen:" + pPath,
 			Stage:    "codegen",
-			Priority: PriorityCodegen,
-			EstBytes: estBytes,
+			Priority: PriorityFront,
+			EstBytes: 1,
+			WorkCost: goWorkCost,
 			Deps:     []string{"midend:" + pPath},
 			Run: func(sCtx context.Context) error {
+				if pl := &plans[idx]; pl.waitGo != nil {
+					return pl.waitGo(sCtx)
+				}
 				return sCtx.Err()
 			},
 		})
+
+		if l2.hasAsm && !plans[idx].asmHit {
+			asmWorkCost := estimatePkgAsmWorkBytes(prep.nodeByPkg[pPath], prep.effectiveOverlay)
+			actions = append(actions, Action{
+				ID:       "plan9asm:" + pPath,
+				Stage:    "plan9asm",
+				Priority: PriorityCodegen,
+				EstBytes: max(min(asmWorkCost, 16<<20), 4096),
+				WorkCost: asmWorkCost,
+				Run: func(runCtx context.Context) error {
+					return d.compileAsmPkgWithFlight(
+						runCtx, cfg, prep, diskCache, &plans[idx], pPath, l2, workerCap, cpuSem,
+						baseCodegenCfg, backendOpts, asmWorkCost, pkgAffinity, counters, trace,
+					)
+				},
+			})
+		}
 	}
 
 	if indices != nil {
@@ -534,13 +543,21 @@ func (d *Driver) compileReachableCGUs(
 	trace *traceRecorder,
 ) (map[string][]ArtifactRef, error) {
 	var midGuard *prioritySem
-	if pool := buildWorkerPoolFrom(ctx); pool != nil {
-		midGuard = pool.midGuard
+	if !d.isExecCompiler() {
+		if pool := buildWorkerPoolFrom(ctx); pool != nil {
+			midGuard = pool.midGuard
+		}
 	}
 	pkgAffinity := pkgAffinityFrom(ctx)
 	var counters codegenCounters
 	var plans []pkgCodegenPlan
 	var actions []Action
+
+	cgCtx, cgCancel := context.WithCancel(ctx)
+	defer cgCancel()
+	errLatch := newDAGErrLatch(ctx, cgCancel)
+	onAsyncErr := errLatch.Record
+	pendingPlansSem := newPrioritySem(pendingPlanCap(sched.maxWorkers))
 
 	if !cfg.ForceRebuild && len(prep.reachableOrder) > 0 {
 		probedPlans, missed, perr := d.probeCachedReachableCGUs(
@@ -552,24 +569,34 @@ func (d *Driver) compileReachableCGUs(
 		plans = probedPlans
 		if len(missed) > 0 {
 			actions, plans = d.buildCodegenActionsForIndices(
-				cfg, prep, diskCache, sched.maxWorkers, midGuard, codegenSem, pkgAffinity, gcProf, coroMode,
-				baseCodegenCfg, backendOpts, &counters, trace, plans, missed,
+				cfg, prep, diskCache, sched.maxWorkers, pendingPlansSem, midGuard, codegenSem, pkgAffinity, gcProf, coroMode,
+				baseCodegenCfg, backendOpts, onAsyncErr, &counters, trace, plans, missed,
 			)
 		}
 	} else {
-		actions, plans = d.buildReachableCodegenActionsWithPool(
-			cfg, prep, diskCache, sched.maxWorkers, midGuard, codegenSem, pkgAffinity, gcProf, coroMode,
-			baseCodegenCfg, backendOpts, &counters, trace,
+		actions, plans = d.buildCodegenActionsForIndices(
+			cfg, prep, diskCache, sched.maxWorkers, pendingPlansSem, midGuard, codegenSem, pkgAffinity, gcProf, coroMode,
+			baseCodegenCfg, backendOpts, onAsyncErr, &counters, trace, nil, nil,
 		)
 	}
 
 	if len(actions) > 0 {
-		// CPU concurrency across midend+lower and LLVM codegen is bounded by
-		// midGuard and cpuSem. Bound the DAG container scheduler so cpuSem
-		// keeps a compact LPT lookahead buffer without pinning excessive
-		// uncompiled ShardPlans in Go heap under low GOMAXPROCS.
-		cgSched := NewScheduler(sched.budget, codegenSchedulerWorkers(sched.maxWorkers))
-		if _, err := cgSched.Run(ctx, actions); err != nil {
+		// Lowering is decoupled from shard emission and backpressured by
+		// pendingPlansSem, midGuard, and cpuSem so the outer DAG dispatcher
+		// never stalls new lowers behind long-running LLVM shards.
+		cgSched := NewScheduler(sched.budget, min(codegenDAGWorkers(sched.maxWorkers), len(actions)))
+		_, runErr := cgSched.Run(cgCtx, actions)
+		// Record runErr before canceling cgCtx / aborting async flights so
+		// derived context.Canceled from unwinding shard workers never masks
+		// the root build error.
+		errLatch.Record(runErr)
+		cgCancel()
+		for i := range plans {
+			if plans[i].abortGo != nil {
+				plans[i].abortGo()
+			}
+		}
+		if err := errLatch.Err(); err != nil {
 			return nil, err
 		}
 	}
