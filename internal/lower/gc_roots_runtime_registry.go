@@ -233,6 +233,7 @@ var runtimeGCRootRegistry = map[string]RuntimeGCRootEntry{
 	"runtime.gcRootsBoot":               rtScannerAlias("runtime.gcScanAllRoots", "runtime.gcRootsPtr", "static dynamic-root registry backing gcRootsPtr walked by gcScanAllRoots"),
 	"runtime.gcRootsPtr":                rtScanner("runtime.gcScanAllRoots", "dynamic global root registry walked by gcScanAllRoots"),
 	"runtime.itabCache":                 rtScanner("runtime.gcScanAllRoots", "atomically published itab cache explicitly scanned via rtAtomicLoadPtr in gcScanAllRoots"),
+	"runtime.itabOverflowHead":          rtScanner("runtime.gcScanAllRoots", "atomically published itab cache overflow list explicitly shaded via rtAtomicLoadPtr in gcScanAllRoots"),
 	"runtime.jsEventG":                  rtScanner("runtime.gcScanJSEventGRootsImpl", "js/wasm event-loop runtime.g explicitly scanned via gcScanOneG in gcScanJSEventGRootsImpl"),
 	"runtime.reflectOffPtrs":            rtScanner("runtime.gcScanDynIfaceRootsImpl", "atomically published dynamic reflect-offset table scanned by gcScanDynIfaceRootsImpl"),
 	"runtime.rtAllGBoot":                rtScannerAlias("runtime.gcScanSchedRoots", "runtime.rtAllGPtr", "static goroutine table backing rtAllGPtr walked by gcScanSchedRoots"),

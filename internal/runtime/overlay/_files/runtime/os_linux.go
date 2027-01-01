@@ -179,17 +179,24 @@ func osSignalNanotime() int64 {
 }
 
 //go:nosplit
-func osWalltimeNs() int64 {
+func osWalltime() (sec int64, nsec int32) {
 	if rtDSimOn {
 		if ns, ok := dsimWalltimeNs(); ok {
-			return ns
+			s := ns / 1_000_000_000
+			return s, int32(ns - s*1_000_000_000)
 		}
 	}
 	var ts linuxTimespec
 	if !vdsoClockGettime(linuxClockRealtime, (*linuxTimespec)(linuxNoEscape(unsafe.Pointer(&ts)))) {
 		rawSyscall5(sysNrClockGettime, linuxClockRealtime, uintptr(unsafe.Pointer(&ts)), 0, 0, 0)
 	}
-	return int64(ts.sec)*1_000_000_000 + int64(ts.nsec)
+	return int64(ts.sec), int32(ts.nsec)
+}
+
+//go:nosplit
+func osWalltimeNs() int64 {
+	sec, nsec := osWalltime()
+	return sec*1_000_000_000 + int64(nsec)
 }
 
 func osGetRandom(dst *byte, n uintptr) {

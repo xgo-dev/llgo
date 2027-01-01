@@ -628,6 +628,9 @@ func gcScanAllRoots() {
 			}
 		}
 	}
+	if p := rtAtomicLoadPtr(&itabOverflowHead); p != nil {
+		gcShade(p)
+	}
 	gcScanDynIfaceRoots()
 	gcScanTypelinkRoots()
 	gcScanReflectRoots()
@@ -655,8 +658,11 @@ func gcScanAllRoots() {
 				gcShade(unsafe.Pointer(w.addr))
 			}
 		}
-		if w := rtNotifyTable[i]; w != nil {
+		for w := rtNotifyTable[i]; w != nil; w = w.next {
 			gcShade(unsafe.Pointer(w))
+			if w.list != nil {
+				gcShade(w.list)
+			}
 		}
 	}
 	if gcPoolCleanup != nil {

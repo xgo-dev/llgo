@@ -209,8 +209,7 @@ const (
 	gParkWaiting uint32 = 2
 	gParkWoken   uint32 = 3
 
-	// Non-atomic owner-only g.flags bits (atomic state stays in isolated
-	// 4-byte uint32 slots and immutable role in its own uint8).
+	// Non-atomic owner-only g.flags bits (atomic state stays in uint32 slots).
 	gFlagParked          uint32 = 1 << 0
 	gFlagGoexitPending   uint32 = 1 << 1
 	gFlagGoexitForceKill uint32 = 1 << 2
@@ -222,7 +221,8 @@ const (
 	gFlagHasCachedSelect uint32 = 1 << 8
 	gFlagCachedSelectUse uint32 = 1 << 9
 	gFlagNeedWorkerM     uint32 = 1 << 10
-	gFlagResetSlowMask   uint32 = gFlagHasArg | gFlagInlineSudog | gFlagInlineLeaf | gFlagInlineSema | gFlagHasCachedSelect | gFlagCachedSelectUse
+	gFlagInlineNotify    uint32 = 1 << 11
+	gFlagResetSlowMask   uint32 = gFlagHasArg | gFlagInlineSudog | gFlagInlineLeaf | gFlagInlineSema | gFlagInlineNotify | gFlagHasCachedSelect | gFlagCachedSelectUse
 
 	waitReasonZero       uint8 = 0
 	waitReasonChanSend   uint8 = 1

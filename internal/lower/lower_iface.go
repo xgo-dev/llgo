@@ -149,10 +149,7 @@ func (fl *funcLowerer) lowerMakeIface(v goir.Value) error {
 				}
 				isEface := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, isEfaceVal, "")
 				rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, reflectdata.TypeSymbol(fl.pl.pkg.PkgPath(), dstT))
-				tabPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.assertI2ITab", rttiPtr, isEface, srcTab)
-				fl.setValDebug(tabPtr, v)
-				fl.markSafepoint(tabPtr, nil)
-				fl.wrapDeferInvokeIfNeeded(tabPtr)
+				tabPtr = fl.emitCachedAssertI2ITab(rttiPtr, isEface, isEfaceVal, srcTab, v)
 				// Trap cleanly via runtime.panicAssert if a non-nil interface fails
 				// I2I conversion instead of returning a nil itab that later SIGSEGVs.
 				nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
@@ -341,14 +338,7 @@ func (fl *funcLowerer) lowerTypeAssert(v goir.Value) error {
 			i1 := fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, 0, "", z, outTab)
 			outIface = fl.lirFn.AddValue(fl.curBlk, lir.OpInsertValue, fl.tl.ifaceHdrT, int64(fl.tl.ifaceDataFieldIdx), "", i1, data)
 		} else {
-			outTab := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.assertI2ITab", rttiPtr, isEface, tab)
-			fl.markSafepoint(outTab, nil)
-			if fl.hasDefer {
-				bNorm := fl.lirFn.AddBlock()
-				bLPad := fl.getSharedDeferLPad()
-				fl.lirFn.SetBlock(fl.curBlk, lir.BlockInvoke, []ssa.ValueID{outTab}, []ssa.BlockID{bNorm, bLPad})
-				fl.curBlk = bNorm
-			}
+			outTab := fl.emitCachedAssertI2ITab(rttiPtr, isEface, isEfaceVal, tab, v)
 			nullPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
 			ok = fl.lirFn.AddValue(fl.curBlk, lir.OpICmp, fl.tl.i1T, lir.ICmpNE, "", outTab, nullPtr)
 			z := fl.lirFn.AddValue(fl.curBlk, lir.OpConstZero, fl.tl.ifaceHdrT, 0, "")
