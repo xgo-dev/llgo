@@ -8,6 +8,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/linker"
+	"github.com/xgo-dev/llgo/packages"
 )
 
 func TestBuildCacheNonMainPackages(t *testing.T) {
@@ -171,6 +172,93 @@ func Square(x int) int {
 		members, err := linker.InspectArchiveMembers(outPath)
 		if err != nil || len(members) == 0 {
 			t.Fatalf("LTO archive %s invalid: members=%v err=%v", outPath, members, err)
+		}
+	})
+
+	t.Run("FilteredPreloadedSubgraphAndMultiCGoPreamble", func(t *testing.T) {
+		modDir := t.TempDir()
+		writeUnitFile(t, modDir, "go.mod", "module example.com/mixedgraph\n\ngo 1.24\n")
+		writeUnitFile(t, modDir, "cmd/app/main.go", `package main
+
+import "fmt"
+
+func main() {
+	fmt.Println("app")
+}
+`)
+		writeUnitFile(t, modDir, "lib/a.go", `package lib
+
+/*
+int lib_add_a(int x) { return x + 10; }
+*/
+import "C"
+
+func AddA(x int) int { return int(C.lib_add_a(C.int(x))) }
+`)
+		writeUnitFile(t, modDir, "lib/b.go", `package lib
+
+/*
+int lib_add_b(int x) { return x + 20; }
+*/
+import "C"
+
+func AddB(x int) int { return int(C.lib_add_b(C.int(x))) }
+`)
+		cfg := build.Config{
+			Dir:      modDir,
+			OptLevel: build.OptO0,
+			CacheDir: sharedPkgCache(t),
+		}
+		fullGraph, err := drv.LoadPackageGraph(cfg, "./...")
+		if err != nil {
+			t.Fatalf("LoadPackageGraph: %v", err)
+		}
+		libGraph, err := drv.LoadPackageGraph(cfg, "./lib")
+		if err != nil {
+			t.Fatalf("LoadPackageGraph(./lib): %v", err)
+		}
+		wantLoaded := 0
+		for _, n := range libGraph.Nodes {
+			if n != nil && n.PkgPath != "unsafe" {
+				wantLoaded++
+			}
+		}
+		if wantLoaded == 0 || wantLoaded >= len(fullGraph.Nodes)/2 {
+			t.Fatalf("unexpected fixture graph sizes: lib=%d full=%d", wantLoaded, len(fullGraph.Nodes))
+		}
+		var libRoot *packages.GraphNode
+		for _, r := range fullGraph.Roots {
+			if r != nil && r.Name == "lib" {
+				libRoot = r
+				break
+			}
+		}
+		if libRoot == nil {
+			t.Fatalf("expected lib root in %+v", fullGraph.Roots)
+		}
+		// Pass a filtered single-root view sharing fullGraph.Nodes (which also
+		// holds cmd/app and fmt); BuildNonMainPackages must prune to lib's subgraph.
+		filtered := &packages.Graph{
+			Roots: []*packages.GraphNode{libRoot},
+			Nodes: fullGraph.Nodes,
+		}
+		outCfg := cfg
+		outCfg.OutputPath = "lib.a"
+		m, err := drv.BuildNonMainPackages(t.Context(), outCfg, filtered, "./...")
+		if err != nil {
+			t.Fatalf("BuildNonMainPackages(filtered): %v", err)
+		}
+		if m.PackagesLoaded != wantLoaded {
+			t.Fatalf("filtered single-root build loaded %d packages, want %d (lib-only; full graph has %d nodes)",
+				m.PackagesLoaded, wantLoaded, len(fullGraph.Nodes))
+		}
+		members, err := linker.InspectArchiveMembers(filepath.Join(modDir, "lib.a"))
+		if err != nil {
+			t.Fatalf("InspectArchiveMembers(lib.a): %v", err)
+		}
+		// Expect at least 3 members: Go CGU + 2 separate CGo preamble units.
+		if len(members) < 3 {
+			t.Fatalf("expected >=3 archive members (Go + 2 CGo preambles), got %d: %v", len(members), members)
 		}
 	})
 }

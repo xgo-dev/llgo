@@ -133,36 +133,59 @@ func runInstall(preWorkDir string, args []string, stderr io.Writer) int {
 		return 1
 	}
 
-	var binDir string
-	needBinDir := false
+	var installable, nonMain []*packages.GraphNode
 	for _, root := range graph.Roots {
-		if root != nil && (root.Name == "main" || cfg.Mode != build.ModeExe) {
-			needBinDir = true
-			break
+		if root == nil {
+			continue
+		}
+		if root.Name == "main" || cfg.Mode != build.ModeExe {
+			installable = append(installable, root)
+		} else {
+			nonMain = append(nonMain, root)
 		}
 	}
-	if needBinDir {
+	if len(installable) == 0 && len(nonMain) == 0 {
+		fmt.Fprintln(stderr, "llgo install: pattern matched zero packages")
+		return 1
+	}
+
+	var binDir string
+	if len(installable) > 0 {
 		binDir, err = resolveInstallBinDir(cfg.Target)
 		if err != nil {
 			fmt.Fprintf(stderr, "llgo install: %v\n", err)
 			return 1
 		}
+	}
+
+	ctx := context.Background()
+	if len(nonMain) > 0 {
+		nonMainGraph := &packages.Graph{
+			Roots: nonMain,
+			Nodes: graph.Nodes,
+		}
+		nonMainCfg := cfg
+		nonMainCfg.OutputPath = ""
+		metrics, err := drv.BuildNonMainPackages(ctx, nonMainCfg, nonMainGraph, patterns...)
+		if err != nil {
+			fmt.Fprintf(stderr, "llgo install: %v\n", err)
+			return 1
+		}
+		if fl.verbose {
+			printMetrics(stderr, metrics)
+		}
+	}
+
+	if len(installable) > 0 {
 		if err := os.MkdirAll(binDir, 0o755); err != nil {
 			fmt.Fprintf(stderr, "llgo install: create %s: %v\n", binDir, err)
 			return 1
 		}
-	}
-
-	ctx := context.Background()
-	for _, root := range graph.Roots {
-		if root == nil {
-			continue
-		}
-		pkgPatterns := []string{root.Dir}
-		if root.ID == "command-line-arguments" {
-			pkgPatterns = patterns
-		}
-		if root.Name == "main" || cfg.Mode != build.ModeExe {
+		for _, root := range installable {
+			pkgPatterns := []string{root.Dir}
+			if root.ID == "command-line-arguments" {
+				pkgPatterns = patterns
+			}
 			pkgCfg := cfg
 			pkgCfg.OutputPath = filepath.Join(binDir, installBinaryName(root, cfg.Target, patterns))
 			if _, err := drv.Build(ctx, pkgCfg, pkgPatterns...); err != nil {
@@ -172,13 +195,6 @@ func runInstall(preWorkDir string, args []string, stderr io.Writer) int {
 			if fl.verbose {
 				printMetrics(stderr, drv.LastMetrics())
 			}
-			continue
-		}
-		if _, metrics, err := drv.InspectPackages(ctx, cfg, false, pkgPatterns...); err != nil {
-			fmt.Fprintf(stderr, "llgo install: %v\n", err)
-			return 1
-		} else if fl.verbose {
-			printMetrics(stderr, metrics)
 		}
 	}
 	return 0

@@ -70,10 +70,7 @@ func (d *Driver) BuildNonMainPackages(
 		PlanCacheHit:  true,
 	}
 	for i, root := range roots {
-		sub := preloaded
-		if len(roots) > 1 {
-			sub = subgraphForRoot(preloaded, root)
-		}
+		sub := subgraphForRoot(preloaded, root)
 		m, berr := d.buildSingleNonMainRoot(ctx, cfg, sub, outPaths[i], patterns)
 		if berr != nil {
 			return agg, berr
@@ -250,11 +247,11 @@ func (d *Driver) buildSingleNonMainRoot(
 		if l2 != nil && l2.cgoMeta != nil {
 			cm = l2.cgoMeta
 			if len(cm.companionC) > 0 {
-				compRef, cerr := d.getOrBuildCgoPreambleObject(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, forceNativeNoLTO)
+				compRefs, cerr := d.getOrBuildCgoPreambleObjects(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, forceNativeNoLTO)
 				if cerr != nil {
 					return metrics, cerr
 				}
-				nativeRefsByPkg[pkgPath] = append(nativeRefsByPkg[pkgPath], compRef)
+				nativeRefsByPkg[pkgPath] = append(nativeRefsByPkg[pkgPath], compRefs...)
 			}
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
