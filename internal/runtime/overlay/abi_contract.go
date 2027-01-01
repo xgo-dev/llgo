@@ -60,6 +60,7 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "checkSliceBounds", Category: "eh_checks"},
 		{Name: "panicBoundsCode", Category: "eh_checks"},
 		{Name: "panicdivide", Category: "eh_checks"},
+		{Name: "panicoverflow", Category: "eh_checks"},
 		{Name: "panicshift", Category: "eh_checks"},
 		{Name: "panicSliceConvert", Category: "eh_checks"},
 		{Name: "panicunsafeslicelen", Category: "eh_checks"},

@@ -288,6 +288,7 @@ func ClassifyFlags(cguID, sym string) uint32 {
 		"runtime.checkBounds",
 		"runtime.checkSliceBounds",
 		"runtime.panicdivide",
+		"runtime.panicoverflow",
 		"runtime.panicshift",
 		"runtime.panicSliceConvert",
 		"runtime.panicunsafeslicelen",

@@ -194,21 +194,9 @@ func runBoundedTasks(ctx context.Context, maxParallel int, tasks []func(context.
 
 	var (
 		nextIdx  atomic.Int64
-		errMu    sync.Mutex
-		firstErr error
 		wg       sync.WaitGroup
+		errLatch = newDAGErrLatch(ctx, cancel)
 	)
-	setErr := func(err error) {
-		if err == nil {
-			return
-		}
-		errMu.Lock()
-		if firstErr == nil {
-			firstErr = err
-			cancel()
-		}
-		errMu.Unlock()
-	}
 
 	wg.Add(workers)
 	for range workers {
@@ -223,15 +211,15 @@ func runBoundedTasks(ctx context.Context, maxParallel int, tasks []func(context.
 					return
 				}
 				if err := tasks[idx](tCtx); err != nil {
-					setErr(err)
+					errLatch.Record(err)
 					return
 				}
 			}
 		}()
 	}
 	wg.Wait()
-	if firstErr != nil {
-		return firstErr
+	if err := errLatch.Err(); err != nil {
+		return err
 	}
 	return ctx.Err()
 }
@@ -567,21 +555,8 @@ func (d *Driver) compileReachableCGUs(
 
 	cgCtx, cgCancel := context.WithCancel(ctx)
 	defer cgCancel()
-	var (
-		asyncErrMu    sync.Mutex
-		firstAsyncErr error
-	)
-	onAsyncErr := func(err error) {
-		if err == nil {
-			return
-		}
-		asyncErrMu.Lock()
-		if firstAsyncErr == nil {
-			firstAsyncErr = err
-			cgCancel()
-		}
-		asyncErrMu.Unlock()
-	}
+	errLatch := newDAGErrLatch(ctx, cgCancel)
+	onAsyncErr := errLatch.Record
 	pendingPlansSem := newPrioritySem(pendingPlanCap(sched.maxWorkers))
 
 	if !cfg.ForceRebuild && len(prep.reachableOrder) > 0 {
@@ -611,20 +586,18 @@ func (d *Driver) compileReachableCGUs(
 		// never stalls new lowers behind long-running LLVM shards.
 		cgSched := NewScheduler(sched.budget, min(codegenDAGWorkers(sched.maxWorkers), len(actions)))
 		_, runErr := cgSched.Run(cgCtx, actions)
+		// Record runErr before canceling cgCtx / aborting async flights so
+		// derived context.Canceled from unwinding shard workers never masks
+		// the root build error.
+		errLatch.Record(runErr)
 		cgCancel()
 		for i := range plans {
 			if plans[i].abortGo != nil {
 				plans[i].abortGo()
 			}
 		}
-		asyncErrMu.Lock()
-		aerr := firstAsyncErr
-		asyncErrMu.Unlock()
-		if aerr != nil {
-			return nil, aerr
-		}
-		if runErr != nil {
-			return nil, runErr
+		if err := errLatch.Err(); err != nil {
+			return nil, err
 		}
 	}
 

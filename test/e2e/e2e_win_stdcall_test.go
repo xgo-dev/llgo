@@ -144,8 +144,8 @@ func main() {
 	}), "main")
 	for _, want := range []string{
 		`declare x86_stdcallcc i32 @WinRegisterCb(ptr, i32)`,
-		`invoke x86_stdcallcc i32 @WinRegisterCb(ptr @"main.goPairHandler$ctram.stdcall"`,
-		`invoke x86_stdcallcc i64 (i32, ptr)`,
+		`call x86_stdcallcc i32 @WinRegisterCb(ptr @"main.goPairHandler$ctram.stdcall"`,
+		`call x86_stdcallcc i64 (i32, ptr)`,
 		`define internal x86_stdcallcc i64 @"main.goPairHandler$ctram.stdcall"(i32 %p0, ptr byval([8 x i8]) align 4 %p1)`,
 		`define x86_stdcallcc void @WinExportSRet(ptr sret([24 x i8]) align 8 %p0, i32 %p1, ptr byval([24 x i8]) align 4 %p2)`,
 	} {

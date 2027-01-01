@@ -147,6 +147,10 @@ func panicdivide() {
 	rtRuntimeErrorPanic("integer divide by zero")
 }
 
+func panicoverflow() {
+	rtRuntimeErrorPanic("integer overflow")
+}
+
 func panicshift() {
 	rtRuntimeErrorPanic("negative shift amount")
 }
