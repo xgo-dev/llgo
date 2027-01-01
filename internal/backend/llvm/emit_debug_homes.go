@@ -150,18 +150,18 @@ func (e *emitter) setupO0ParamHomes(fs *funcState, fds *funcDebugState, addrTake
 	if len(fds.paramHomes) == 0 {
 		return nil
 	}
-	bid := fs.fn.EntryBlock()
-	for bi := 0; bi < fs.fn.NumBlocks(); bi++ {
-		b := fs.fn.Block(bid)
-		for vi := 0; vi < b.NumValues(); vi++ {
-			v := fs.fn.Value(b.ValueID(vi))
-			if v.Op != lir.OpPhi || fs.isInlineVal[int(v.ID)] {
+	fn := fs.fn
+	for bi := range fn.NumBlocks() {
+		bid := lir.BlockID(bi)
+		for vi := range fn.BlockNumValues(bid) {
+			vid := fn.BlockValueID(bid, vi)
+			if fn.ValOp(vid) != lir.OpPhi || fs.isSkipEmitVal(vid) {
 				continue
 			}
-			for k := 0; k < v.NumArgs(); k++ {
-				argID := int(v.ArgID(k))
+			for k := range fn.NumValueArgs(vid) {
+				argID := int(fn.ValueArg(vid, k))
 				if h, ok := fds.paramHomes[argID]; ok && h.needsReload {
-					pred := int(b.Pred(k))
+					pred := int(fn.BlockPred(bid, k))
 					if fds.phiParamReloads == nil {
 						fds.phiParamReloads = make(map[int][]int)
 						fds.phiReloadName = make(map[uint64]string)
@@ -174,7 +174,6 @@ func (e *emitter) setupO0ParamHomes(fs *funcState, fds *funcDebugState, addrTake
 				}
 			}
 		}
-		bid++
 	}
 	for pred := range fds.phiParamReloads {
 		slices.Sort(fds.phiParamReloads[pred])
@@ -188,15 +187,16 @@ func (e *emitter) setupO0LocalHomes(fs *funcState, fds *funcDebugState) error {
 			continue
 		}
 		vid := int(dv.ValueID)
-		if vid >= fs.fn.NumValues() || fs.isHoistedAlloca[vid] || fs.isInvokeCtrl[vid] {
+		if vid >= fs.fn.NumValues() || fs.isHoistedAllocaVal(dv.ValueID) || fs.isInvokeCtrlVal(dv.ValueID) {
 			continue
 		}
-		lv := fs.fn.Value(dv.ValueID)
-		kind := lv.Type().Kind()
-		if lv.Op == lir.OpParam || kind == lir.PhysVoid || lv.Type().Size() == 0 {
+		var lv lir.Value
+		fs.fn.FillValue(dv.ValueID, &lv)
+		kind := e.cgu.Type(lv.TypeID).Kind()
+		if lv.Op == lir.OpParam || kind == lir.PhysVoid || e.cgu.Type(lv.TypeID).Size() == 0 {
 			continue
 		}
-		if fs.isInlineVal[vid] && kind != lir.PhysStruct && kind != lir.PhysArray {
+		if fs.isSkipEmitVal(dv.ValueID) && kind != lir.PhysStruct && kind != lir.PhysArray {
 			continue
 		}
 		if _, exists := fds.localHomes[vid]; exists {

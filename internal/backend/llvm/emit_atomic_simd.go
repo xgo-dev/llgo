@@ -9,8 +9,9 @@ import (
 )
 
 func (e *emitter) emitAtomicLoad(fs *funcState, v *lir.Value) error {
-	if v.NumArgs() != 1 {
-		return fmt.Errorf("llvm: %s %s OpAtomicLoad requires 1 arg, got %d", fs.fn.Spec.Sym, v, v.NumArgs())
+	fn := fs.fn
+	if fn.NumValueArgs(v.ID) != 1 {
+		return fmt.Errorf("llvm: %s %s OpAtomicLoad requires 1 arg, got %d", fn.Spec.Sym, v, fn.NumValueArgs(v.ID))
 	}
 	tyStr, err := e.llvmType(v.TypeID)
 	if err != nil {
@@ -18,65 +19,69 @@ func (e *emitter) emitAtomicLoad(fs *funcState, v *lir.Value) error {
 	}
 	ord, err := atomicOrderLLVMName(AtomicOrdering(v.AuxInt & 0xFF))
 	if err != nil {
-		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+		return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
 	}
-	align := validAlign(0, DecodeAlignFlag(v.Flags), v.Type().Align())
+	align := validAlign(0, DecodeAlignFlag(v.Flags), e.cgu.Type(v.TypeID).Align())
 	e.out.WriteString("  ")
-	e.out.WriteString(fs.valExpr[int(v.ID)])
+	e.writeValDef(fs, v.ID)
 	e.out.WriteString(" = load atomic ")
 	if v.Flags&FlagVolatile != 0 {
 		e.out.WriteString("volatile ")
 	}
 	e.out.WriteString(tyStr)
 	e.out.WriteString(", ptr ")
-	e.out.WriteString(fs.valExpr[int(v.Arg(0).ID)])
+	e.writeVal(fs, fn.ValueArg(v.ID, 0))
 	e.out.WriteByte(' ')
 	e.out.WriteString(ord)
 	e.out.WriteString(", align ")
-	e.out.WriteString(strconv.FormatInt(align, 10))
+	e.out.WriteInt(align)
 	e.out.WriteByte('\n')
 	return nil
 }
 
 func (e *emitter) emitAtomicStore(fs *funcState, v *lir.Value) error {
-	if v.NumArgs() != 2 {
-		return fmt.Errorf("llvm: %s %s OpAtomicStore requires 2 args, got %d", fs.fn.Spec.Sym, v, v.NumArgs())
+	fn := fs.fn
+	if fn.NumValueArgs(v.ID) != 2 {
+		return fmt.Errorf("llvm: %s %s OpAtomicStore requires 2 args, got %d", fn.Spec.Sym, v, fn.NumValueArgs(v.ID))
 	}
-	dst := v.Arg(0)
-	val := v.Arg(1)
-	valTy, err := e.llvmType(val.TypeID)
+	dstID := fn.ValueArg(v.ID, 0)
+	valID := fn.ValueArg(v.ID, 1)
+	valTyID := fn.ValTypeID(valID)
+	valTy, err := e.llvmType(valTyID)
 	if err != nil {
 		return err
 	}
 	ord, err := atomicOrderLLVMName(AtomicOrdering(v.AuxInt & 0xFF))
 	if err != nil {
-		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+		return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
 	}
-	align := validAlign(0, DecodeAlignFlag(v.Flags), val.Type().Align())
+	align := validAlign(0, DecodeAlignFlag(v.Flags), e.cgu.Type(valTyID).Align())
 	e.out.WriteString("  store atomic ")
 	if v.Flags&FlagVolatile != 0 {
 		e.out.WriteString("volatile ")
 	}
 	e.out.WriteString(valTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(fs.valExpr[int(val.ID)])
+	e.writeVal(fs, valID)
 	e.out.WriteString(", ptr ")
-	e.out.WriteString(fs.valExpr[int(dst.ID)])
+	e.writeVal(fs, dstID)
 	e.out.WriteByte(' ')
 	e.out.WriteString(ord)
 	e.out.WriteString(", align ")
-	e.out.WriteString(strconv.FormatInt(align, 10))
+	e.out.WriteInt(align)
 	e.out.WriteByte('\n')
 	return nil
 }
 
 func (e *emitter) emitAtomicRMW(fs *funcState, v *lir.Value) error {
-	if v.NumArgs() != 2 {
-		return fmt.Errorf("llvm: %s %s OpAtomicRMW requires 2 args, got %d", fs.fn.Spec.Sym, v, v.NumArgs())
+	fn := fs.fn
+	if fn.NumValueArgs(v.ID) != 2 {
+		return fmt.Errorf("llvm: %s %s OpAtomicRMW requires 2 args, got %d", fn.Spec.Sym, v, fn.NumValueArgs(v.ID))
 	}
-	dst := v.Arg(0)
-	val := v.Arg(1)
-	valTy, err := e.llvmType(val.TypeID)
+	dstID := fn.ValueArg(v.ID, 0)
+	valID := fn.ValueArg(v.ID, 1)
+	valTyID := fn.ValTypeID(valID)
+	valTy, err := e.llvmType(valTyID)
 	if err != nil {
 		return err
 	}
@@ -94,74 +99,80 @@ func (e *emitter) emitAtomicRMW(fs *funcState, v *lir.Value) error {
 		opEnum, ordEnum = UnpackAtomicRMW(v.AuxInt)
 		rmwName, err = atomicRMWLLVMName(opEnum)
 		if err != nil {
-			return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+			return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
 		}
 	}
 	ordName, err := atomicOrderLLVMName(ordEnum)
 	if err != nil {
-		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+		return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
 	}
-	align := validAlign(0, DecodeAlignFlag(v.Flags), val.Type().Align())
+	align := validAlign(0, DecodeAlignFlag(v.Flags), e.cgu.Type(valTyID).Align())
 
 	e.out.WriteString("  ")
-	e.out.WriteString(fs.valExpr[int(v.ID)])
+	e.writeValDef(fs, v.ID)
 	e.out.WriteString(" = atomicrmw ")
 	if v.Flags&FlagVolatile != 0 {
 		e.out.WriteString("volatile ")
 	}
 	e.out.WriteString(rmwName)
 	e.out.WriteString(" ptr ")
-	e.out.WriteString(fs.valExpr[int(dst.ID)])
+	e.writeVal(fs, dstID)
 	e.out.WriteString(", ")
 	e.out.WriteString(valTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(fs.valExpr[int(val.ID)])
+	e.writeVal(fs, valID)
 	e.out.WriteByte(' ')
 	e.out.WriteString(ordName)
 	e.out.WriteString(", align ")
-	e.out.WriteString(strconv.FormatInt(align, 10))
+	e.out.WriteInt(align)
 	e.out.WriteByte('\n')
 	return nil
 }
 
 func (e *emitter) emitAtomicCmpXchg(fs *funcState, v *lir.Value) error {
-	if v.NumArgs() != 3 {
-		return fmt.Errorf("llvm: %s %s OpAtomicCmpXchg requires 3 args (ptr, cmp, new), got %d", fs.fn.Spec.Sym, v, v.NumArgs())
+	fn := fs.fn
+	if fn.NumValueArgs(v.ID) != 3 {
+		return fmt.Errorf("llvm: %s %s OpAtomicCmpXchg requires 3 args (ptr, cmp, new), got %d", fn.Spec.Sym, v, fn.NumValueArgs(v.ID))
 	}
-	dst := v.Arg(0)
-	cmpVal := v.Arg(1)
-	newVal := v.Arg(2)
-	valTy, err := e.llvmType(cmpVal.TypeID)
+	dstID := fn.ValueArg(v.ID, 0)
+	cmpID := fn.ValueArg(v.ID, 1)
+	newID := fn.ValueArg(v.ID, 2)
+	cmpTyID := fn.ValTypeID(cmpID)
+	valTy, err := e.llvmType(cmpTyID)
 	if err != nil {
 		return err
 	}
 	succOrd, failOrd := UnpackCmpXchgOrder(v.AuxInt)
 	if err := ValidateCmpXchgOrder(succOrd, failOrd); err != nil {
-		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+		return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
 	}
 	succName, err := atomicOrderLLVMName(succOrd)
 	if err != nil {
-		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+		return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
 	}
 	failName, err := atomicOrderLLVMName(failOrd)
 	if err != nil {
-		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+		return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
 	}
-	align := validAlign(0, DecodeAlignFlag(v.Flags), cmpVal.Type().Align())
+	align := validAlign(0, DecodeAlignFlag(v.Flags), e.cgu.Type(cmpTyID).Align())
 
 	// LLVM cmpxchg always returns { T, i1 }. Support LIR result types:
 	// - PhysVoid: discard result (emit only the cmpxchg instruction)
-	// - PhysStruct ({ T, i1 }): emit directly into %vN
+	// - PhysStruct ({ T, i1 }): emit directly into v.ID
 	// - PhysI1 (bool succeeded): extract field 1
 	// - Scalar matching T (old value): extract field 0
-	resKind := v.Type().Kind()
+	resKind := e.cgu.Type(v.TypeID).Kind()
 	extractIdx := -1
-	rawName := fs.valExpr[int(v.ID)]
+	var rawName string
 	switch resKind {
 	case lir.PhysVoid:
 		rawName = ""
+		if fs.unnamed {
+			// LLVM cmpxchg returns { T, i1 } and implicitly consumes an unnamed slot even when discarded.
+			fs.emittedSlot++
+		}
 	case lir.PhysStruct:
-		// emit directly into %vN
+		rawName = e.valDefString(fs, v.ID)
 	case lir.PhysI1:
 		extractIdx = 1
 		rawName = fs.nextTmp("cx")
@@ -183,26 +194,26 @@ func (e *emitter) emitAtomicCmpXchg(fs *funcState, v *lir.Value) error {
 		e.out.WriteString("volatile ")
 	}
 	e.out.WriteString("ptr ")
-	e.out.WriteString(fs.valExpr[int(dst.ID)])
+	e.writeVal(fs, dstID)
 	e.out.WriteString(", ")
 	e.out.WriteString(valTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(fs.valExpr[int(cmpVal.ID)])
+	e.writeVal(fs, cmpID)
 	e.out.WriteString(", ")
 	e.out.WriteString(valTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(fs.valExpr[int(newVal.ID)])
+	e.writeVal(fs, newID)
 	e.out.WriteByte(' ')
 	e.out.WriteString(succName)
 	e.out.WriteByte(' ')
 	e.out.WriteString(failName)
 	e.out.WriteString(", align ")
-	e.out.WriteString(strconv.FormatInt(align, 10))
+	e.out.WriteInt(align)
 	e.out.WriteByte('\n')
 
 	if extractIdx >= 0 {
 		e.out.WriteString("  ")
-		e.out.WriteString(fs.valExpr[int(v.ID)])
+		e.writeValDef(fs, v.ID)
 		e.out.WriteString(" = extractvalue { ")
 		e.out.WriteString(valTy)
 		e.out.WriteString(", i1 } ")
@@ -249,14 +260,16 @@ func (e *emitter) emitHWIntrinsic(fs *funcState, v *lir.Value) error {
 	var immArgs []bool
 
 	appendArgs := func() error {
-		for i := 0; i < v.NumArgs(); i++ {
-			a := v.Arg(i)
-			at, err := e.llvmType(a.TypeID)
+		fn := fs.fn
+		nArgs := fn.NumValueArgs(v.ID)
+		for i := 0; i < nArgs; i++ {
+			aID := fn.ValueArg(v.ID, i)
+			at, err := e.llvmType(fn.ValTypeID(aID))
 			if err != nil {
 				return err
 			}
 			paramTys = append(paramTys, at)
-			argStrs = append(argStrs, at+" "+fs.valExpr[int(a.ID)])
+			argStrs = append(argStrs, at+" "+e.valExprString(fs, aID))
 			immArgs = append(immArgs, false)
 		}
 		return nil
@@ -332,14 +345,14 @@ func (e *emitter) emitHWIntrinsic(fs *funcState, v *lir.Value) error {
 	e.registerIntrinsic(sym, retTy, paramTys, immArgs)
 
 	e.out.WriteString("  ")
-	if v.Type().Kind() != lir.PhysVoid {
-		e.out.WriteString(fs.valExpr[int(v.ID)])
+	if e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid {
+		e.writeValDef(fs, v.ID)
 		e.out.WriteString(" = ")
 	}
 	e.out.WriteString("call ")
 	e.out.WriteString(retTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(quoteSym(sym))
+	e.writeQuoteSym(sym)
 	e.out.WriteByte('(')
 	e.out.WriteString(strings.Join(argStrs, ", "))
 	e.out.WriteString(")\n")
@@ -358,51 +371,58 @@ func (e *emitter) emitLLVMIntrinsic(fs *funcState, v *lir.Value) error {
 	if err != nil {
 		return err
 	}
-	paramTys := make([]string, v.NumArgs())
-	argStrs := make([]string, v.NumArgs())
-	for i := 0; i < v.NumArgs(); i++ {
-		a := v.Arg(i)
-		at, err := e.llvmType(a.TypeID)
+	fn := fs.fn
+	nArgs := fn.NumValueArgs(v.ID)
+	paramTys := make([]string, nArgs)
+	for i := 0; i < nArgs; i++ {
+		at, err := e.llvmType(fn.ValTypeID(fn.ValueArg(v.ID, i)))
 		if err != nil {
 			return err
 		}
 		paramTys[i] = at
-		argStrs[i] = at + " " + fs.valExpr[int(a.ID)]
 	}
 	e.registerIntrinsic(sym, retTy, paramTys, nil)
 
 	e.out.WriteString("  ")
-	if v.Type().Kind() != lir.PhysVoid {
-		e.out.WriteString(fs.valExpr[int(v.ID)])
+	if e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid {
+		e.writeValDef(fs, v.ID)
 		e.out.WriteString(" = ")
 	}
 	e.out.WriteString("call ")
 	e.out.WriteString(retTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(quoteSym(sym))
+	e.writeQuoteSym(sym)
 	e.out.WriteByte('(')
-	e.out.WriteString(strings.Join(argStrs, ", "))
+	for i := 0; i < nArgs; i++ {
+		if i > 0 {
+			e.out.WriteString(", ")
+		}
+		e.out.WriteString(paramTys[i])
+		e.out.WriteByte(' ')
+		e.writeVal(fs, fn.ValueArg(v.ID, i))
+	}
 	e.out.WriteString(")\n")
 	return nil
 }
 
 func (e *emitter) emitUMulFull(fs *funcState, v *lir.Value, retTy string) error {
-	if v.NumArgs() != 2 {
-		return fmt.Errorf("llvm: %s %s umul.full requires 2 args, got %d", fs.fn.Spec.Sym, v, v.NumArgs())
+	fn := fs.fn
+	if fn.NumValueArgs(v.ID) != 2 {
+		return fmt.Errorf("llvm: %s %s umul.full requires 2 args, got %d", fn.Spec.Sym, v, fn.NumValueArgs(v.ID))
 	}
-	a, b := v.Arg(0), v.Arg(1)
-	if a.TypeID != b.TypeID {
-		return fmt.Errorf("llvm: %s %s umul.full operand type mismatch", fs.fn.Spec.Sym, v)
+	aID, bID := fn.ValueArg(v.ID, 0), fn.ValueArg(v.ID, 1)
+	if fn.ValTypeID(aID) != fn.ValTypeID(bID) {
+		return fmt.Errorf("llvm: %s %s umul.full operand type mismatch", fn.Spec.Sym, v)
 	}
 	var opTy, wideTy string
 	var shiftBits int
-	switch a.Type().Kind() {
+	switch fn.ValType(aID).Kind() {
 	case lir.PhysI32:
 		opTy, wideTy, shiftBits = "i32", "i64", 32
 	case lir.PhysI64:
 		opTy, wideTy, shiftBits = "i64", "i128", 64
 	default:
-		return fmt.Errorf("llvm: %s %s umul.full unsupported operand kind %s", fs.fn.Spec.Sym, v, a.Type().Kind())
+		return fmt.Errorf("llvm: %s %s umul.full unsupported operand kind %s", fn.Spec.Sym, v, fn.ValType(aID).Kind())
 	}
 	aWide := fs.nextTmp("umul.a")
 	bWide := fs.nextTmp("umul.b")
@@ -412,14 +432,14 @@ func (e *emitter) emitUMulFull(fs *funcState, v *lir.Value, retTy string) error 
 	loVal := fs.nextTmp("umul.lo")
 	s0 := fs.nextTmp("umul.s0")
 
-	fmt.Fprintf(&e.out, "  %s = zext %s %s to %s\n", aWide, opTy, fs.valExpr[int(a.ID)], wideTy)
-	fmt.Fprintf(&e.out, "  %s = zext %s %s to %s\n", bWide, opTy, fs.valExpr[int(b.ID)], wideTy)
+	fmt.Fprintf(&e.out, "  %s = zext %s %s to %s\n", aWide, opTy, e.valExprString(fs, aID), wideTy)
+	fmt.Fprintf(&e.out, "  %s = zext %s %s to %s\n", bWide, opTy, e.valExprString(fs, bID), wideTy)
 	fmt.Fprintf(&e.out, "  %s = mul nuw %s %s, %s\n", prod, wideTy, aWide, bWide)
 	fmt.Fprintf(&e.out, "  %s = lshr %s %s, %d\n", hiWide, wideTy, prod, shiftBits)
 	fmt.Fprintf(&e.out, "  %s = trunc %s %s to %s\n", hiVal, wideTy, hiWide, opTy)
 	fmt.Fprintf(&e.out, "  %s = trunc %s %s to %s\n", loVal, wideTy, prod, opTy)
 	fmt.Fprintf(&e.out, "  %s = insertvalue %s poison, %s %s, 0\n", s0, retTy, opTy, hiVal)
-	fmt.Fprintf(&e.out, "  %s = insertvalue %s %s, %s %s, 1\n", fs.valExpr[int(v.ID)], retTy, s0, opTy, loVal)
+	fmt.Fprintf(&e.out, "  %s = insertvalue %s %s, %s %s, 1\n", e.valDefString(fs, v.ID), retTy, s0, opTy, loVal)
 	return nil
 }
 
@@ -427,18 +447,27 @@ func (e *emitter) emitUMulFull(fs *funcState, v *lir.Value, retTy string) error 
 // x86-64 hardware 128-by-64 unsigned `divq` instruction. Callers in Stage 6
 // guarantee y != 0 and hi < y before reaching this op so `divq` cannot #DE.
 func (e *emitter) emitUDivRemFull(fs *funcState, v *lir.Value, retTy string) error {
+	fn := fs.fn
 	if !e.rt.isX86_64 {
-		return fmt.Errorf("llvm: %s %s udivrem.full requires x86_64 target (triple=%s)", fs.fn.Spec.Sym, v, e.rt.triple)
+		return fmt.Errorf("llvm: %s %s udivrem.full requires x86_64 target (triple=%s)", fn.Spec.Sym, v, e.rt.triple)
 	}
-	if v.NumArgs() != 3 {
-		return fmt.Errorf("llvm: %s %s udivrem.full requires 3 args (hi, lo, y), got %d", fs.fn.Spec.Sym, v, v.NumArgs())
+	if fn.NumValueArgs(v.ID) != 3 {
+		return fmt.Errorf("llvm: %s %s udivrem.full requires 3 args (hi, lo, y), got %d", fn.Spec.Sym, v, fn.NumValueArgs(v.ID))
 	}
-	hi, lo, y := v.Arg(0), v.Arg(1), v.Arg(2)
-	if hi.Type().Kind() != lir.PhysI64 || lo.Type().Kind() != lir.PhysI64 || y.Type().Kind() != lir.PhysI64 {
-		return fmt.Errorf("llvm: %s %s udivrem.full requires i64 operands", fs.fn.Spec.Sym, v)
+	hiID, loID, yID := fn.ValueArg(v.ID, 0), fn.ValueArg(v.ID, 1), fn.ValueArg(v.ID, 2)
+	if fn.ValType(hiID).Kind() != lir.PhysI64 || fn.ValType(loID).Kind() != lir.PhysI64 || fn.ValType(yID).Kind() != lir.PhysI64 {
+		return fmt.Errorf("llvm: %s %s udivrem.full requires i64 operands", fn.Spec.Sym, v)
 	}
-	fmt.Fprintf(&e.out,
-		"  %s = call %s asm \"divq $4\", \"={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}\"(i64 %s, i64 %s, i64 %s) nounwind memory(none)\n",
-		fs.valExpr[int(v.ID)], retTy, fs.valExpr[int(lo.ID)], fs.valExpr[int(hi.ID)], fs.valExpr[int(y.ID)])
+	e.out.WriteString("  ")
+	e.writeValDef(fs, v.ID)
+	e.out.WriteString(" = call ")
+	e.out.WriteString(retTy)
+	e.out.WriteString(` asm "divq $4", "={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}"(i64 `)
+	e.writeVal(fs, loID)
+	e.out.WriteString(", i64 ")
+	e.writeVal(fs, hiID)
+	e.out.WriteString(", i64 ")
+	e.writeVal(fs, yID)
+	e.out.WriteString(") nounwind memory(none)\n")
 	return nil
 }

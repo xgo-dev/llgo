@@ -1,6 +1,7 @@
 package goir
 
 import (
+	"runtime"
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
@@ -425,14 +426,37 @@ func TestPackageVerifyDoesNotEagerlyPopulateDomCache(t *testing.T) {
 	if err := p.VerifyAndFreeze(); err != nil {
 		t.Fatalf("VerifyAndFreeze failed: %v", err)
 	}
-	if got := fn.rec.domCache.Load(); got != nil {
+	if got := fn.rec.cachedDomTree(); got != nil {
 		t.Fatalf("Package.VerifyAndFreeze eagerly populated domCache (%p); expected nil until DomTree() is queried", got)
 	}
 	dt1 := fn.DomTree()
-	if dt1 == nil || fn.rec.domCache.Load() != dt1 {
+	if dt1 == nil || fn.rec.cachedDomTree() != dt1 {
 		t.Fatalf("first DomTree() call did not populate domCache")
 	}
 	if dt2 := fn.DomTree(); dt2 != dt1 {
 		t.Fatalf("second DomTree() call returned %p, want cached %p", dt2, dt1)
+	}
+	// Release strong references so GC reclaims weak domCache/loopCache on frozen packages.
+	_ = fn.Loops()
+	dt1 = nil
+	for range 4 {
+		runtime.GC()
+		if fn.rec.cachedDomTree() == nil && fn.rec.cachedLoops() == nil {
+			break
+		}
+	}
+	if fn.rec.cachedDomTree() != nil || fn.rec.cachedLoops() != nil {
+		t.Fatalf("expected GC to reclaim weak dom/loop caches on idle frozen package")
+	}
+	if len(fn.DomTree().RPO()) != 1 {
+		t.Fatalf("DomTree recomputation after GC reclamation failed")
+	}
+
+	// SummaryView returns the internal RawSummary without cloning.
+	sumPkg := NewPackage("example.com/sumview", 8, 8)
+	sumPkg.SetSummary(&RawSummary{PkgPath: "example.com/sumview"})
+	sumPkg.Freeze()
+	if sumPkg.SummaryView() == nil || sumPkg.SummaryView() != sumPkg.SummaryView() {
+		t.Fatalf("SummaryView must return stable non-nil pointer without cloning")
 	}
 }

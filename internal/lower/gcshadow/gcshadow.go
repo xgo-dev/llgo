@@ -133,9 +133,9 @@ func Apply(
 	if isResumeTLS {
 		b0 := preFn.Block(0)
 		for vi := range b0.NumValues() {
-			pv := b0.Value(vi)
-			if pv.Op == lir.OpParam && pv.AuxInt == 0 {
-				resumeTLSParam = pv.ID
+			vid := b0.ValueID(vi)
+			if preFn.ValOp(vid) == lir.OpParam && preFn.ValAuxInt(vid) == 0 {
+				resumeTLSParam = vid
 				break
 			}
 		}
@@ -208,7 +208,7 @@ func Apply(
 			}
 		}
 		if int(val) < preFn.NumValues() {
-			tid := preFn.Value(val).TypeID
+			tid := preFn.ValTypeID(val)
 			if paths, cached := physPaths[tid]; cached {
 				return paths
 			}
@@ -316,7 +316,7 @@ func Apply(
 	var usedEdgeCount map[blockEdge]int
 	recordPred := func(fromOrig, toOrig ssa.BlockID) {
 		tb := preFn.Block(toOrig)
-		if tb.NumValues() == 0 || tb.Value(0).Op != lir.OpPhi {
+		if tb.NumValues() == 0 || preFn.ValOp(tb.ValueID(0)) != lir.OpPhi {
 			return
 		}
 		nPreds := tb.NumPreds()
@@ -407,7 +407,7 @@ func Apply(
 		}
 		zeroB := postFn.AddValue(blk, lir.OpConstInt, types.I8T, 0, "")
 		for _, preSlot := range slots {
-			slotBytes := preFn.Value(preSlot).AuxInt
+			slotBytes := preFn.ValAuxInt(preSlot)
 			if slotBytes <= 0 {
 				continue
 			}
@@ -421,7 +421,7 @@ func Apply(
 			r.tlsVal = tlsVal
 		} else {
 			r.tlsVal = postFn.AddValue(blk, lir.OpCall, types.PtrT, 0, "runtime.tlsPtr")
-			postFn.Value(r.tlsVal).AddFlags(lir.FlagNoUnwind)
+			postFn.AddValueFlags(r.tlsVal, lir.FlagNoUnwind)
 		}
 		emitZeroSlots(blk, r.zeroSlots)
 		shadowEmit.tlsVal = r.tlsVal
@@ -455,7 +455,7 @@ func Apply(
 			_ = postFn.AddValue(deferLPadBlk, lir.OpStore, types.VoidT, types.AddrSize, "", r.tlsVal, frameVal)
 		}
 		ent := postFn.AddValue(deferLPadBlk, lir.OpCall, types.VoidT, 0, "__llgo_eh_enter_lpad", valMap[in.EHSlot], ex)
-		postFn.Value(ent).AddFlags(lir.FlagNoUnwind)
+		postFn.AddValueFlags(ent, lir.FlagNoUnwind)
 		postPredSources[in.DeferDrainBlk] = append(postPredSources[in.DeferDrainBlk], phiPredSource{
 			prePredIdx: -1,
 			directVal:  ex,
@@ -469,6 +469,7 @@ func Apply(
 	caseBuf := make([]int64, 0, 4)
 	succBuf := make([]ssa.BlockID, 0, 4)
 
+	var pv lir.Value
 	for _, origBID := range blockOrder {
 		ob := preFn.Block(origBID)
 		nb := newBlk[origBID]
@@ -476,13 +477,13 @@ func Apply(
 		// Phase 1: Copy OpPhis first (must precede all non-Phi ops).
 		vi := 0
 		for vi < ob.NumValues() {
-			pv := ob.Value(vi)
+			preFn.FillValue(ob.ValueID(vi), &pv)
 			if pv.Op != lir.OpPhi {
 				break
 			}
 			nv := postFn.AddValue(nb, lir.OpPhi, pv.TypeID, pv.AuxInt, pv.AuxSym)
-			postFn.Value(nv).SetFlags(pv.Flags)
-			copyValDebug(postFn.Value(nv), pv)
+			postFn.SetValueFlags(nv, pv.Flags)
+			copyValDebugID(postFn, nv, &pv)
 			valMap[pv.ID] = nv
 			pendingPhis = append(pendingPhis, struct {
 				prePhi  ssa.ValueID
@@ -494,11 +495,11 @@ func Apply(
 
 		// Phase 2: Copy OpParam + static OpStackAlloc (in b0) or OpLandingPad.
 		if origBID == 0 {
-			for vi < ob.NumValues() && ob.Value(vi).Op == lir.OpParam {
-				pv := ob.Value(vi)
+			for vi < ob.NumValues() && preFn.ValOp(ob.ValueID(vi)) == lir.OpParam {
+				preFn.FillValue(ob.ValueID(vi), &pv)
 				nv := postFn.AddValue(nb, lir.OpParam, pv.TypeID, pv.AuxInt, pv.AuxSym)
-				postFn.Value(nv).SetFlags(pv.Flags)
-				copyValDebug(postFn.Value(nv), pv)
+				postFn.SetValueFlags(nv, pv.Flags)
+				copyValDebugID(postFn, nv, &pv)
 				valMap[pv.ID] = nv
 				if pv.ID == resumeTLSParam {
 					tlsVal = nv
@@ -510,11 +511,11 @@ func Apply(
 				tlsVal = postFn.AddValue(nb, lir.OpParam, types.PtrT, 0, "p0")
 				shadowEmit.tlsVal = tlsVal
 			}
-			for vi < ob.NumValues() && ob.Value(vi).Op == lir.OpStackAlloc {
-				pv := ob.Value(vi)
+			for vi < ob.NumValues() && preFn.ValOp(ob.ValueID(vi)) == lir.OpStackAlloc {
+				preFn.FillValue(ob.ValueID(vi), &pv)
 				nv := postFn.AddValue(nb, lir.OpStackAlloc, pv.TypeID, pv.AuxInt, pv.AuxSym)
-				postFn.Value(nv).SetFlags(pv.Flags)
-				copyValDebug(postFn.Value(nv), pv)
+				postFn.SetValueFlags(nv, pv.Flags)
+				copyValDebugID(postFn, nv, &pv)
 				valMap[pv.ID] = nv
 				vi++
 			}
@@ -524,11 +525,11 @@ func Apply(
 				shadowEmit.frameVal = frameVal
 			}
 			emitZeroSlots(nb, sp.entryZero)
-		} else if vi < ob.NumValues() && ob.Value(vi).Op == lir.OpLandingPad {
-			pv := ob.Value(vi)
+		} else if vi < ob.NumValues() && preFn.ValOp(ob.ValueID(vi)) == lir.OpLandingPad {
+			preFn.FillValue(ob.ValueID(vi), &pv)
 			nv := postFn.AddValue(nb, lir.OpLandingPad, pv.TypeID, pv.AuxInt, pv.AuxSym)
-			postFn.Value(nv).SetFlags(pv.Flags)
-			copyValDebug(postFn.Value(nv), pv)
+			postFn.SetValueFlags(nv, pv.Flags)
+			copyValDebugID(postFn, nv, &pv)
 			valMap[pv.ID] = nv
 			vi++
 			if restoreLPad && reachable[origBID] {
@@ -545,7 +546,7 @@ func Apply(
 		// plus entry-block snapshot of caller tls.gcFrame when needed by landingpads.
 		if tlsBlock != ssa.NoBlock && origBID == tlsBlock && !isResumeTLS {
 			tlsVal = postFn.AddValue(nb, lir.OpCall, types.PtrT, 0, "runtime.tlsPtr")
-			postFn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
+			postFn.AddValueFlags(tlsVal, lir.FlagNoUnwind)
 			shadowEmit.tlsVal = tlsVal
 		}
 		if origBID == 0 && needSavedTop {
@@ -581,14 +582,14 @@ func Apply(
 			invokeCtrlID = ob.Control(0)
 		}
 		for ; vi < ob.NumValues(); vi++ {
-			pv := ob.Value(vi)
+			preFn.FillValue(ob.ValueID(vi), &pv)
 			if existingTLSSet[pv.ID] {
 				valMap[pv.ID] = tlsVal
 				continue
 			}
 			prePopTrap := curReg != nil && !in.HasDefer &&
 				ob.Kind() == lir.BlockUnreachable && vi == ob.NumValues()-1 &&
-				pv.ID != invokeCtrlID && isPrePopTrapCall(pv)
+				pv.ID != invokeCtrlID && isPrePopTrapCall(&pv)
 			if prePopTrap {
 				shadowEmit.tlsVal = curReg.tlsVal
 				shadowEmit.emitPop(curBlk)
@@ -608,12 +609,12 @@ func Apply(
 			}
 
 			argBuf = argBuf[:0]
-			for ai := range pv.NumArgs() {
-				argBuf = append(argBuf, valMap[pv.ArgID(ai)])
+			for ai := range preFn.NumValueArgs(pv.ID) {
+				argBuf = append(argBuf, valMap[preFn.ValueArg(pv.ID, ai)])
 			}
 			nv := postFn.AddValue(curBlk, pv.Op, pv.TypeID, pv.AuxInt, pv.AuxSym, argBuf...)
-			postFn.Value(nv).SetFlags(pv.Flags)
-			copyValDebug(postFn.Value(nv), pv)
+			postFn.SetValueFlags(nv, pv.Flags)
+			copyValDebugID(postFn, nv, &pv)
 			if csig, hasSig := preFn.CallSig(pv.ID); hasSig {
 				postFn.SetCallSig(nv, csig)
 			}
@@ -622,7 +623,7 @@ func Apply(
 			if curReg != nil && in.HasDefer && in.DeferDrainBlk != 0 && reachable[in.DeferDrainBlk] &&
 				pv.ID != invokeCtrlID &&
 				(pv.Op == lir.OpCall || pv.Op == lir.OpCallIndirect) &&
-				!pv.HasFlag(lir.FlagNoUnwind) {
+				pv.Flags&lir.FlagNoUnwind == 0 {
 				bCont := postFn.AddBlock()
 				unwBlk := getDeferLPadBlk(curReg)
 				postFn.SetBlock(curBlk, lir.BlockInvoke, []ssa.ValueID{nv}, []ssa.BlockID{bCont, unwBlk})
@@ -731,14 +732,13 @@ func Apply(
 
 	// Wire all OpPhi operands in exact postFn predecessor order.
 	for _, pp := range pendingPhis {
-		prePhi := preFn.Value(pp.prePhi)
 		order := postPredSources[pp.origBlk]
 		argBuf = argBuf[:0]
 		for _, src := range order {
 			if src.prePredIdx < 0 {
 				argBuf = append(argBuf, src.directVal)
 			} else {
-				argBuf = append(argBuf, valMap[prePhi.ArgID(src.prePredIdx)])
+				argBuf = append(argBuf, valMap[preFn.ValueArg(pp.prePhi, src.prePredIdx)])
 			}
 		}
 		postFn.SetValueArgs(pp.postPhi, argBuf...)

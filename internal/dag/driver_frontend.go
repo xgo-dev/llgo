@@ -619,7 +619,7 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 		return nil, err
 	}
 	l2.pkg = builtL2.pkg
-	if l2.rawSummary == nil {
+	if l2.rawSummary == nil && !l2.summarySaved.Load() {
 		l2.rawSummary = builtL2.rawSummary
 	}
 	if len(l2.asmSigs) == 0 && len(builtL2.asmSigs) > 0 {

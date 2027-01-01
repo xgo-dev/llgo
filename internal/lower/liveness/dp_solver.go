@@ -148,12 +148,12 @@ func solveLiveness64(
 		}
 		nPreds := b.NumPreds()
 		for vi := range b.NumValues() {
-			pv := f.Value(b.ValueID(vi))
-			if pv.Op != lir.OpPhi {
+			vid := b.ValueID(vi)
+			if f.ValOp(vid) != lir.OpPhi {
 				break
 			}
 			for k := range nPreds {
-				if r := valRootIdx[pv.ArgID(k)]; r >= 0 {
+				if r := valRootIdx[f.ValueArg(vid, k)]; r >= 0 {
 					st[b.Pred(k)].phiOut |= uint64(1) << uint(r)
 				}
 			}
@@ -167,8 +167,7 @@ func solveLiveness64(
 		}
 		for pos := b.NumValues() - 1; pos >= 0; pos-- {
 			vid := b.ValueID(pos)
-			v := f.Value(vid)
-			if v.Op == lir.OpPhi {
+			if f.ValOp(vid) == lir.OpPhi {
 				if r := valRootIdx[vid]; r >= 0 && rootIDs[r] == vid {
 					bit := uint64(1) << uint(r)
 					use &^= bit
@@ -181,8 +180,8 @@ func solveLiveness64(
 				use &^= bit
 				def |= bit
 			}
-			for ai := range v.NumArgs() {
-				if r := valRootIdx[v.ArgID(ai)]; r >= 0 {
+			for ai := range f.NumValueArgs(vid) {
+				if r := valRootIdx[f.ValueArg(vid, ai)]; r >= 0 {
 					use |= uint64(1) << uint(r)
 				}
 			}
@@ -394,12 +393,12 @@ func solveLivenessMulti(
 		}
 		nPreds := b.NumPreds()
 		for vi := range b.NumValues() {
-			pv := f.Value(b.ValueID(vi))
-			if pv.Op != lir.OpPhi {
+			vid := b.ValueID(vi)
+			if f.ValOp(vid) != lir.OpPhi {
 				break
 			}
 			for k := range nPreds {
-				if valRootIdx[pv.ArgID(k)] >= 0 {
+				if valRootIdx[f.ValueArg(vid, k)] >= 0 {
 					phiOff[int(b.Pred(k))+1]++
 					totalPhi++
 				}
@@ -418,12 +417,12 @@ func solveLivenessMulti(
 			b := f.Block(ssa.BlockID(bi))
 			nPreds := b.NumPreds()
 			for vi := range b.NumValues() {
-				pv := f.Value(b.ValueID(vi))
-				if pv.Op != lir.OpPhi {
+				vid := b.ValueID(vi)
+				if f.ValOp(vid) != lir.OpPhi {
 					break
 				}
 				for k := range nPreds {
-					if r := valRootIdx[pv.ArgID(k)]; r >= 0 {
+					if r := valRootIdx[f.ValueArg(vid, k)]; r >= 0 {
 						pred := b.Pred(k)
 						phiRoots[phiWrite[pred]] = r
 						phiWrite[pred]++
@@ -448,8 +447,7 @@ func solveLivenessMulti(
 		b := f.Block(ssa.BlockID(bi))
 		for pos := range b.NumValues() {
 			vid := b.ValueID(pos)
-			v := f.Value(vid)
-			if v.Op == lir.OpPhi {
+			if f.ValOp(vid) == lir.OpPhi {
 				if r := valRootIdx[vid]; r >= 0 && rootIDs[r] == vid {
 					if defStamp[r] != stamp {
 						defStamp[r] = stamp
@@ -458,8 +456,8 @@ func solveLivenessMulti(
 				}
 				continue
 			}
-			for ai := range v.NumArgs() {
-				if r := valRootIdx[v.ArgID(ai)]; r >= 0 && defStamp[r] != stamp && useStamp[r] != stamp {
+			for ai := range f.NumValueArgs(vid) {
+				if r := valRootIdx[f.ValueArg(vid, ai)]; r >= 0 && defStamp[r] != stamp && useStamp[r] != stamp {
 					useStamp[r] = stamp
 					useRoots = append(useRoots, r)
 				}

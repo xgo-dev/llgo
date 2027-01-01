@@ -304,7 +304,7 @@ func newEmitter(pkg *goir.Package, cgu *lir.CGU, opts Options) *emitter {
 		cgu:               cgu,
 		tm:                opts.Types,
 		opts:              opts,
-		summary:           pkg.Summary(),
+		summary:           pkg.SummaryView(),
 		pkgNames:          pkg.PkgNames(),
 		goMinor:           resolveGoMinor(opts.GoVersion),
 		callConv:          typelayout.LowerCallConv(opts.CallConv),

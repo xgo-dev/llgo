@@ -205,39 +205,39 @@ func analyzeStackRangeLiveness(
 		for _, bid := range rpo {
 			b := preFn.Block(bid)
 			for vi := range b.NumValues() {
-				v := b.Value(vi)
-				if in.RootInput.GCRoots[v.ID] {
+				vid := b.ValueID(vi)
+				if in.RootInput.GCRoots[vid] {
 					continue
 				}
-				if base, ok := in.RootInput.BaseOf[v.ID]; ok && int(base) < nVals && valSlots[base] != nil {
-					if bitsOR(ensureValBits(v.ID), valSlots[base]) {
+				if base, ok := in.RootInput.BaseOf[vid]; ok && int(base) < nVals && valSlots[base] != nil {
+					if bitsOR(ensureValBits(vid), valSlots[base]) {
 						changed = true
 					}
 				}
-				switch v.Op {
+				switch preFn.ValOp(vid) {
 				case lir.OpFieldPtr, lir.OpGEP, lir.OpBitCast, lir.OpSelectN:
-					if v.NumArgs() > 0 {
-						a := v.ArgID(0)
+					if preFn.NumValueArgs(vid) > 0 {
+						a := preFn.ValueArg(vid, 0)
 						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensureValBits(v.ID), valSlots[a]) {
+							if bitsOR(ensureValBits(vid), valSlots[a]) {
 								changed = true
 							}
 						}
 					}
 				case lir.OpInsertValue, lir.OpPhi:
-					for ai := range v.NumArgs() {
-						a := v.ArgID(ai)
+					for ai := range preFn.NumValueArgs(vid) {
+						a := preFn.ValueArg(vid, ai)
 						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensureValBits(v.ID), valSlots[a]) {
+							if bitsOR(ensureValBits(vid), valSlots[a]) {
 								changed = true
 							}
 						}
 					}
 				case lir.OpSelect:
-					for ai := 1; ai < v.NumArgs(); ai++ {
-						a := v.ArgID(ai)
+					for ai := 1; ai < preFn.NumValueArgs(vid); ai++ {
+						a := preFn.ValueArg(vid, ai)
 						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensureValBits(v.ID), valSlots[a]) {
+							if bitsOR(ensureValBits(vid), valSlots[a]) {
 								changed = true
 							}
 						}
@@ -248,7 +248,7 @@ func analyzeStackRangeLiveness(
 	}
 
 	isFullOverwrite := func(v *lir.Value, sid ssa.ValueID, sIdx int) bool {
-		slotBytes := preFn.Value(sid).AuxInt
+		slotBytes := preFn.ValAuxInt(sid)
 		if slotBytes <= 0 {
 			return false
 		}
@@ -262,7 +262,7 @@ func analyzeStackRangeLiveness(
 				if valSlots[val] != nil && bitsHas(valSlots[val], sIdx) {
 					return false
 				}
-				return cgu.Type(preFn.Value(val).TypeID).Size() >= slotBytes
+				return cgu.Type(preFn.ValTypeID(val)).Size() >= slotBytes
 			}
 		case lir.OpMemset:
 			if v.NumArgs() == 3 && v.ArgID(0) == sid {
@@ -270,8 +270,7 @@ func analyzeStackRangeLiveness(
 				if int(szID) < 0 || int(szID) >= nVals {
 					return false
 				}
-				szV := preFn.Value(szID)
-				return szV.Op == lir.OpConstInt && szV.AuxInt >= slotBytes
+				return preFn.ValOp(szID) == lir.OpConstInt && preFn.ValAuxInt(szID) >= slotBytes
 			}
 		case lir.OpMemcpy, lir.OpMemmove:
 			if v.NumArgs() == 3 && v.ArgID(0) == sid {
@@ -283,8 +282,7 @@ func analyzeStackRangeLiveness(
 				if int(szID) < 0 || int(szID) >= nVals {
 					return false
 				}
-				szV := preFn.Value(szID)
-				return szV.Op == lir.OpConstInt && szV.AuxInt >= slotBytes
+				return preFn.ValOp(szID) == lir.OpConstInt && preFn.ValAuxInt(szID) >= slotBytes
 			}
 		}
 		return false
@@ -303,17 +301,17 @@ func analyzeStackRangeLiveness(
 		b := preFn.Block(bid)
 		nPreds := b.NumPreds()
 		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			if v.Op != lir.OpPhi {
+			vid := b.ValueID(vi)
+			if preFn.ValOp(vid) != lir.OpPhi {
 				break
 			}
-			isRootPhi := in.RootInput.GCRoots[v.ID]
-			for pi := range min(nPreds, v.NumArgs()) {
+			isRootPhi := in.RootInput.GCRoots[vid]
+			for pi := range min(nPreds, preFn.NumValueArgs(vid)) {
 				pred := b.Pred(pi)
 				if !reachable[pred] {
 					continue
 				}
-				arg := v.ArgID(pi)
+				arg := preFn.ValueArg(vid, pi)
 				if int(arg) >= nVals || valSlots[arg] == nil {
 					continue
 				}
@@ -366,8 +364,10 @@ func analyzeStackRangeLiveness(
 				bitsOR(cur, valSlots[ctrl])
 			}
 		}
+		var vVal lir.Value
 		for pos := b.NumValues() - 1; pos >= 0; pos-- {
-			v := b.Value(pos)
+			preFn.FillValue(b.ValueID(pos), &vVal)
+			v := &vVal
 			if v.Op == lir.OpPhi {
 				continue
 			}
@@ -498,8 +498,10 @@ func analyzeStackRangeLiveness(
 		copy(cur, escIn[bid])
 		b := preFn.Block(bid)
 		changed := false
+		var vVal lir.Value
 		for pos := range b.NumValues() {
-			v := b.Value(pos)
+			preFn.FillValue(b.ValueID(pos), &vVal)
+			v := &vVal
 			if v.Op == lir.OpPhi {
 				continue
 			}

@@ -262,13 +262,15 @@ func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind bool) bool {
 	}
 	async := asyncUnwind || fn.Spec.HasAttr(lir.AttrUWTableAsync) || fn.Spec.HasAttr(lir.AttrUWTableSync)
 	hasRet := false
+	var valBuf lir.Value
 	for bi := range fn.NumBlocks() {
-		b := fn.BlockAt(bi)
-		if b.Kind() == lir.BlockRet {
+		bid := lir.BlockID(bi)
+		if fn.BlockKind(bid) == lir.BlockRet {
 			hasRet = true
 		}
-		for vi := range b.NumValues() {
-			if valueNeedsLineTableDebugLoc(b.Value(vi), async) {
+		for vi := range fn.BlockNumValues(bid) {
+			fn.FillValue(fn.BlockValueID(bid, vi), &valBuf)
+			if valueNeedsLineTableDebugLoc(&valBuf, async) {
 				return true
 			}
 		}

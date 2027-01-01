@@ -38,6 +38,18 @@ func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[strin
 			fmvDispatchers[fn.Spec.Sym[:idx]] = true
 		}
 	}
+	var subprogLine map[string]uint32
+	if cgu.Debug != nil && len(cgu.Debug.Subprograms) > 0 {
+		subprogLine = make(map[string]uint32, len(cgu.Debug.Subprograms))
+		for i := range cgu.Debug.Subprograms {
+			sp := &cgu.Debug.Subprograms[i]
+			line := sp.Line
+			if line == 0 {
+				line = sp.Loc.Line
+			}
+			subprogLine[sp.Sym] = line
+		}
+	}
 	leadingUnderscore := format == FormatMachO || (format == FormatCOFF && ptrSize == 4)
 	for _, fn := range cgu.Funcs {
 		if fn == nil || fn.NumBlocks() == 0 {
@@ -59,9 +71,14 @@ func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[strin
 			if isWrapperSkipSym(sym) || isWrapperSkipSym(fn.Spec.OwnerSym) {
 				flags |= FlagSkip
 			}
-		} else if cgu.Debug != nil && strings.HasPrefix(sym, "(") && !strings.Contains(sym, "$") &&
-			(fn.DebugMeta == nil || fn.DebugMeta.Loc.Line == 0) {
-			flags |= FlagWrapper
+		} else if cgu.Debug != nil && strings.HasPrefix(sym, "(") && !strings.Contains(sym, "$") {
+			hasLine := fn.DebugMeta != nil && fn.DebugMeta.Loc.Line != 0
+			if !hasLine && subprogLine != nil {
+				hasLine = subprogLine[sym] != 0
+			}
+			if !hasLine {
+				flags |= FlagWrapper
+			}
 		}
 		goName := FormatGoFuncName(cgu.ID, sym)
 		if fn.Spec.OwnerSym != "" {

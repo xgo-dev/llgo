@@ -39,7 +39,7 @@ func meetShadowSlot(a, b shadowSlotState) shadowSlotState {
 
 func killBlockRedefs(preFn *lir.Func, bid ssa.BlockID, state []shadowSlotState) {
 	for i := range state {
-		if state[i].kind == slotBound && preFn.ValueBlock(state[i].preVal) == bid && preFn.Value(state[i].preVal).Op != lir.OpPhi {
+		if state[i].kind == slotBound && preFn.ValueBlock(state[i].preVal) == bid && preFn.ValOp(state[i].preVal) != lir.OpPhi {
 			state[i] = shadowSlotState{kind: slotUnknown}
 		}
 	}
@@ -192,15 +192,17 @@ func computeShadowSlotInStates(
 			invokeCtrlID = ob.Control(0)
 		}
 		for vi := range ob.NumValues() {
-			pv := ob.Value(vi)
-			prePopTrap := !in.HasDefer && ob.Kind() == lir.BlockUnreachable &&
-				vi == ob.NumValues()-1 && pv.ID != invokeCtrlID && isPrePopTrapCall(pv)
-			if prePopTrap {
-				continue
-			}
-			sm, isSP := plan.Maps[pv.ID]
+			vid := ob.ValueID(vi)
+			sm, isSP := plan.Maps[vid]
 			if !isSP {
 				continue
+			}
+			if !in.HasDefer && ob.Kind() == lir.BlockUnreachable && vi == ob.NumValues()-1 && vid != invokeCtrlID {
+				var pv lir.Value
+				preFn.FillValue(vid, &pv)
+				if isPrePopTrapCall(&pv) {
+					continue
+				}
 			}
 			clear(bound)
 			var maxNeed int32
@@ -210,7 +212,7 @@ func computeShadowSlotInStates(
 				if len(paths) == 0 {
 					paths = directPtrPath
 				}
-				valTID := preFn.Value(bd.Value).TypeID
+				valTID := preFn.ValTypeID(bd.Value)
 				for pi, path := range paths {
 					if !extractPathResultIsPhysPtr(cgu, valTID, path) {
 						continue
@@ -298,9 +300,12 @@ func shrinkShadowRegionExit(
 		}
 		blk := preFn.Block(b)
 		for vi := range blk.NumValues() {
-			v := blk.Value(vi)
-			if v.Op == lir.OpCall && (v.AuxSym == "runtime.gcPop" || strings.HasPrefix(v.AuxSym, "runtime.gcPush")) {
-				return
+			vid := blk.ValueID(vi)
+			if preFn.ValOp(vid) == lir.OpCall {
+				sym := preFn.ValAuxSym(vid)
+				if sym == "runtime.gcPop" || strings.HasPrefix(sym, "runtime.gcPush") {
+					return
+				}
 			}
 		}
 	}
@@ -621,7 +626,7 @@ func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.St
 		if len(paths) == 0 {
 			paths = directPtrPath
 		}
-		valTID := e.preFn.Value(bd.Value).TypeID
+		valTID := e.preFn.ValTypeID(bd.Value)
 		for pi, path := range paths {
 			if !extractPathResultIsPhysPtr(e.cgu, valTID, path) {
 				continue

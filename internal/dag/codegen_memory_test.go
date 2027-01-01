@@ -130,9 +130,9 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 			t.Fatalf("small package shard opts = %+v, want zero", got)
 		}
 		gotGiant := resolvePkgShardOpts(lir.ShardOptions{}, "main", giantNode, overlay)
-		if gotGiant.MaxShards != giantPkgMaxShards || gotGiant.FixedBuckets != 0 {
-			t.Fatalf("giant package shard opts = %+v, want MaxShards=%d FixedBuckets=0",
-				gotGiant, giantPkgMaxShards)
+		if gotGiant.MaxShards != giantPkgMaxShards || gotGiant.MaxShardWeight != giantPkgMaxShardWeight || gotGiant.FixedBuckets != 0 {
+			t.Fatalf("giant package shard opts = %+v, want MaxShards=%d MaxShardWeight=%d FixedBuckets=0",
+				gotGiant, giantPkgMaxShards, giantPkgMaxShardWeight)
 		}
 		if got := resolvePkgShardOpts(lir.ShardOptions{}, "runtime", giantNode, overlay); got != (lir.ShardOptions{}) {
 			t.Fatalf("runtime package shard opts = %+v, want zero", got)
@@ -150,6 +150,7 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 
 	t.Run("CodegenTaskParallelCapForLimit", func(t *testing.T) {
 		normal := []weightedCodegenTask{{weight: 4096}, {weight: 8192}}
+		medHeavy := []weightedCodegenTask{{weight: heavyShardWeightThreshold}, {weight: heavyShardWeightThreshold + 1024}}
 		heavy := []weightedCodegenTask{{weight: heavyShardWeightThreshold}, {weight: heavyShardWeightThreshold * 2}}
 		giant := []weightedCodegenTask{{weight: giantShardWeightThreshold}, {weight: giantShardWeightThreshold}}
 		single := []weightedCodegenTask{{weight: heavyShardWeightThreshold * 4}}
@@ -160,17 +161,26 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 		if got := codegenTaskParallelCapForLimit(16, normal, 1<<30); got != 16 {
 			t.Fatalf("normal shards cap = %d, want 16", got)
 		}
-		if got := codegenTaskParallelCapForLimit(16, heavy, math.MaxInt64); got != heavyShardMaxParallel {
-			t.Fatalf("heavy shards unlimited cap = %d, want %d", got, heavyShardMaxParallel)
+		if got := codegenTaskParallelCapForLimit(16, giant, math.MaxInt64); got != heavyShardMaxParallel {
+			t.Fatalf("giant shards unlimited cap = %d, want %d", got, heavyShardMaxParallel)
+		}
+		if got := codegenTaskParallelCapForLimit(16, heavy, math.MaxInt64); got != heavyShardMaxParallel*2 {
+			t.Fatalf("heavy shards unlimited cap = %d, want %d", got, heavyShardMaxParallel*2)
+		}
+		if got := codegenTaskParallelCapForLimit(16, medHeavy, 2<<30); got != 6 {
+			t.Fatalf("medium-heavy shards 2GiB cap = %d, want 6", got)
+		}
+		if got := codegenTaskParallelCapForLimit(16, medHeavy, 1<<30); got != 3 {
+			t.Fatalf("medium-heavy shards 1GiB cap = %d, want 3", got)
 		}
 		if got := codegenTaskParallelCapForLimit(4, giant, 3<<30); got != 2 {
 			t.Fatalf("giant shards 3GiB workerCap=4 cap = %d, want 2", got)
 		}
-		if got := codegenTaskParallelCapForLimit(16, heavy, 3<<30); got != 2 {
-			t.Fatalf("heavy shards 3GiB cap = %d, want 2", got)
+		if got := codegenTaskParallelCapForLimit(16, giant, 3<<30); got != 2 {
+			t.Fatalf("giant shards 3GiB cap = %d, want 2", got)
 		}
-		if got := codegenTaskParallelCapForLimit(16, heavy, 2<<30); got != 1 {
-			t.Fatalf("heavy shards 2GiB cap = %d, want 1", got)
+		if got := codegenTaskParallelCapForLimit(16, giant, 2<<30); got != 1 {
+			t.Fatalf("giant shards 2GiB cap = %d, want 1", got)
 		}
 		if got := codegenTaskParallelCapForLimit(4, giant, 1536<<20); got != 1 {
 			t.Fatalf("giant shards 1536MiB workerCap=4 cap = %d, want 1", got)
@@ -184,11 +194,20 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 	})
 
 	t.Run("CodegenShardSlotsForLimit", func(t *testing.T) {
-		if got := codegenShardSlotsForLimit(16, heavyShardWeightThreshold, 2<<30); got != 1 {
+		if got := codegenShardSlotsForLimit(16, heavyShardWeightThreshold-1, 2<<30); got != 1 {
 			t.Fatalf("normal weight slots = %d, want 1", got)
 		}
-		if got := codegenShardSlotsForLimit(16, heavyShardWeightThreshold*2, 2<<30); got != 2 {
-			t.Fatalf("medium weight slots = %d, want 2", got)
+		if got := codegenShardSlotsForLimit(16, heavyShardWeightThreshold, 2<<30); got != 3 {
+			t.Fatalf("medium-heavy weight 2GiB slots = %d, want 3", got)
+		}
+		if got := codegenShardSlotsForLimit(16, heavyShardWeightThreshold, 1<<30); got != 6 {
+			t.Fatalf("medium-heavy weight 1GiB slots = %d, want 6", got)
+		}
+		if got := codegenShardSlotsForLimit(16, heavyShardWeightThreshold, 20<<30); got != 1 {
+			t.Fatalf("medium-heavy weight high-RAM slots = %d, want 1", got)
+		}
+		if got := codegenShardSlotsForLimit(16, heavyShardWeightThreshold*2, 2<<30); got != 6 {
+			t.Fatalf("heavy weight 2GiB slots = %d, want 6", got)
 		}
 		if got := codegenShardSlotsForLimit(16, giantShardWeightThreshold, math.MaxInt64); got != 4 {
 			t.Fatalf("giant weight unlimited slots = %d, want 4", got)
@@ -215,7 +234,7 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 			t.Fatalf("workerCap=1 slots = %d, want 1", got)
 		}
 		if got := codegenShardSlotsForLimit(16, heavyShardWeightThreshold*2, 22<<30); got != 1 {
-			t.Fatalf("medium weight high-RAM slots = %d, want 1", got)
+			t.Fatalf("heavy weight high-RAM slots = %d, want 1", got)
 		}
 		if got := codegenShardSlotsForLimit(16, giantShardWeightThreshold, 22<<30); got != 1 {
 			t.Fatalf("giant weight high-RAM slots = %d, want 1", got)
@@ -223,48 +242,94 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 	})
 
 	t.Run("EffectiveNativeCodegenMemLimitFor", func(t *testing.T) {
-		heavy := []weightedCodegenTask{{weight: heavyShardWeightThreshold}, {weight: heavyShardWeightThreshold * 2}}
+		giant := []weightedCodegenTask{{weight: giantShardWeightThreshold}, {weight: giantShardWeightThreshold}}
+		medHeavy := []weightedCodegenTask{{weight: heavyShardWeightThreshold}, {weight: heavyShardWeightThreshold}}
 
 		// Unknown host RAM conservatively falls back to GOMEMLIMIT.
 		if got := effectiveNativeCodegenMemLimitFor(2<<30, 0); got != 2<<30 {
 			t.Fatalf("unknown hostRAM limit = %d, want 2GiB", got)
 		}
-		if cap := codegenTaskParallelCapForLimit(16, heavy, effectiveNativeCodegenMemLimitFor(2<<30, 0)); cap != 1 {
-			t.Fatalf("unknown hostRAM + 2GiB GOMEMLIMIT cap = %d, want 1", cap)
+		if cap := codegenTaskParallelCapForLimit(16, giant, effectiveNativeCodegenMemLimitFor(2<<30, 0)); cap != 1 {
+			t.Fatalf("unknown hostRAM + 2GiB GOMEMLIMIT giant cap = %d, want 1", cap)
 		}
 
-		// Tight 4 GiB hosted runner stays strictly protected at 1 heavy shard.
+		// Tight 4 GiB hosted runner stays strictly protected at 1 giant shard.
 		tight4 := effectiveNativeCodegenMemLimitFor(2<<30, 4<<30)
-		if cap := codegenTaskParallelCapForLimit(4, heavy, tight4); cap != 1 {
-			t.Fatalf("4GiB host + 2GiB GOMEMLIMIT cap = %d (avail=%d), want 1", cap, tight4)
+		if cap := codegenTaskParallelCapForLimit(4, giant, tight4); cap != 1 {
+			t.Fatalf("4GiB host + 2GiB GOMEMLIMIT giant cap = %d (avail=%d), want 1", cap, tight4)
 		}
 		tight4LowGo := effectiveNativeCodegenMemLimitFor(1<<30, 4<<30)
-		if cap := codegenTaskParallelCapForLimit(4, heavy, tight4LowGo); cap != 1 {
-			t.Fatalf("4GiB host + 1GiB GOMEMLIMIT cap = %d (avail=%d), want 1", cap, tight4LowGo)
+		if cap := codegenTaskParallelCapForLimit(4, giant, tight4LowGo); cap != 1 {
+			t.Fatalf("4GiB host + 1GiB GOMEMLIMIT giant cap = %d (avail=%d), want 1", cap, tight4LowGo)
 		}
 
 		// Tight 2 GiB cgroup container stays protected even when GOMEMLIMIT=off.
 		tight2 := effectiveNativeCodegenMemLimitFor(math.MaxInt64, 2<<30)
-		if cap := codegenTaskParallelCapForLimit(8, heavy, tight2); cap != 1 {
-			t.Fatalf("2GiB cgroup + unlimited GOMEMLIMIT cap = %d (avail=%d), want 1", cap, tight2)
+		if cap := codegenTaskParallelCapForLimit(8, giant, tight2); cap != 1 {
+			t.Fatalf("2GiB cgroup + unlimited GOMEMLIMIT giant cap = %d (avail=%d), want 1", cap, tight2)
 		}
 
-		// 7 GiB GitHub runner with GOMEMLIMIT=2GiB safely runs 2 heavy shards.
+		// 7 GiB GitHub runner with GOMEMLIMIT=2GiB safely runs 2 giant shards.
 		med7 := effectiveNativeCodegenMemLimitFor(2<<30, 7<<30)
-		if cap := codegenTaskParallelCapForLimit(4, heavy, med7); cap != 2 {
-			t.Fatalf("7GiB host + 2GiB GOMEMLIMIT cap = %d (avail=%d), want 2", cap, med7)
+		if cap := codegenTaskParallelCapForLimit(4, giant, med7); cap != 2 {
+			t.Fatalf("7GiB host + 2GiB GOMEMLIMIT giant cap = %d (avail=%d), want 2", cap, med7)
 		}
 
-		// High-RAM 32 GiB and 64 GiB 16-core CI runners with GOMEMLIMIT=2GiB must
-		// saturate all 16 cores instead of throttling to 1 core.
+		// High-RAM workstations with unbounded GOMEMLIMIT saturate all 16 cores.
 		for _, hostRAM := range []int64{32 << 30, 64 << 30} {
-			avail := effectiveNativeCodegenMemLimitFor(2<<30, hostRAM)
-			if cap := codegenTaskParallelCapForLimit(16, heavy, avail); cap != 16 {
-				t.Fatalf("%dGiB host + 2GiB GOMEMLIMIT cap = %d (avail=%d), want 16", hostRAM>>30, cap, avail)
+			avail := effectiveNativeCodegenMemLimitFor(math.MaxInt64, hostRAM)
+			if cap := codegenTaskParallelCapForLimit(16, giant, avail); cap != 16 {
+				t.Fatalf("%dGiB workstation unlimited GOMEMLIMIT giant cap = %d (avail=%d), want 16", hostRAM>>30, cap, avail)
 			}
 			if slots := codegenShardSlotsForLimit(16, giantShardWeightThreshold, avail); slots != 1 {
-				t.Fatalf("%dGiB host + 2GiB GOMEMLIMIT giant slots = %d, want 1", hostRAM>>30, slots)
+				t.Fatalf("%dGiB workstation unlimited GOMEMLIMIT giant slots = %d, want 1", hostRAM>>30, slots)
 			}
+		}
+
+		// High-RAM runners with explicit GOMEMLIMIT derive a proportional native
+		// budget (min(hostAvail, max(goMemLimit*2, 1GiB))) so Go + clang stays bounded.
+		avail2G := effectiveNativeCodegenMemLimitFor(2<<30, 64<<30)
+		if avail2G != 4<<30 {
+			t.Fatalf("64GiB host + 2GiB GOMEMLIMIT avail = %d, want 4GiB", avail2G)
+		}
+		if slots := codegenShardSlotsForLimit(16, heavyShardWeightThreshold, avail2G); slots != 2 {
+			t.Fatalf("64GiB host + 2GiB GOMEMLIMIT med-heavy slots = %d, want 2", slots)
+		}
+		avail1G := effectiveNativeCodegenMemLimitFor(1<<30, 64<<30)
+		if avail1G != 2<<30 {
+			t.Fatalf("64GiB host + 1GiB GOMEMLIMIT avail = %d, want 2GiB", avail1G)
+		}
+		if cap := codegenTaskParallelCapForLimit(16, medHeavy, avail1G); cap != 6 {
+			t.Fatalf("64GiB host + 1GiB GOMEMLIMIT med-heavy cap = %d, want 6", cap)
+		}
+
+		// Explicit LLGO_MEM_BUDGET takes top priority as total process-group budget.
+		if got := parseMemBudgetEnv("4GiB"); got != 4<<30 {
+			t.Fatalf("parseMemBudgetEnv(4GiB) = %d, want 4GiB", got)
+		}
+		if got := parseMemBudgetEnv("1.5GiB"); got != 1536<<20 {
+			t.Fatalf("parseMemBudgetEnv(1.5GiB) = %d, want 1536MiB", got)
+		}
+		if got := parseMemBudgetEnv("off"); got != 0 {
+			t.Fatalf("parseMemBudgetEnv(off) = %d, want 0", got)
+		}
+		t.Setenv("LLGO_MEM_BUDGET", "2GiB")
+		budget2G := effectiveNativeCodegenMemLimitForBudget(parseMemBudgetEnv("2GiB"), 1<<30, 64<<30)
+		if budget2G != 1<<30 {
+			t.Fatalf("LLGO_MEM_BUDGET=2GiB + 1GiB GOMEMLIMIT avail = %d, want 1GiB", budget2G)
+		}
+		budget4GUnsetGo := effectiveNativeCodegenMemLimitForBudget(parseMemBudgetEnv("4GiB"), math.MaxInt64, 64<<30)
+		if budget4GUnsetGo <= 2<<30 || budget4GUnsetGo >= 3<<30 {
+			t.Fatalf("LLGO_MEM_BUDGET=4GiB (unset GOMEMLIMIT) avail = %d, want ~2.67GiB", budget4GUnsetGo)
+		}
+		if got := effectiveNativeCodegenMemLimit(); got >= 2<<30 {
+			t.Fatalf("effectiveNativeCodegenMemLimit() with LLGO_MEM_BUDGET=2GiB = %d, want < 2GiB", got)
+		}
+		if got := pendingPlanCapForLimit(16, budget2G); got > 4 {
+			t.Fatalf("pendingPlanCapForLimit under LLGO_MEM_BUDGET=2GiB = %d, want <= 4", got)
+		}
+		if got := midendGuardCapForLimit(16, budget2G); got != 4 {
+			t.Fatalf("midendGuardCapForLimit under LLGO_MEM_BUDGET=2GiB = %d, want 4", got)
 		}
 	})
 

@@ -83,10 +83,11 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 			bid := ssa.BlockID(bi)
 			b := fn.Block(bid)
 			for vi := range b.NumValues() {
-				v := fn.Value(b.ValueID(vi))
-				if v.Op != lir.OpCall || invoked[v.ID] {
+				vid := b.ValueID(vi)
+				if fn.ValOp(vid) != lir.OpCall || invoked[vid] {
 					continue
 				}
+				v := fn.Value(vid)
 				if !isInlineableRuntimeHookCall(v, wordSize) {
 					continue
 				}
@@ -130,10 +131,10 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	}
 
 	for _, v := range wbCalls {
-		v.AuxSym = "__llgo.inline." + v.AuxSym[len("runtime."):]
+		v.SetAuxSym("__llgo.inline." + v.AuxSym[len("runtime."):])
 	}
 	for _, v := range localHookCalls {
-		v.AuxSym = "__llgo.inline." + v.AuxSym[len("runtime."):]
+		v.SetAuxSym("__llgo.inline." + v.AuxSym[len("runtime."):])
 	}
 
 	ptrAlign := cgu.AddrSize

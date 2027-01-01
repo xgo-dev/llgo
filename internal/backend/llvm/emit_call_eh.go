@@ -129,9 +129,13 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 	}
 
 	e.out.WriteString("  ")
-	if v.Type().Kind() != lir.PhysVoid {
-		e.out.WriteString(fs.valExpr[int(v.ID)])
+	if e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid {
+		e.writeValDef(fs, v.ID)
 		e.out.WriteString(" = ")
+	} else if fs.unnamed && retTy != "void" {
+		// LLVM LLParser still consumes an unnamed slot when a non-void call
+		// discards its result without an explicit `%N =` LHS.
+		fs.emittedSlot++
 	}
 	if isInvoke {
 		e.out.WriteString("invoke ")
@@ -155,18 +159,21 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 		e.out.WriteString(explicitFnTy)
 		e.out.WriteByte(' ')
 	}
-	e.out.WriteString(quoteSym(v.AuxSym))
+	e.writeQuoteSym(v.AuxSym)
 	e.out.WriteByte('(')
 	emitted := 0
-	for i := 0; i < v.NumArgs(); i++ {
-		a := v.Arg(i)
-		if e.omitZeroSizedGoParam(callConv, paramSpecs, i, a.TypeID) {
+	fn := fs.fn
+	nArgs := fn.NumValueArgs(v.ID)
+	for i := 0; i < nArgs; i++ {
+		aID := fn.ValueArg(v.ID, i)
+		aTyID := fn.ValTypeID(aID)
+		if e.omitZeroSizedGoParam(callConv, paramSpecs, i, aTyID) {
 			continue
 		}
 		if emitted > 0 {
 			e.out.WriteString(", ")
 		}
-		at, err := e.llvmType(a.TypeID)
+		at, err := e.llvmType(aTyID)
 		if err != nil {
 			return err
 		}
@@ -178,7 +185,7 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 			}
 		}
 		e.out.WriteByte(' ')
-		e.out.WriteString(fs.valExpr[int(a.ID)])
+		e.writeVal(fs, aID)
 		emitted++
 	}
 	e.out.WriteByte(')')
@@ -195,10 +202,10 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 		e.out.WriteString(" nomerge")
 	}
 	if isInvoke {
-		e.out.WriteString("\n          to label %")
-		e.out.WriteString(blockLabel(normBlk))
-		e.out.WriteString(" unwind label %")
-		e.out.WriteString(blockLabel(unwBlk))
+		e.out.WriteString("\n          to label ")
+		e.writeBlockRef(fs, normBlk)
+		e.out.WriteString(" unwind label ")
+		e.writeBlockRef(fs, unwBlk)
 	}
 	e.out.WriteByte('\n')
 	return nil
@@ -219,28 +226,31 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 	if plan := fs.cabiCallPlans[int(v.ID)]; plan != nil {
 		return e.emitCABICall(fs, fs.curBlockIdx, v, plan, true, isInvoke, normBlk, unwBlk)
 	}
-	if v.NumArgs() < 1 {
-		return fmt.Errorf("llvm: %s %s OpCallIndirect requires callee pointer arg", fs.fn.Spec.Sym, v)
+	fn := fs.fn
+	nArgs := fn.NumValueArgs(v.ID)
+	if nArgs < 1 {
+		return fmt.Errorf("llvm: %s %s OpCallIndirect requires callee pointer arg", fn.Spec.Sym, v)
 	}
-	fnPtr := v.Arg(0)
+	fnPtrID := fn.ValueArg(v.ID, 0)
 	retTy, err := e.llvmType(v.TypeID)
 	if err != nil {
 		return err
 	}
-	callSig, hasCallSig := fs.fn.CallSig(v.ID)
+	callSig, hasCallSig := fn.CallSig(v.ID)
 	callConv := e.resolveCallConv(v, callSig, hasCallSig, false)
 	cc, err := e.llvmCallConv(callConv)
 	if err != nil {
-		return fmt.Errorf("llvm: %s %s: %w", fs.fn.Spec.Sym, v, err)
+		return fmt.Errorf("llvm: %s %s: %w", fn.Spec.Sym, v, err)
 	}
 
-	argTys := make([]string, 0, v.NumArgs()-1)
-	argKeep := make([]int, 0, v.NumArgs()-1)
-	for i := 1; i < v.NumArgs(); i++ {
-		if hasCallSig && e.omitZeroSizedGoParam(callConv, callSig.Params, i-1, v.Arg(i).TypeID) {
+	argTys := make([]string, 0, nArgs-1)
+	argKeep := make([]int, 0, nArgs-1)
+	for i := 1; i < nArgs; i++ {
+		aTyID := fn.ValTypeID(fn.ValueArg(v.ID, i))
+		if hasCallSig && e.omitZeroSizedGoParam(callConv, callSig.Params, i-1, aTyID) {
 			continue
 		}
-		at, err := e.llvmType(v.Arg(i).TypeID)
+		at, err := e.llvmType(aTyID)
 		if err != nil {
 			return err
 		}
@@ -248,17 +258,26 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 		argKeep = append(argKeep, i)
 	}
 
-	calleeExpr := fs.valExpr[int(fnPtr.ID)]
+	var castTmp string
 	if e.rt.progAddrSpace != 0 {
-		castTmp := fs.nextTmp("fnptr")
-		fmt.Fprintf(&e.out, "  %s = addrspacecast ptr %s to ptr addrspace(%d)\n", castTmp, calleeExpr, e.rt.progAddrSpace)
-		calleeExpr = castTmp
+		castTmp = fs.nextTmp("fnptr")
+		e.out.WriteString("  ")
+		e.out.WriteString(castTmp)
+		e.out.WriteString(" = addrspacecast ptr ")
+		e.writeVal(fs, fnPtrID)
+		e.out.WriteString(" to ptr addrspace(")
+		e.out.WriteInt(int64(e.rt.progAddrSpace))
+		e.out.WriteString(")\n")
 	}
 
 	e.out.WriteString("  ")
-	if v.Type().Kind() != lir.PhysVoid {
-		e.out.WriteString(fs.valExpr[int(v.ID)])
+	if e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid {
+		e.writeValDef(fs, v.ID)
 		e.out.WriteString(" = ")
+	} else if fs.unnamed && retTy != "void" {
+		// LLVM LLParser still consumes an unnamed slot when a non-void call
+		// discards its result without an explicit `%N =` LHS.
+		fs.emittedSlot++
 	}
 	if isInvoke {
 		e.out.WriteString("invoke ")
@@ -277,13 +296,19 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 		e.out.WriteByte(' ')
 	}
 	if e.rt.progAddrSpace != 0 {
-		fmt.Fprintf(&e.out, "addrspace(%d) ", e.rt.progAddrSpace)
+		e.out.WriteString("addrspace(")
+		e.out.WriteInt(int64(e.rt.progAddrSpace))
+		e.out.WriteString(") ")
 	}
 	e.out.WriteString(retTy)
 	e.out.WriteString(" (")
 	e.out.WriteString(strings.Join(argTys, ", "))
 	e.out.WriteString(") ")
-	e.out.WriteString(calleeExpr)
+	if castTmp != "" {
+		e.out.WriteString(castTmp)
+	} else {
+		e.writeVal(fs, fnPtrID)
+	}
 	e.out.WriteByte('(')
 	for ki, i := range argKeep {
 		if ki > 0 {
@@ -297,7 +322,7 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 			}
 		}
 		e.out.WriteByte(' ')
-		e.out.WriteString(fs.valExpr[int(v.Arg(i).ID)])
+		e.writeVal(fs, fn.ValueArg(v.ID, i))
 	}
 	e.out.WriteByte(')')
 	if v.Flags&FlagCold != 0 {
@@ -310,10 +335,10 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 		e.out.WriteString(" nounwind")
 	}
 	if isInvoke {
-		e.out.WriteString("\n          to label %")
-		e.out.WriteString(blockLabel(normBlk))
-		e.out.WriteString(" unwind label %")
-		e.out.WriteString(blockLabel(unwBlk))
+		e.out.WriteString("\n          to label ")
+		e.writeBlockRef(fs, normBlk)
+		e.out.WriteString(" unwind label ")
+		e.writeBlockRef(fs, unwBlk)
 	}
 	e.out.WriteByte('\n')
 	return nil
@@ -337,14 +362,18 @@ func (e *emitter) emitInlineAsm(fs *funcState, v *lir.Value) error {
 	}
 
 	e.out.WriteString("  ")
-	if v.Type().Kind() != lir.PhysVoid {
-		e.out.WriteString(fs.valExpr[int(v.ID)])
+	if e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid {
+		e.writeValDef(fs, v.ID)
 		e.out.WriteString(" = ")
+	} else if fs.unnamed && retTy != "void" {
+		// LLVM LLParser still consumes an unnamed slot when a non-void call
+		// discards its result without an explicit `%N =` LHS.
+		fs.emittedSlot++
 	}
 	e.out.WriteString("call ")
 	e.out.WriteString(retTy)
 	e.out.WriteString(" asm ")
-	if v.Flags&FlagSideEffect != 0 || v.AuxInt&(1<<0) != 0 || v.Type().Kind() == lir.PhysVoid || v.NumArgs() == 0 {
+	if v.Flags&FlagSideEffect != 0 || v.AuxInt&(1<<0) != 0 || e.cgu.Type(v.TypeID).Kind() == lir.PhysVoid || fs.fn.NumValueArgs(v.ID) == 0 {
 		e.out.WriteString("sideeffect ")
 	}
 	if v.Flags&FlagAlignStack != 0 || v.AuxInt&(1<<1) != 0 {
@@ -354,22 +383,23 @@ func (e *emitter) emitInlineAsm(fs *funcState, v *lir.Value) error {
 		e.out.WriteString("inteldialect ")
 	}
 	e.out.WriteByte('"')
-	e.out.WriteString(escapeLLVMString(tmpl))
+	e.writeEscapedLLVMString(tmpl)
 	e.out.WriteString("\", \"")
-	e.out.WriteString(escapeLLVMString(constraints))
+	e.writeEscapedLLVMString(constraints)
 	e.out.WriteString("\"(")
-	for i := 0; i < v.NumArgs(); i++ {
+	nArgs := fs.fn.NumValueArgs(v.ID)
+	for i := 0; i < nArgs; i++ {
 		if i > 0 {
 			e.out.WriteString(", ")
 		}
-		a := v.Arg(i)
-		at, err := e.llvmType(a.TypeID)
+		aID := fs.fn.ValueArg(v.ID, i)
+		at, err := e.llvmType(fs.fn.ValTypeID(aID))
 		if err != nil {
 			return err
 		}
 		e.out.WriteString(at)
 		e.out.WriteByte(' ')
-		e.out.WriteString(fs.valExpr[int(a.ID)])
+		e.writeVal(fs, aID)
 	}
 	e.out.WriteString(")\n")
 	return nil
@@ -422,7 +452,7 @@ func (e *emitter) emitLandingPad(fs *funcState, v *lir.Value) error {
 		e.out.WriteString(clause)
 		e.out.WriteByte('\n')
 		e.out.WriteString("  ")
-		e.out.WriteString(fs.valExpr[idx])
+		e.writeValDef(fs, v.ID)
 		e.out.WriteString(" = extractvalue { ptr, i32 } ")
 		e.out.WriteString(raw)
 		e.out.WriteString(", 0\n")
@@ -435,34 +465,36 @@ func (e *emitter) emitLandingPad(fs *funcState, v *lir.Value) error {
 		return err
 	}
 	e.out.WriteString("  ")
-	e.out.WriteString(fs.valExpr[idx])
+	e.writeValDef(fs, v.ID)
 	e.out.WriteString(" = landingpad ")
 	e.out.WriteString(tyStr)
 	e.out.WriteString("\n          ")
 	e.out.WriteString(clause)
 	e.out.WriteByte('\n')
 	if tyStr == "{ ptr, i32 }" {
-		e.emitLandingPadSelectorSink(fs, fs.valExpr[idx])
+		e.emitLandingPadSelectorSink(fs, e.valExprString(fs, v.ID))
 	}
 	return nil
 }
 
 func (e *emitter) emitResume(fs *funcState, v *lir.Value) error {
-	arg := v.Arg(0)
-	argIdx := int(arg.ID)
+	fn := fs.fn
+	argID := fn.ValueArg(v.ID, 0)
+	argIdx := int(argID)
 	if raw := fs.lpadRawName[argIdx]; raw != "" {
 		e.out.WriteString("  resume { ptr, i32 } ")
 		e.out.WriteString(raw)
 		e.out.WriteByte('\n')
 		return nil
 	}
-	if arg.Type().Kind() == lir.PhysPtr {
+	argTyID := fn.ValTypeID(argID)
+	if e.cgu.Type(argTyID).Kind() == lir.PhysPtr {
 		t0 := fs.nextTmp("res")
 		t1 := fs.nextTmp("res")
 		e.out.WriteString("  ")
 		e.out.WriteString(t0)
 		e.out.WriteString(" = insertvalue { ptr, i32 } poison, ptr ")
-		e.out.WriteString(fs.valExpr[argIdx])
+		e.writeVal(fs, argID)
 		e.out.WriteString(", 0\n")
 		e.out.WriteString("  ")
 		e.out.WriteString(t1)
@@ -474,14 +506,14 @@ func (e *emitter) emitResume(fs *funcState, v *lir.Value) error {
 		e.out.WriteByte('\n')
 		return nil
 	}
-	argTy, err := e.llvmType(arg.TypeID)
+	argTy, err := e.llvmType(argTyID)
 	if err != nil {
 		return err
 	}
 	e.out.WriteString("  resume ")
 	e.out.WriteString(argTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(fs.valExpr[argIdx])
+	e.writeVal(fs, argID)
 	e.out.WriteByte('\n')
 	return nil
 }

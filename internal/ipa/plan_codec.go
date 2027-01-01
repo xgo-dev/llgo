@@ -184,8 +184,6 @@ func UnmarshalProgramFacts(data []byte) (*ProgramFacts, error) {
 	if err := p.decodeDetails(); err != nil {
 		return nil, err
 	}
-	p.detailRaw = nil
-	p.detailDecoded = true
 	return p, nil
 }
 
@@ -296,6 +294,8 @@ func UnmarshalProgramFactsLazy(data []byte) (*ProgramFacts, error) {
 		return nil, err
 	}
 	p.detailRaw = detRaw
+	p.detailRawLen = int64(len(detRaw))
+	p.hasLazyDetails = len(detRaw) > 0
 	return p, nil
 }
 
@@ -407,6 +407,7 @@ func (p *ProgramFacts) decodeDetails() error {
 	if err := r.ExpectEOF(); err != nil {
 		return err
 	}
-	p.detailDecoded = true
+	p.detailRaw = nil
+	p.detailDecoded.Store(true)
 	return nil
 }

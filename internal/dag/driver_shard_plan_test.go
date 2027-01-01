@@ -223,8 +223,9 @@ func TestLazyShardPlanDriverCacheHitSkipsMaterialization(t *testing.T) {
 
 	// 3. Revert back to v1 under a fresh l2Key (manifest miss, ALL shards hit L3):
 	// 0 shards materialized, 0 CGUs verified, 0 shards recompiled!
+	cguRevert := buildDriverTestMultiShardCGU("example.com/drvshard", 48, 10)
 	s4 := lir.SnapshotVerifyStats()
-	refs3, rebuilt3, hits3 := runLazyPlanPipeline(t, drv, dc, cguCold, shardOpts, "l2-v3-reverted", beOpts)
+	refs3, rebuilt3, hits3 := runLazyPlanPipeline(t, drv, dc, cguRevert, shardOpts, "l2-v3-reverted", beOpts)
 	s5 := lir.SnapshotVerifyStats()
 	if rebuilt3 != 0 || hits3 != int64(len(refs1)) || len(refs3) != len(refs1) {
 		t.Fatalf("all-hit revert expected rebuilt=0 hits=%d, got rebuilt=%d hits=%d", len(refs1), rebuilt3, hits3)

@@ -75,16 +75,19 @@ func arm64NeedsTransform(cgu *lir.CGU, spec *target.Spec) bool {
 		}
 		fnFeats := arm64FuncFeatures(fn, baseline)
 		for bi := range fn.NumBlocks() {
-			b := fn.Block(ssa.BlockID(bi))
-			for vi := range b.NumValues() {
-				v := fn.Value(b.ValueID(vi))
-				if v.Op == lir.OpCall && arm64QuerySymToBit[v.AuxSym] != 0 {
-					return true
-				}
-				if v.Op == lir.OpLLVMIntrinsic && v.AuxSym == arm64PMULLIntrinsic && fnFeats&armFeatPMULL == 0 {
-					return true
-				}
-				if baseline&armFeatPMULL != 0 && v.Op == lir.OpCall && v.AuxSym == arm64PMULLHelperSym {
+			bid := ssa.BlockID(bi)
+			for vi := range fn.BlockNumValues(bid) {
+				vid := fn.BlockValueID(bid, vi)
+				op := fn.ValOp(vid)
+				if op == lir.OpCall {
+					sym := fn.ValAuxSym(vid)
+					if arm64QuerySymToBit[sym] != 0 {
+						return true
+					}
+					if baseline&armFeatPMULL != 0 && sym == arm64PMULLHelperSym {
+						return true
+					}
+				} else if op == lir.OpLLVMIntrinsic && fnFeats&armFeatPMULL == 0 && fn.ValAuxSym(vid) == arm64PMULLIntrinsic {
 					return true
 				}
 			}
@@ -110,10 +113,10 @@ func planARM64(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 		if fnFeats&armFeatPMULL != 0 {
 			hasPMULLHelper := false
 			for bi := range fn.NumBlocks() {
-				b := fn.Block(ssa.BlockID(bi))
-				for vi := range b.NumValues() {
-					v := fn.Value(b.ValueID(vi))
-					if v.Op == lir.OpCall && v.AuxSym == arm64PMULLHelperSym {
+				bid := ssa.BlockID(bi)
+				for vi := range fn.BlockNumValues(bid) {
+					vid := fn.BlockValueID(bid, vi)
+					if fn.ValOp(vid) == lir.OpCall && fn.ValAuxSym(vid) == arm64PMULLHelperSym {
 						hasPMULLHelper = true
 						break
 					}
@@ -141,10 +144,11 @@ func planARM64(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 				if guards[bi]&armFeatPMULL == 0 {
 					continue
 				}
-				b := fn.Block(ssa.BlockID(bi))
-				for vi := range b.NumValues() {
-					v := fn.Value(b.ValueID(vi))
-					if isARM64PMULLOp(v) || isVectorWork(v) {
+				bid := ssa.BlockID(bi)
+				var v lir.Value
+				for vi := range fn.BlockNumValues(bid) {
+					fn.FillValue(fn.BlockValueID(bid, vi), &v)
+					if isARM64PMULLOp(&v) || isVectorWork(&v) {
 						guardedPMULL = true
 						break
 					}
@@ -204,10 +208,10 @@ func rewriteARM64PMULLInline(cgu *lir.CGU, dst *lir.Func, b ssa.BlockID, orig *l
 func outlineARM64PMULL(cgu *lir.CGU, fn *lir.Func, fnIdx int) bool {
 	hasRaw := false
 	for bi := range fn.NumBlocks() {
-		b := fn.Block(ssa.BlockID(bi))
-		for vi := range b.NumValues() {
-			v := fn.Value(b.ValueID(vi))
-			if v.Op == lir.OpLLVMIntrinsic && v.AuxSym == arm64PMULLIntrinsic {
+		bid := ssa.BlockID(bi)
+		for vi := range fn.BlockNumValues(bid) {
+			vid := fn.BlockValueID(bid, vi)
+			if fn.ValOp(vid) == lir.OpLLVMIntrinsic && fn.ValAuxSym(vid) == arm64PMULLIntrinsic {
 				hasRaw = true
 				break
 			}

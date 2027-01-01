@@ -234,10 +234,10 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 					Results:  slices.Clone(goSig.Results),
 					Variadic: goSig.Variadic,
 				}
-				v.AuxSym = tgt.thunkSym
+				v.SetAuxSym(tgt.thunkSym)
 				fn.SetCallSig(v.ID, pmSig)
 				v.AddFlags(lir.FlagCold)
-				v.Flags &^= lir.FlagTail
+				v.ClearFlags(lir.FlagTail)
 			}
 		}
 	}

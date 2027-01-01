@@ -3,7 +3,6 @@ package llvm
 import (
 	"fmt"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -19,6 +18,123 @@ type noRaceMemHelper struct {
 	lenTy    string // e.g. "i64", "i32"
 	lenSuf   string // e.g. "i64", "i32"
 	volatile bool
+}
+
+func (e *emitter) emitMemTransfer(fs *funcState, v *lir.Value, name string) error {
+	fn := fs.fn
+	nArgs := fn.NumValueArgs(v.ID)
+	if nArgs < 3 || nArgs > 4 {
+		return fmt.Errorf("llvm: %s %s %s requires 3 or 4 args, got %d", fn.Spec.Sym, v, name, nArgs)
+	}
+	dstID := fn.ValueArg(v.ID, 0)
+	srcID := fn.ValueArg(v.ID, 1)
+	nID := fn.ValueArg(v.ID, 2)
+	nTyID := fn.ValTypeID(nID)
+	lenTy, err := e.llvmType(nTyID)
+	if err != nil {
+		return err
+	}
+	lenSuf, err := e.intrinsicTypeSuffix(nTyID)
+	if err != nil {
+		return err
+	}
+	volStr := "false"
+	if nArgs == 4 {
+		volStr = e.valExprString(fs, fn.ValueArg(v.ID, 3))
+	} else if v.Flags&FlagVolatile != 0 {
+		volStr = "true"
+	}
+
+	align := validOptionalAlign(v.AuxInt, DecodeAlignFlag(v.Flags))
+	if e.isNoRaceMemSafe(fs) {
+		e.emitNoRaceMemTransfer(fs, name, dstID, srcID, nID, lenTy, lenSuf, volStr, align)
+		return nil
+	}
+	sym := "llvm." + name + ".p0.p0." + lenSuf
+	e.registerIntrinsic(sym, "void", []string{"ptr", "ptr", lenTy, "i1"}, []bool{false, false, false, true})
+	e.out.WriteString("  call void ")
+	e.writeQuoteSym(sym)
+	e.out.WriteString("(ptr ")
+	if align > 0 {
+		e.out.WriteString("align ")
+		e.out.WriteInt(align)
+		e.out.WriteByte(' ')
+	}
+	e.writeVal(fs, dstID)
+	e.out.WriteString(", ptr ")
+	if align > 0 {
+		e.out.WriteString("align ")
+		e.out.WriteInt(align)
+		e.out.WriteByte(' ')
+	}
+	e.writeVal(fs, srcID)
+	e.out.WriteString(", ")
+	e.out.WriteString(lenTy)
+	e.out.WriteByte(' ')
+	e.writeVal(fs, nID)
+	e.out.WriteString(", i1 ")
+	e.out.WriteString(volStr)
+	e.out.WriteString(")\n")
+	return nil
+}
+
+func (e *emitter) emitMemset(fs *funcState, v *lir.Value) error {
+	fn := fs.fn
+	nArgs := fn.NumValueArgs(v.ID)
+	if nArgs < 3 || nArgs > 4 {
+		return fmt.Errorf("llvm: %s %s OpMemset requires 3 or 4 args, got %d", fn.Spec.Sym, v, nArgs)
+	}
+	dstID := fn.ValueArg(v.ID, 0)
+	valID := fn.ValueArg(v.ID, 1)
+	nID := fn.ValueArg(v.ID, 2)
+	valTy, err := e.llvmType(fn.ValTypeID(valID))
+	if err != nil {
+		return err
+	}
+	nTyID := fn.ValTypeID(nID)
+	lenTy, err := e.llvmType(nTyID)
+	if err != nil {
+		return err
+	}
+	lenSuf, err := e.intrinsicTypeSuffix(nTyID)
+	if err != nil {
+		return err
+	}
+	volStr := "false"
+	if nArgs == 4 {
+		volStr = e.valExprString(fs, fn.ValueArg(v.ID, 3))
+	} else if v.Flags&FlagVolatile != 0 {
+		volStr = "true"
+	}
+
+	align := validOptionalAlign(v.AuxInt, DecodeAlignFlag(v.Flags))
+	if e.isNoRaceMemSafe(fs) {
+		e.emitNoRaceMemset(fs, dstID, valID, nID, valTy, lenTy, lenSuf, volStr, align)
+		return nil
+	}
+	sym := "llvm.memset.p0." + lenSuf
+	e.registerIntrinsic(sym, "void", []string{"ptr", valTy, lenTy, "i1"}, []bool{false, false, false, true})
+	e.out.WriteString("  call void ")
+	e.writeQuoteSym(sym)
+	e.out.WriteString("(ptr ")
+	if align > 0 {
+		e.out.WriteString("align ")
+		e.out.WriteInt(align)
+		e.out.WriteByte(' ')
+	}
+	e.writeVal(fs, dstID)
+	e.out.WriteString(", ")
+	e.out.WriteString(valTy)
+	e.out.WriteByte(' ')
+	e.writeVal(fs, valID)
+	e.out.WriteString(", ")
+	e.out.WriteString(lenTy)
+	e.out.WriteByte(' ')
+	e.writeVal(fs, nID)
+	e.out.WriteString(", i1 ")
+	e.out.WriteString(volStr)
+	e.out.WriteString(")\n")
+	return nil
 }
 
 func (e *emitter) isNoRaceMemSafe(fs *funcState) bool {
@@ -44,27 +160,28 @@ func (e *emitter) registerNoRaceMemHelper(kind, lenTy, lenSuf string, volatile b
 	return sym
 }
 
-func (e *emitter) emitNoRaceMemset(fs *funcState, dst, val, n *lir.Value, valTy, lenTy, lenSuf, volStr string, align int64) {
-	if n.Op == lir.OpConstInt && n.AuxInt >= 0 && n.AuxInt <= noRaceMemInlineLimit {
+func (e *emitter) emitNoRaceMemset(fs *funcState, dstID, valID, nID lir.ValueID, valTy, lenTy, lenSuf, volStr string, align int64) {
+	fn := fs.fn
+	if fn.ValOp(nID) == lir.OpConstInt && fn.ValAuxInt(nID) >= 0 && fn.ValAuxInt(nID) <= noRaceMemInlineLimit {
 		sym := fmt.Sprintf("llvm.memset.inline.p0.%s", lenSuf)
 		e.registerIntrinsic(sym, "void", []string{"ptr", valTy, lenTy, "i1"}, []bool{false, false, true, true})
 		e.out.WriteString("  call void ")
-		e.out.WriteString(quoteSym(sym))
+		e.writeQuoteSym(sym)
 		e.out.WriteString("(ptr ")
 		if align > 0 {
 			e.out.WriteString("align ")
-			e.out.WriteString(strconv.FormatInt(align, 10))
+			e.out.WriteInt(align)
 			e.out.WriteByte(' ')
 		}
-		e.out.WriteString(fs.valExpr[int(dst.ID)])
+		e.writeVal(fs, dstID)
 		e.out.WriteString(", ")
 		e.out.WriteString(valTy)
 		e.out.WriteByte(' ')
-		e.out.WriteString(fs.valExpr[int(val.ID)])
+		e.writeVal(fs, valID)
 		e.out.WriteString(", ")
 		e.out.WriteString(lenTy)
 		e.out.WriteByte(' ')
-		e.out.WriteString(strconv.FormatInt(n.AuxInt, 10))
+		e.out.WriteInt(fn.ValAuxInt(nID))
 		e.out.WriteString(", i1 ")
 		e.out.WriteString(volStr)
 		e.out.WriteString(")\n")
@@ -72,44 +189,45 @@ func (e *emitter) emitNoRaceMemset(fs *funcState, dst, val, n *lir.Value, valTy,
 	}
 	sym := e.registerNoRaceMemHelper("memset", lenTy, lenSuf, volStr == "true")
 	e.out.WriteString("  call void ")
-	e.out.WriteString(quoteSym(sym))
+	e.writeQuoteSym(sym)
 	e.out.WriteString("(ptr ")
-	e.out.WriteString(fs.valExpr[int(dst.ID)])
+	e.writeVal(fs, dstID)
 	e.out.WriteString(", ")
 	e.out.WriteString(valTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(fs.valExpr[int(val.ID)])
+	e.writeVal(fs, valID)
 	e.out.WriteString(", ")
 	e.out.WriteString(lenTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(fs.valExpr[int(n.ID)])
+	e.writeVal(fs, nID)
 	e.out.WriteString(")\n")
 }
 
-func (e *emitter) emitNoRaceMemTransfer(fs *funcState, name string, dst, src, n *lir.Value, lenTy, lenSuf, volStr string, align int64) {
-	if name == "memcpy" && n.Op == lir.OpConstInt && n.AuxInt >= 0 && n.AuxInt <= noRaceMemInlineLimit {
+func (e *emitter) emitNoRaceMemTransfer(fs *funcState, name string, dstID, srcID, nID lir.ValueID, lenTy, lenSuf, volStr string, align int64) {
+	fn := fs.fn
+	if name == "memcpy" && fn.ValOp(nID) == lir.OpConstInt && fn.ValAuxInt(nID) >= 0 && fn.ValAuxInt(nID) <= noRaceMemInlineLimit {
 		sym := fmt.Sprintf("llvm.memcpy.inline.p0.p0.%s", lenSuf)
 		e.registerIntrinsic(sym, "void", []string{"ptr", "ptr", lenTy, "i1"}, []bool{false, false, true, true})
 		e.out.WriteString("  call void ")
-		e.out.WriteString(quoteSym(sym))
+		e.writeQuoteSym(sym)
 		e.out.WriteString("(ptr ")
 		if align > 0 {
 			e.out.WriteString("align ")
-			e.out.WriteString(strconv.FormatInt(align, 10))
+			e.out.WriteInt(align)
 			e.out.WriteByte(' ')
 		}
-		e.out.WriteString(fs.valExpr[int(dst.ID)])
+		e.writeVal(fs, dstID)
 		e.out.WriteString(", ptr ")
 		if align > 0 {
 			e.out.WriteString("align ")
-			e.out.WriteString(strconv.FormatInt(align, 10))
+			e.out.WriteInt(align)
 			e.out.WriteByte(' ')
 		}
-		e.out.WriteString(fs.valExpr[int(src.ID)])
+		e.writeVal(fs, srcID)
 		e.out.WriteString(", ")
 		e.out.WriteString(lenTy)
 		e.out.WriteByte(' ')
-		e.out.WriteString(strconv.FormatInt(n.AuxInt, 10))
+		e.out.WriteInt(fn.ValAuxInt(nID))
 		e.out.WriteString(", i1 ")
 		e.out.WriteString(volStr)
 		e.out.WriteString(")\n")
@@ -117,15 +235,15 @@ func (e *emitter) emitNoRaceMemTransfer(fs *funcState, name string, dst, src, n 
 	}
 	sym := e.registerNoRaceMemHelper(name, lenTy, lenSuf, volStr == "true")
 	e.out.WriteString("  call void ")
-	e.out.WriteString(quoteSym(sym))
+	e.writeQuoteSym(sym)
 	e.out.WriteString("(ptr ")
-	e.out.WriteString(fs.valExpr[int(dst.ID)])
+	e.writeVal(fs, dstID)
 	e.out.WriteString(", ptr ")
-	e.out.WriteString(fs.valExpr[int(src.ID)])
+	e.writeVal(fs, srcID)
 	e.out.WriteString(", ")
 	e.out.WriteString(lenTy)
 	e.out.WriteByte(' ')
-	e.out.WriteString(fs.valExpr[int(n.ID)])
+	e.writeVal(fs, nID)
 	e.out.WriteString(")\n")
 }
 

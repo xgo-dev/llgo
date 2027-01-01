@@ -5,11 +5,8 @@ package lower
 
 import (
 	"fmt"
-	"runtime"
 	"slices"
 	"strings"
-	"sync"
-	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/bitvec"
@@ -158,24 +155,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	pl := newPkgLowerer(pkg, cgu, facts, opts, tl)
 	pl.mayRecover = mayRecover
 	liveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
-	type shadowJob struct {
-		fnIdx       int
-		fn          goir.Func
-		meta        *funcLowerMeta
-		caps        gc.GCModeCaps
-		restoreLPad bool
-	}
-	runShadowJob := func(job shadowJob, cache *ssa.Cache, paths map[goir.TypeID][][]int) error {
-		markNoUnwindCalls(cgu.Funcs[job.fnIdx], facts)
-		if err := applyShadowAndTLS(cgu, job.fnIdx, tl, job.meta, job.caps, job.restoreLPad, cache, paths); err != nil {
-			return err
-		}
-		applyDeferRecoverCallAttrs(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, pl.mayRecover)
-		applyFuncNoUnwindAttr(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, opts.Target)
-		applyNoInlineTailCallAttr(pkg, cgu.Funcs[job.fnIdx], job.fn)
-		return nil
-	}
-	shadowJobs := make([]shadowJob, 0, pkg.NumFuncs())
+	shadows := newShadowStream(pkg, cgu, facts, tl, pl.mayRecover, opts.Target, opts.Cache)
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
 		if fn.IsDefined() && liveFuncs != nil && !liveFuncs[fn.Sym()] {
@@ -200,61 +180,19 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 				fnCaps.NeedsShadowRoots = false
 				cgu.Funcs[fnIdx].Spec.Attr &^= lir.AttrPreserveFP | lir.AttrPreserveFPNonLeaf
 			}
-			job := shadowJob{fnIdx: fnIdx, fn: fn, meta: meta, caps: fnCaps, restoreLPad: opts.GCCaps.NeedsShadowRoots}
-			shadowJobs = append(shadowJobs, job)
-		}
-	}
-
-	prePaths := make(map[goir.TypeID][][]int)
-	for _, job := range shadowJobs {
-		for _, goTID := range job.meta.rootType {
-			if _, ok := prePaths[goTID]; !ok {
-				prePaths[goTID] = tl.ptrExtractPaths(tl.pkg.Type(goTID))
-			}
-		}
-	}
-	if workers := min(runtime.GOMAXPROCS(0), 4); workers > 1 && len(shadowJobs) >= 64 {
-		var (
-			nextIdx  atomic.Int64
-			errMu    sync.Mutex
-			firstErr error
-			wg       sync.WaitGroup
-		)
-		wg.Add(workers)
-		for range workers {
-			go func() {
-				defer wg.Done()
-				var localCache ssa.Cache
-				for {
-					idx := int(nextIdx.Add(1) - 1)
-					if idx >= len(shadowJobs) {
-						return
-					}
-					err := runShadowJob(shadowJobs[idx], &localCache, prePaths)
-					shadowJobs[idx].meta = nil
-					if err != nil {
-						errMu.Lock()
-						if firstErr == nil {
-							firstErr = err
-						}
-						errMu.Unlock()
-						return
-					}
-				}
-			}()
-		}
-		wg.Wait()
-		if firstErr != nil {
-			return nil, firstErr
-		}
-	} else {
-		for idx := range shadowJobs {
-			err := runShadowJob(shadowJobs[idx], opts.Cache, prePaths)
-			shadowJobs[idx].meta = nil
-			if err != nil {
+			if err := shadows.Submit(shadowJob{
+				fnIdx:       fnIdx,
+				fn:          fn,
+				meta:        meta,
+				caps:        fnCaps,
+				restoreLPad: opts.GCCaps.NeedsShadowRoots,
+			}); err != nil {
 				return nil, err
 			}
 		}
+	}
+	if err := shadows.Flush(); err != nil {
+		return nil, err
 	}
 
 	// Emit deferred Scenario-2 C callback trampolines after post-shadow LIR.
@@ -592,7 +530,7 @@ func computePrunedStaticGlobals(pkg *goir.Package, facts *ipa.ProgramFacts, opts
 	if !ok || !pf.Reachable || len(pf.PrunedInitStmts) == 0 {
 		return nil
 	}
-	sum := pkg.Summary()
+	sum := pkg.SummaryView()
 	if sum == nil || sum.Reach == nil || len(sum.Reach.InitStmts) == 0 {
 		return nil
 	}

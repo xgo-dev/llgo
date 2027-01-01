@@ -18,11 +18,11 @@ import (
 // unambiguous for Phi operands.
 type Edge struct {
 	b ssa.BlockID
-	i int
+	i int32
 }
 
 func (e Edge) Block() ssa.BlockID { return e.b }
-func (e Edge) Index() int         { return e.i }
+func (e Edge) Index() int         { return int(e.i) }
 func (e Edge) String() string     { return fmt.Sprintf("{%s,%d}", e.b, e.i) }
 
 type blockData struct {

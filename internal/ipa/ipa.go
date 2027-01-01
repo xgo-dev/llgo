@@ -23,6 +23,7 @@ import (
 	"cmp"
 	"slices"
 	"sync"
+	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 )
@@ -256,7 +257,9 @@ type ProgramFacts struct {
 
 	detailOnce              sync.Once
 	detailRaw               []byte
-	detailDecoded           bool
+	detailRawLen            int64
+	hasLazyDetails          bool
+	detailDecoded           atomic.Bool
 	summaryQuickFlagsSet    bool
 	reflectCallReflectReach bool
 	reflectCallMethodReach  bool
@@ -264,7 +267,7 @@ type ProgramFacts struct {
 }
 
 func (p *ProgramFacts) ensureDetails() {
-	if p == nil || len(p.detailRaw) == 0 {
+	if p == nil || !p.hasLazyDetails || p.detailDecoded.Load() {
 		return
 	}
 	p.detailOnce.Do(func() {
