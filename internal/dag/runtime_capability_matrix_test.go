@@ -290,7 +290,7 @@ func TestGCSchedulerCapabilityMatrixEndToEnd(t *testing.T) {
 				t.Fatalf("%s: gcProfile = (%v, %v), want %v", tc.name, gcProf, rtCap.GCProfile, tc.wantGCProf)
 			}
 
-			lowerOpts := makeLowerOptions(tc.spec, goTC.Version, rtCap.GCProfile, false, build.PCLNNone, nil)
+			lowerOpts := makeLowerOptions(tc.spec, goTC.Version, rtCap.GCProfile, false, build.PCLNNone, false, nil)
 			if lowerOpts.GCCaps.NeedsShadowRoots != tc.wantShadowRoot || lowerOpts.GCCaps.NeedsWriteBarrier != tc.wantWriteBar {
 				t.Fatalf("%s: lower GCCaps = %+v, want ShadowRoots=%v WriteBarrier=%v",
 					tc.name, lowerOpts.GCCaps, tc.wantShadowRoot, tc.wantWriteBar)

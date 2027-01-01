@@ -174,7 +174,7 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 				maskGlobals = append(maskGlobals, lir.Global{
 					Sym:         maskSym,
 					TypeID:      tl.tm.InternArrayType(tl.i8T, int64(len(ptrMask))),
-					Linkage:     lir.LinkInternal,
+					Linkage:     lir.LinkPrivate,
 					Vis:         lir.VisHidden,
 					Const:       true,
 					UnnamedAddr: true,
@@ -262,7 +262,7 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 	cgu.Globals = append(cgu.Globals, lir.Global{
 		Sym:     entriesSym,
 		TypeID:  tableT,
-		Linkage: lir.LinkInternal,
+		Linkage: lir.LinkPrivate,
 		Vis:     lir.VisHidden,
 		Const:   true,
 		Align:   int32(goPtrAlign),
@@ -280,7 +280,7 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 	cgu.Globals = append(cgu.Globals, lir.Global{
 		Sym:     nodeSym,
 		TypeID:  nodeT,
-		Linkage: lir.LinkInternal,
+		Linkage: lir.LinkPrivate,
 		Vis:     lir.VisHidden,
 		Const:   false,
 		Align:   int32(goPtrAlign),
@@ -342,7 +342,7 @@ type coroDescTable struct {
 	items  []coroDescEmit
 }
 
-// coroDescNodeFor lazily assigns a package-qualified LinkInternal descriptor
+// coroDescNodeFor lazily assigns a package-qualified LinkPrivate descriptor
 // node symbol (`<pkg>.$<idx>$gcCoroNode`) for origSym when origSym has a
 // lowered coroutine frame bitmap descriptor. Because the node is referenced
 // only by origSym's cold frame-allocation call (coroAllocFrameDesc /
@@ -388,10 +388,10 @@ func (fl *funcLowerer) emitCoroAllocCall(szVal ssa.ValueID) ssa.ValueID {
 
 // emitCoroFrameDescs materializes the packed bitmap blob (`<pkg>.$gcCoroBitmaps`)
 // and per-coroutine 6-word intrusive descriptor nodes (`<pkg>.$<idx>$gcCoroNode`)
-// requested by live lowered coroutine allocation sites. Each node is LinkInternal
+// requested by live lowered coroutine allocation sites. Each node is LinkPrivate
 // and referenced strictly by its owner coroutine so lir.ShardCGU co-locates the
 // owner, node, and LinkInternal $resume in one shard while preserving full linker
-// dead-stripping.
+// dead-stripping while omitting local symtab/STABS entries on Mach-O.
 func emitCoroFrameDescs(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typeLowerer, caps gc.GCModeCaps) error {
 	if !caps.NeedsShadowRoots || pkg == nil || pl.coroDescs == nil || len(pl.coroDescs.items) == 0 {
 		return nil
@@ -434,7 +434,7 @@ func emitCoroFrameDescs(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typ
 	cgu.Globals = append(cgu.Globals, lir.Global{
 		Sym:     bitmapsSym,
 		TypeID:  bitmapsT,
-		Linkage: lir.LinkInternal,
+		Linkage: lir.LinkPrivate,
 		Vis:     lir.VisHidden,
 		Const:   true,
 		Align:   1,
@@ -454,7 +454,7 @@ func emitCoroFrameDescs(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typ
 		cgu.Globals = append(cgu.Globals, lir.Global{
 			Sym:     it.nodeSym,
 			TypeID:  nodeT,
-			Linkage: lir.LinkInternal,
+			Linkage: lir.LinkPrivate,
 			Vis:     lir.VisHidden,
 			Const:   false,
 			Align:   int32(goPtrAlign),

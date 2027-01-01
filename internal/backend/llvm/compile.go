@@ -105,6 +105,10 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 	if abi := strings.TrimSpace(rt.targetABI); abi != "" {
 		args = append(args, "-mabi="+abi)
 	}
+	if (opts.OptLevel == backend.OptOs || opts.OptLevel == backend.OptOz) &&
+		!opts.Race && !opts.ASan && !opts.MSan {
+		args = append(args, "-Xclang", "-fmerge-functions")
+	}
 	if opts.OptLevel == backend.OptOs && !rt.isWasm && !rt.isEmbedded &&
 		(rt.isMachO || rt.isELF) && (strings.HasPrefix(rt.triple, "aarch64") || strings.HasPrefix(rt.triple, "arm64")) {
 		args = append(args, "-mllvm", "-enable-machine-outliner=always")

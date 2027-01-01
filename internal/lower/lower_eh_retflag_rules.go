@@ -6,6 +6,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -30,10 +31,10 @@ func targetUsesNativeEH(spec *target.Spec) bool {
 // functions proven never to unwind via Return-Flag EH, so standalone/no-IPA
 // builds (facts == nil) still elide ehPending checks and runtime.gTLS reloads
 // on pure intra-CGU leaf calls.
-func computeCGUNoUnwind(cgu *lir.CGU, facts *ipa.ProgramFacts) map[string]bool {
+func computeCGUNoUnwind(cgu *lir.CGU, facts *ipa.ProgramFacts, implicitNilFuncs map[string]bool) map[string]bool {
 	res := make(map[string]bool, len(cgu.Funcs))
 	for _, fn := range cgu.Funcs {
-		if fn != nil && fn.NumBlocks() > 0 && fn.Spec.HasAttr(lir.AttrNoUnwind) {
+		if fn != nil && fn.NumBlocks() > 0 && fn.Spec.HasAttr(lir.AttrNoUnwind) && !implicitNilFuncs[fn.Spec.Sym] {
 			res[fn.Spec.Sym] = true
 		}
 	}
@@ -45,7 +46,7 @@ func computeCGUNoUnwind(cgu *lir.CGU, facts *ipa.ProgramFacts) map[string]bool {
 				continue
 			}
 			sym := fn.Spec.Sym
-			if res[sym] || isTier3BridgeSym(sym) || isReturnFlagEHInternalSym(sym) {
+			if res[sym] || implicitNilFuncs[sym] || isTier3BridgeSym(sym) || isReturnFlagEHInternalSym(sym) {
 				continue
 			}
 			if canFuncUnwindLocal(fn, facts, res) {
@@ -533,25 +534,7 @@ func funcMayNilFaultLocal(preFn *lir.Func, pkg *goir.Package, implicitNilFuncs m
 		b := preFn.BlockAt(bi)
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
-			switch v.Op {
-			case lir.OpCallIndirect:
-				if !v.HasFlag(lir.FlagNoUnwind) {
-					return true
-				}
-			case lir.OpCall:
-				if v.HasFlag(lir.FlagNoUnwind) || v.AuxSym == "" {
-					continue
-				}
-				csym := v.AuxSym
-				if implicitNilFuncs[csym] {
-					return true
-				}
-				if strings.HasPrefix(csym, "runtime.") || strings.HasPrefix(csym, "__llgo") || strings.HasPrefix(csym, "llvm.") {
-					continue
-				}
-				if pkg != nil && pkg.Func(csym).IsDefined() {
-					continue
-				}
+			if callValMayNilFault(v, pkg, nil, implicitNilFuncs) {
 				return true
 			}
 		}
@@ -559,14 +542,86 @@ func funcMayNilFaultLocal(preFn *lir.Func, pkg *goir.Package, implicitNilFuncs m
 	return false
 }
 
+func callValMayNilFault(v *lir.Value, pkg *goir.Package, facts *ipa.ProgramFacts, implicitNilFuncs map[string]bool) bool {
+	switch v.Op {
+	case lir.OpCallIndirect:
+		return !v.HasFlag(lir.FlagNoUnwind)
+	case lir.OpCall:
+		if v.HasFlag(lir.FlagNoUnwind) || v.AuxSym == "" {
+			return false
+		}
+		csym := v.AuxSym
+		if implicitNilFuncs[csym] {
+			return true
+		}
+		if strings.HasPrefix(csym, "llvm.") || strings.HasPrefix(csym, "__llgo_eh_") {
+			return false
+		}
+		if facts != nil {
+			if ff := facts.Func(csym); ff.Reachable() {
+				return ff.MayNilFault()
+			}
+			base := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(csym, "$go"), "$deferUnwind"), ".$deferChain")
+			if base != "" && base != csym {
+				if ff := facts.Func(base); ff.Reachable() {
+					return ff.MayNilFault()
+				}
+			}
+		}
+		if strings.HasPrefix(csym, "runtime.") || strings.HasPrefix(csym, "__llgo") {
+			return rtcontract.HasAttr(csym, rtcontract.AttrDirectPanic) && !rtcontract.HasAttr(csym, rtcontract.AttrNoReturn)
+		}
+		if pkg != nil && pkg.Func(csym).IsDefined() {
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// hasNilFaultingTier2Invoke reports whether preFn has at least one Tier-2
+// BlockInvoke whose callee may trigger a hardware nil-pointer fault. Used when
+// !HasPanicOnFault to avoid emitting ehFaultAnchor + native LSDA on defer
+// frames whose protected region only invokes non-faulting calls.
+func hasNilFaultingTier2Invoke(preFn *lir.Func, pkg *goir.Package, facts *ipa.ProgramFacts, implicitNilFuncs map[string]bool) bool {
+	if preFn == nil {
+		return false
+	}
+	for bi := range preFn.NumBlocks() {
+		b := preFn.BlockAt(bi)
+		if b.Kind() != lir.BlockInvoke || b.NumControls() == 0 {
+			continue
+		}
+		cv := preFn.Value(b.Control(0))
+		if cv.HasFlag(lir.FlagNativeEH) {
+			continue
+		}
+		if callValMayNilFault(cv, pkg, facts, implicitNilFuncs) {
+			return true
+		}
+	}
+	return false
+}
+
+func blockStartsWithPhi(b *lir.Block) bool {
+	return b != nil && b.NumValues() > 0 && b.Value(0).Op == lir.OpPhi
+}
+
 func preFnHasTier2PredTo(preFn *lir.Func, rpo []ssa.BlockID, target ssa.BlockID) bool {
+	targetHasPhi := blockStartsWithPhi(preFn.Block(target))
 	for _, bid := range rpo {
 		b := preFn.Block(bid)
 		if b.Kind() != lir.BlockInvoke || b.NumSuccs() < 2 || b.Succ(1) != target {
 			continue
 		}
-		if b.NumControls() > 0 && preFn.Value(b.Control(0)).HasFlag(lir.FlagNativeEH) {
-			continue
+		if b.NumControls() > 0 {
+			cv := preFn.Value(b.Control(0))
+			if cv.HasFlag(lir.FlagNativeEH) {
+				continue
+			}
+			if !targetHasPhi && cv.HasFlag(lir.FlagNoUnwind) {
+				continue
+			}
 		}
 		return true
 	}

@@ -650,7 +650,7 @@ func (d *Driver) buildWithGraphAndDiag(
 		Libs:              cgoLibs,
 		LinkerScript:      prepared.spec.LinkerScript,
 		Strip:             prepared.ldSpec.Strip && !wasmDeferStrip,
-		StripDebug:        !effDbg && !wasmDeferStrip && (prepared.ldSpec.EffectiveStripDebug() || (prepared.spec.IsDarwin() && cfg.Mode == build.ModeCShared)),
+		StripDebug:        !effDbg && !wasmDeferStrip,
 		PreserveDebug:     effDbg && prepared.ldSpec.Strip && !wasmDeferStrip,
 		CompressDWARF:     effectiveLinkCompressDWARF(prepared.spec, cfg, effDbg),
 		FastLink:          cfg.OptLevel == build.OptO0,

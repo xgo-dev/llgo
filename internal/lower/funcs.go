@@ -176,19 +176,19 @@ func (pl *pkgLowerer) internStringLit(s string) string {
 // funcLowerMeta carries Go-semantic GC root and TLS metadata from Stage 6.2/6.3
 // into Stage 6.4 (gc_shadow.go) without coupling internal/liveness to goir.
 type funcLowerMeta struct {
-	rootInput                                 liveness.RootInput
-	rootType                                  map[ssa.ValueID]goir.TypeID
-	noSafepointCalls                          map[ssa.ValueID]bool
-	safepointHoldBlocks                       map[ssa.ValueID][]ssa.BlockID
-	noEdgeSyncBlocks                          map[ssa.BlockID]bool
-	tlsCalls                                  []ssa.ValueID
-	stackRanges                               []gcshadow.StackRange
-	hasDefer, hasEHWrap, usedImplicitNilCheck bool
-	ehSlot                                    ssa.ValueID
-	deferDrainBlk                             ssa.BlockID
-	deferDrainExPhi                           ssa.ValueID
-	deferMaskSlot                             ssa.ValueID
-	deferLiveSlots                            []ssa.ValueID
+	rootInput                                                liveness.RootInput
+	rootType                                                 map[ssa.ValueID]goir.TypeID
+	noSafepointCalls                                         map[ssa.ValueID]bool
+	safepointHoldBlocks                                      map[ssa.ValueID][]ssa.BlockID
+	noEdgeSyncBlocks                                         map[ssa.BlockID]bool
+	tlsCalls                                                 []ssa.ValueID
+	stackRanges                                              []gcshadow.StackRange
+	hasDefer, hasEHWrap, noInlineCalls, usedImplicitNilCheck bool
+	ehSlot                                                   ssa.ValueID
+	deferDrainBlk                                            ssa.BlockID
+	deferDrainExPhi                                          ssa.ValueID
+	deferMaskSlot                                            ssa.ValueID
+	deferLiveSlots                                           []ssa.ValueID
 }
 
 type deferEntry struct {
@@ -275,7 +275,7 @@ type funcLowerer struct {
 	constGlobals                     map[string]bool              // Package Const globals for static non-heap WB elision
 	freshSkipWB                      map[ssa.ValueID]bool         // OpStore IDs skipping WB (static/coalesced fresh alloc)
 	freshPostOnlyWB                  map[ssa.ValueID]bool         // OpStore IDs needing only post-store Dijkstra range WB
-	freshRangeFlush                  map[ssa.ValueID]freshRangeWB // OpStore IDs emitting a coalesced trailing range WB
+	freshRangePre, freshRangeFlush   map[ssa.ValueID]freshRangeWB // OpStore IDs emitting coalesced pre/post range WBs
 	elidedNilCheck, implicitNilGuard map[ssa.ValueID]bool         // Dominator-proved and HW-guarded nil checks/calls
 
 	// Defer / EH state

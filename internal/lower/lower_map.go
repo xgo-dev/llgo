@@ -438,6 +438,14 @@ func (fl *funcLowerer) lowerMapAssign(v goir.Value) error {
 			} else {
 				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", elemPtr, valLIR)
 			}
+		} else if fl.freshPostOnlyWB[v.ID()] {
+			if isLargeAggregate(valT) {
+				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", elemPtr, valLIR, sz)
+			} else {
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", elemPtr, valLIR)
+			}
+			fl.emitFreshRangeWB(elemPtr, 0, valT.Size())
 		} else {
 			fl.emitHeapStoreWithBarrier(elemPtr, valLIR, valT, align)
 		}

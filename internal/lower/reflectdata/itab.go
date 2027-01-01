@@ -282,37 +282,32 @@ func (e *emitter) ensureValueRecvThunk(methodSym, methName string, recvT, sig go
 	}
 
 	wrapTok := e.emitEHWrapEnter(bOK, needEHWrap)
-
-	switch len(results) {
-	case 0:
-		cv := bOK.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...)
-		cv.AddFlags(lir.FlagNoInline)
-		if needCallSig {
-			fn.SetCallSig(cv.ID, calleeSig)
-		}
-		e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
-		bOK.Set(lir.BlockRet, nil, nil)
-	case 1:
-		rv := bOK.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...)
-		rv.AddFlags(lir.FlagNoInline)
-		if needCallSig {
-			fn.SetCallSig(rv.ID, calleeSig)
-		}
-		e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
-		bOK.Set(lir.BlockRet, []lir.ValueID{rv.ID}, nil)
-	default:
-		tup := bOK.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...)
-		tup.AddFlags(lir.FlagNoInline)
-		if needCallSig {
-			fn.SetCallSig(tup.ID, calleeSig)
-		}
-		rets := make([]lir.ValueID, len(results))
-		for ri, rt := range results {
-			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(ri), "", tup.ID).ID
-		}
-		e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
-		bOK.Set(lir.BlockRet, rets, nil)
+	callFlags := lir.FlagNoInline
+	if !needEHWrap {
+		callFlags |= lir.FlagTail
 	}
+	resT := e.voidT
+	if len(results) == 1 {
+		resT = results[0]
+	} else if len(results) > 1 {
+		resT = multiRetStruct
+	}
+	cv := bOK.AddValue(lir.OpCall, resT, int64(cc), methodSym, callArgs...)
+	cv.AddFlags(callFlags)
+	if needCallSig {
+		fn.SetCallSig(cv.ID, calleeSig)
+	}
+	var rets []lir.ValueID
+	if len(results) == 1 {
+		rets = []lir.ValueID{cv.ID}
+	} else if len(results) > 1 {
+		rets = make([]lir.ValueID, len(results))
+		for ri, rt := range results {
+			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(ri), "", cv.ID).ID
+		}
+	}
+	e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
+	bOK.Set(lir.BlockRet, rets, nil)
 	return thunkSym
 }
 

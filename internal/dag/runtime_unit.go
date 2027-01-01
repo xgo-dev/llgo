@@ -190,7 +190,7 @@ func (d *Driver) buildRuntimeUnitCGUWithMode(
 	}
 	// Runtime uses its regular inlining budget even at -Os/-Oz to preserve
 	// //go:nosplit invariants. LLVM still honors the selected size mode.
-	opts := makeLowerOptions(spec, ps.GoVersion, rtGCProf, rtDbg, rtPCLNMode, nil)
+	opts := makeLowerOptions(spec, ps.GoVersion, rtGCProf, rtDbg, rtPCLNMode, rtOpts.EmitBitcode, nil)
 	opts.CoroMode = coroMode
 	opts.DisableDStack = true
 	opts.DisableSingleThreadCCallElision = true

@@ -440,8 +440,14 @@ func makeLowerOptions(
 	gcProf gc.Profile,
 	debugInfo bool,
 	pclnMode build.PCLNMode,
+	ltoBitcode bool,
 	overrides map[string]string,
 ) compiler.LowerOptions {
+	// Embedded PCLN is guaranteed present at runtime only on native non-LTO
+	// builds: LTO emits bitcode without per-object .llgo_pcln extraction, and
+	// external .pclntab sidecars may be absent or unloaded at runtime.
+	emitPCLN := spec != nil && !spec.IsBareMetal() && !spec.IsEmbedded() && !spec.IsWasm() &&
+		pclnMode == build.PCLNEmbedded && !ltoBitcode
 	needLineTables := !debugInfo && spec != nil && !spec.IsBareMetal() &&
 		((!spec.IsWasm() && pclnMode != build.PCLNNone) || (spec.IsWasm() && pclnMode == build.PCLNExternal))
 	return compiler.LowerOptions{
@@ -450,6 +456,7 @@ func makeLowerOptions(
 		GCCaps:          gcProf.Caps(),
 		DebugInfo:       debugInfo || needLineTables,
 		LineTablesOnly:  needLineTables,
+		EmitPCLN:        emitPCLN,
 		StringOverrides: overrides,
 	}
 }

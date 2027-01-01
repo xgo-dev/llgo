@@ -256,11 +256,18 @@ func isDarwinArm64Target(spec *target.Spec, rt resolvedTarget) bool {
 		strings.HasPrefix(strings.ToLower(rt.triple), "aarch64")
 }
 
-func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind bool) bool {
+func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind, disableShrinkWrap bool) bool {
 	if fn == nil {
 		return false
 	}
-	async := asyncUnwind || fn.Spec.HasAttr(lir.AttrUWTableAsync) || fn.Spec.HasAttr(lir.AttrUWTableSync)
+	// Single-body $sb$resume trampolines carry FlagSkip in __llgo_pcln (never
+	// surfaced in runtime.Caller/Callers, pprof, MemProfile, or panic traces)
+	// and each calls a unique owner symbol, so MachineOutliner safely outlines
+	// their repeated prologues, epilogues, and ehPending checks.
+	if strings.HasSuffix(fn.Spec.Sym, "$sb$resume") {
+		return false
+	}
+	async := asyncUnwind || fn.Spec.HasAttr(lir.AttrUWTableAsync) || (disableShrinkWrap && fn.Spec.HasAttr(lir.AttrUWTableSync))
 	hasRet := false
 	var valBuf lir.Value
 	for bi := range fn.NumBlocks() {
@@ -278,7 +285,33 @@ func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind bool) bool {
 	return !hasRet
 }
 
-func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Func) (int, error) {
+func funcNeedsDistinctFrameID(fn *lir.Func) bool {
+	if fn == nil {
+		return false
+	}
+	if strings.HasSuffix(fn.Spec.Sym, "$sb$resume") {
+		return false
+	}
+	if fn.Spec.HasAttr(lir.AttrNoInline) {
+		return true
+	}
+	var valBuf lir.Value
+	for bi := range fn.NumBlocks() {
+		bid := lir.BlockID(bi)
+		for vi := range fn.BlockNumValues(bid) {
+			fn.FillValue(fn.BlockValueID(bid, vi), &valBuf)
+			if valBuf.Op == lir.OpCall {
+				switch valBuf.AuxSym {
+				case "runtime.Caller", "runtime.Callers", "runtime.Stack":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Func, hasFuncDbg bool) (int, error) {
 	var attrs []string
 	optNone := spec.HasAttr(lir.AttrOptNone)
 	if optNone || spec.HasAttr(lir.AttrNoInline) {
@@ -363,15 +396,15 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 	if spec.HasAttr(lir.AttrNoTailCalls) {
 		attrs = append(attrs, `"disable-tail-calls"="true"`)
 	}
-	if isDef && e.dbg != nil {
+	if isDef && hasFuncDbg {
 		// Prevent LLVM's MachineOutliner from breaking -O0/-O1/-O2/-O3 debug or
-		// inlined frames; under -Os/-Oz allow MachineOutliner only on pure leaf
-		// functions without stack-visible calls or synchronous traps whose
-		// call-site line or DW_TAG_inlined_subroutine ranges must stay exact.
+		// inlined frames; under -Os/-Oz allow MachineOutliner on functions
+		// without a DWARF subprogram (e.g. synthesized RTTI eq/hash/thunk glue)
+		// and on pure leaf functions without stack-visible calls or traps.
 		// Upstream LLVM 23 promoted nooutline to an unquoted enum attribute;
 		// LLVM <= 22 and Apple Clang require the quoted string attribute.
 		needNoOutline := (e.opts.OptLevel != backend.OptOs && e.opts.OptLevel != backend.OptOz) ||
-			funcNeedsLineTableNoOutline(fn, e.opts.AsyncUnwind)
+			funcNeedsLineTableNoOutline(fn, e.opts.AsyncUnwind, e.opts.DisableShrinkWrap)
 		if needNoOutline {
 			if e.compat.enumNoOutline {
 				attrs = append(attrs, "nooutline")
@@ -379,6 +412,13 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 				attrs = append(attrs, `"nooutline"`)
 			}
 		}
+	}
+	if isDef && hasFuncDbg && (e.opts.OptLevel == backend.OptOs || e.opts.OptLevel == backend.OptOz) &&
+		!e.opts.Race && !e.opts.ASan && !e.opts.MSan && funcNeedsDistinctFrameID(fn) {
+		// Prevent LLVM's MergeFunctions pass (-Xclang -fmerge-functions) from
+		// folding distinct //go:noinline or stack-inspecting Go functions onto
+		// another symbol's frame (preserving MemProfile/pprof/Caller attribution).
+		attrs = append(attrs, fmt.Sprintf(`"llgo.frame-id"="%s"`, escapeLLVMString(spec.Sym)))
 	}
 	if isDef && e.rt.cpu != "" && e.rt.cpu != "generic" {
 		attrs = append(attrs, fmt.Sprintf(`"target-cpu"="%s"`, escapeLLVMString(e.rt.cpu)))

@@ -188,8 +188,8 @@ func TestForwardingWrapperEHWrapPrecision(t *testing.T) {
 		"example.com/mvaleh.Make$mval5",
 	} {
 		fn := cgu.Func(sym)
-		if got := ehWrapKind(fn); got != 4 {
-			t.Errorf("%s got ehEnterWrap(%d), want 4 (transparent)", sym, got)
+		if got := ehWrapKind(fn); got != 0 {
+			t.Errorf("%s got ehEnterWrap(%d), want 0 (Return-Flag EH uses AttrWrapper + m.ehCallDepth)", sym, got)
 		}
 		if !fn.Spec.HasAttr(lir.AttrNoInline) || !fn.Spec.HasAttr(lir.AttrWrapper) {
 			t.Errorf("%s must keep AttrNoInline and AttrWrapper, got attrs=%#x", sym, fn.Spec.Attr)

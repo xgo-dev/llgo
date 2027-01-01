@@ -76,17 +76,8 @@ bb0:
   %v45 = getelementptr i8, ptr %v3, i64 32
   store ptr %v2, ptr %v45, align 8
   %v46 = notail call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v30, ptr swiftself nonnull dereferenceable(64) %arg2)
-  %v47 = getelementptr i8, ptr %arg2, i64 60
-  %v48 = load i32, ptr %v47, align 4
-  %v49 = icmp ne i32 %v48, 0
-  %v50 = call i1 @"llvm.expect.i1"(i1 %v49, i1 false)
-  br i1 %v50, label %bb2, label %bb1
-bb1:
   call void @"runtime.gcPop"(ptr %arg2, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   ret { ptr, i64 } %v46
-bb2:
-  call void @"runtime.gcPop"(ptr %arg2, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  ret { ptr, i64 } zeroinitializer
 }
 
 define hidden { i64, i1 } @"main.RealStdlibCanaryPure"(ptr %arg0, { ptr, i64 } %arg1, ptr captures(none) %arg2, { i64, i64 } %arg3, ptr swiftself nonnull dereferenceable(64) %arg4) {
@@ -606,12 +597,6 @@ bb13:
   %v138 = getelementptr i8, ptr %v6, i64 64
   store ptr %v5, ptr %v138, align 8
   %v139 = notail call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v126, ptr swiftself nonnull dereferenceable(64) %arg2)
-  %v140 = getelementptr i8, ptr %arg2, i64 60
-  %v141 = load i32, ptr %v140, align 4
-  %v142 = icmp ne i32 %v141, 0
-  %v143 = call i1 @"llvm.expect.i1"(i1 %v142, i1 false)
-  br i1 %v143, label %bb11, label %bb14
-bb14:
   call void @"runtime.gcPop"(ptr %arg2, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   ret { ptr, i64 } %v139
 }
@@ -1122,25 +1107,22 @@ bb33:
 
 define internal i32 @"main.WideMultiSiteSaveBufHub$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = call i32 @"runtime.ehEnterWrap"(i32 3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
-  %v1 = getelementptr inbounds i8, ptr %arg0, i64 8
-  store ptr %arg1, ptr %v1, align 8
-  %v2 = call i64 @"main.WideMultiSiteSaveBufHub"(ptr captures(none) null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline nounwind
-  %v3 = getelementptr inbounds i8, ptr %arg1, i64 0
-  %v4 = load ptr, ptr %v3, align 8
-  %v5 = icmp ne ptr %v4, null
-  br i1 %v5, label %bb1, label %bb2
+  %v0 = getelementptr inbounds i8, ptr %arg0, i64 8
+  store ptr %arg1, ptr %v0, align 8
+  %v1 = call i64 @"main.WideMultiSiteSaveBufHub"(ptr captures(none) null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline nounwind
+  %v2 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v3 = load ptr, ptr %v2, align 8
+  %v4 = icmp ne ptr %v3, null
+  br i1 %v4, label %bb1, label %bb2
 bb1:
-  call void @"runtime.ehLeaveWrap"(i32 %v0, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret i32 1
 bb2:
-  %v6 = icmp ne ptr %arg2, null
-  br i1 %v6, label %bb3, label %bb4
+  %v5 = icmp ne ptr %arg2, null
+  br i1 %v5, label %bb3, label %bb4
 bb3:
-  store i64 %v2, ptr %arg2, align 8
+  store i64 %v1, ptr %arg2, align 8
   br label %bb4
 bb4:
-  call void @"runtime.ehLeaveWrap"(i32 %v0, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret i32 0
 }
 

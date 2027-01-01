@@ -508,6 +508,13 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueI
 				if isIfaceVal(argV) {
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilIface(argID, bid, pos) {
 						markElided(vid)
+					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil {
+						if guardID, ok := fl.findGuaranteedZeroPageIfaceCall(bid, gb, pos, argID, elided, inReach); ok {
+							markElided(vid)
+							markImplicitGuard(guardID)
+							fl.meta.usedImplicitNilCheck = true
+						}
+						markIface(argID)
 					} else {
 						markIface(argID)
 					}
@@ -515,7 +522,7 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueI
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilPtr(argID, bid, pos, 0) {
 						markElided(vid)
 					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil {
-						if guardID, ok := fl.findGuaranteedZeroPageAccess(gb, pos, v, argID, elided); ok {
+						if guardID, ok := fl.findGuaranteedZeroPageAccess(bid, gb, pos, v, argID, elided, inReach); ok {
 							markElided(vid)
 							markImplicitGuard(guardID)
 							fl.meta.usedImplicitNilCheck = true

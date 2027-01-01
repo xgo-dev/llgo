@@ -119,12 +119,25 @@ func TestEmitMinSizeUnnamedAddrAndELFSections(t *testing.T) {
 	if slices.Contains(darwinArgs, "-enable-machine-outliner=always") {
 		t.Fatalf("Darwin -O2 args must not force MachineOutliner: %v", darwinArgs)
 	}
+	if slices.Contains(darwinArgs, "-fmerge-functions") {
+		t.Fatalf("Darwin -O2 args must not enable -fmerge-functions: %v", darwinArgs)
+	}
 	darwinOsArgs, err := be.buildClangBaseArgs(rtDarwin, backend.Options{Target: darwinSpec, OptLevel: backend.OptOs})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !slices.Contains(darwinOsArgs, "-enable-machine-outliner=always") {
 		t.Fatalf("Darwin arm64 -Os args missing -enable-machine-outliner=always: %v", darwinOsArgs)
+	}
+	if !slices.Contains(darwinOsArgs, "-fmerge-functions") {
+		t.Fatalf("Darwin arm64 -Os args missing -Xclang -fmerge-functions: %v", darwinOsArgs)
+	}
+	darwinOzArgs, err := be.buildClangBaseArgs(rtDarwin, backend.Options{Target: darwinSpec, OptLevel: backend.OptOz})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(darwinOzArgs, "-fmerge-functions") {
+		t.Fatalf("Darwin arm64 -Oz args missing -Xclang -fmerge-functions: %v", darwinOzArgs)
 	}
 }
 
@@ -506,6 +519,120 @@ func TestEmitOsNoOutlinePreservesStackVisibleCallsAndTraps(t *testing.T) {
 	for _, sym := range mf.Symtab.Syms {
 		if strings.Contains(sym.Name, "OUTLINED_FUNCTION") {
 			t.Fatalf("darwin/arm64 -Os unexpectedly outlined stack-visible calls into %q", sym.Name)
+		}
+	}
+}
+
+func TestOsMergeFunctionsPreservesNoInlineFrameIdentityAndOutlinesSBResume(t *testing.T) {
+	darwinSpec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgu := lir.NewCGU("example.com/mfsafe", 8)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	i32T := cgu.AddType(lir.PhysI32, 4, 4)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	fMain := cgu.InternSrcFile("/work/main.go")
+
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/mfsafe.sink",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+	})
+	addIdentical := func(sym string, attr lir.FuncAttr) {
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     sym,
+			Linkage: lir.LinkExternal,
+			Attr:    attr,
+			Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+		})
+		b := fn.NewBlock()
+		x := b.AddValue(lir.OpParam, i64T, 0, "x")
+		c1 := b.AddValue(lir.OpConstInt, i64T, 7, "")
+		a := b.AddValue(lir.OpIAdd, i64T, 0, "", x.ID, c1.ID)
+		r := b.AddValue(lir.OpCall, i64T, 0, "example.com/mfsafe.sink", a.ID)
+		r.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 10})
+		b.Set(lir.BlockRet, []lir.ValueID{r.ID}, nil)
+	}
+	addIdentical("example.com/mfsafe.NoInlA", lir.AttrPreserveFPNonLeaf|lir.AttrNoInline)
+	addIdentical("example.com/mfsafe.NoInlB", lir.AttrPreserveFPNonLeaf|lir.AttrNoInline)
+	addIdentical("example.com/mfsafe.PlainA", lir.AttrPreserveFPNonLeaf)
+	addIdentical("example.com/mfsafe.PlainB", lir.AttrPreserveFPNonLeaf)
+
+	// Synthesized function with no DebugSubprogram and a $sb$resume trampoline:
+	// neither should force nooutline under -Os.
+	fnNoDbg := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "rtti.eq.example.com/mfsafe.T",
+		Linkage: lir.LinkOnceODR,
+		Vis:     lir.VisHidden,
+		Attr:    lir.AttrPreserveFPNonLeaf,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}}, Results: []lir.TypeID{i64T}},
+	})
+	bn := fnNoDbg.NewBlock()
+	np := bn.AddValue(lir.OpParam, ptrT, 0, "p")
+	nl := bn.AddValue(lir.OpLoad, i64T, 8, "", np.ID)
+	bn.Set(lir.BlockRet, []lir.ValueID{nl.ID}, nil)
+
+	fnSB := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/mfsafe.Owner$sb$resume",
+		Linkage: lir.LinkInternal,
+		Vis:     lir.VisHidden,
+		Attr:    lir.AttrPreserveFPNonLeaf | lir.AttrWrapper,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i32T}},
+	})
+	bs := fnSB.NewBlock()
+	sx := bs.AddValue(lir.OpParam, i64T, 0, "x")
+	_ = bs.AddValue(lir.OpCall, i64T, 0, "example.com/mfsafe.sink", sx.ID)
+	z := bs.AddValue(lir.OpConstInt, i32T, 0, "")
+	bs.Set(lir.BlockRet, []lir.ValueID{z.ID}, nil)
+
+	cgu.Debug = &lir.DebugInfo{
+		Producer: "LLGo", UnitName: cgu.ID, Triple: darwinSpec.Triple,
+		GOOS: "darwin", GOARCH: "arm64", AddrSize: 8, DWARFVersion: 4,
+		Files: []string{"/work/main.go"},
+		Subprograms: []lir.DebugSubprogram{
+			{Sym: "example.com/mfsafe.NoInlA", Name: "example.com/mfsafe.NoInlA", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 10}, Line: 10},
+			{Sym: "example.com/mfsafe.NoInlB", Name: "example.com/mfsafe.NoInlB", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 20}, Line: 20},
+			{Sym: "example.com/mfsafe.PlainA", Name: "example.com/mfsafe.PlainA", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 30}, Line: 30},
+			{Sym: "example.com/mfsafe.PlainB", Name: "example.com/mfsafe.PlainB", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 40}, Line: 40},
+			{Sym: "example.com/mfsafe.Owner$sb$resume", Name: "example.com/mfsafe.Owner", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 50}, Line: 50},
+		},
+	}
+
+	rt, err := resolveTarget(darwinSpec, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	irOs, err := emitModuleIRLineTables(cgu, rt, backend.Options{Target: darwinSpec, OptLevel: backend.OptOs}, irCompat{enumNoOutline: true})
+	if err != nil {
+		t.Fatalf("emitModuleIRLineTables(-Os): %v", err)
+	}
+	if !strings.Contains(irOs, `"llgo.frame-id"="example.com/mfsafe.NoInlA"`) ||
+		!strings.Contains(irOs, `"llgo.frame-id"="example.com/mfsafe.NoInlB"`) {
+		t.Fatalf("-Os IR missing distinct llgo.frame-id on //go:noinline functions:\n%s", irOs)
+	}
+	if strings.Contains(irOs, `"llgo.frame-id"="example.com/mfsafe.PlainA"`) ||
+		strings.Contains(irOs, `"llgo.frame-id"="example.com/mfsafe.Owner$sb$resume"`) {
+		t.Fatalf("-Os IR must not block MergeFunctions on plain functions or $sb$resume:\n%s", irOs)
+	}
+	attrByID := make(map[string]string)
+	for _, line := range strings.Split(irOs, "\n") {
+		if rest, ok := strings.CutPrefix(line, "attributes #"); ok {
+			if id, body, ok := strings.Cut(rest, " = "); ok {
+				attrByID["#"+id] = body
+			}
+		}
+	}
+	for _, sym := range []string{"rtti.eq.example.com/mfsafe.T", "example.com/mfsafe.Owner$sb$resume"} {
+		for _, line := range strings.Split(irOs, "\n") {
+			if strings.HasPrefix(line, "define ") && strings.Contains(line, `"`+sym+`"`) {
+				if idx := strings.LastIndex(line, " #"); idx >= 0 {
+					id := strings.Fields(line[idx+1:])[0]
+					if strings.Contains(attrByID[id], "nooutline") {
+						t.Fatalf("%s must remain outlinable under -Os, got attrs %s = %s", sym, id, attrByID[id])
+					}
+				}
+			}
 		}
 	}
 }

@@ -61,16 +61,10 @@ bb1:
   %v11 = getelementptr i8, ptr %v9, i64 24
   %v12 = load ptr, ptr %v11, align 8
   %v13 = notail call i32 (ptr, i32, ptr) %v12(ptr %v10, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
-  %v14 = getelementptr i8, ptr %arg2, i64 60
-  %v15 = load i32, ptr %v14, align 4
-  %v16 = icmp ne i32 %v15, 0
-  %v17 = call i1 @"llvm.expect.i1"(i1 %v16, i1 false)
-  br i1 %v17, label %bb2, label %bb3
+  %v14 = add i32 %v4, %v13
+  ret i32 %v14
 bb2:
   ret i32 0
-bb3:
-  %v18 = add i32 %v4, %v13
-  ret i32 %v18
 }
 
 define hidden i32 @"main.ShowcaseLinkMethodReflect"(ptr %arg0, i32 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) personality ptr @__llgo_eh_personality {

@@ -97,8 +97,8 @@ func TestTypeAssertInlineItabCache(t *testing.T) {
 			for _, g := range cgu.Globals {
 				if strings.Contains(g.Sym, ".$itabCache.") {
 					cacheGlobals++
-					if g.Linkage != lir.LinkInternal || g.Const {
-						t.Errorf("%s: cache global %s has linkage=%v const=%v, want LinkInternal mutable", tc.name, g.Sym, g.Linkage, g.Const)
+					if g.Linkage != lir.LinkPrivate || g.Const {
+						t.Errorf("%s: cache global %s has linkage=%v const=%v, want LinkPrivate mutable", tc.name, g.Sym, g.Linkage, g.Const)
 					}
 				}
 			}
