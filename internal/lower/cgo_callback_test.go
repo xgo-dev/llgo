@@ -332,3 +332,62 @@ func Run(vfn VarFn, b Box) int64 {
 			hasFPExt, hasSExt, hasZExt, hasIndVar)
 	}
 }
+
+func TestCGOCallbackReturnFlagOnlyTargetHandlesPanic(t *testing.T) {
+	const src = `package rfcb
+
+//export ExportMayPanic
+func ExportMayPanic(x int32) int32 {
+	if x < 0 {
+		panic("boom")
+	}
+	return x + 1
+}
+`
+	for _, tc := range []struct {
+		goos, goarch string
+		freestanding bool
+	}{
+		{"windows", "arm64", false},
+		{"windows", "386", false},
+		{"wasip1", "wasm", true},
+	} {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			spec, err := target.Resolve(tc.goos, tc.goarch, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			pkg := buildGoIRFromSource(t, "example.com/rfcb", src, spec, directive.ScopeUser)
+			cgu, err := lower.Run(pkg, nil, lower.Options{
+				Target: spec,
+				GCCaps: gc.ProfilePrecise.Caps(),
+			})
+			if err != nil {
+				t.Fatalf("lower.Run(%s/%s): %v", tc.goos, tc.goarch, err)
+			}
+			if err := cgu.Verify(); err != nil {
+				t.Fatalf("cgu.Verify(%s/%s): %v", tc.goos, tc.goarch, err)
+			}
+			w := cgu.Func("ExportMayPanic")
+			if w == nil {
+				t.Fatalf("%s/%s: missing ExportMayPanic wrapper", tc.goos, tc.goarch)
+			}
+			if tc.freestanding {
+				if countCallSym(w, "runtime.ehCheckUncaught") != 1 {
+					t.Fatalf("%s/%s: freestanding C-ABI export must check ehPending via runtime.ehCheckUncaught, got %d",
+						tc.goos, tc.goarch, countCallSym(w, "runtime.ehCheckUncaught"))
+				}
+				return
+			}
+			if countCallSym(w, "runtime.ehTakeUnwind") != 1 ||
+				countCallSym(w, "runtime.cgocallbackUnwind") != 1 ||
+				countCallSym(w, "runtime.ehBridgeRaiseNative") != 1 {
+				t.Fatalf("%s/%s: Return-Flag-only callback wrapper must check ehPending and unwind (ehTakeUnwind=%d cgocallbackUnwind=%d ehBridgeRaiseNative=%d)",
+					tc.goos, tc.goarch,
+					countCallSym(w, "runtime.ehTakeUnwind"),
+					countCallSym(w, "runtime.cgocallbackUnwind"),
+					countCallSym(w, "runtime.ehBridgeRaiseNative"))
+			}
+		})
+	}
+}

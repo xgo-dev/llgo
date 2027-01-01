@@ -73,6 +73,9 @@ func ehWrapSuspendedGoexitDefer(e *llgoException) {
 	wrap.hdr.resume = pc
 	wrap.hdr.state = 1
 	wrap.hdr.flags = cframeFlagCFrame
+	if e != nil {
+		e.flags |= ehFlagShared
+	}
 	wrap.ex = e
 	gTLS.suspFrame = unsafe.Pointer(wrap)
 }
@@ -90,6 +93,9 @@ func ehWrapSuspendedPanicDefer(e *llgoException, fromDeferChain uint16) {
 	wrap.hdr.resume = pc
 	wrap.hdr.state = 1
 	wrap.hdr.flags = cframeFlagCFrame
+	if e != nil {
+		e.flags |= ehFlagShared
+	}
 	wrap.ex = e
 	wrap.fromDeferChain = fromDeferChain
 	gTLS.suspFrame = unsafe.Pointer(wrap)

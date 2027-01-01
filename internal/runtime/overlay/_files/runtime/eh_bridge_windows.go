@@ -113,7 +113,6 @@ type winUnwindCtxPair struct {
 }
 
 var (
-	ehFaultAnchorFlag    uint32
 	winRtlRestoreCtxPC   uintptr
 	winRtlRestoreCtxName = [18]byte{'R', 't', 'l', 'R', 'e', 's', 't', 'o', 'r', 'e', 'C', 'o', 'n', 't', 'e', 'x', 't', 0}
 	winCtxPoolMask       uint32
@@ -382,7 +381,7 @@ func ehBridgeResumeFault(ex *llgoException) {
 //go:noinline
 //go:nosplit
 func ehFaultAnchor() {
-	if rtAtomicLoadRelaxed32(&ehFaultAnchorFlag) != 0 {
+	if gTLS.ehPending == ^uint32(0) {
 		ehBridgeRaiseNative(nil)
 	}
 }
@@ -412,6 +411,7 @@ func ehRaiseFaultVal(ef efaceWord, leafPC uintptr) {
 	if slotRaw := ehGetSlot(); slotRaw != nil {
 		slot := (*llgoEHSlot)(slotRaw)
 		if prevEx := slot.ex; prevEx != nil && prevEx != ex && prevEx.flags&(ehFlagGoexit|ehFlagForeignCxx) == 0 {
+			prevEx.flags |= ehFlagShared
 			ex.prevPanic = prevEx
 		}
 	}

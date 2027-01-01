@@ -19,6 +19,7 @@ var ehInlNodeScratch [pclnInlStackCap]pclnInlNode
 
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func ehPCLNFindEntryNoAlloc(pc uintptr) (pclnRawEntry, bool) {
 	if pc == 0 {
 		return pclnRawEntry{}, false

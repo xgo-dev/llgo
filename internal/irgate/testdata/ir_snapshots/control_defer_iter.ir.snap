@@ -14,20 +14,20 @@ bb0:
   %v8 = alloca [56 x i8], align 16
   call void @"llvm.memset.p0.i64"(ptr align 1 %v2, i8 0, i64 16, i1 true)
   %v9 = getelementptr i8, ptr %v8, i64 16
-  store volatile ptr null, ptr %v9, align 8
+  store ptr null, ptr %v9, align 8
   %v10 = getelementptr i8, ptr %v8, i64 8
-  store volatile i32 1, ptr %v10, align 4
+  store i32 1, ptr %v10, align 4
   %v11 = getelementptr i8, ptr %v8, i64 12
-  store volatile i32 2, ptr %v11, align 4
+  store i32 2, ptr %v11, align 4
   %v12 = getelementptr i8, ptr %v2, i64 8
   %v13 = getelementptr i8, ptr %v8, i64 24
-  store volatile ptr %v12, ptr %v13, align 8
+  store ptr %v12, ptr %v13, align 8
   %v14 = getelementptr i8, ptr %v8, i64 32
-  store volatile ptr @"rtti.llgo.gc.<hash>", ptr %v14, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v14, align 8
   %v15 = getelementptr i8, ptr %v8, i64 40
-  store volatile ptr null, ptr %v15, align 8
+  store ptr null, ptr %v15, align 8
   %v16 = getelementptr i8, ptr %v8, i64 48
-  store volatile ptr @"rtti.llgo.gc.<hash>", ptr %v16, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v16, align 8
   call void @"runtime.gcPushN"(ptr %arg1, ptr %v8, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store volatile i64 0, ptr %v5, align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 true)
@@ -49,7 +49,7 @@ bb3:
 bb4:
   %v26 = extractvalue { ptr, i64 } %arg0, 0
   %v27 = getelementptr i8, ptr %v8, i64 16
-  store volatile ptr %v26, ptr %v27, align 8
+  store ptr %v26, ptr %v27, align 8
   call preserve_mostcc void @"__llgo.pm.preemptPoll"(ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   br label %bb5
 bb5:
@@ -147,30 +147,30 @@ bb25:
   ret i64 %v60
 bb26:
   %v61 = getelementptr i8, ptr %v8, i64 16
-  store volatile ptr null, ptr %v61, align 8
+  store ptr null, ptr %v61, align 8
   %v62 = getelementptr i8, ptr %v8, i64 40
-  store volatile ptr %v7, ptr %v62, align 8
+  store ptr %v7, ptr %v62, align 8
   notail call void @"runtime.rtRangeFuncPanic"(i64 4, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb37
 bb27:
   %v63 = getelementptr i8, ptr %v8, i64 16
-  store volatile ptr null, ptr %v63, align 8
+  store ptr null, ptr %v63, align 8
   %v64 = getelementptr i8, ptr %v8, i64 40
-  store volatile ptr %v7, ptr %v64, align 8
+  store ptr %v7, ptr %v64, align 8
   notail call void @"runtime.rtRangeFuncPanic"(i64 %v50, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb37
 bb28:
   %v65 = getelementptr i8, ptr %v8, i64 16
-  store volatile ptr null, ptr %v65, align 8
+  store ptr null, ptr %v65, align 8
   %v66 = getelementptr i8, ptr %v8, i64 40
-  store volatile ptr %v7, ptr %v66, align 8
+  store ptr %v7, ptr %v66, align 8
   notail call void @"runtime.rtRangeFuncPanic"(i64 4, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb37
 bb29:
   %v67 = getelementptr i8, ptr %v8, i64 16
-  store volatile ptr null, ptr %v67, align 8
+  store ptr null, ptr %v67, align 8
   %v68 = getelementptr i8, ptr %v8, i64 40
-  store volatile ptr %v7, ptr %v68, align 8
+  store ptr %v7, ptr %v68, align 8
   notail call void @"runtime.rtRangeFuncPanic"(i64 %v35, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb37
 bb30:
@@ -194,9 +194,9 @@ bb32:
   store volatile i64 %v77, ptr %v5, align 8
   %v78 = load volatile ptr, ptr %v7, align 8
   %v79 = getelementptr i8, ptr %v8, i64 16
-  store volatile ptr null, ptr %v79, align 8
+  store ptr null, ptr %v79, align 8
   %v80 = getelementptr i8, ptr %v8, i64 40
-  store volatile ptr %v7, ptr %v80, align 8
+  store ptr %v7, ptr %v80, align 8
   %v81 = getelementptr i8, ptr %arg1, i64 32
   store ptr %v78, ptr %v81, align 8
   notail call void @"main.ShowcaseRangeIter$func1$func1"(ptr swiftself nonnull dereferenceable(64) %arg1) noinline
@@ -211,7 +211,7 @@ bb33:
   %v88 = call i1 @"llvm.expect.i1"(i1 %v87, i1 false)
   br i1 %v88, label %bb28, label %bb17
 bb34:
-  %v89 = phi ptr [ %v90, %bb47 ], [ %v91, %bb49 ]
+  %v89 = phi ptr [ %v90, %bb47 ], [ %v91, %bb48 ]
   store ptr %v8, ptr %arg1, align 8
   call void @__llgo_eh_enter_lpad(ptr %v6, ptr %v89, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb35
@@ -241,12 +241,12 @@ bb41:
   %v99 = getelementptr i8, ptr %arg1, i64 32
   store ptr %v98, ptr %v99, align 8
   %v100 = getelementptr i8, ptr %v8, i64 16
-  store volatile ptr null, ptr %v100, align 8
+  store ptr null, ptr %v100, align 8
   %v101 = getelementptr i8, ptr %v2, i64 8
   %v102 = getelementptr i8, ptr %v8, i64 24
-  store volatile ptr %v101, ptr %v102, align 8
+  store ptr %v101, ptr %v102, align 8
   %v103 = getelementptr i8, ptr %v8, i64 40
-  store volatile ptr %v7, ptr %v103, align 8
+  store ptr %v7, ptr %v103, align 8
   notail call void @"main.ShowcaseRangeIter$func1$func1"(ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v104 = getelementptr i8, ptr %arg1, i64 60
   %v105 = load i32, ptr %v104, align 4
@@ -271,21 +271,16 @@ bb45:
   notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v108, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb46:
-  %v112 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
-  %v113 = icmp ne i32 %v112, 0
-  %v114 = call i1 @"llvm.expect.i1"(i1 %v113, i1 false)
-  br i1 %v114, label %bb48, label %bb49
+  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg1) cold noinline
+          to label %bb48 unwind label %bb47
 bb47:
-  %v115 = landingpad { ptr, i32 }
+  %v112 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v116 = extractvalue { ptr, i32 } %v115, 0
-  %v90 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v116, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v113 = extractvalue { ptr, i32 } %v112, 0
+  %v90 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v113, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb34
 bb48:
-  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg1) cold noinline
-          to label %bb49 unwind label %bb47
-bb49:
   %v91 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb34
 }

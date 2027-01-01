@@ -174,17 +174,17 @@ bb0:
   %v11 = add i32 %v10, 1
   store i32 %v11, ptr %v9, align 4
   %v12 = getelementptr i8, ptr %v6, i64 8
-  store volatile i32 0, ptr %v12, align 4
+  store i32 0, ptr %v12, align 4
   %v13 = getelementptr i8, ptr %v6, i64 12
-  store volatile i32 2, ptr %v13, align 4
+  store i32 2, ptr %v13, align 4
   %v14 = getelementptr i8, ptr %v6, i64 16
-  store volatile ptr %v2, ptr %v14, align 8
+  store ptr %v2, ptr %v14, align 8
   %v15 = getelementptr i8, ptr %v6, i64 24
-  store volatile ptr @"rtti.type.string.<hash>", ptr %v15, align 8
+  store ptr @"rtti.type.string.<hash>", ptr %v15, align 8
   %v16 = getelementptr i8, ptr %v6, i64 32
-  store volatile ptr %v5, ptr %v16, align 8
+  store ptr %v5, ptr %v16, align 8
   %v17 = getelementptr i8, ptr %v6, i64 40
-  store volatile ptr @"rtti.llgo.gc.<hash>", ptr %v17, align 8
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v17, align 8
   call void @"runtime.gcPushN"(ptr %arg3, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   store volatile i64 0, ptr %v3, align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 true)
@@ -217,7 +217,7 @@ bb3:
 bb4:
   unreachable
 bb5:
-  %v29 = phi ptr [ %v30, %bb19 ], [ %v31, %bb21 ]
+  %v29 = phi ptr [ %v30, %bb19 ], [ %v31, %bb20 ]
   store ptr %v6, ptr %arg3, align 8
   call void @__llgo_eh_enter_lpad(ptr %v4, ptr %v29, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb6
@@ -281,9 +281,9 @@ bb13:
   store volatile i64 %v61, ptr %v3, align 8
   %v62 = load volatile ptr, ptr %v5, align 8
   %v63 = getelementptr i8, ptr %v6, i64 16
-  store volatile ptr %v2, ptr %v63, align 8
+  store ptr %v2, ptr %v63, align 8
   %v64 = getelementptr i8, ptr %v6, i64 32
-  store volatile ptr %v5, ptr %v64, align 8
+  store ptr %v5, ptr %v64, align 8
   notail call void @"main.BitsDiv64Recover$func1"(ptr captures(none) %v62, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
   %v65 = getelementptr i8, ptr %arg3, i64 60
   %v66 = load i32, ptr %v65, align 4
@@ -328,25 +328,20 @@ bb17:
   %v90 = insertvalue { i64, i64, { ptr, i64 } } %v89, { ptr, i64 } zeroinitializer, 2
   ret { i64, i64, { ptr, i64 } } %v90
 bb18:
-  %v91 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
-  %v92 = icmp ne i32 %v91, 0
-  %v93 = call i1 @"llvm.expect.i1"(i1 %v92, i1 false)
-  br i1 %v93, label %bb20, label %bb21
+  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg3) cold noinline
+          to label %bb20 unwind label %bb19
 bb19:
-  %v94 = landingpad { ptr, i32 }
+  %v91 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v95 = extractvalue { ptr, i32 } %v94, 0
-  %v96 = getelementptr i8, ptr %arg3, i64 16
-  %v97 = load ptr, ptr %v96, align 8
-  %v98 = getelementptr i8, ptr %v97, i64 16
-  store i32 %v11, ptr %v98, align 4
-  %v30 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v95, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v92 = extractvalue { ptr, i32 } %v91, 0
+  %v93 = getelementptr i8, ptr %arg3, i64 16
+  %v94 = load ptr, ptr %v93, align 8
+  %v95 = getelementptr i8, ptr %v94, i64 16
+  store i32 %v11, ptr %v95, align 4
+  %v30 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v92, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb5
 bb20:
-  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg3) cold noinline
-          to label %bb21 unwind label %bb19
-bb21:
   %v31 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb5
 }

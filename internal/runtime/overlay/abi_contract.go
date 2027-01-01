@@ -59,7 +59,6 @@ func CompilerABISymbols() []ABISymbol {
 		{Name: "ehBridgePrepareNative", Category: "eh_checks"},
 		{Name: "ehBridgeRaiseNative", Category: "eh_checks"},
 		{Name: "ehFaultAnchor", Category: "eh_checks"},
-		{Name: "ehFaultAnchorFlag", Category: "eh_checks"},
 		{Name: "ehCheckUncaught", Category: "eh_checks"},
 		{Name: "panicAssert", Category: "eh_checks"},
 		{Name: "rtPanicAssertIface", Category: "eh_checks"},

@@ -221,10 +221,7 @@ func blockEndsWithRetFlagUnwind(fn *lir.Func, b *lir.Block) bool {
 		sb := fn.Block(b.Succ(0))
 		for vi := range sb.NumValues() {
 			sv := sb.Value(vi)
-			if sv.Op == lir.OpCall && (sv.AuxSym == "runtime.ehTakeUnwind" || sv.AuxSym == "runtime.gcPop") {
-				return true
-			}
-			if sv.Op == lir.OpSymAddr && sv.AuxSym == "runtime.ehFaultAnchorFlag" {
+			if sv.Op == lir.OpCall && (sv.AuxSym == "runtime.ehTakeUnwind" || sv.AuxSym == "runtime.gcPop" || sv.AuxSym == "runtime.ehFaultAnchor") {
 				return true
 			}
 		}

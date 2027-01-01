@@ -10,8 +10,6 @@ import "unsafe"
 type ehPlatformHeader struct{}
 type ehPlatformTail struct{}
 
-var ehFaultAnchorFlag uint32
-
 //go:nosplit
 //go:nowritebarrierrec
 func ehInitHeader(ex *llgoException) { _ = ex }
@@ -66,9 +64,7 @@ func ehBridgeCatchNative(rawEx unsafe.Pointer) unsafe.Pointer { return rawEx }
 
 //go:nosplit
 func ehBridgeRaiseNative(exRaw unsafe.Pointer) {
-	if exRaw != nil {
-		ehPrintUncaughtAndExit((*llgoException)(exRaw))
-	}
+	ehFinishOrCrashUnwind(exRaw)
 }
 
 //go:nosplit

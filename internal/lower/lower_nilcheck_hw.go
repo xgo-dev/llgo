@@ -188,7 +188,7 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 				if off, ok := derivedOff[w.ArgID(0)]; ok {
 					valT := w.Arg(1).Type()
 					sz := valT.Size()
-					if sz > 0 && off >= 0 && off+sz <= implicitNilPageBytes {
+					if sz > 0 && !isLargeAggregate(valT) && off >= 0 && off+sz <= implicitNilPageBytes {
 						return w.ID(), true
 					}
 				}
@@ -201,8 +201,7 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 					if len(resTypes) == 1 {
 						elemT := resTypes[0]
 						sz := elemT.Size()
-						largeOK := !isLargeAggregate(elemT) || fl.preAllocSlot[w.ID()] != 0
-						if sz > 0 && largeOK && off >= 0 && off+sz <= implicitNilPageBytes {
+						if sz > 0 && !isLargeAggregate(elemT) && off >= 0 && off+sz <= implicitNilPageBytes {
 							return w.ID(), true
 						}
 					}

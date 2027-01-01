@@ -999,7 +999,7 @@ bb31:
 bb32:
   br label %bb4
 bb33:
-  %v180 = phi ptr [ %v181, %bb85 ], [ %v182, %bb87 ]
+  %v180 = phi ptr [ %v181, %bb85 ], [ %v182, %bb86 ]
   store ptr %v3, ptr %arg2, align 8
   %v183 = load ptr, ptr %v2, align 8
   store ptr null, ptr %v2, align 8
@@ -1373,25 +1373,20 @@ bb83:
   call void @"runtime.gcPop"(ptr %arg2, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   br label %bb78
 bb84:
-  %v327 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
-  %v328 = icmp ne i32 %v327, 0
-  %v329 = call i1 @"llvm.expect.i1"(i1 %v328, i1 false)
-  br i1 %v329, label %bb86, label %bb87
+  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg2) cold noinline
+          to label %bb86 unwind label %bb85
 bb85:
-  %v330 = landingpad { ptr, i32 }
+  %v327 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v331 = extractvalue { ptr, i32 } %v330, 0
-  %v332 = getelementptr i8, ptr %arg2, i64 16
-  %v333 = load ptr, ptr %v332, align 8
-  %v334 = getelementptr i8, ptr %v333, i64 16
-  store i32 %v8, ptr %v334, align 4
-  %v181 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v331, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v328 = extractvalue { ptr, i32 } %v327, 0
+  %v329 = getelementptr i8, ptr %arg2, i64 16
+  %v330 = load ptr, ptr %v329, align 8
+  %v331 = getelementptr i8, ptr %v330, i64 16
+  store i32 %v8, ptr %v331, align 4
+  %v181 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v328, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   br label %bb33
 bb86:
-  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg2) cold noinline
-          to label %bb87 unwind label %bb85
-bb87:
   %v182 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   br label %bb33
 }
@@ -1430,7 +1425,7 @@ bb5:
   %v14 = icmp ne ptr %v13, null
   br i1 %v14, label %bb1, label %bb2
 bb6:
-  %v15 = phi ptr [ %v16, %bb8 ], [ %v17, %bb10 ]
+  %v15 = phi ptr [ %v16, %bb8 ], [ %v17, %bb9 ]
   store ptr %v1, ptr %arg0, align 8
   %v18 = load ptr, ptr %v0, align 8
   store ptr null, ptr %v0, align 8
@@ -1439,21 +1434,16 @@ bb6:
   call void @"runtime.ehSetUnwind"(ptr %v15, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret i32 2
 bb7:
-  %v19 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
-  %v20 = icmp ne i32 %v19, 0
-  %v21 = call i1 @"llvm.expect.i1"(i1 %v20, i1 false)
-  br i1 %v21, label %bb9, label %bb10
+  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg3) cold noinline
+          to label %bb9 unwind label %bb8
 bb8:
-  %v22 = landingpad { ptr, i32 }
+  %v19 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v23 = extractvalue { ptr, i32 } %v22, 0
-  %v16 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v23, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v20 = extractvalue { ptr, i32 } %v19, 0
+  %v16 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v20, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb6
 bb9:
-  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg3) cold noinline
-          to label %bb10 unwind label %bb8
-bb10:
   %v17 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb6
 }
@@ -1738,7 +1728,7 @@ bb31:
 bb32:
   br label %bb4
 bb33:
-  %v180 = phi ptr [ %v181, %bb85 ], [ %v182, %bb87 ]
+  %v180 = phi ptr [ %v181, %bb85 ], [ %v182, %bb86 ]
   store ptr %v9, ptr %arg1, align 8
   %v183 = load ptr, ptr %v2, align 8
   store ptr null, ptr %v2, align 8
@@ -2100,25 +2090,20 @@ bb83:
   call void @"runtime.gcPop"(ptr %arg1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb78
 bb84:
-  %v320 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
-  %v321 = icmp ne i32 %v320, 0
-  %v322 = call i1 @"llvm.expect.i1"(i1 %v321, i1 false)
-  br i1 %v322, label %bb86, label %bb87
+  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg1) cold noinline
+          to label %bb86 unwind label %bb85
 bb85:
-  %v323 = landingpad { ptr, i32 }
+  %v320 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v324 = extractvalue { ptr, i32 } %v323, 0
-  %v325 = getelementptr i8, ptr %arg1, i64 16
-  %v326 = load ptr, ptr %v325, align 8
-  %v327 = getelementptr i8, ptr %v326, i64 16
-  store i32 %v8, ptr %v327, align 4
-  %v181 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v324, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v321 = extractvalue { ptr, i32 } %v320, 0
+  %v322 = getelementptr i8, ptr %arg1, i64 16
+  %v323 = load ptr, ptr %v322, align 8
+  %v324 = getelementptr i8, ptr %v323, i64 16
+  store i32 %v8, ptr %v324, align 4
+  %v181 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v321, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb33
 bb86:
-  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg1) cold noinline
-          to label %bb87 unwind label %bb85
-bb87:
   %v182 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb33
 }
@@ -2476,7 +2461,7 @@ bb41:
 bb42:
   br label %bb4
 bb43:
-  %v218 = phi ptr [ %v219, %bb98 ], [ %v220, %bb100 ]
+  %v218 = phi ptr [ %v219, %bb98 ], [ %v220, %bb99 ]
   store ptr %v4, ptr %arg3, align 8
   %v221 = load ptr, ptr %v3, align 8
   store ptr null, ptr %v3, align 8
@@ -2873,25 +2858,20 @@ bb96:
   call void @"runtime.gcPop"(ptr %arg3, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb90
 bb97:
-  %v374 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
-  %v375 = icmp ne i32 %v374, 0
-  %v376 = call i1 @"llvm.expect.i1"(i1 %v375, i1 false)
-  br i1 %v376, label %bb99, label %bb100
+  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg3) cold noinline
+          to label %bb99 unwind label %bb98
 bb98:
-  %v377 = landingpad { ptr, i32 }
+  %v374 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v378 = extractvalue { ptr, i32 } %v377, 0
-  %v379 = getelementptr i8, ptr %arg3, i64 16
-  %v380 = load ptr, ptr %v379, align 8
-  %v381 = getelementptr i8, ptr %v380, i64 16
-  store i32 %v9, ptr %v381, align 4
-  %v219 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v378, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v375 = extractvalue { ptr, i32 } %v374, 0
+  %v376 = getelementptr i8, ptr %arg3, i64 16
+  %v377 = load ptr, ptr %v376, align 8
+  %v378 = getelementptr i8, ptr %v377, i64 16
+  store i32 %v9, ptr %v378, align 4
+  %v219 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v375, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb43
 bb99:
-  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg3) cold noinline
-          to label %bb100 unwind label %bb98
-bb100:
   %v220 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb43
 }
@@ -2930,7 +2910,7 @@ bb5:
   %v14 = icmp ne ptr %v13, null
   br i1 %v14, label %bb1, label %bb2
 bb6:
-  %v15 = phi ptr [ %v16, %bb8 ], [ %v17, %bb10 ]
+  %v15 = phi ptr [ %v16, %bb8 ], [ %v17, %bb9 ]
   store ptr %v1, ptr %arg0, align 8
   %v18 = load ptr, ptr %v0, align 8
   store ptr null, ptr %v0, align 8
@@ -2939,21 +2919,16 @@ bb6:
   call void @"runtime.ehSetUnwind"(ptr %v15, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret i32 2
 bb7:
-  %v19 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
-  %v20 = icmp ne i32 %v19, 0
-  %v21 = call i1 @"llvm.expect.i1"(i1 %v20, i1 false)
-  br i1 %v21, label %bb9, label %bb10
+  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg3) cold noinline
+          to label %bb9 unwind label %bb8
 bb8:
-  %v22 = landingpad { ptr, i32 }
+  %v19 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v23 = extractvalue { ptr, i32 } %v22, 0
-  %v16 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v23, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v20 = extractvalue { ptr, i32 } %v19, 0
+  %v16 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v20, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb6
 bb9:
-  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg3) cold noinline
-          to label %bb10 unwind label %bb8
-bb10:
   %v17 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb6
 }
@@ -3278,7 +3253,7 @@ bb38:
 bb39:
   br label %bb4
 bb40:
-  %v197 = phi ptr [ %v198, %bb89 ], [ %v199, %bb91 ]
+  %v197 = phi ptr [ %v198, %bb89 ], [ %v199, %bb90 ]
   store ptr %v10, ptr %arg2, align 8
   %v200 = load ptr, ptr %v3, align 8
   store ptr null, ptr %v3, align 8
@@ -3628,25 +3603,20 @@ bb87:
   call void @"runtime.gcPop"(ptr %arg2, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   br label %bb82
 bb88:
-  %v336 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
-  %v337 = icmp ne i32 %v336, 0
-  %v338 = call i1 @"llvm.expect.i1"(i1 %v337, i1 false)
-  br i1 %v338, label %bb90, label %bb91
+  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg2) cold noinline
+          to label %bb90 unwind label %bb89
 bb89:
-  %v339 = landingpad { ptr, i32 }
+  %v336 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v340 = extractvalue { ptr, i32 } %v339, 0
-  %v341 = getelementptr i8, ptr %arg2, i64 16
-  %v342 = load ptr, ptr %v341, align 8
-  %v343 = getelementptr i8, ptr %v342, i64 16
-  store i32 %v9, ptr %v343, align 4
-  %v198 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v340, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v337 = extractvalue { ptr, i32 } %v336, 0
+  %v338 = getelementptr i8, ptr %arg2, i64 16
+  %v339 = load ptr, ptr %v338, align 8
+  %v340 = getelementptr i8, ptr %v339, i64 16
+  store i32 %v9, ptr %v340, align 4
+  %v198 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v337, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   br label %bb40
 bb90:
-  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg2) cold noinline
-          to label %bb91 unwind label %bb89
-bb91:
   %v199 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   br label %bb40
 }

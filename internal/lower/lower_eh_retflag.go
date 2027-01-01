@@ -13,7 +13,6 @@ import (
 
 const (
 	retFlagGlobalDepthSym = "runtime.ehCallDepth"
-	retFlagFaultAnchorSym = "runtime.ehFaultAnchorFlag"
 	retFlagCoroUnwindCode = 2
 )
 
@@ -60,7 +59,6 @@ func lowerReturnFlagEH(
 
 	usedGTLS := false
 	usedGlobalDepth := false
-	usedFaultFlag := false
 
 	for fnIdx, preFn := range cgu.Funcs {
 		if preFn == nil || preFn.NumBlocks() == 0 {
@@ -122,15 +120,15 @@ func lowerReturnFlagEH(
 			continue
 		}
 		coroUnwRet := isCoroUnwindRetFunc(pkg, goFn, preFn)
-		postFn, uTLS, uGlobDepth, uFault := rewriteFuncReturnFlagEH(
+		cBoundaryUncaught := !isRuntimePkg && preFn.Spec.Sig.CallConv != lir.CCGo
+		postFn, uTLS, uGlobDepth := rewriteFuncReturnFlagEH(
 			cgu, preFn, types, tlsLayout, facts, cguNoUnwind,
 			trackDepth, useNativeTLS, fnFaultB1,
-			fnFaultUWAttr, coroUnwRet, needs, keepUnwindable, needSyncUW,
+			fnFaultUWAttr, coroUnwRet, cBoundaryUncaught, needs, keepUnwindable, needSyncUW,
 		)
 		cgu.Funcs[fnIdx] = postFn
 		usedGTLS = usedGTLS || uTLS
 		usedGlobalDepth = usedGlobalDepth || uGlobDepth
-		usedFaultFlag = usedFaultFlag || uFault
 	}
 
 	if !isRuntimePkg {
@@ -143,9 +141,6 @@ func lowerReturnFlagEH(
 		}
 		if usedGlobalDepth {
 			ensureRetFlagExternGlobal(cgu, retFlagGlobalDepthSym, types.i32T, types.i32Align, lir.TLSNone)
-		}
-		if usedFaultFlag {
-			ensureRetFlagExternGlobal(cgu, retFlagFaultAnchorSym, types.i32T, types.i32Align, lir.TLSNone)
 		}
 	}
 }
@@ -162,10 +157,11 @@ func rewriteFuncReturnFlagEH(
 	hasFaultB1 bool,
 	faultUWAttr lir.FuncAttr,
 	coroUnwRet bool,
+	cBoundaryUncaught bool,
 	needs retFlagEHNeeds,
 	keepUnwindable bool,
 	needCxxWalkTable bool,
-) (*lir.Func, bool, bool, bool) {
+) (*lir.Func, bool, bool) {
 	spec := preFn.Spec
 	injectB1 := hasFaultB1 && needs.hasTier2LPad && !needs.hasNativeTier3 && needs.firstTier2LPad != ssa.NoBlock
 	if !keepUnwindable && !injectB1 {
@@ -259,7 +255,6 @@ func rewriteFuncReturnFlagEH(
 
 	usedGTLS := false
 	usedGlobalDepth := false
-	usedFaultFlag := false
 	savedEntryDepth := ssa.NoValue
 	needSavedDepth := trackDepth && (needs.hasNativeTier3 || injectB1)
 
@@ -330,6 +325,10 @@ func rewriteFuncReturnFlagEH(
 
 	emitUnwindRet := func(blk ssa.BlockID, activeShadow []shadowPair) {
 		emitUnwindCleanup(blk, activeShadow)
+		if cBoundaryUncaught {
+			chk := postFn.AddValue(blk, lir.OpCall, types.voidT, int64(lir.CCGo), "runtime.ehCheckUncaught")
+			postFn.Value(chk).AddFlags(lir.FlagCold | lir.FlagNoUnwind)
+		}
 		emitZeroOrCoroRet(blk)
 	}
 
@@ -371,10 +370,9 @@ func rewriteFuncReturnFlagEH(
 	}
 
 	emitB1FaultAnchor := func(blk ssa.BlockID) ssa.BlockID {
-		usedFaultFlag = true
-		flagAddr := postFn.AddValue(blk, lir.OpSymAddr, types.ptrT, 0, retFlagFaultAnchorSym)
-		flagVal := postFn.AddValue(blk, lir.OpLoad, types.i32T, types.i32Align, "", flagAddr)
-		postFn.Value(flagVal).AddFlags(lir.FlagVolatile)
+		usedGTLS = true
+		ehPtr := postFn.AddValue(blk, lir.OpSymAddr, types.ptrT, tlsLayout.EHPendingOffset, "runtime.gTLS")
+		flagVal := postFn.AddValue(blk, lir.OpLoad, types.i32T, types.i32Align, "", ehPtr)
 		zero32 := postFn.AddValue(blk, lir.OpConstInt, types.i32T, 0, "")
 		wantAnchor := postFn.AddValue(blk, lir.OpICmp, types.i1T, lir.ICmpNE, "", flagVal, zero32)
 		postFn.Value(wantAnchor).AddFlags(lir.FlagUnlikely)
@@ -458,7 +456,11 @@ func rewriteFuncReturnFlagEH(
 				if injectB1 && origBID == b1TargetOrig {
 					takeBlk := b1Tier2Take
 					if b1AnchorInTier2 {
-						takeBlk = emitB1FaultAnchor(b1Tier2Take)
+						takeCont := postFn.AddBlock()
+						anc := postFn.AddValue(b1Tier2Take, lir.OpCall, types.voidT, int64(lir.CCGo), "runtime.ehFaultAnchor")
+						postFn.Value(anc).AddFlags(lir.FlagCold | lir.FlagNoInline | lir.FlagNativeEH)
+						postFn.SetBlock(b1Tier2Take, lir.BlockInvoke, []ssa.ValueID{anc}, []ssa.BlockID{takeCont, b1FaultLP})
+						takeBlk = takeCont
 					}
 					ex2 := postFn.AddValue(takeBlk, lir.OpCall, types.ptrT, int64(lir.CCGo), "runtime.ehTakeUnwind")
 					postFn.Value(ex2).AddFlags(lir.FlagNoUnwind)
@@ -526,6 +528,7 @@ func rewriteFuncReturnFlagEH(
 			// Preserve zero-cleanup tail-return calls directly: if callee unwinds,
 			// gTLS.ehPending is already set and the caller checks it upon return.
 			isPassThroughTail := isUnwPlainCall &&
+				!cBoundaryUncaught &&
 				!trackDepth && len(curShadow) == 0 && needs.entryWrapTokVal == ssa.NoValue &&
 				!coroUnwRet && vi == ob.NumValues()-1 && ob.Kind() == lir.BlockRet &&
 				(ob.NumControls() == 0 || (ob.NumControls() == 1 && ob.Control(0) == pv.ID))
@@ -662,5 +665,5 @@ func rewriteFuncReturnFlagEH(
 	}
 
 	postFn.DebugMeta = remapRetFlagDebugMeta(preFn.DebugMeta, valMap)
-	return postFn, usedGTLS, usedGlobalDepth, usedFaultFlag
+	return postFn, usedGTLS, usedGlobalDepth
 }

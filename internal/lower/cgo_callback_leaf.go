@@ -608,6 +608,8 @@ func (pl *pkgLowerer) ensureColdTrapThunk(trapSym string, callVal *lir.Value) (s
 	if pl.opts.Target != nil && pl.opts.Target.IsBareMetal() {
 		attr &^= lir.AttrPreserveFP
 		attr |= lir.AttrNoUnwind
+	} else if !targetUsesNativeEH(pl.opts.Target) {
+		attr |= lir.AttrNoUnwind
 	}
 	fn := pl.cgu.AddFunc(lir.FuncSpec{
 		Sym:     thunkSym,
@@ -629,8 +631,6 @@ func (pl *pkgLowerer) ensureColdTrapThunk(trapSym string, callVal *lir.Value) (s
 		}
 	}
 
-	useEH := targetUsesNativeEH(pl.opts.Target)
-
 	expectInCVal := fn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, 1, "")
 	savedTok := fn.AddValue(b0, lir.OpCall, pl.tl.i32T, 0, "runtime.cgocallbackEnter", expectInCVal)
 	fn.Value(savedTok).AddFlags(lir.FlagNoUnwind)
@@ -638,36 +638,30 @@ func (pl *pkgLowerer) ensureColdTrapThunk(trapSym string, callVal *lir.Value) (s
 	trapCall := fn.AddValue(b0, lir.OpCall, pl.tl.voidT, int64(lir.CCGo), trapSym, trapArgs...)
 	fn.Value(trapCall).AddFlags(lir.FlagCold | lir.FlagNoUnwind)
 
-	if useEH {
-		tlsLayout := gc.TLSLayoutForTarget(pl.tl.wordSize, pl.tl.addrSize)
-		ehPtr := fn.AddValue(b0, lir.OpSymAddr, pl.tl.ptrT, tlsLayout.EHPendingOffset, "runtime.gTLS")
-		ehFlag := fn.AddValue(b0, lir.OpLoad, pl.tl.i32T, 4, "", ehPtr)
-		zero32 := fn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, 0, "")
-		isUnw := fn.AddValue(b0, lir.OpICmp, pl.tl.i1T, lir.ICmpNE, "", ehFlag, zero32)
-		fn.Value(isUnw).AddFlags(lir.FlagLikely)
+	tlsLayout := gc.TLSLayoutForTarget(pl.tl.wordSize, pl.tl.addrSize)
+	ehPtr := fn.AddValue(b0, lir.OpSymAddr, pl.tl.ptrT, tlsLayout.EHPendingOffset, "runtime.gTLS")
+	ehFlag := fn.AddValue(b0, lir.OpLoad, pl.tl.i32T, 4, "", ehPtr)
+	zero32 := fn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, 0, "")
+	isUnw := fn.AddValue(b0, lir.OpICmp, pl.tl.i1T, lir.ICmpNE, "", ehFlag, zero32)
+	fn.Value(isUnw).AddFlags(lir.FlagLikely)
 
-		bNorm := fn.AddBlock()
-		bUnw := fn.AddBlock()
-		fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{isUnw}, []ssa.BlockID{bUnw, bNorm})
+	bNorm := fn.AddBlock()
+	bUnw := fn.AddBlock()
+	fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{isUnw}, []ssa.BlockID{bUnw, bNorm})
 
-		ex := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehTakeUnwind")
-		fn.Value(ex).AddFlags(lir.FlagNoUnwind)
-		rawEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehBridgePrepareNative", ex)
-		fn.Value(rawEx).AddFlags(lir.FlagNoUnwind)
-		unwExit := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.cgocallbackUnwind", savedTok, rawEx)
-		fn.Value(unwExit).AddFlags(lir.FlagNoUnwind)
-		raiseCall := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.ehBridgeRaiseNative", rawEx)
-		fn.Value(raiseCall).AddFlags(lir.FlagCold)
-		fn.SetBlock(bUnw, lir.BlockUnreachable, nil, nil)
+	ex := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehTakeUnwind")
+	fn.Value(ex).AddFlags(lir.FlagNoUnwind)
+	rawEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehBridgePrepareNative", ex)
+	fn.Value(rawEx).AddFlags(lir.FlagNoUnwind)
+	unwExit := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.cgocallbackUnwind", savedTok, rawEx)
+	fn.Value(unwExit).AddFlags(lir.FlagNoUnwind)
+	raiseCall := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.ehBridgeRaiseNative", rawEx)
+	fn.Value(raiseCall).AddFlags(lir.FlagCold)
+	fn.SetBlock(bUnw, lir.BlockUnreachable, nil, nil)
 
-		exitCall := fn.AddValue(bNorm, lir.OpCall, pl.tl.voidT, 0, "runtime.cgocallbackExit", savedTok)
-		fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
-		fn.SetBlock(bNorm, lir.BlockRet, nil, nil)
-	} else {
-		exitCall := fn.AddValue(b0, lir.OpCall, pl.tl.voidT, 0, "runtime.cgocallbackExit", savedTok)
-		fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
-		fn.SetBlock(b0, lir.BlockRet, nil, nil)
-	}
+	exitCall := fn.AddValue(bNorm, lir.OpCall, pl.tl.voidT, 0, "runtime.cgocallbackExit", savedTok)
+	fn.Value(exitCall).AddFlags(lir.FlagNoUnwind)
+	fn.SetBlock(bNorm, lir.BlockRet, nil, nil)
 
 	if pl.opts.DebugInfo && !pl.opts.LineTablesOnly {
 		fn.DebugMeta = &lir.FuncDebugMeta{

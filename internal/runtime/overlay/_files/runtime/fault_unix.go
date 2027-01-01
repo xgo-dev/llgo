@@ -76,13 +76,33 @@ func rtFaultCurrentGPanicOnFault() bool {
 	return rtPanicOnFault
 }
 
+// rtFaultIsGoPC reports whether pc lies inside a compiled Go function in
+// .llgo_pcln (async-signal-safe: zero locks, zero heap allocations). This
+// prevents page-0 faults inside non-blocking C calls (which run with
+// m.cState == mCStateGo) from being recovered as Go nil panics. When .llgo_pcln
+// is absent (-pclntab=none), returns true.
+//
+//go:nosplit
+//go:norace
+func rtFaultIsGoPC(pc uintptr) bool {
+	if pc == 0 {
+		return false
+	}
+	start, end := rtPCLNStart(), rtPCLNEnd()
+	if start != 0 && end > start {
+		_, ok := ehPCLNFindEntryNoAlloc(pc)
+		return ok
+	}
+	return true
+}
+
 // rtFaultShouldRecover reports whether a hardware fault signal should be
 // redirected to rtPanicFault: always when SetPanicOnFault is active, or for
 // synchronous page-0 nil dereferences (< 4096) executing in Go code on a Go M.
 //
 //go:nosplit
 //go:norace
-func rtFaultShouldRecover(isSync, hasAddr bool, faultAddr uintptr) bool {
+func rtFaultShouldRecover(isSync, hasAddr bool, faultAddr, faultPC uintptr) bool {
 	if rtFaultCurrentGPanicOnFault() {
 		return true
 	}
@@ -90,5 +110,8 @@ func rtFaultShouldRecover(isSync, hasAddr bool, faultAddr uintptr) bool {
 	if !isSync || !hasAddr || faultAddr >= rtFaultMinNonNilAddr || mp == nil {
 		return false
 	}
-	return int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState)))) == mCStateGo
+	if int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState)))) != mCStateGo {
+		return false
+	}
+	return rtFaultIsGoPC(faultPC)
 }

@@ -293,13 +293,14 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 			}
 		}
 	}
-	useEH := !noGuard && calleeCanUnwind && targetUsesNativeEH(pl.opts.Target)
+	useEH := !noGuard && calleeCanUnwind
+	useNativeEH := useEH && targetUsesNativeEH(pl.opts.Target)
 
 	wrapAttr := lir.AttrPreserveFP | extraAttr
 	if pureLeafDirect || (pl.opts.Target != nil && pl.opts.Target.IsBareMetal()) {
 		wrapAttr &^= lir.AttrPreserveFP
 		wrapAttr |= lir.AttrNoUnwind
-	} else if !noGuard && !useEH && (pl.facts == nil || !pl.facts.HasPanicOnFault()) {
+	} else if !noGuard && !useNativeEH && (pl.facts == nil || !pl.facts.HasPanicOnFault()) {
 		wrapAttr |= lir.AttrNoUnwind
 	}
 	fn := pl.cgu.AddFunc(lir.FuncSpec{

@@ -23,8 +23,8 @@ var (
 )
 
 func darwinCheckLocalSyms() (hasLocal bool, mainFBase uintptr) {
-	if rtAtomicLoadRelaxed32(&darwinLocalSymChecked) != 0 {
-		return rtAtomicLoadRelaxed32(&darwinHasLocalSyms) != 0, uintptr(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&darwinMainFBase))))
+	if rtAtomicLoad32(&darwinLocalSymChecked) != 0 {
+		return rtAtomicLoadRelaxed32(&darwinHasLocalSyms) != 0, uintptr(rtAtomicLoadRelaxedPtr((*unsafe.Pointer)(unsafe.Pointer(&darwinMainFBase))))
 	}
 	probeAddr := rtLocalSymProbeAddr()
 	var info darwinDlInfo
@@ -43,9 +43,9 @@ func darwinCheckLocalSyms() (hasLocal bool, mainFBase uintptr) {
 			}
 		}
 	}
-	rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&darwinMainFBase)), unsafe.Pointer(fbase))
+	rtAtomicStoreRelaxedPtr((*unsafe.Pointer)(unsafe.Pointer(&darwinMainFBase)), unsafe.Pointer(fbase))
 	rtAtomicStoreRelaxed32(&darwinHasLocalSyms, has)
-	rtAtomicStoreRelaxed32(&darwinLocalSymChecked, 1)
+	rtAtomicStore32(&darwinLocalSymChecked, 1)
 	return has != 0, fbase
 }
 

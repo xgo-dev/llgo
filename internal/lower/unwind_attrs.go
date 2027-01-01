@@ -582,12 +582,10 @@ func isDerivedFromSlot(fn *lir.Func, id ssa.ValueID, slots map[ssa.ValueID]bool)
 	return false
 }
 
-// applyDeferRecoverCallAttrs enforces call-site frame and fault-recovery
-// preservation at -O2 (called from shadowStream in lower.go): marks deferred
-// invokes and unwind/recover-wrapper calls FlagNoInline, marks defer_mask
-// volatile, and when hasFaultPath is true also marks deferLiveSlots and
-// gc_shadow_frame accesses volatile.
-func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts, mayRecover map[string]bool, hasFaultPath bool) {
+// applyDeferRecoverCallAttrs marks deferred invokes and unwind/recover-wrapper
+// calls FlagNoInline, marks defer_mask volatile, marks deferLiveSlots volatile
+// on fault paths, and marks gc_shadow_frame volatile only on local fault paths.
+func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts, mayRecover map[string]bool, hasFaultPath, hasLocalFault bool) {
 	if fn == nil || fn.NumBlocks() == 0 {
 		return
 	}
@@ -596,14 +594,11 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 		for bi := range goFn.NumBlocks() {
 			gb := goFn.Block(ssa.BlockID(bi))
 			for vi := range gb.NumValues() {
-				v := gb.Value(vi)
-				if v.Op() == goir.OpDeferPush {
-					if sym := v.SymName(); sym != "" {
-						if deferSyms == nil {
-							deferSyms = make(map[string]bool)
-						}
-						deferSyms[sym] = true
+				if v := gb.Value(vi); v.Op() == goir.OpDeferPush && v.SymName() != "" {
+					if deferSyms == nil {
+						deferSyms = make(map[string]bool)
 					}
+					deferSyms[v.SymName()] = true
 				}
 			}
 		}
@@ -622,8 +617,10 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 			for _, slot := range meta.deferLiveSlots {
 				addSlot(slot)
 			}
-			// Mark gc_shadow_frame volatile under SetPanicOnFault so LLVM
-			// cannot CSE slot addresses from normal defer-exit into fault lpad.
+		}
+		if hasLocalFault {
+			// Local faults (SetPanicOnFault / local implicit nil check) need volatile
+			// gc_shadow_frame accesses so LLVM cannot CSE slot addresses into fault lpad.
 			for vi := range fn.Block(0).NumValues() {
 				if vid := fn.Block(0).ValueID(vi); fn.ValOp(vid) == lir.OpStackAlloc && fn.ValAuxSym(vid) == "gc_shadow_frame" {
 					addSlot(vid)

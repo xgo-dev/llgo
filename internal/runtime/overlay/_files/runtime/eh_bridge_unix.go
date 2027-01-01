@@ -60,8 +60,6 @@ type ehPlatformTail struct {
 	tracePCs    [ehInlineTraceCap]uintptr
 }
 
-var ehFaultAnchorFlag uint32
-
 //go:nosplit
 //go:nowritebarrierrec
 func ehInitHeader(ex *llgoException) { ex.hdr.exceptionClass = llgoExceptionClass }
@@ -450,14 +448,15 @@ func ehBridgeResumeFault(ex *llgoException) {
 	ehPrintUncaughtAndExit(ex)
 }
 
-// ehFaultAnchor is the cold never-taken B1 invoke target keeping a single
-// fault-only LSDA landingpad alive in defer-bearing functions under
-// SetPanicOnFault without setjmp or normal-path runtime overhead.
+// ehFaultAnchor is the cold B1 invoke target keeping a single fault-only LSDA
+// landingpad alive in defer-bearing functions without setjmp. The sentinel
+// gTLS.ehPending == ^uint32(0) is never reached at runtime (ehPending is 0/1)
+// while preventing LLVM/LTO FunctionAttrs from deducing nounwind.
 //
 //go:noinline
 //go:nosplit
 func ehFaultAnchor() {
-	if rtAtomicLoadRelaxed32(&ehFaultAnchorFlag) != 0 {
+	if gTLS.ehPending == ^uint32(0) {
 		ehBridgeRaiseNative(nil)
 	}
 }
@@ -477,6 +476,7 @@ func ehRaiseFaultVal(ef efaceWord) {
 	if slotRaw := ehGetSlot(); slotRaw != nil {
 		slot := (*llgoEHSlot)(slotRaw)
 		if prevEx := slot.ex; prevEx != nil && prevEx != ex && prevEx.flags&(ehFlagGoexit|ehFlagForeignCxx) == 0 {
+			prevEx.flags |= ehFlagShared
 			ex.prevPanic = prevEx
 		}
 	}

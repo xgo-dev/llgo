@@ -174,6 +174,11 @@ func ehPushFreeEx(ex *llgoException) {
 		if aux == nil {
 			return
 		}
+		for cur, steps := (*llgoException)(aux.freeEx), uint32(0); cur != nil && steps < ehFreeExCap; cur, steps = cur.nextFree, steps+1 {
+			if cur == ex {
+				return
+			}
+		}
 		ex.nextFree = (*llgoException)(aux.freeEx)
 		aux.freeEx = unsafe.Pointer(ex)
 		mp.ehFreeExCnt++
@@ -181,6 +186,11 @@ func ehPushFreeEx(ex *llgoException) {
 	}
 	if ehFallbackFreeN >= ehFreeExCap {
 		return
+	}
+	for cur, steps := (*llgoException)(ehFallbackFreeEx), uint32(0); cur != nil && steps < ehFreeExCap; cur, steps = cur.nextFree, steps+1 {
+		if cur == ex {
+			return
+		}
 	}
 	ex.nextFree = (*llgoException)(ehFallbackFreeEx)
 	ehFallbackFreeEx = unsafe.Pointer(ex)
@@ -368,7 +378,7 @@ func ehScanM(mp *mState) {
 				ehScanSlotChain(ent.slot)
 			}
 		}
-		for e := (*llgoException)(aux.freeEx); e != nil; e = e.nextFree {
+		for e, steps := (*llgoException)(aux.freeEx), uint32(0); e != nil && steps < ehFreeExCap; e, steps = e.nextFree, steps+1 {
 			gcShade(unsafe.Pointer(e))
 		}
 	}
@@ -385,7 +395,7 @@ func ehScanFallbackRoots() {
 	if ehFallbackSlot != nil {
 		ehScanSlotChain(ehFallbackSlot)
 	}
-	for e := (*llgoException)(ehFallbackFreeEx); e != nil; e = e.nextFree {
+	for e, steps := (*llgoException)(ehFallbackFreeEx), uint32(0); e != nil && steps < ehFreeExCap; e, steps = e.nextFree, steps+1 {
 		gcShade(unsafe.Pointer(e))
 	}
 }

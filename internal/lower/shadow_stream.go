@@ -79,11 +79,13 @@ func newShadowStream(
 
 func (s *shadowStream) runOne(job shadowJob, cache *ssa.Cache) error {
 	markNoUnwindCalls(s.cgu.Funcs[job.fnIdx], s.facts)
-	faultPath := job.meta.hasDefer && funcHasDeferFaultPath(s.pkg, s.facts, s.opts, s.cgu.Funcs[job.fnIdx], nil, job.fn.Sym())
+	faultPath := job.meta.hasDefer && (job.meta.usedImplicitNilCheck ||
+		funcHasDeferFaultPath(s.pkg, s.facts, s.opts, s.cgu.Funcs[job.fnIdx], nil, job.fn.Sym()))
+	localFaultPath := job.meta.hasDefer && (s.facts == nil || s.facts.HasPanicOnFault() || job.meta.usedImplicitNilCheck)
 	if err := applyShadowAndTLS(s.cgu, job.fnIdx, s.tl, job.meta, job.caps, job.restoreLPad, faultPath, cache, s.prePaths); err != nil {
 		return err
 	}
-	applyDeferRecoverCallAttrs(s.pkg, s.cgu.Funcs[job.fnIdx], job.fn, job.meta, s.facts, s.mayRecover, faultPath)
+	applyDeferRecoverCallAttrs(s.pkg, s.cgu.Funcs[job.fnIdx], job.fn, job.meta, s.facts, s.mayRecover, faultPath, localFaultPath)
 	applyFuncNoUnwindAttr(s.pkg, s.cgu.Funcs[job.fnIdx], job.fn, job.meta, s.facts, s.opts.Target)
 	applyNoInlineTailCallAttr(s.pkg, s.cgu.Funcs[job.fnIdx], job.fn)
 	return nil

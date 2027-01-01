@@ -417,7 +417,6 @@ var rtEHSyms = []string{
 	"runtime.ehBridgeRaiseNative",
 	"runtime.ehBridgeResumeFault",
 	"runtime.ehFaultAnchor",
-	"runtime.ehFaultAnchorFlag",
 	"runtime.ehCheckUncaught",
 	"runtime.ehPayloadData",
 	"runtime.ehPanicNilError",

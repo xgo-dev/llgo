@@ -640,7 +640,8 @@ func TestLowerWriteBarrierLeafTLSAndCoroFrameOpt(t *testing.T) {
 	}
 	for _, sym := range []string{"example.com/wbopt.CoroParent", "example.com/wbopt.CoroParent$resume"} {
 		fn := cgu.Func(sym)
-		if countCallSym(fn, "__llgo.inline.gcWriteBarrier")+countCallSym(fn, "__llgo.inline.gcWriteBarrierRange")+
+		if countCallSym(fn, "__llgo.inline.gcWriteBarrier")+countCallSym(fn, "__llgo.inline.gcWriteBarrierCond")+
+			countCallSym(fn, "__llgo.inline.gcWriteBarrierRange")+countCallSym(fn, "__llgo.inline.gcWriteBarrierRangeCond")+
 			countCallSym(fn, "__llgo.pm.gcWriteBarrierCheck")+countCallSym(fn, "__llgo.pm.gcWriteBarrierRangeCheck") != 0 {
 			t.Fatalf("%s emitted unexpected WB on coro frame/retOut store", sym)
 		}

@@ -24,6 +24,8 @@ const (
 	ehFlagHasTrace     uint32 = 1 << 9
 	ehFlagFaultTrace   uint32 = 1 << 10
 	ehFlagHasPanicRing uint32 = 1 << 11
+	ehFlagShared       uint32 = 1 << 12
+	ehFlagFreed        uint32 = 1 << 13
 
 	ehSlotFlagGoexitActive   uint16 = 1 << 0
 	ehSlotFlagSuperseded     uint16 = 1 << 1
@@ -91,14 +93,21 @@ func ehAllocException() *llgoException {
 //go:nosplit
 //go:nowritebarrierrec
 func ehFreeException(ex *llgoException) {
-	if ex == nil {
+	if ex == nil || ex.flags&ehFlagFreed != 0 {
 		return
 	}
 	if ex.flags&(ehFlagFault|ehFlagFaultTrace|ehFlagHasPanicRing) != 0 {
 		rtClearPanicTrace(unsafe.Pointer(ex))
+		ex.flags &^= ehFlagFault | ehFlagFaultTrace | ehFlagHasPanicRing
+	}
+	// Exceptions shared across nested panic chains or suspended coroutine wrap
+	// frames are reclaimed by GC rather than recycled into the per-M freelist,
+	// preventing cross-M UAF, premature zeroing, or double-free cycles.
+	if ex.flags&ehFlagShared != 0 {
+		return
 	}
 	isFB := ex.flags&ehFlagFallback != 0
-	*ex = llgoException{}
+	*ex = llgoException{flags: ehFlagFreed}
 	if isFB {
 		ehFallbackUsed = 0
 		return
@@ -108,7 +117,7 @@ func ehFreeException(ex *llgoException) {
 
 // ehConvertToGoexit converts a recovered panic carrier carrying an active
 // Goexit into a pure Goexit carrier, clearing any recorded panic-origin trace
-// and releasing unreferenced prior panic links before overwriting ex.flags.
+// before overwriting ex.flags.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -119,12 +128,8 @@ func ehConvertToGoexit(ex *llgoException) {
 	if ex.flags&(ehFlagFault|ehFlagFaultTrace|ehFlagHasPanicRing) != 0 {
 		rtClearPanicTrace(unsafe.Pointer(ex))
 	}
-	prev := ex.prevPanic
 	ex.prevPanic = nil
-	if prev != nil {
-		ehReleaseEx(prev)
-	}
-	ex.flags = (ex.flags & ehFlagFallback) | ehFlagGoexit
+	ex.flags = (ex.flags & (ehFlagFallback | ehFlagShared)) | ehFlagGoexit
 	ex.panicVal = efaceWord{}
 	ex.overflowTrace = nil
 }
@@ -438,6 +443,7 @@ func ehRaisePanicVal(ef efaceWord) {
 	if slotRaw := ehGetSlot(); slotRaw != nil {
 		slot := (*llgoEHSlot)(slotRaw)
 		if prevEx := slot.ex; prevEx != nil && prevEx != ex && prevEx.flags&(ehFlagGoexit|ehFlagForeignCxx) == 0 {
+			prevEx.flags |= ehFlagShared
 			ex.prevPanic = prevEx
 			if prevEx.flags&ehFlagRecovered != 0 &&
 				prevEx.panicVal.typ == ef.typ &&

@@ -294,6 +294,7 @@ func isReturnFlagNonUnwindingCall(v *lir.Value, facts *ipa.ProgramFacts, cguNoUn
 		strings.HasPrefix(sym, gojsRawImportPrefix) ||
 		strings.HasPrefix(sym, "gojs.") ||
 		strings.HasPrefix(sym, "__llgo_eh_") ||
+		strings.HasPrefix(sym, "__llgo.ctrap.") ||
 		sym == "runtime.ehCheckUncaught" ||
 		sym == "runtime.ehCatchGoexit" ||
 		sym == "runtime.ehCatchStepResume" ||

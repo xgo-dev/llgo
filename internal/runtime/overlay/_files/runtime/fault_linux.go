@@ -110,7 +110,13 @@ func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		faultAddr = uintptr(*(*uint64)(unsafe.Add(uctx, 176)))
 		hasAddr = true
 	}
-	if !rtFaultShouldRecover(rtLinuxIsSyncFault(info), hasAddr, faultAddr) {
+	var faultPC uintptr
+	if GOARCH == "arm64" {
+		faultPC = uintptr(*(*uint64)(unsafe.Add(uctx, 440)))
+	} else if GOARCH == "amd64" {
+		faultPC = uintptr(*(*uint64)(unsafe.Add(uctx, 168)))
+	}
+	if !rtFaultShouldRecover(rtLinuxIsSyncFault(info), hasAddr, faultAddr, faultPC) {
 		rtLinuxFallbackFatal(sig, info, uctx)
 		return
 	}
@@ -130,9 +136,8 @@ func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 			rtLinuxFallbackFatal(sig, info, uctx)
 			return
 		}
-		pc := uintptr(*(*uint64)(unsafe.Add(uctx, 440)))
 		*(*uint64)(unsafe.Add(uctx, 184)) = uint64(faultAddr) // x0 = faultAddr
-		*(*uint64)(unsafe.Add(uctx, 192)) = uint64(pc)        // x1 = faultPC
+		*(*uint64)(unsafe.Add(uctx, 192)) = uint64(faultPC)   // x1 = faultPC
 		*(*uint64)(unsafe.Add(uctx, 200)) = uint64(panicPC)   // x2 = rtPanicFault
 		*(*uint64)(unsafe.Add(uctx, 440)) = uint64(trampPC)   // pc = rtArm64FaultTrampoline
 		return
@@ -142,9 +147,8 @@ func rtLinuxFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		// Linux amd64 ucontext_t: uc_mcontext.gregs @ 40:
 		// rdi(8)@104, rsp(15)@160, rip(16)@168
 		rsp := uintptr(*(*uint64)(unsafe.Add(uctx, 160)))
-		rip := uintptr(*(*uint64)(unsafe.Add(uctx, 168)))
 		rsp -= 8
-		*(*uintptr)(unsafe.Pointer(rsp)) = rip + 1
+		*(*uintptr)(unsafe.Pointer(rsp)) = faultPC + 1
 		*(*uint64)(unsafe.Add(uctx, 104)) = uint64(faultAddr) // rdi = faultAddr
 		*(*uint64)(unsafe.Add(uctx, 160)) = uint64(rsp)
 		*(*uint64)(unsafe.Add(uctx, 168)) = uint64(panicPC) // rip = rtPanicFault
