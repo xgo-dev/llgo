@@ -582,6 +582,11 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	if err := verifyFrameLayout(fn, plan); err != nil {
 		return nil, err
 	}
+	if goir.VerifyEnabled() {
+		if err := verifyPlanGCRoots(pkg, fn, plan); err != nil {
+			return nil, err
+		}
+	}
 	return plan, nil
 }
 

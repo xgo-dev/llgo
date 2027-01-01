@@ -127,6 +127,11 @@ func lowerPreparedFunc(
 			return fmt.Errorf("coro: dstack %s: %w", fn.Sym(), err)
 		} else if dchanged {
 			fn = dfn
+			if goir.VerifyEnabled() {
+				if err := VerifyDStackFunc(work, fn, nil); err != nil {
+					return err
+				}
+			}
 		}
 	}
 
@@ -181,6 +186,11 @@ func lowerPreparedFunc(
 	}
 
 	work.SetCoroFrameMeta(fn.Sym(), plan.layout.toGoIRMeta(fn.Sym()))
+	if goir.VerifyEnabled() {
+		if err := VerifyLoweredCoroRoots(work, fn.Sym(), plan.layout); err != nil {
+			return err
+		}
+	}
 	if opts.Layouts != nil {
 		opts.Layouts[fn.Sym()] = plan.layout
 	}

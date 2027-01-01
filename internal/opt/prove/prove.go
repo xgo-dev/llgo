@@ -70,27 +70,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 	}
 
 	// Confirm at least one reachable block has an interesting op before Loops.
-	interesting := false
-	hasCheckOrIndex := false
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for vi := range b.NumValues() {
-			switch fn.Value(b.ValueID(vi)).Op() {
-			case goir.OpNilCheck, goir.OpBoundsCheck, goir.OpSliceBoundsCheck,
-				goir.OpIndexAddr, goir.OpStringIndex:
-				interesting = true
-				hasCheckOrIndex = true
-			case goir.OpLoad, goir.OpStore, goir.OpIfaceCall, goir.OpCallIndirect:
-				interesting = true
-			}
-			if hasCheckOrIndex {
-				break
-			}
-		}
-		if hasCheckOrIndex {
-			break
-		}
-	}
+	interesting, hasCheckOrIndex := scanInterestingProveOps(fn, rpo)
 	if !interesting {
 		return nil
 	}
@@ -119,6 +99,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 	}
 
 	ft := newFactsTable(fn)
+	pv := maybeNewProveVerifier(fn, dt, rpo, loops, ivFacts)
 	slc := newSliceLoadScope(fn, dt, loops, irred)
 	pls := newPureLoadScope(fn, !slc.enabled)
 	if pls.enabled {
@@ -265,6 +246,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 					s := slc.resolveSlice(pls.resolve(v.ArgID(0)))
 					idx := pls.resolve(v.ArgID(1))
 					if lenVal, ok := ft.sliceLenOf[s]; ok && ft.isInBounds(idx, lenVal) {
+						pv.check(ft, WitnessFlagInBounds, bid, vi, vid, idx, lenVal, ssa.NoValue)
 						if !v.HasFlag(goir.FlagInBounds) {
 							addFlags[vid] |= goir.FlagInBounds
 						}
@@ -276,6 +258,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 					s := slc.resolveSlice(pls.resolve(v.ArgID(0)))
 					idx := pls.resolve(v.ArgID(1))
 					if lenVal, ok := ft.sliceLenOf[s]; ok && ft.isInBounds(idx, lenVal) {
+						pv.check(ft, WitnessFlagInBounds, bid, vi, vid, idx, lenVal, ssa.NoValue)
 						if !v.HasFlag(goir.FlagInBounds) {
 							addFlags[vid] |= goir.FlagInBounds
 						}
@@ -556,6 +539,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 					ptr := v.ArgID(0)
 					resPtr := pls.resolve(ptr)
 					if ft.isNonNil(ptr) || ft.isNonNil(resPtr) {
+						pv.checkNilElim(ft, bid, vi, vid, ptr, resPtr)
 						eliminate[vid] = true
 						if opts.Debug > 0 && opts.DiagWriter != nil {
 							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant NilCheck %s on %s\n", fn.Sym(), vid, ptr)
@@ -574,6 +558,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 					idx, length := pls.resolve(v.ArgID(0)), pls.resolve(v.ArgID(1))
 					canonLen := ft.resolveCanon(length)
 					if ft.isInBounds(idx, length) || (canonLen != length && ft.isInBounds(idx, canonLen)) {
+						pv.checkBoundsElim(ft, bid, vi, vid, idx, length, canonLen)
 						eliminate[vid] = true
 						if opts.Debug > 0 && opts.DiagWriter != nil {
 							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant BoundsCheck %s (%s < %s)\n", fn.Sym(), vid, idx, length)
@@ -646,6 +631,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 				case 2:
 					high, limit := v.ArgID(0), v.ArgID(1)
 					if ft.isSliceInBounds(ssa.NoValue, high, limit) {
+						pv.check(ft, WitnessSliceBoundsCheck, bid, vi, vid, high, limit, ssa.NoValue)
 						eliminate[vid] = true
 						if opts.Debug > 0 && opts.DiagWriter != nil {
 							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant SliceBoundsCheck %s (%s <= %s)\n", fn.Sym(), vid, high, limit)
@@ -661,6 +647,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 				case 3:
 					low, high, limit := v.ArgID(0), v.ArgID(1), v.ArgID(2)
 					if ft.isSliceInBounds(low, high, limit) {
+						pv.check(ft, WitnessSliceBoundsCheck, bid, vi, vid, low, high, limit)
 						eliminate[vid] = true
 						if opts.Debug > 0 && opts.DiagWriter != nil {
 							fmt.Fprintf(opts.DiagWriter, "%s: eliminated redundant SliceBoundsCheck %s (%s <= %s <= %s)\n", fn.Sym(), vid, low, high, limit)
@@ -692,6 +679,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 	}
 
 	walkDomTreeIterative(fn, dt, ft, slc, pls, visitBlock)
+	if pv != nil && pv.err != nil {
+		return pv.err
+	}
 
 	if len(eliminate) == 0 && len(addFlags) == 0 {
 		return nil
@@ -704,10 +694,38 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 			fb.Value(vid).AddFlags(flags)
 		}
 		pkg.ReplaceFunc(fb)
-		return nil
+		return pv.verifyPost(pkg, fn.Sym())
 	}
 
 	// Full RPO rebuild omitting eliminated checks and rewiring memory/data tokens cleanly.
 	rebuildFuncWithoutChecks(pkg, fn, dt, eliminate, replaceTupleData, addFlags)
-	return nil
+	return pv.verifyPost(pkg, fn.Sym())
+}
+
+func isNonNegLengthOp(op goir.Op) bool {
+	switch op {
+	case goir.OpSliceLen, goir.OpSliceCap, goir.OpStringLen,
+		goir.OpMapLen, goir.OpChanLen, goir.OpChanCap:
+		return true
+	}
+	return false
+}
+
+func invertCmp(op goir.Op) goir.Op {
+	switch op {
+	case goir.OpCmpEQ:
+		return goir.OpCmpNE
+	case goir.OpCmpNE:
+		return goir.OpCmpEQ
+	case goir.OpCmpLT:
+		return goir.OpCmpGE
+	case goir.OpCmpLE:
+		return goir.OpCmpGT
+	case goir.OpCmpGT:
+		return goir.OpCmpLE
+	case goir.OpCmpGE:
+		return goir.OpCmpLT
+	default:
+		return op
+	}
 }
