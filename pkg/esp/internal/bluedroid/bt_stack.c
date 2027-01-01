@@ -612,13 +612,15 @@ __attribute__((weak)) int bt_prf_task_post(uintptr_t fn, uintptr_t arg) { (void)
  * _sbrk customer can never march into GC blocks. (The Bluedroid allocations
  * that once exhausted the GC window are routed to the OSAL arena above.)
  * ========================================================================== */
-/* S31 does not wrap malloc/calloc/free into the radio arena (that is the
- * C3 path), so newlib allocations come from this guard pool. Besides stdio
- * metadata, mbedTLS allocates its TLS context and 8 KiB + 4 KiB handshake
- * buffers through calloc; 4 KiB was too small and surfaced as
- * PSA_ERROR_INSUFFICIENT_MEMORY (-141). 32 KiB covers TLS and keeps the
- * pool bounded away from _heapStart. */
-#define C_HEAP_SIZE (32u * 1024u)
+/* S31 newlib allocations (mbedTLS, WakeNet's C++ runtime, Opus codec states)
+ * all share one _sbrk customer when the radio package links its strong
+ * wrapper.  On boards with PSRAM the first 5 MiB of the external heap are
+ * reserved by the runtime and WakeNet glue: [0, 1 MiB) holds the srmodels
+ * model, [1 MiB, 5 MiB) is this C sbrk arena, and the Go collector starts at
+ * 5 MiB.  Keeping the C heap in PSRAM leaves the internal SRAM arena for the
+ * WiFi/BT packed-pointer allocations.  A small static fallback covers
+ * PSRAM-less profiles; it is not the primary TLS/WakeNet/Opus heap. */
+#define C_HEAP_SIZE (8u * 1024u)
 static uint8_t s_c_heap[C_HEAP_SIZE] __attribute__((aligned(16)));
 static uint8_t *s_c_heap_ptr;
 
@@ -626,9 +628,38 @@ static uint8_t *s_c_heap_ptr;
  * also defines _sbrk; every reference resolves to this one instead. */
 void *__wrap__sbrk(int incr); /* self-declaring: no header carries it */
 
+extern uintptr_t llgo_psram_heap_start(void) __attribute__((weak));
+extern uintptr_t llgo_psram_heap_end(void) __attribute__((weak));
+static uintptr_t s_bt_sbrk_base, s_bt_sbrk_end;
+static size_t s_bt_sbrk_off;
+static int s_bt_sbrk_tried;
+
+static int bt_psram_sbrk_init(void) {
+    if (!s_bt_sbrk_tried) {
+        s_bt_sbrk_tried = 1;
+        if (llgo_psram_heap_start && llgo_psram_heap_end) {
+            uintptr_t start = llgo_psram_heap_start();
+            uintptr_t end = llgo_psram_heap_end();
+            uintptr_t base = start + 1u * 1024u * 1024u;
+            uintptr_t limit = start + 5u * 1024u * 1024u;
+            if (limit < end) {
+                end = limit;
+            }
+            if (start != 0 && end > base) {
+                s_bt_sbrk_base = base;
+                s_bt_sbrk_end = end;
+            }
+        }
+    }
+    return s_bt_sbrk_base != 0;
+}
+
 uintptr_t llgo_bt_c_heap_used(void);
 
 uintptr_t llgo_bt_c_heap_used(void) {
+    if (s_bt_sbrk_base != 0) {
+        return (uintptr_t)s_bt_sbrk_off;
+    }
     if (s_c_heap_ptr == NULL) {
         return 0;
     }
@@ -636,6 +667,18 @@ uintptr_t llgo_bt_c_heap_used(void) {
 }
 
 void *__wrap__sbrk(int incr) {
+    if (incr < 0) {
+        return (void *)-1;
+    }
+    if (bt_psram_sbrk_init()) {
+        if ((size_t)incr > s_bt_sbrk_end - (s_bt_sbrk_base + s_bt_sbrk_off)) {
+            llgo_bt_ets_printf("btc: PSRAM C heap exhausted (request %d)\n", incr);
+            return (void *)-1;
+        }
+        void *p = (void *)(s_bt_sbrk_base + s_bt_sbrk_off);
+        s_bt_sbrk_off += (size_t)incr;
+        return p;
+    }
     if (s_c_heap_ptr == NULL) {
         s_c_heap_ptr = s_c_heap;
     }
