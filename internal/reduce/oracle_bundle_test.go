@@ -124,20 +124,24 @@ grep -a -q "RO_SENTINEL" "$(dirname "$1")/$REQ"
 
 func TestBuildCustomOracleArgsRelativeAndWindows(t *testing.T) {
 	dir := t.TempDir()
-	scriptPath := filepath.Join(dir, "oracle.sh")
-	if err := os.WriteFile(scriptPath, []byte("#!/bin/sh\ntest \"$1\" = \"$LLGO_REDUCE_ACTION\"\n"), 0o755); err != nil {
+	shPath := filepath.Join(dir, "oracle.sh")
+	if err := os.WriteFile(shPath, []byte("#!/bin/sh\ntest \"$1\" = \"$LLGO_REDUCE_ACTION\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cmdPath := filepath.Join(dir, "oracle.cmd")
+	if err := os.WriteFile(cmdPath, []byte("@echo off\r\nif \"%~1\"==\"%LLGO_REDUCE_ACTION%\" exit /b 0\r\nexit /b 1\r\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
 
-	// Bare relative executable name (without "./") must resolve to an absolute
-	// path so exec.Command does not fail $PATH lookup.
-	name, args := buildCustomOracleArgs("linux", "oracle.sh", "/tmp/cand.json")
-	if !filepath.IsAbs(name) || filepath.Base(name) != "oracle.sh" {
-		t.Fatalf("expected absolute path to oracle.sh, got %q", name)
+	// Windows relative single-file oracle resolves to an absolute path even
+	// without POSIX execute bits (0o111 is absent on Windows filesystems).
+	wFileName, wFileArgs := buildCustomOracleArgs("windows", "oracle.cmd", `C:\tmp\cand.json`)
+	if !filepath.IsAbs(wFileName) || filepath.Base(wFileName) != "oracle.cmd" {
+		t.Fatalf("expected absolute path to oracle.cmd, got %q", wFileName)
 	}
-	if !slices.Equal(args, []string{"/tmp/cand.json"}) {
-		t.Fatalf("unexpected args for relative file: %v", args)
+	if !slices.Equal(wFileArgs, []string{`C:\tmp\cand.json`}) {
+		t.Fatalf("unexpected args for windows relative file: %v", wFileArgs)
 	}
 
 	// Windows inline command must forward candidatePath as an argument.
@@ -146,19 +150,41 @@ func TestBuildCustomOracleArgsRelativeAndWindows(t *testing.T) {
 		t.Fatalf("unexpected windows cmd args: name=%q args=%v", wName, wArgs)
 	}
 
-	// Actually execute bare relative "oracle.sh" via ExecOracle on Unix.
-	if runtime.GOOS != "windows" {
-		oracle, err := NewExecOracle(Predicate{Cmd: "oracle.sh"})
+	if runtime.GOOS == "windows" {
+		oracle, err := NewExecOracle(Predicate{Cmd: "oracle.cmd"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		res, err := oracle.Check(t.Context(), filepath.Join(dir, "dummy.json"), "package")
 		if err != nil {
-			t.Fatalf("ExecOracle.Check with bare relative -cmd oracle.sh failed: %v", err)
+			t.Fatalf("ExecOracle.Check with bare relative -cmd oracle.cmd failed: %v", err)
 		}
 		if !res.Interesting {
-			t.Fatalf("expected bare relative oracle.sh to succeed, got %+v", res)
+			t.Fatalf("expected bare relative oracle.cmd to succeed, got %+v", res)
 		}
+		return
+	}
+
+	// On POSIX hosts, bare relative executable name (without "./") must
+	// resolve to an absolute path so exec.Command does not fail $PATH lookup.
+	name, args := buildCustomOracleArgs("linux", "oracle.sh", "/tmp/cand.json")
+	if !filepath.IsAbs(name) || filepath.Base(name) != "oracle.sh" {
+		t.Fatalf("expected absolute path to oracle.sh, got %q", name)
+	}
+	if !slices.Equal(args, []string{"/tmp/cand.json"}) {
+		t.Fatalf("unexpected args for relative file: %v", args)
+	}
+
+	oracle, err := NewExecOracle(Predicate{Cmd: "oracle.sh"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := oracle.Check(t.Context(), filepath.Join(dir, "dummy.json"), "package")
+	if err != nil {
+		t.Fatalf("ExecOracle.Check with bare relative -cmd oracle.sh failed: %v", err)
+	}
+	if !res.Interesting {
+		t.Fatalf("expected bare relative oracle.sh to succeed, got %+v", res)
 	}
 }
 
