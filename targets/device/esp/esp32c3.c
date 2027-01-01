@@ -717,9 +717,26 @@ static uint32_t esp_c3_board_systimer(void) {
     return last;
 }
 
+static uint32_t c3_clock_last;
+static uint64_t c3_clock_ns;
+static int c3_clock_started;
+
 int64_t llgo_baremetal_nanotime(void) {
-    /* SYSTIMER ticks from the 40 MHz XTAL on real silicon. */
-    return (int64_t)esp_c3_board_systimer() * 25;
+    /* SYSTIMER ticks from the 40 MHz XTAL on real silicon.  The hardware
+     * counter is only 32 bits wide, so extend it with an unsigned delta:
+     * returning low*25 directly made time.Now jump backwards at each wrap
+     * (observed as a hang after ~268 s on the C3 board). */
+    uint32_t now = esp_c3_board_systimer();
+    if (!c3_clock_started) {
+        c3_clock_started = 1;
+        c3_clock_last = now;
+        c3_clock_ns = (uint64_t)now * 25u;
+    } else {
+        uint32_t delta = now - c3_clock_last;
+        c3_clock_last = now;
+        c3_clock_ns += (uint64_t)delta * 25u;
+    }
+    return (int64_t)c3_clock_ns;
 }
 
 void llgo_baremetal_sleep_ns(int64_t ns) {
