@@ -29,6 +29,8 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `dac` | S3, S31 | 8-bit DAC API (S3 RTC DAC on GPIO17/18; S31 LP_DAC) |
 | `wifi` | C3 flash | Experimental Wi-Fi radio binding, trusted hardware entropy and STA association (C `internal/radio` glue + ESP-IDF C3 blobs) |
 | `lwip` | C3 flash | Bare-metal lwIP 2.2.0 netif/DHCP stack; shares the C3 radio arena and registers station netif hooks |
+| `tls` | C3 flash | mbedTLS 4.1.1 client over the lwIP non-blocking socket ABI; fail-closed C3 hardware entropy, wall-clock certificate dates, TLS 1.2/1.3, `Dial`/`Read`/`Write`/`Close`/`State` (host-only `net.Conn` adapter) |
+| `internal/mbedtls` | C3, S3, S31 (archives) | Prebuilt mbedTLS 4.1.1 archives and headers (`_lib` RV32IMC, `_lib-f` RV32F, `_lib-s3` Xtensa) with reproducible build scripts and MANIFEST |
 | `bmperf` | C3, S3, S31 | Bare-metal cycle counter and spin helpers |
 | `internal/flash` | C3, S3, S31 | Cache-safe SPI flash read/write/erase (ROM primitives in sibling C) and ESP-IDF partition table lookup |
 | `nvs` | C3, S3, S31 | NVS v2 key-value store on a flash partition (pure-Go store engine, fixed default offsets when no partition table entry names an NVS partition) |
@@ -47,9 +49,12 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 `wifi` is an experimental C3 flash binding: the radio bring-up state
 machine, trusted hardware entropy source and STA association are available;
 `lwip` provides the C3 bare-metal netif/DHCP stack and registers its hooks
-through the radio package. The remaining higher-level packages from the old
-branch (`ota`, TLS, Bluetooth and the full radio stacks) are not ported yet:
-they still need stdlib that the bare-metal runtime does not provide yet.
+through the radio package; `tls` layers the mbedTLS 4.1.1 client on that
+socket ABI using the radio package's fail-closed hardware entropy and the
+wall-clock anchor. The remaining higher-level packages from the old branch
+(`ota`, Bluetooth and the full radio stacks) are not ported yet: they still
+need stdlib or runtime support that the bare-metal runtime does not provide
+yet.
 
 `sleep` and `pm` carry the register tables, the sleep flow and the policy
 layer (host-testable with fake register windows). The old runtime hooks that

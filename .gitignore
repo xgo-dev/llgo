@@ -10,6 +10,9 @@
 *.a
 !runtime/internal/clite/ffi/wasm32/libffi.a
 !runtime/internal/clite/ffi/wasm64/libffi.a
+!pkg/esp/internal/mbedtls/_lib/*.a
+!pkg/esp/internal/mbedtls/_lib-f/*.a
+!pkg/esp/internal/mbedtls/_lib-s3/*.a
 
 test.db
 demo.ll
