@@ -10,9 +10,11 @@
 // The package follows the dev bare-metal layout (no LLGoFiles):
 //
 //	espnow.go                      public API, no build tag
-//	espnow_baremetal.go            C3/S31 linkname bindings and runtime.Gosched
+//	espnow_baremetal.go            C3/S31/S3 linkname bindings and runtime.Gosched
 //	espnow_baremetal_esp32c3.go    C3 radio import and C vTaskDelay binding
 //	espnow_baremetal_esp32s31.go   S31 radio import, vTaskDelay and wifi poller start
+//	espnow_baremetal_esp32s3.go    S3 radio import and C vTaskDelay binding
+//	espnow_cgo_esp32s3.go          S3 vendor include path for the sibling C
 //	espnow_cgo_esp32c3.go          C3 vendor include path for the sibling C
 //	espnow_cgo_esp32s31.go         S31 vendor include path for the sibling C
 //	espnow_glue_esp32c3.c          shared sibling C glue over libespnow.a (C3/S31)
