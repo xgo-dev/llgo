@@ -26,7 +26,8 @@
 # an llgo build matrix of `_demo/esp-hello-dev` and `_demo/esp-periph-dev`
 # (gpio + i2c + spi + uart plus link probes for wdt/twai/lpcore/core1/fs/nvs/sdcard/usbhost/lcd/camera/sleep/pm)
 # across the ESP32-C3/S3/S31 targets, C3 flash-basic link probe for TLS,
-# opus link/roundtrip probes for C3/S3/S31, and the
+# opus link/roundtrip probes for C3/S3/S31, the ESP32-S3 emulator Wi-Fi loop
+# (scan/assoc/DHCP/TCP/UDP/TLS/WS against local host services), and the
 # emulator checks: a hello smoke (esp32c3-emu by default) and an optional
 # ESP32-S31 main-return regression with an IDF boot fixture.
 #
@@ -484,6 +485,62 @@ if [[ "$quick" != 1 ]]; then
 			fail=1
 		else
 			echo "PASS emu GC root probe ($emu_target)"
+		fi
+
+		echo
+		echo "== ESP32-S3 emulator Wi-Fi/lwIP/TLS/WS loop"
+		if command -v esp-emu >/dev/null 2>&1 && command -v openssl >/dev/null 2>&1; then
+			enum_llgo_bin
+			s3_emu_dir="$tmp/s3-emu"
+			mkdir -p "$s3_emu_dir"
+			openssl req -x509 -newkey rsa:2048 -nodes \
+				-keyout "$s3_emu_dir/key.pem" -out "$s3_emu_dir/cert.pem" \
+				-days 1 -subj "/CN=192.168.4.1" \
+				-addext "subjectAltName=IP:192.168.4.1" >/dev/null 2>&1
+			python3 "$root/_demo/esp-net-s3/emu_servers.py" \
+				--cert "$s3_emu_dir/cert.pem" --key "$s3_emu_dir/key.pem" \
+				>"$s3_emu_dir/servers.log" 2>&1 &
+			s3_servers_pid=$!
+			for _ in 1 2 3 4 5 6 7 8 9 10; do
+				if grep -q "servers ready" "$s3_emu_dir/servers.log" 2>/dev/null; then
+					break
+				fi
+				sleep 0.2
+			done
+			if ! grep -q "servers ready" "$s3_emu_dir/servers.log" 2>/dev/null; then
+				echo "FAIL S3 emu servers did not start"
+				tail -n 10 "$s3_emu_dir/servers.log" | sed 's/^/  /'
+				fail=1
+			else
+				for target in esp32s3 esp32s3-psram; do
+					log="$s3_emu_dir/build-$target.log"
+					if ! (cd "$root/_demo/esp-net-s3" && env LLGO_ROOT="$root" "$llgo_bin" build -tags emu_gate -force-esp-clang -target="$target" -obin -o "$s3_emu_dir/$target.bin" .) >"$log" 2>&1; then
+						echo "FAIL build esp-net-s3 ($target)"
+						tail -n 20 "$log" | sed 's/^/  /'
+						fail=1
+						continue
+					fi
+					emu_log="$s3_emu_dir/emu-$target.log"
+					emu_rc=0
+					timeout 45 esp-emu --chip esp32s3 --firmware "$s3_emu_dir/$target.bin" \
+						--console usb-jtag --timeout 25s >"$emu_log" 2>&1 || emu_rc=$?
+					if [[ "$emu_rc" != 0 ]] || ! grep -q "net: PASS" "$emu_log" ||
+						! grep -q "net: TCP OK ping-tcp" "$emu_log" ||
+						! grep -q "net: UDP OK ping-udp" "$emu_log" ||
+						! grep -q "net: TLS OK" "$emu_log" ||
+						! grep -q "net: WS OK ping-ws" "$emu_log"; then
+						echo "FAIL S3 emu Wi-Fi loop ($target, rc=$emu_rc)"
+						tail -n 20 "$emu_log" | sed 's/^/  /'
+						fail=1
+					else
+						echo "PASS S3 emu Wi-Fi loop ($target): scan/assoc/DHCP/TCP/UDP/TLS/WS"
+					fi
+				done
+			fi
+			kill "$s3_servers_pid" 2>/dev/null || true
+			wait "$s3_servers_pid" 2>/dev/null || true
+		else
+			echo "SKIP S3 emu Wi-Fi loop: esp-emu or openssl not found"
 		fi
 
 		echo

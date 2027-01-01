@@ -230,7 +230,7 @@ var cExcluded = []cExclusion{
 	{path: "pkg/esp/lwip/netif_wifi.c", reason: "lwIP Wi-Fi netif/DHCP bridge over dev radio netif hooks; requires bare-metal Wi-Fi integration, no host harness"},
 	{path: "pkg/esp/lwip/netifapi.c", reason: "vendored lwIP 2.2.0 source; requires bare-metal OSAL/SoC integration and is validated by C3 hardware/emulation, no host harness"},
 	{path: "pkg/esp/lwip/pbuf.c", reason: "vendored lwIP 2.2.0 source; requires bare-metal OSAL/SoC integration and is validated by C3 hardware/emulation, no host harness"},
-	{path: "pkg/esp/lwip/psram_heap.c", reason: "lwIP C3 allocation pool/radio-arena adapter; depends on the bare-metal radio arena and target memory layout, no host harness"},
+	{path: "pkg/esp/lwip/psram_heap.c", reason: "lwIP C3/S3 allocation pool/radio-arena adapter; depends on the bare-metal radio arena, PSRAM window and target memory layout, no host harness"},
 	{path: "pkg/esp/lwip/sockets.c", reason: "vendored lwIP 2.2.0 source; requires bare-metal OSAL/SoC integration and is validated by C3 hardware/emulation, no host harness"},
 	{path: "pkg/esp/lwip/stats.c", reason: "vendored lwIP 2.2.0 source; requires bare-metal OSAL/SoC integration and is validated by C3 hardware/emulation, no host harness"},
 	{path: "pkg/esp/lwip/sys.c", reason: "vendored lwIP 2.2.0 source; requires bare-metal OSAL/SoC integration and is validated by C3 hardware/emulation, no host harness"},
