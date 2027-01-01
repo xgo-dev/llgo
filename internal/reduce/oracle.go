@@ -108,7 +108,6 @@ func (o *ExecOracle) Check(ctx context.Context, manifestPath, action string) (Or
 	defer cancel()
 
 	var cmd *exec.Cmd
-	var tmpOut string
 	if strings.TrimSpace(o.pred.Cmd) != "" {
 		cmd = buildCustomOracleCmd(stepCtx, o.pred.Cmd, manifestPath)
 		env := append(os.Environ(),
@@ -121,9 +120,12 @@ func (o *ExecOracle) Check(ctx context.Context, manifestPath, action string) (Or
 		}
 		cmd.Env = env
 	} else {
-		tmpOut = filepath.Join(filepath.Dir(manifestPath), "candidate.out")
-		_ = os.Remove(tmpOut)
-		defer func() { _ = os.Remove(tmpOut) }()
+		tmpDir, err := os.MkdirTemp("", "llgo-reduce-out-*")
+		if err != nil {
+			return OracleResult{}, fmt.Errorf("reduce: create oracle output dir: %w", err)
+		}
+		defer func() { _ = os.RemoveAll(tmpDir) }()
+		tmpOut := filepath.Join(tmpDir, "candidate.out")
 		args := []string{
 			"tool", "compile",
 			"-compiler-mode=" + o.mode,
@@ -193,18 +195,28 @@ func (o *ExecOracle) matches(res OracleResult) bool {
 }
 
 func buildCustomOracleCmd(ctx context.Context, script, candidatePath string) *exec.Cmd {
+	name, args := buildCustomOracleArgs(runtime.GOOS, script, candidatePath)
+	return exec.CommandContext(ctx, name, args...)
+}
+
+func buildCustomOracleArgs(goos, script, candidatePath string) (string, []string) {
 	trimmed := strings.TrimSpace(script)
 	// If script is a single path to an executable file (no shell operators or
-	// whitespace), invoke it directly so $1 inside the script is candidatePath.
+	// whitespace), invoke it directly via an absolute path so relative names
+	// without "./" do not fail $PATH lookup and $1/%1 is candidatePath.
 	if !strings.ContainsAny(trimmed, " \t\n;|&><$`'\"*?()[]{}") {
-		if fi, err := os.Stat(trimmed); err == nil && !fi.IsDir() && (runtime.GOOS == "windows" || fi.Mode()&0o111 != 0) {
-			return exec.CommandContext(ctx, trimmed, candidatePath)
+		if fi, err := os.Stat(trimmed); err == nil && !fi.IsDir() && (goos == "windows" || fi.Mode()&0o111 != 0) {
+			execPath := trimmed
+			if abs, err := filepath.Abs(trimmed); err == nil {
+				execPath = abs
+			}
+			return execPath, []string{candidatePath}
 		}
 	}
-	if runtime.GOOS == "windows" {
-		return exec.CommandContext(ctx, "cmd", "/C", script)
+	if goos == "windows" {
+		return "cmd", []string{"/C", script, candidatePath}
 	}
-	return exec.CommandContext(ctx, "/bin/sh", "-c", script, "llgo-reduce", candidatePath)
+	return "/bin/sh", []string{"-c", script, "llgo-reduce", candidatePath}
 }
 
 type limitedBuffer struct {

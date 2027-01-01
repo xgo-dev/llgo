@@ -3,6 +3,8 @@ package reduce
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/binary"
+	"encoding/json"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -97,21 +99,90 @@ type compileReducer struct {
 	tracker      *evalTracker
 	cur          *compiler.CompileRequest
 	curReqID     string
+	blobByKey    map[[32]byte]string
+}
+
+// canonicalCompileRequestHash computes a deterministic SHA-256 digest of req
+// independent of Go's randomized map iteration order (DepExports, Embeds).
+func canonicalCompileRequestHash(req *compiler.CompileRequest) ([32]byte, error) {
+	h := sha256.New()
+	writeBytes := func(b []byte) {
+		var lenBuf [binary.MaxVarintLen64]byte
+		n := binary.PutUvarint(lenBuf[:], uint64(len(b)))
+		h.Write(lenBuf[:n])
+		h.Write(b)
+	}
+	writeString := func(s string) {
+		var lenBuf [binary.MaxVarintLen64]byte
+		n := binary.PutUvarint(lenBuf[:], uint64(len(s)))
+		h.Write(lenBuf[:n])
+		h.Write([]byte(s))
+	}
+	writeCount := func(count int) {
+		var lenBuf [binary.MaxVarintLen64]byte
+		n := binary.PutUvarint(lenBuf[:], uint64(count))
+		h.Write(lenBuf[:n])
+	}
+
+	meta := *req
+	meta.Files = nil
+	meta.DepExports = nil
+	meta.Embeds = nil
+	meta.AsmGlobalDefs = nil
+	metaJSON, err := json.Marshal(&meta)
+	if err != nil {
+		return [32]byte{}, err
+	}
+	writeBytes(metaJSON)
+
+	writeCount(len(req.Files))
+	for _, sf := range req.Files {
+		writeString(sf.Name)
+		writeBytes(sf.Contents())
+	}
+
+	writeCount(len(req.DepExports))
+	for _, k := range slices.Sorted(maps.Keys(req.DepExports)) {
+		writeString(k)
+		writeBytes(req.DepExports[k])
+	}
+
+	writeCount(len(req.Embeds))
+	for _, k := range slices.Sorted(maps.Keys(req.Embeds)) {
+		writeString(k)
+		writeBytes(req.Embeds[k])
+	}
+
+	writeCount(len(req.AsmGlobalDefs))
+	for _, sym := range req.AsmGlobalDefs {
+		writeString(sym)
+	}
+
+	var sum [32]byte
+	h.Sum(sum[:0])
+	return sum, nil
 }
 
 func (r *compileReducer) testCandidate(cand *compiler.CompileRequest) (bool, string, error) {
-	encoded, err := EncodeCompileRequest(cand)
+	sum, err := canonicalCompileRequestHash(cand)
 	if err != nil {
 		return false, "", err
 	}
-	sum := sha256.Sum256(encoded)
 	var id string
 	ok, err := r.tracker.eval(sum, func() (string, error) {
+		encoded, eerr := EncodeCompileRequest(cand)
+		if eerr != nil {
+			return "", eerr
+		}
 		var werr error
 		id, werr = r.stage.writeBlob(encoded)
 		if werr != nil {
 			return "", werr
 		}
+		if r.blobByKey == nil {
+			r.blobByKey = make(map[[32]byte]string, 32)
+		}
+		r.blobByKey[sum] = id
 		m := r.baseManifest
 		m.Request = id
 		return r.stage.stageManifest(m)
@@ -120,10 +191,21 @@ func (r *compileReducer) testCandidate(cand *compiler.CompileRequest) (bool, str
 		return false, "", err
 	}
 	if ok && id == "" {
-		// Cache hit on a previously accepted candidate; ensure blob is written.
-		id, err = r.stage.writeBlob(encoded)
-		if err != nil {
-			return false, "", err
+		if prev, has := r.blobByKey[sum]; has {
+			id = prev
+		} else {
+			encoded, eerr := EncodeCompileRequest(cand)
+			if eerr != nil {
+				return false, "", eerr
+			}
+			id, err = r.stage.writeBlob(encoded)
+			if err != nil {
+				return false, "", err
+			}
+			if r.blobByKey == nil {
+				r.blobByKey = make(map[[32]byte]string, 32)
+			}
+			r.blobByKey[sum] = id
 		}
 	}
 	return ok, id, nil

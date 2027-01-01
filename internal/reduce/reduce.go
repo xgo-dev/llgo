@@ -71,10 +71,11 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 		}
 	}
 
-	bundle, baselineRes, err := resolveAndVerifyBaseline(ctx, opts.ActionPath, oracle, opts.Log)
+	bundle, stage, baselineRes, err := resolveAndVerifyBaseline(ctx, opts.ActionPath, oracle, opts.Log)
 	if err != nil {
 		return nil, err
 	}
+	defer stage.Close()
 	_ = baselineRes
 
 	outDir := strings.TrimSpace(opts.OutDir)
@@ -98,12 +99,6 @@ func Run(ctx context.Context, opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
-
-	stage, err := newStageDir(bundle)
-	if err != nil {
-		return nil, err
-	}
-	defer stage.Close()
 
 	tracker := newEvalTracker(ctx, oracle, bundle.Manifest.Action, opts.MaxSteps, opts.Log)
 
@@ -243,32 +238,33 @@ func runCompilePasses(r *compileReducer) error {
 	return err
 }
 
-func resolveAndVerifyBaseline(ctx context.Context, actionPath string, oracle Oracle, log io.Writer) (*Bundle, OracleResult, error) {
+func resolveAndVerifyBaseline(ctx context.Context, actionPath string, oracle Oracle, log io.Writer) (*Bundle, *stageDir, OracleResult, error) {
 	fi, err := os.Stat(actionPath)
 	if err != nil {
-		return nil, OracleResult{}, fmt.Errorf("reduce: stat %s: %w", actionPath, err)
+		return nil, nil, OracleResult{}, fmt.Errorf("reduce: stat %s: %w", actionPath, err)
 	}
 	if !fi.IsDir() {
 		b, err := LoadManifest(actionPath)
 		if err != nil {
-			return nil, OracleResult{}, err
+			return nil, nil, OracleResult{}, err
 		}
-		res, err := oracle.Check(ctx, b.ManifestPath, b.Manifest.Action)
+		stage, res, err := checkBaselineInStage(ctx, b, oracle)
 		if err != nil {
-			return nil, OracleResult{}, err
+			return nil, nil, OracleResult{}, err
 		}
 		if !res.Interesting {
-			return nil, res, formatBaselineError(b, res)
+			stage.Close()
+			return nil, nil, res, formatBaselineError(b, res)
 		}
 		if log != nil {
 			fmt.Fprintf(log, "reduce: baseline verified (%s, action=%s, package=%s)\n", filepath.Base(b.ManifestPath), b.Manifest.Action, b.Manifest.Package)
 		}
-		return b, res, nil
+		return b, stage, res, nil
 	}
 
 	bundles, err := DiscoverActions(actionPath)
 	if err != nil {
-		return nil, OracleResult{}, err
+		return nil, nil, OracleResult{}, err
 	}
 	// Check newest actions first (a failing build's latest recorded action is
 	// typically the failing step).
@@ -280,26 +276,48 @@ func resolveAndVerifyBaseline(ctx context.Context, actionPath string, oracle Ora
 			continue
 		}
 		tried = append(tried, fmt.Sprintf("%s (%s %s)", filepath.Base(b.ManifestPath), b.Manifest.Action, b.Manifest.Package))
-		res, cerr := oracle.Check(ctx, b.ManifestPath, b.Manifest.Action)
+		stage, res, cerr := checkBaselineInStage(ctx, b, oracle)
 		if cerr != nil {
-			return nil, OracleResult{}, cerr
+			return nil, nil, OracleResult{}, cerr
 		}
 		if res.Interesting {
 			if log != nil {
 				fmt.Fprintf(log, "reduce: selected failing action %s (%s %s)\n", filepath.Base(b.ManifestPath), b.Manifest.Action, b.Manifest.Package)
 			}
-			return b, res, nil
+			return b, stage, res, nil
 		}
+		stage.Close()
 		lastRes = res
 	}
 	if len(tried) == 0 {
-		return nil, OracleResult{}, fmt.Errorf("reduce: no reducible (package or llvm) action manifests in %s", actionPath)
+		return nil, nil, OracleResult{}, fmt.Errorf("reduce: no reducible (package or llvm) action manifests in %s", actionPath)
 	}
-	return nil, lastRes, fmt.Errorf(
+	return nil, nil, lastRes, fmt.Errorf(
 		"reduce: baseline predicate did not match any action in %s (checked %d actions: %s; last exit=%d)\n%s",
 		actionPath, len(tried), strings.Join(tried, ", "), lastRes.ExitCode,
 		truncateOutput(lastRes.Output, 512),
 	)
+}
+
+// checkBaselineInStage stages b into an isolated temporary directory before
+// invoking oracle.Check so the user's input directory is never written to,
+// even when it is read-only or a custom -cmd writes alongside $1.
+func checkBaselineInStage(ctx context.Context, b *Bundle, oracle Oracle) (*stageDir, OracleResult, error) {
+	stage, err := newStageDir(b)
+	if err != nil {
+		return nil, OracleResult{}, err
+	}
+	stagedManifest, err := stage.stageManifest(b.Manifest)
+	if err != nil {
+		stage.Close()
+		return nil, OracleResult{}, err
+	}
+	res, err := oracle.Check(ctx, stagedManifest, b.Manifest.Action)
+	if err != nil {
+		stage.Close()
+		return nil, OracleResult{}, err
+	}
+	return stage, res, nil
 }
 
 func formatBaselineError(b *Bundle, res OracleResult) error {

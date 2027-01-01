@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/compiler"
@@ -228,7 +229,6 @@ func BundleBytes(dir, manifestPath string, m Manifest) (int64, error) {
 type stageDir struct {
 	dir     string
 	written map[string]bool
-	seq     int
 }
 
 func newStageDir(src *Bundle) (*stageDir, error) {
@@ -277,7 +277,6 @@ func (s *stageDir) stageManifest(m Manifest) (string, error) {
 		return "", err
 	}
 	raw = append(raw, '\n')
-	s.seq++
 	path := filepath.Join(s.dir, "candidate.json")
 	if err := writeFileAtomic(path, raw, 0o600); err != nil {
 		return "", err
@@ -394,11 +393,11 @@ func buildReplayScript(m Manifest) string {
 	b.WriteString("#!/bin/sh\n")
 	b.WriteString("set -eu\n")
 	b.WriteString("# Minimized LLGo compiler action reproducer\n")
-	fmt.Fprintf(&b, "# Package: %s\n", m.Package)
-	fmt.Fprintf(&b, "# Action:  %s\n", m.Action)
+	fmt.Fprintf(&b, "# Package: %s\n", strconv.Quote(m.Package))
+	fmt.Fprintf(&b, "# Action:  %s\n", strconv.Quote(m.Action))
 	b.WriteString("DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n")
 	b.WriteString("LLGO=${LLGO:-llgo}\n")
-	fmt.Fprintf(&b, "exec \"$LLGO\" tool compile -replay \"$DIR/action.json\" -emit=%s -o \"$DIR/action.out\" \"$@\"\n", m.Action)
+	fmt.Fprintf(&b, "exec \"$LLGO\" tool compile -replay \"$DIR/action.json\" -emit=%s -o \"$DIR/action.out\" \"$@\"\n", QuoteShellPath(m.Action))
 	return b.String()
 }
 
