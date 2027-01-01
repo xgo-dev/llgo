@@ -428,7 +428,7 @@ func TestStaticdataElemCountInternalAndPreEncodedSliceAcrossTargets(t *testing.T
 				t.Fatalf("cgu.Verify(%s): %v", tc.name, err)
 			}
 			lgArr := findGlobal(cgu, arrG.Sym)
-			if lgArr == nil || lgArr.Linkage != lir.LinkInternal || lgArr.Vis != lir.VisHidden || lgArr.Const {
+			if lgArr == nil || lgArr.Linkage != lir.LinkPrivate || lgArr.Vis != lir.VisHidden || lgArr.Const {
 				t.Fatalf("backing array global mismatch: %+v", lgArr)
 			}
 			if gotSz := cgu.Type(lgArr.TypeID).Size(); gotSz != 6 {

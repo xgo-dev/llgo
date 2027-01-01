@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
@@ -106,7 +108,7 @@ var Box = &Holder{
 	}
 }
 
-func TestHugeLoopFreeInitMarksOptNone(t *testing.T) {
+func TestHugeLoopFreeInitMarksOptSize(t *testing.T) {
 	buildInitSrc := func(pkgName string, nOps int, addLoop bool) string {
 		var sb strings.Builder
 		fmt.Fprintf(&sb, "package %s\n\nvar sink int64\n\nfunc init() {\n\tacc := sink\n", pkgName)
@@ -122,20 +124,44 @@ func TestHugeLoopFreeInitMarksOptNone(t *testing.T) {
 
 	_, hugeStraight := buildLowerFromGoSrc(t, "example.com/huge", buildInitSrc("huge", 400, false), gc.ProfilePrecise)
 	fnHuge := hugeStraight.Func("example.com/huge.init#1")
-	if fnHuge == nil || (fnHuge.Spec.Attr&lir.AttrOptNone) == 0 || (fnHuge.Spec.Attr&lir.AttrNoInline) == 0 {
-		t.Fatalf("huge loop-free init expected AttrOptNone|AttrNoInline, got fn=%v", fnHuge)
+	wantAttr := lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
+	if fnHuge == nil || (fnHuge.Spec.Attr&wantAttr) != wantAttr || (fnHuge.Spec.Attr&lir.AttrOptNone) != 0 {
+		t.Fatalf("huge loop-free init expected Cold|OptSize|MinSize|NoInline without OptNone, got fn=%v", fnHuge)
 	}
 
 	_, smallStraight := buildLowerFromGoSrc(t, "example.com/small", buildInitSrc("small", 10, false), gc.ProfilePrecise)
 	fnSmall := smallStraight.Func("example.com/small.init#1")
 	if fnSmall == nil || (fnSmall.Spec.Attr&lir.AttrOptNone) != 0 {
-		t.Fatalf("small init must not set AttrOptNone, got fn=%v", fnSmall)
+		t.Fatalf("small init must not set OptNone, got fn=%v", fnSmall)
 	}
 
 	_, hugeLooped := buildLowerFromGoSrc(t, "example.com/looped", buildInitSrc("looped", 400, true), gc.ProfilePrecise)
 	fnLooped := hugeLooped.Func("example.com/looped.init#1")
 	if fnLooped == nil || (fnLooped.Spec.Attr&lir.AttrOptNone) != 0 {
-		t.Fatalf("init with loops must not set AttrOptNone, got fn=%v", fnLooped)
+		t.Fatalf("init with loops must not set OptNone, got fn=%v", fnLooped)
+	}
+
+	// Extreme (> 262144 values) loop-free init still falls back to AttrOptNone for compile-time safety.
+	pkgExt := goir.NewPackage("example.com/extinit", 8, 8)
+	i64T := pkgExt.AddBasicType(goir.TypeInt64)
+	sig := pkgExt.AddFuncType(nil, nil, directive.CallConvGo, false)
+	fb := pkgExt.NewFuncBuilder("example.com/extinit.init#1", sig)
+	b0 := fb.NewBlock()
+	acc := b0.AddConstInt(i64T, 0).ID()
+	one := b0.AddConstInt(i64T, 1).ID()
+	for range 262200 {
+		acc = b0.AddOp(goir.OpAdd, i64T, 0, 0, 0, 0, acc, one).ID()
+	}
+	b0.Set(goir.Ret())
+	pkgExt.AddFunc(fb)
+	pkgExt.Freeze()
+	extCGU, err := lower.Run(pkgExt, nil, lower.Options{GCCaps: gc.ProfilePrecise.Caps()})
+	if err != nil {
+		t.Fatalf("lower.Run(extinit): %v", err)
+	}
+	fnExt := extCGU.Func("example.com/extinit.init#1")
+	if fnExt == nil || (fnExt.Spec.Attr&lir.AttrOptNone) == 0 || (fnExt.Spec.Attr&lir.AttrNoInline) == 0 {
+		t.Fatalf("extreme (>262144 values) loop-free init expected AttrOptNone|AttrNoInline, got fn=%v", fnExt)
 	}
 }
 

@@ -141,6 +141,7 @@ func (a *analyzeState) activateAllMethodTables() {
 				}
 			}
 		}
+		a.forEachReachableGlobalBoxedType(pkgPath, s, nil, a.enqueueVisType)
 	}
 }
 
@@ -338,6 +339,7 @@ func (a *analyzeState) analyzeTypeDomain() {
 		queue = append(queue, tk)
 	}
 	scannedFuncs := make(map[string]bool)
+	scannedGlobals := make(map[string]bool)
 	seedReachableBoxed := func() {
 		for _, pkgPath := range a.sortedPkgPaths {
 			s := a.pkgByPath[pkgPath]
@@ -354,6 +356,7 @@ func (a *analyzeState) analyzeTypeDomain() {
 					enqueue(tk)
 				}
 			}
+			a.forEachReachableGlobalBoxedType(pkgPath, s, scannedGlobals, enqueue)
 		}
 	}
 

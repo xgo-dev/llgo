@@ -66,6 +66,8 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 		args = append(args, "-arch", arch)
 	}
 
+	var stripArgPos int
+	var stripArgPrefix string
 	if directLD {
 		tool = normalizeDirectLinker(cmp.Or(extLD, tools.Linker, "/usr/bin/ld"), platformDarwin)
 		args = append(args, "-platform_version", platform, minVer, minVer, "-syslibroot", tools.SDKPath)
@@ -74,6 +76,7 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 		}
 		args = append(args, "-dead_strip")
 		args = appendStripFlags(args, cfg, "-S", "-x", "-x", true)
+		args, stripArgPos, stripArgPrefix = appendDarwinNonGlobalStripArgs(args, cfg, true)
 		if cfg.MapFile != "" {
 			args = append(args, "-map", cfg.MapFile)
 		}
@@ -104,6 +107,7 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 		}
 		args = append(args, "-Wl,-dead_strip")
 		args = appendStripFlags(args, cfg, "-Wl,-S", "-Wl,-x", "-Wl,-x", true)
+		args, stripArgPos, stripArgPrefix = appendDarwinNonGlobalStripArgs(args, cfg, false)
 		if cfg.MapFile != "" {
 			args = append(args, "-Wl,-map,"+cfg.MapFile)
 		}
@@ -129,7 +133,13 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 	args = appendTargetLDFlags(args, cfg.Target.LDFlags, directLD, false)
 	args = appendExtraFlags(args, cfg.ExtraFlags, directLD)
 	args = appendExtraFlags(args, cfg.ExtLDFlags, directLD)
-	return newDirectPlan(tool, args, outIdx, "")
+	plan := newDirectPlan(tool, args, outIdx, "")
+	if stripArgPos > 0 {
+		plan.nonGlobalStripListBody = darwinNonGlobalStripList
+		plan.nonGlobalStripListArgPos = stripArgPos
+		plan.nonGlobalStripListPrefix = stripArgPrefix
+	}
+	return plan
 }
 
 func planLinux(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan {

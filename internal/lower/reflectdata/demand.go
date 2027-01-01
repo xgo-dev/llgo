@@ -267,6 +267,31 @@ func (e *emitter) emitDemandTypes() error {
 		e.scanFuncRTTI(fn, byRecv)
 	}
 
+	// 1b. Seed RTTI types referenced by non-pruned static interface globals.
+	nTypes := uint64(e.pkg.NumTypes())
+	for gi := range e.pkg.NumGlobals() {
+		g := e.pkg.Global(gi)
+		if e.opts.PrunedGlobals[g.Sym] {
+			continue
+		}
+		for ri := range g.RelocsLen() {
+			rel := g.Reloc(ri)
+			switch rel.Kind {
+			case goir.GlobalRelocTypeDesc:
+				if rel.TypeID != 0 && uint64(rel.TypeID) < nTypes {
+					e.enqueueType(e.pkg.Type(rel.TypeID))
+				}
+			case goir.GlobalRelocITab:
+				if rel.IfaceTypeID != 0 && uint64(rel.IfaceTypeID) < nTypes {
+					e.enqueueType(e.pkg.Type(rel.IfaceTypeID))
+				}
+				if rel.TypeID != 0 && uint64(rel.TypeID) < nTypes {
+					e.enqueueType(e.pkg.Type(rel.TypeID))
+				}
+			}
+		}
+	}
+
 	// 2. Seed package-owned types (and closed-world reflect-visible / eligible
 	//    $typelinks entries). Under OpenWorldTypelinks we seed only declared
 	//    named types (plus predeclared types in runtime) and types reachable

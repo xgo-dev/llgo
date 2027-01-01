@@ -369,6 +369,11 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 					for _, ref := range s.Reach.SymbolRefs[sym] {
 						markSym(ref)
 					}
+					if closedReflectMT {
+						for _, tk := range s.Reach.GlobalBoxedTypes[sym] {
+							markVisType(tk)
+						}
+					}
 				}
 			}
 		}

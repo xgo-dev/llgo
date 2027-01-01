@@ -126,6 +126,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		HideInternalSymbols: opts.HideInternalSymbols,
 		Types:               tm,
 		DisableTLS:          opts.Target != nil && !targetSupportsNativeTLS(opts.Target),
+		ResolveTypeSym:      func(t goir.Type) string { return reflectdata.TypeSymbol(pkg.PkgPath(), t) },
+		ResolveITabSym:      reflectdata.ITabSymbol,
 	}
 	if facts != nil {
 		if pf, ok := facts.PkgFacts(pkg.PkgPath()); ok {
@@ -144,6 +146,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	mayRecover := computePkgMayRecover(pkg)
 	initialLiveFuncs := computeLowerLiveFuncs(pkg, cgu, facts)
 	reflectOpts := buildReflectDataOptions(pkg, facts, opts, tm, mayRecover, initialLiveFuncs)
+	reflectOpts.PrunedGlobals = prunedGlobals
 	if err := reflectdata.Lower(pkg, cgu, reflectOpts); err != nil {
 		return nil, fmt.Errorf("lower reflectdata: %w", err)
 	}
@@ -167,7 +170,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 			return err
 		}
 		applyDeferRecoverCallAttrs(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, pl.mayRecover)
-		applyFuncNoUnwindAttr(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts)
+		applyFuncNoUnwindAttr(pkg, cgu.Funcs[job.fnIdx], job.fn, job.meta, facts, opts.Target)
 		applyNoInlineTailCallAttr(pkg, cgu.Funcs[job.fnIdx], job.fn)
 		return nil
 	}
@@ -298,9 +301,10 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	applyDisableOptAndInlineAttrs(cgu, opts.DisableOpt, opts.DisableInline)
 
 	if facts != nil && facts.HasPanicOnFault() {
+		uwAttr := faultUWTableAttr(opts.Target)
 		for _, fn := range cgu.Funcs {
 			if fn != nil && fn.NumBlocks() > 0 {
-				fn.Spec.Attr |= lir.AttrUWTableAsync
+				fn.Spec.Attr |= uwAttr
 			}
 		}
 	}

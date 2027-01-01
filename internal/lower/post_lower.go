@@ -7,6 +7,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/reflectdata"
 	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/target"
 )
 
 // postLowerValue applies targeted post-lowering adjustments right after a
@@ -99,11 +100,35 @@ func (fl *funcLowerer) postLowerValue(gb goir.Block, vi int, v goir.Value, befor
 	}
 }
 
-func isHugeLoopFreeInit(pkgPath string, fn goir.Func) bool {
-	if !fn.IsDefined() || !isLowerInitSym(pkgPath, fn.Sym()) || fn.NumValues() <= 1000 {
-		return false
+const (
+	hugeLoopFreeInitOptSizeThreshold = 1000
+	hugeLoopFreeInitOptNoneThreshold = 262144
+)
+
+// faultUWTableAttr returns the unwind-table attribute required under
+// runtime/debug.SetPanicOnFault for spec. On Darwin ARM64, the driver already
+// disables shrink-wrapping (-enable-shrink-wrap=false) and preserves frame
+// pointers on non-leaf functions, so uwtable(sync) preserves full fault
+// unwinding while allowing Apple Mach-O compact unwind instead of falling back
+// to DWARF __eh_frame on epilogue CFI.
+func faultUWTableAttr(spec *target.Spec) lir.FuncAttr {
+	if spec != nil && spec.IsDarwin() && (strings.EqualFold(spec.GOARCH, "arm64") || spec.Caps().Has(target.CapAArch64)) {
+		return lir.AttrUWTableSync
 	}
-	return !goFuncHasLoop(fn)
+	return lir.AttrUWTableAsync
+}
+
+func hugeLoopFreeInitAttr(pkgPath string, fn goir.Func) lir.FuncAttr {
+	if !fn.IsDefined() || !isLowerInitSym(pkgPath, fn.Sym()) || fn.NumValues() <= hugeLoopFreeInitOptSizeThreshold {
+		return 0
+	}
+	if goFuncHasLoop(fn) {
+		return 0
+	}
+	if fn.NumValues() > hugeLoopFreeInitOptNoneThreshold {
+		return lir.AttrNoInline | lir.AttrOptNone | lir.AttrCold
+	}
+	return lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
 }
 
 func isLowerInitSym(pkgPath, sym string) bool {
