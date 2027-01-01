@@ -234,7 +234,7 @@ func (f *toolCompileFlags) bind(fs *flag.FlagSet) {
 func runTool(workDir string, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "usage: llgo tool <tool> [args...]")
-		fmt.Fprintln(stderr, "available tools: compile, symbolize")
+		fmt.Fprintln(stderr, "available tools: compile, reduce, symbolize")
 		return 2
 	}
 	switch args[0] {
@@ -242,6 +242,7 @@ func runTool(workDir string, args []string, stdin io.Reader, stdout, stderr io.W
 		fmt.Fprintln(stdout, "usage: llgo tool <tool> [args...]")
 		fmt.Fprintln(stdout, "available tools:")
 		fmt.Fprintln(stdout, "  compile    check source, emit LLGo exports or GoIR, or replay a compiler action")
+		fmt.Fprintln(stdout, "  reduce     minimize a captured -work compiler action reproducer via delta debugging")
 		fmt.Fprintln(stdout, "  symbolize  symbolize raw hex PCs or stack traces using .llgo_pcln or .pclntab")
 		return 0
 	case "compile":
@@ -249,6 +250,8 @@ func runTool(workDir string, args []string, stdin io.Reader, stdout, stderr io.W
 			return serveCompilerAction(stdin, stdout, stderr)
 		}
 		return runToolCompile(workDir, args[1:], stdout, stderr)
+	case "reduce":
+		return runToolReduce(workDir, args[1:], stdout, stderr)
 	case "symbolize":
 		return runToolSymbolize(workDir, args[1:], stdin, stdout, stderr)
 	default:
