@@ -70,15 +70,16 @@ func TestSPIStubActualFreqError(t *testing.T) {
 }
 
 // TestSpiPreDivFallback pins the fallback when no pre-divider in the valid
-// range divides the 480 MHz source cleanly: minPre is returned and the
-// CLOCK register still takes the clk_equ_sysclk bypass for the resulting
-// 480/17 source.
+// range divides the 480 MHz source cleanly: with a total of 1009 (prime,
+// above the 256-source-divider ceiling) the loop finds no divisor and
+// returns minPre = 6; the CLOCK register is then built from the 80 MHz
+// peripheral source to 475.718 kHz (n=3, pre=16 image 0xB76F7).
 func TestSpiPreDivFallback(t *testing.T) {
-	const hz = 480_000_000 / 17 // integer division => total = 17
-	if got := spiPreDiv(hz); got != 17 {
-		t.Fatalf("spiPreDiv(%d) = %d, want 17 (minPre fallback)", hz, got)
+	const hz = 475718 // 480 MHz / 475718 = 1009
+	if got := spiPreDiv(hz); got != 6 {
+		t.Fatalf("spiPreDiv(%d) = %d, want 6 (minPre fallback)", hz, got)
 	}
-	if got := spiClockReg(480_000_000/17, hz); got != spiClkEquSysclk {
-		t.Fatalf("spiClockReg = %#x, want clk_equ_sysclk %#x", got, spiClkEquSysclk)
+	if got := spiClockReg(80_000_000, hz); got != 0xB76F7 {
+		t.Fatalf("spiClockReg(80MHz, %d) = %#x, want 0xB76F7", hz, got)
 	}
 }
