@@ -177,8 +177,8 @@ func init() {
 		{
 			name:    "tool",
 			usage:   "llgo tool <tool> [args...]",
-			summary: "run specified llgo tool (compile, symbolize)",
-			long:    "Run an LLGo compiler tool (currently supported: compile, symbolize).",
+			summary: "run specified llgo tool (compile, reduce, symbolize)",
+			long:    "Run an LLGo compiler tool (currently supported: compile, reduce, symbolize).",
 			run:     runTool,
 		},
 		flashCommand(),
