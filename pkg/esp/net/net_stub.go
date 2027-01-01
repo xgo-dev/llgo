@@ -1,4 +1,4 @@
-//go:build !llgo || !baremetal || !esp32c3flash
+//go:build !llgo || !baremetal || (!esp32c3flash && !esp32s31)
 
 // Host build (go build / go vet / gopls): the C glue only exists in the
 // ESP-IDF link environment, so every binding is a package-level function

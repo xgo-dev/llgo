@@ -301,14 +301,26 @@ if [[ "$quick" != 1 ]]; then
 				fi
 			done
 		done
-		log="$tmp/build-esp-tls-dev-esp32c3-flash-basic.log"
-		if (cd "$root/_demo/esp-tls-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32c3-flash-basic -o "$tmp/esp-tls-dev-esp32c3-flash-basic.elf" .) >"$log" 2>&1; then
-			echo "PASS build esp-tls-dev (esp32c3-flash-basic)"
-		else
-			echo "FAIL build esp-tls-dev (esp32c3-flash-basic)"
-			tail -n 20 "$log" | sed 's/^/  /'
-			fail=1
-		fi
+		for target in esp32c3-flash-basic esp32s31-f-flash; do
+			log="$tmp/build-esp-tls-dev-$target.log"
+			if (cd "$root/_demo/esp-tls-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -o "$tmp/esp-tls-dev-$target.elf" .) >"$log" 2>&1; then
+				echo "PASS build esp-tls-dev ($target)"
+			else
+				echo "FAIL build esp-tls-dev ($target)"
+				tail -n 20 "$log" | sed 's/^/  /'
+				fail=1
+			fi
+		done
+		for demo in esp-net-c3 esp-tls-c3 esp-sntp-c3 esp-ws-c3; do
+			log="$tmp/build-$demo-esp32s31-f-flash.log"
+			if (cd "$root/_demo/$demo" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s31-f-flash -o "$tmp/$demo-esp32s31-f-flash.elf" .) >"$log" 2>&1; then
+				echo "PASS build $demo (esp32s31-f-flash)"
+			else
+				echo "FAIL build $demo (esp32s31-f-flash)"
+				tail -n 20 "$log" | sed 's/^/  /'
+				fail=1
+			fi
+		done
 		for target in esp32c3-flash-basic esp32s3 esp32s31-flash; do
 			log="$tmp/build-esp-opus-dev-$target.log"
 			if (cd "$root/_demo/esp-opus-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -o "$tmp/esp-opus-dev-$target.elf" .) >"$log" 2>&1; then

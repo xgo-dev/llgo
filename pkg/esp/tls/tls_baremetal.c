@@ -1,11 +1,11 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
 #if defined(LLGO_TLS_MBEDTLS)
 /* Bare-metal Mbed TLS 4.1.1 adapter for pkg/esp/tls.
  *
  * Bridges mbedTLS client SSL/X.509 sessions directly onto pkg/esp/lwip's
- * non-blocking llgo_net_{recv,send} BIO and the C3 radio package's
- * fail-closed hardware entropy provider (espradio_entropy_fill).
+ * non-blocking llgo_net_{recv,send} BIO and the radio package's hardware
+ * entropy provider (espradio_entropy_fill: SAR/RF on C3, LP TRNG on S31).
  * Zero FreeRTOS, zero ESP-IDF glue.
  */
 #include <stdint.h>
@@ -25,11 +25,11 @@ extern int32_t llgo_net_recv(int32_t fd, uint8_t *buf, int32_t len, int32_t *out
 extern int32_t llgo_net_send(int32_t fd, const uint8_t *buf, int32_t len, int32_t *out_n);
 extern uint32_t llgo_net_now_ms(void);
 
-/* Provided by pkg/esp/internal/radio/entropy_c3.c. The provider is
- * fail-closed: it returns 0 only while the Wi-Fi RF or SAR entropy window is
- * active. A weak reference lets a future target link without the radio
- * provider and report PSA_ERROR_HARDWARE_FAILURE instead of fabricating
- * random bytes. */
+/* Provided by pkg/esp/internal/radio/entropy_c3.c (C3) or entropy_s31.c
+ * (S31). The provider is fail-closed: it returns 0 only while its hardware
+ * source is ready. A weak reference lets a future target link without the
+ * radio provider and report PSA_ERROR_HARDWARE_FAILURE instead of
+ * fabricating random bytes. */
 extern int espradio_entropy_fill(void *buf, size_t len) __attribute__((weak));
 
 /* Provided by pkg/esp/tls (tls_baremetal.go -> pkg/esp/wallclock). Unix

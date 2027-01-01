@@ -1,10 +1,10 @@
-//go:build llgo && baremetal && esp32c3flash
+//go:build llgo && baremetal && (esp32c3flash || esp32s31)
 
 package tls
 
-// The C3 flash build links the mbedTLS 4.1.1 client glue in the sibling
-// tls_baremetal.c, the pkg/esp/lwip net_glue.c socket ABI and the radio
-// package's fail-closed hardware entropy provider. Keep the include and
+// The C3 flash and S31 builds link the mbedTLS 4.1.1 client glue in the
+// sibling tls_baremetal.c, the pkg/esp/lwip net_glue.c socket ABI and the
+// radio package's hardware entropy provider (SAR/RF on C3, LP TRNG on S31). Keep the include and
 // configuration flags in the flag-only import "C" preamble: the sibling C
 // collector compiles tls_baremetal.c only when LLGO_TLS_MBEDTLS is defined.
 

@@ -1,12 +1,12 @@
 // Package net binds llgo-compiled Go code to the bare-metal lwIP 2.2.0
-// socket stack on the ESP32-C3 flash target.
+// socket stack on the ESP32-C3 flash and ESP32-S31 hard-float targets.
 //
 // # Layout
 //
 //	net.go                    public API and deadline/error model
-//	net_baremetal.go          bodyless llgo_net_* externs (C3 flash)
+//	net_baremetal.go          bodyless llgo_net_* externs (C3 flash / S31)
 //	net_baremetal_esp32c3.go  links the pkg/esp/lwip C glue
-//	net_stub.go               host and non-C3 stubs for tests and vet
+//	net_stub.go               host and non-C3/S31 stubs for tests and vet
 //
 // # Usage
 //
@@ -78,16 +78,16 @@
 //
 // # Scheduling
 //
-// The C3 glue runs on the dev bare-metal scheduler: lwIP's tcpip thread is a
+// The C3/S31 glue runs on the dev bare-metal scheduler: lwIP's tcpip thread is a
 // stackful vendor C task, and lwip_select's OSAL semaphore wait yields
 // through the callback-step scheduler. The 20 ms quantum bounds each wait,
 // so the watchdog and other Go goroutines stay responsive.
 //
 // # Glue integration
 //
-// The C3 link carries the llgo_net_* ABI from pkg/esp/lwip; net imports that
-// package for its side effects. S3 and S31 currently use the host/non-C3
-// stub until their lwIP ports are added.
+// The C3 flash and S31 links carry the llgo_net_* ABI from pkg/esp/lwip;
+// net imports that package for its side effects. S3 still uses the host stub
+// until its lwIP port is added.
 
 package net
 

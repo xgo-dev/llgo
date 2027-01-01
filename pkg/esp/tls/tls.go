@@ -3,15 +3,15 @@
 // pkg/esp/internal/mbedtls), giving a connected TCP socket a record layer:
 // Dial connects, handshakes and verifies the peer (Config), then the
 // connection exchanges plaintext through Read and Write while mbedtls
-// encrypts and authenticates every byte. The current bare-metal backend is
-// ESP32-C3 flash only.
+// encrypts and authenticates every byte. The bare-metal backend is shared by
+// ESP32-C3 flash and ESP32-S31 (hard-float).
 //
 // # Layout
 //
 //	tls.go             public API, no build tag
-//	tls_baremetal.go   //go:build llgo && baremetal && esp32c3flash
-//	tls_baremetal.c    C3 mbedtls adapter compiled as a sibling C file
-//	tls_stub.go        host/non-C3 function-value stubs for go vet and tests
+//	tls_baremetal.go   //go:build llgo && baremetal && (esp32c3flash || esp32s31)
+//	tls_baremetal.c    C3/S31 mbedtls adapter compiled as a sibling C file
+//	tls_stub.go        host/non-C3/S31 function-value stubs for go vet and tests
 //	netconn.go         optional stdlib net.Conn adapter (host-only until stdlib net is ported)
 //
 // The API layer is dependency-free apart from pkg/esp/esperr. The TCP
@@ -143,12 +143,12 @@
 // The RNG behind the handshake is PSA Crypto random: mbedtls 4.1 wires the
 // SSL layer to psa_generate_random, and the C glue supplies external TRNG
 // bytes through mbedtls_psa_external_get_random -> the radio package's
-// espradio_entropy_fill. That provider is fail-closed: it only returns 0
-// while the C3 RF/SAR entropy window is active (the Wi-Fi PHY bring-up opens
-// it), and psa_crypto_init/the handshake reports PSA_ERROR_HARDWARE_FAILURE
-// instead of fabricating bytes when it is unavailable. Go's crypto/rand is
-// not used here; its crypto/internal/sysrand backend remains fail-closed on
-// bare metal.
+// espradio_entropy_fill. On C3 that provider is fail-closed: it only returns
+// 0 while the RF/SAR entropy window is active (the Wi-Fi PHY bring-up opens
+// it); on S31 it reads the LP TRNG. psa_crypto_init/the handshake reports
+// PSA_ERROR_HARDWARE_FAILURE instead of fabricating bytes when the provider
+// is unavailable. Go's crypto/rand is not used here; its
+// crypto/internal/sysrand backend remains fail-closed on bare metal.
 //
 // # Error model
 //
@@ -192,7 +192,7 @@
 // # Scheduling
 //
 // Same architecture property as the net package: a 20 ms poll quantum waits
-// in lwip's select semaphore, which on C3 yields through the radio OSAL
+// in lwip's select semaphore, which on C3/S31 yields through the radio OSAL
 // scheduler. Keep a TLS session on one goroutine, or hand control between
 // fibers through channel operations at chunk boundaries - a channel
 // send/receive is a real scheduler yield.
@@ -200,8 +200,8 @@
 // # Glue integration
 //
 // The C glue is compiled as a sibling file by the llgo native-unit collector
-// with the flags in tls_baremetal.go. A TLS program links the C3 glue
-// together with pkg/esp/lwip's net_glue.c and the radio package's C3 entropy
+// with the flags in tls_baremetal.go. A TLS program links the C3/S31 glue
+// together with pkg/esp/lwip's net_glue.c and the radio package's entropy
 // provider; no ESP-IDF project scaffolding or FreeRTOS is required.
 package tls
 

@@ -1,7 +1,7 @@
-//go:build !(llgo && baremetal && esp32c3flash)
+//go:build !(llgo && baremetal && (esp32c3flash || esp32s31))
 
 // Host build (go build / go vet / gopls): the bare-metal mbedTLS stack only
-// links on the ESP32-C3 flash target for now, so every binding is a package-level
+// links on the ESP32-C3 flash and S31 targets for now, so every binding is a package-level
 // function value whose default returns errUnsupported and nowMs returns 0.
 // Host tests replace the values to drive the real dial/session state machines.
 package tls
