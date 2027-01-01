@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -270,5 +271,65 @@ func TestReadOnlyLayerVerifiedBlobCacheAndExportCleanDst(t *testing.T) {
 	}
 	if _, hit, err := dc.OutputFile(ref.Digest); err != nil || !hit {
 		t.Fatalf("OutputFile = (%v, %v)", hit, err)
+	}
+}
+
+func TestAsyncUploaderConcurrentEnqueueFlushAndCloseStress(t *testing.T) {
+	_, srv := newMemCASServer("")
+	defer srv.Close()
+
+	rb, err := OpenRemoteBackend(srv.URL, RemoteOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "stress"), DiskCacheOptions{
+		Remote: rb,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const writers = 8
+	const perWriter = 16
+	var wg sync.WaitGroup
+	wg.Add(writers + 2)
+	for w := range writers {
+		go func(id int) {
+			defer wg.Done()
+			for i := range perWriter {
+				k := sha256.Sum256(fmt.Appendf(nil, "stress-%d-%d", id, i))
+				if _, err := dc.PutBytes(k, fmt.Appendf(nil, "val-%d-%d", id, i)); err != nil {
+					t.Errorf("PutBytes(%d,%d): %v", id, i, err)
+					return
+				}
+			}
+		}(w)
+	}
+	// Concurrent FlushRemote calls interleaved with active enqueues.
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			for range 10 {
+				dc.FlushRemote()
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Concurrent Close calls must both wait cleanly and never race or panic.
+	var closeWG sync.WaitGroup
+	closeWG.Add(2)
+	for range 2 {
+		go func() {
+			defer closeWG.Done()
+			_ = dc.Close()
+		}()
+	}
+	closeWG.Wait()
+
+	// Post-close PutBytes must succeed locally without sending on closed channel.
+	afterKey := sha256.Sum256([]byte("post-close-key"))
+	if _, err := dc.PutBytes(afterKey, []byte("post-close-val")); err != nil {
+		t.Fatalf("post-close PutBytes failed: %v", err)
 	}
 }

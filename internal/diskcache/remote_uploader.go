@@ -25,14 +25,17 @@ type remoteUploadTask struct {
 }
 
 type remoteUploader struct {
-	cache     *DiskCache
-	ch        chan remoteUploadTask
-	mu        sync.Mutex
-	closed    bool
-	pending   sync.WaitGroup
-	workersWG sync.WaitGroup
-	stopCtx   context.Context
-	stopFn    context.CancelFunc
+	cache      *DiskCache
+	ch         chan remoteUploadTask
+	mu         sync.Mutex
+	closed     bool
+	pending    int
+	drainedCh  chan struct{}
+	workersWG  sync.WaitGroup
+	closeOnce  sync.Once
+	closedDone chan struct{}
+	stopCtx    context.Context
+	stopFn     context.CancelFunc
 }
 
 func newRemoteUploader(c *DiskCache, workers, queueCap int) *remoteUploader {
@@ -44,10 +47,11 @@ func newRemoteUploader(c *DiskCache, workers, queueCap int) *remoteUploader {
 	}
 	stopCtx, stopFn := context.WithCancel(context.Background())
 	u := &remoteUploader{
-		cache:   c,
-		ch:      make(chan remoteUploadTask, queueCap),
-		stopCtx: stopCtx,
-		stopFn:  stopFn,
+		cache:      c,
+		ch:         make(chan remoteUploadTask, queueCap),
+		closedDone: make(chan struct{}),
+		stopCtx:    stopCtx,
+		stopFn:     stopFn,
 	}
 	u.workersWG.Add(workers)
 	for range workers {
@@ -56,13 +60,25 @@ func newRemoteUploader(c *DiskCache, workers, queueCap int) *remoteUploader {
 	return u
 }
 
+func (u *remoteUploader) taskDone() {
+	u.mu.Lock()
+	u.pending--
+	if u.pending == 0 && u.drainedCh != nil {
+		close(u.drainedCh)
+		u.drainedCh = nil
+	}
+	u.mu.Unlock()
+}
+
 func (u *remoteUploader) run() {
 	defer u.workersWG.Done()
 	for task := range u.ch {
-		if !u.cache.remoteDisabled.Load() {
-			u.cache.uploadRemoteTask(u.stopCtx, task)
-		}
-		u.pending.Done()
+		func(t remoteUploadTask) {
+			defer u.taskDone()
+			if !u.cache.remoteDisabled.Load() && u.stopCtx.Err() == nil {
+				u.cache.uploadRemoteTask(u.stopCtx, t)
+			}
+		}(task)
 	}
 }
 
@@ -77,7 +93,10 @@ func (u *remoteUploader) enqueue(task remoteUploadTask) {
 	}
 	select {
 	case u.ch <- task:
-		u.pending.Add(1)
+		if u.pending == 0 {
+			u.drainedCh = make(chan struct{})
+		}
+		u.pending++
 	default:
 		// Queue is full: drop upload cleanly instead of blocking build workers.
 	}
@@ -88,19 +107,20 @@ func (u *remoteUploader) flush(timeout time.Duration) bool {
 	if u == nil {
 		return true
 	}
-	done := make(chan struct{})
-	go func() {
-		u.pending.Wait()
-		close(done)
-	}()
+	u.mu.Lock()
+	ch := u.drainedCh
+	u.mu.Unlock()
+	if ch == nil {
+		return true
+	}
 	if timeout <= 0 {
-		<-done
+		<-ch
 		return true
 	}
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
-	case <-done:
+	case <-ch:
 		return true
 	case <-timer.C:
 		return false
@@ -111,34 +131,34 @@ func (u *remoteUploader) closeWithTimeout(timeout time.Duration) {
 	if u == nil {
 		return
 	}
-	u.mu.Lock()
-	if u.closed {
+	u.closeOnce.Do(func() {
+		defer close(u.closedDone)
+		u.mu.Lock()
+		u.closed = true
+		close(u.ch)
 		u.mu.Unlock()
-		return
-	}
-	u.closed = true
-	close(u.ch)
-	u.mu.Unlock()
 
-	done := make(chan struct{})
-	go func() {
-		u.workersWG.Wait()
-		close(done)
-	}()
-	if timeout <= 0 {
-		<-done
-		u.stopFn()
-		return
-	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		u.stopFn()
-	case <-timer.C:
-		u.stopFn()
-		<-done
-	}
+		done := make(chan struct{})
+		go func() {
+			u.workersWG.Wait()
+			close(done)
+		}()
+		if timeout <= 0 {
+			<-done
+			u.stopFn()
+			return
+		}
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+			u.stopFn()
+		case <-timer.C:
+			u.stopFn()
+			<-done
+		}
+	})
+	<-u.closedDone
 }
 
 func (c *DiskCache) recordRemoteSuccess() {
