@@ -179,6 +179,10 @@ func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd s
 	}
 	readOnlyLayers := dag.ResolveReadOnlyLayers(pickEnvValue("LLGO_SYSROOT_CACHE", fileEnv, ""), exePath)
 	remoteBackend, remoteReadOnly, err := dag.ResolveRemoteFromEnv(func(k string) string {
+		// Keep bearer tokens process-env only so secrets are never read from LLGOENV.
+		if k == "LLGO_REMOTE_CACHE_TOKEN" {
+			return os.Getenv(k)
+		}
 		return pickEnvValue(k, fileEnv, "")
 	})
 	if err != nil {

@@ -300,6 +300,9 @@ func (d *Driver) Close() error {
 		return nil
 	}
 	d.trimWG.Wait()
+	if d.diskCache != nil {
+		_ = d.diskCache.Close()
+	}
 	err := d.compilerAPI().Close()
 	if d.backend != nil {
 		return errors.Join(err, d.backend.Close())
@@ -361,6 +364,9 @@ func (d *Driver) buildWithGraphAndDiag(
 	diskCache, err := d.effectiveDiskCacheForConfig(cfg)
 	if err != nil {
 		return nil, metrics, err
+	}
+	if diskCache != d.diskCache {
+		defer diskCache.Close()
 	}
 	cacheStatsBefore := diskCache.Stats()
 	d.scheduleTrim(diskCache)
@@ -708,6 +714,7 @@ func (d *Driver) buildWithGraphAndDiag(
 	metrics.StageDurations.Link = linkEnd.Sub(linkPrepStart)
 	metrics.StageDurations.Total = linkEnd.Sub(totalStart)
 	diskWriter.Close()
+	diskCache.FlushRemote()
 	cacheStatsAfter := diskCache.Stats()
 	metrics.SysrootHits = cacheStatsAfter.SysrootHits - cacheStatsBefore.SysrootHits
 	metrics.RemoteHits = cacheStatsAfter.RemoteHits - cacheStatsBefore.RemoteHits

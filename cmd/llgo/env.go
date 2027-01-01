@@ -287,7 +287,7 @@ func collectEnvEntriesInDir(targetFlag string, fileEnv map[string]string, envPat
 	}
 	defSysrootCache := dag.DetectSysrootCacheDir(exePath)
 	effSysrootCache := pickEnvValue("LLGO_SYSROOT_CACHE", fileEnv, defSysrootCache)
-	effRemoteCache := pickEnvValue("LLGO_REMOTE_CACHE", fileEnv, "")
+	effRemoteCache := dag.RedactRemoteURL(pickEnvValue("LLGO_REMOTE_CACHE", fileEnv, ""))
 	effRemoteReadOnly := pickEnvValue("LLGO_REMOTE_CACHE_READONLY", fileEnv, "")
 	effGOFLAGS := resolveGOFLAGSValue(fileEnv)
 

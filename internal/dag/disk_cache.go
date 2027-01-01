@@ -90,6 +90,11 @@ func ResolveRemoteFromEnv(getenv func(string) string) (RemoteBackend, bool, erro
 	return diskcache.ResolveRemoteFromEnv(getenv)
 }
 
+// RedactRemoteURL returns rawURL with any embedded userinfo password redacted.
+func RedactRemoteURL(rawURL string) string {
+	return diskcache.RedactRemoteURL(rawURL)
+}
+
 // ExportSysrootDir exports verified entries from srcDir to a portable sysroot dir.
 func ExportSysrootDir(srcDir, dstDir string, opts ExportSysrootOptions) (ExportSysrootStats, error) {
 	return diskcache.ExportSysrootDir(srcDir, dstDir, opts)

@@ -158,6 +158,16 @@ func readActionInDir(dir string, actionID [32]byte) (actionRecord, bool) {
 	return parseActionRecord(raw)
 }
 
+type verifiedBlobKey struct {
+	dir    string
+	digest [32]byte
+}
+
+type verifiedBlobMeta struct {
+	size      int64
+	modTimeNS int64
+}
+
 func verifyDataFileHash(path string, wantDigest [32]byte, wantSize int64) (os.FileInfo, bool) {
 	info, err := lstatResilient(path)
 	if err != nil || !info.Mode().IsRegular() {
@@ -173,14 +183,38 @@ func verifyDataFileHash(path string, wantDigest [32]byte, wantSize int64) (os.Fi
 	return info, true
 }
 
+func (c *DiskCache) verifyLayerBlob(layer string, outputID [32]byte, wantSize int64) (string, os.FileInfo, bool) {
+	dPath := dataPathIn(layer, outputID)
+	info, err := lstatResilient(dPath)
+	if err != nil || !info.Mode().IsRegular() {
+		return "", nil, false
+	}
+	if wantSize >= 0 && info.Size() != wantSize {
+		return "", nil, false
+	}
+	key := verifiedBlobKey{dir: layer, digest: outputID}
+	modNS := info.ModTime().UnixNano()
+	if cached, ok := c.verifiedBlobs.Load(key); ok {
+		if meta, ok := cached.(verifiedBlobMeta); ok && meta.size == info.Size() && meta.modTimeNS == modNS {
+			return dPath, info, true
+		}
+	}
+	sum, err := hashFileResilient(dPath)
+	if err != nil || sum != outputID {
+		return "", nil, false
+	}
+	c.verifiedBlobs.Store(key, verifiedBlobMeta{size: info.Size(), modTimeNS: modNS})
+	return dPath, info, true
+}
+
 func (c *DiskCache) lookupReadOnlyLayers(actionID [32]byte) (ArtifactRef, bool) {
 	for _, layer := range c.readOnlyLayers {
 		rec, ok := readActionInDir(layer, actionID)
 		if !ok {
 			continue
 		}
-		dPath := dataPathIn(layer, rec.outputID)
-		if _, ok := verifyDataFileHash(dPath, rec.outputID, rec.size); !ok {
+		dPath, _, ok := c.verifyLayerBlob(layer, rec.outputID, rec.size)
+		if !ok {
 			continue
 		}
 		return ArtifactRef{
@@ -208,8 +242,7 @@ func (c *DiskCache) hasInReadOnlyLayers(actionID [32]byte) bool {
 
 func (c *DiskCache) findVerifiedBlobInLayers(outputID [32]byte, wantSize int64) (string, int64, bool) {
 	for _, layer := range c.readOnlyLayers {
-		dPath := dataPathIn(layer, outputID)
-		info, ok := verifyDataFileHash(dPath, outputID, wantSize)
+		dPath, info, ok := c.verifyLayerBlob(layer, outputID, wantSize)
 		if ok {
 			return dPath, info.Size(), true
 		}
@@ -232,8 +265,19 @@ func (c *DiskCache) getBytesFromReadOnlyLayers(actionID [32]byte) ([]byte, bool)
 		if err != nil || int64(len(data)) != rec.size {
 			continue
 		}
-		if sha256.Sum256(data) != rec.outputID {
-			continue
+		key := verifiedBlobKey{dir: layer, digest: rec.outputID}
+		modNS := info.ModTime().UnixNano()
+		verified := false
+		if cached, ok := c.verifiedBlobs.Load(key); ok {
+			if meta, ok := cached.(verifiedBlobMeta); ok && meta.size == info.Size() && meta.modTimeNS == modNS {
+				verified = true
+			}
+		}
+		if !verified {
+			if sha256.Sum256(data) != rec.outputID {
+				continue
+			}
+			c.verifiedBlobs.Store(key, verifiedBlobMeta{size: info.Size(), modTimeNS: modNS})
 		}
 		c.stats.sysrootHits.Add(1)
 		return data, true
@@ -433,6 +477,26 @@ func (c *DiskCache) promoteBlobFile(srcPath string, outputID [32]byte, expectedS
 	return dPath, err
 }
 
+func (c *DiskCache) promoteBlobFromLayers(outputID [32]byte, wantSize int64) (string, bool) {
+	for _, layer := range c.readOnlyLayers {
+		dPath := dataPathIn(layer, outputID)
+		info, err := lstatResilient(dPath)
+		if err != nil || !info.Mode().IsRegular() || (wantSize >= 0 && info.Size() != wantSize) {
+			continue
+		}
+		promoted, err := c.promoteBlobFile(dPath, outputID, wantSize)
+		if err != nil {
+			continue
+		}
+		c.verifiedBlobs.Store(verifiedBlobKey{dir: layer, digest: outputID}, verifiedBlobMeta{
+			size:      info.Size(),
+			modTimeNS: info.ModTime().UnixNano(),
+		})
+		return promoted, true
+	}
+	return "", false
+}
+
 func (c *DiskCache) promoteBlobForAlias(ref ArtifactRef) (string, error) {
 	if ref.Path != "" {
 		if dPath, err := c.promoteBlobFile(ref.Path, ref.Digest, ref.Size); err == nil {
@@ -440,8 +504,8 @@ func (c *DiskCache) promoteBlobForAlias(ref ArtifactRef) (string, error) {
 		}
 	}
 	if len(c.readOnlyLayers) > 0 {
-		if lp, _, ok := c.findVerifiedBlobInLayers(ref.Digest, ref.Size); ok {
-			return c.promoteBlobFile(lp, ref.Digest, ref.Size)
+		if promoted, ok := c.promoteBlobFromLayers(ref.Digest, ref.Size); ok {
+			return promoted, nil
 		}
 	}
 	return "", os.ErrNotExist
@@ -495,6 +559,9 @@ func ExportSysrootDir(srcDir, dstDir string, opts ExportSysrootOptions) (ExportS
 		}
 		if !info.IsDir() {
 			return ExportSysrootStats{}, fmt.Errorf("diskcache: destination sysroot %q is not a directory", dstClean)
+		}
+		if err := prepareExportDstDir(dstClean); err != nil {
+			return ExportSysrootStats{}, err
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return ExportSysrootStats{}, fmt.Errorf("diskcache: stat destination sysroot %q: %w", dstClean, err)
@@ -573,6 +640,25 @@ func ExportSysrootDir(srcDir, dstDir string, opts ExportSysrootOptions) (ExportS
 		}
 	}
 	return stats, nil
+}
+
+func prepareExportDstDir(dstClean string) error {
+	entries, err := os.ReadDir(dstClean)
+	if err != nil {
+		return fmt.Errorf("diskcache: read destination sysroot %q: %w", dstClean, err)
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	if !IsDiskCacheDir(dstClean) {
+		return fmt.Errorf("diskcache: destination sysroot %q is non-empty and not an LLGo cache directory", dstClean)
+	}
+	for _, ent := range entries {
+		if err := os.RemoveAll(filepath.Join(dstClean, ent.Name())); err != nil {
+			return fmt.Errorf("diskcache: clean existing sysroot entry %q: %w", ent.Name(), err)
+		}
+	}
+	return nil
 }
 
 func setTreeReadOnly(root string) error {

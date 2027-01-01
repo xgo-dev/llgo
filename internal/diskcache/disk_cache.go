@@ -98,7 +98,12 @@ type DiskCache struct {
 	remote              RemoteBackend
 	remoteReadOnly      bool
 	stats               cacheStatsCounters
+	verifiedBlobs       sync.Map
 	remoteUploadedBlobs sync.Map
+	remoteMisses        sync.Map
+	remoteConsecErrs    atomic.Int32
+	remoteDisabled      atomic.Bool
+	uploader            *remoteUploader
 	tmpCreated          atomic.Bool
 	shardCreated        [256]atomic.Bool
 }
@@ -156,7 +161,7 @@ func OpenDiskCache(dir string, opts DiskCacheOptions) (*DiskCache, error) {
 		nowFn = time.Now
 	}
 
-	return &DiskCache{
+	dc := &DiskCache{
 		dir:            clean,
 		verify:         opts.Verify,
 		bypassReads:    opts.BypassReads,
@@ -168,7 +173,11 @@ func OpenDiskCache(dir string, opts DiskCacheOptions) (*DiskCache, error) {
 		readOnlyLayers: normalizeReadOnlyLayers(clean, opts.ReadOnlyLayers),
 		remote:         opts.Remote,
 		remoteReadOnly: opts.RemoteReadOnly,
-	}, nil
+	}
+	if dc.remote != nil && !dc.remoteReadOnly {
+		dc.uploader = newRemoteUploader(dc, defaultRemoteUploadWorkers, defaultRemoteUploadQueueCap)
+	}
+	return dc, nil
 }
 
 // Dir returns the cache root directory path.
@@ -326,10 +335,12 @@ func (c *DiskCache) markUsed(path string, info os.FileInfo) {
 	}
 }
 
-// Get looks up actionID and returns an immutable ArtifactRef pointing to the
-// size-checked regular payload file on disk (rejecting symlinks and non-regular
-// files, matching cmd/go/internal/cache; full content re-hashing is performed
-// on Put when Verify mode is enabled).
+// Get looks up actionID and returns an immutable ArtifactRef pointing to a
+// regular payload file on disk (rejecting symlinks and non-regular files).
+// Local cache hits are size-checked (with full determinism re-hashing on Put in
+// Verify mode). On a local miss, Get consults configured ReadOnlyLayers in
+// order (verifying SHA-256 without mutating read-only layers) and then Remote
+// (verifying SHA-256 and exact size before atomically publishing locally).
 // In Verify or BypassReads mode, Get always reports a miss so the caller rebuilds
 // and writes fresh cache entries (and cross-checks determinism in Verify mode).
 func (c *DiskCache) Get(actionID [32]byte) (ArtifactRef, bool, error) {
@@ -412,9 +423,10 @@ func (c *DiskCache) PutBytes(actionID [32]byte, data []byte) (ArtifactRef, error
 }
 
 // Alias records dstActionID pointing to an already-published payload blob in c
-// without re-reading, re-hashing, or rewriting the payload file. It verifies
-// that the referenced `<OutputID>-d` regular file exists with matching size and
-// enforces Verify-mode determinism checks before publishing `<dstActionID>-a`.
+// without re-reading or rewriting local payload blobs. When the blob is absent
+// from local cache, Alias verifies and promotes it from ref.Path or configured
+// ReadOnlyLayers before publishing `<dstActionID>-a`, enforces Verify-mode
+// determinism checks, and enqueues an async remote upload when configured.
 func (c *DiskCache) Alias(dstActionID [32]byte, ref ArtifactRef) (ArtifactRef, error) {
 	if c == nil {
 		return ArtifactRef{}, errors.New("diskcache: nil DiskCache")
@@ -460,8 +472,9 @@ func (c *DiskCache) Alias(dstActionID [32]byte, ref ArtifactRef) (ArtifactRef, e
 	if c.customNow {
 		_ = touchFileTime(aPath, now)
 	}
-	if c.remote != nil && !c.remoteReadOnly {
-		c.putRemote(dstActionID, ref.Digest, ref.Size, dPath)
+	c.remoteMisses.Delete(dstActionID)
+	if c.uploader != nil {
+		c.enqueueRemotePut(dstActionID, ref.Digest, ref.Size, dPath)
 	}
 	return ArtifactRef{
 		Path:   dPath,
@@ -626,8 +639,9 @@ func (c *DiskCache) putStream(actionID [32]byte, writeFn func(w io.Writer) error
 	if c.customNow {
 		_ = touchFileTime(aPath, now)
 	}
-	if c.remote != nil && !c.remoteReadOnly {
-		c.putRemote(actionID, outputID, size, dPath)
+	c.remoteMisses.Delete(actionID)
+	if c.uploader != nil {
+		c.enqueueRemotePut(actionID, outputID, size, dPath)
 	}
 
 	return ArtifactRef{

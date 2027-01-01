@@ -34,6 +34,13 @@ type RemoteActionEntry struct {
 // RemoteBackend is a pluggable content-addressed remote cache separating action
 // index lookups (ActionID -> (OutputID, Size)) from immutable SHA-256 blob
 // storage (OutputID -> bytes).
+//
+// Trust model: DiskCache cryptographically verifies SHA-256(bytes) == OutputID
+// and exact byte length before accepting any downloaded blob, preventing silent
+// payload corruption. However, ActionID -> OutputID mappings are unauthenticated
+// records chosen by remote writers, so a remote cache endpoint must be a trusted
+// service with write access control (and HTTPS when sending bearer tokens to
+// non-loopback hosts).
 type RemoteBackend interface {
 	GetAction(ctx context.Context, actionID [32]byte) (RemoteActionEntry, bool, error)
 	PutAction(ctx context.Context, actionID [32]byte, entry RemoteActionEntry) error
@@ -61,8 +68,37 @@ type RemoteOptions struct {
 	HTTPClient *http.Client
 }
 
+// RedactRemoteURL returns rawURL with any embedded userinfo password redacted
+// via (*url.URL).Redacted(). Empty strings are returned empty.
+func RedactRemoteURL(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		if at := strings.IndexByte(trimmed, '@'); at >= 0 {
+			if schemeIdx := strings.Index(trimmed, "://"); schemeIdx >= 0 && schemeIdx+3 <= at {
+				return trimmed[:schemeIdx+3] + "REDACTED@" + trimmed[at+1:]
+			}
+		}
+		return trimmed
+	}
+	return u.Redacted()
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 // OpenRemoteBackend constructs a RemoteBackend from an http://, https://, or
-// file:// URL.
+// file:// URL. Sending a bearer token over plain http:// is only allowed for
+// loopback hosts (localhost, 127.0.0.1, ::1); non-loopback hosts require https://.
 func OpenRemoteBackend(rawURL string, opts RemoteOptions) (RemoteBackend, error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
@@ -70,12 +106,16 @@ func OpenRemoteBackend(rawURL string, opts RemoteOptions) (RemoteBackend, error)
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return nil, fmt.Errorf("diskcache: parse remote cache URL %q: %w", trimmed, err)
+		return nil, fmt.Errorf("diskcache: invalid remote cache URL %q", RedactRemoteURL(trimmed))
 	}
-	switch strings.ToLower(u.Scheme) {
+	scheme := strings.ToLower(u.Scheme)
+	switch scheme {
 	case "http", "https":
 		if u.Host == "" {
-			return nil, fmt.Errorf("diskcache: remote cache URL %q missing host", trimmed)
+			return nil, fmt.Errorf("diskcache: remote cache URL %q missing host", RedactRemoteURL(trimmed))
+		}
+		if scheme == "http" && strings.TrimSpace(opts.Token) != "" && !isLoopbackHost(u.Hostname()) {
+			return nil, fmt.Errorf("diskcache: refusing to send remote cache bearer token over plain HTTP to non-loopback host %q (use https://)", u.Hostname())
 		}
 		return newHTTPRemoteBackend(strings.TrimRight(u.String(), "/"), opts), nil
 	case "file":
@@ -489,108 +529,4 @@ func (b *FileRemoteBackend) PutBlob(_ context.Context, outputID [32]byte, r io.R
 	}
 	cleanupTmp = false
 	return nil
-}
-
-func (c *DiskCache) getFromRemote(actionID [32]byte) (ArtifactRef, bool) {
-	ctx := context.Background()
-	entry, hit, err := c.remote.GetAction(ctx, actionID)
-	if err != nil {
-		c.stats.remoteErrors.Add(1)
-		return ArtifactRef{}, false
-	}
-	if !hit || entry.Size < 0 {
-		return ArtifactRef{}, false
-	}
-
-	dPath := c.dataPath(entry.OutputID)
-	haveLocalBlob := false
-	if dInfo, serr := lstatResilient(dPath); serr == nil && dInfo.Mode().IsRegular() && dInfo.Size() == entry.Size {
-		haveLocalBlob = true
-	} else if len(c.readOnlyLayers) > 0 {
-		if lp, _, ok := c.findVerifiedBlobInLayers(entry.OutputID, entry.Size); ok {
-			if promoted, perr := c.promoteBlobFile(lp, entry.OutputID, entry.Size); perr == nil {
-				dPath = promoted
-				haveLocalBlob = true
-			}
-		}
-	}
-
-	if !haveLocalBlob {
-		rc, blobHit, berr := c.remote.GetBlob(ctx, entry.OutputID)
-		if berr != nil {
-			c.stats.remoteErrors.Add(1)
-			return ArtifactRef{}, false
-		}
-		if !blobHit {
-			return ArtifactRef{}, false
-		}
-		publishedPath, _, perr := c.publishVerifiedBlob(entry.OutputID, rc, entry.Size)
-		_ = rc.Close()
-		if perr != nil {
-			c.stats.remoteErrors.Add(1)
-			return ArtifactRef{}, false
-		}
-		dPath = publishedPath
-	}
-
-	now := c.now()
-	if err := c.publishActionEntry(actionID, entry.OutputID, entry.Size, now); err != nil {
-		return ArtifactRef{}, false
-	}
-	if c.customNow {
-		_ = touchFileTime(c.actionPath(actionID), now)
-	}
-	c.remoteUploadedBlobs.Store(entry.OutputID, struct{}{})
-	c.stats.remoteHits.Add(1)
-	return ArtifactRef{
-		Path:   dPath,
-		Digest: entry.OutputID,
-		Size:   entry.Size,
-	}, true
-}
-
-func (c *DiskCache) outputFileFromRemote(outputID [32]byte) (string, bool) {
-	rc, hit, err := c.remote.GetBlob(context.Background(), outputID)
-	if err != nil {
-		c.stats.remoteErrors.Add(1)
-		return "", false
-	}
-	if !hit {
-		return "", false
-	}
-	dPath, _, perr := c.publishVerifiedBlob(outputID, rc, -1)
-	_ = rc.Close()
-	if perr != nil {
-		c.stats.remoteErrors.Add(1)
-		return "", false
-	}
-	c.remoteUploadedBlobs.Store(outputID, struct{}{})
-	c.stats.remoteHits.Add(1)
-	return dPath, true
-}
-
-func (c *DiskCache) putRemote(actionID, outputID [32]byte, size int64, dPath string) {
-	if c == nil || c.remote == nil || c.remoteReadOnly {
-		return
-	}
-	ctx := context.Background()
-	if _, uploaded := c.remoteUploadedBlobs.Load(outputID); !uploaded {
-		f, err := os.Open(dPath)
-		if err != nil {
-			c.stats.remoteErrors.Add(1)
-			return
-		}
-		err = c.remote.PutBlob(ctx, outputID, f, size)
-		_ = f.Close()
-		if err != nil {
-			c.stats.remoteErrors.Add(1)
-			return
-		}
-		c.remoteUploadedBlobs.Store(outputID, struct{}{})
-	}
-	if err := c.remote.PutAction(ctx, actionID, RemoteActionEntry{OutputID: outputID, Size: size}); err != nil {
-		c.stats.remoteErrors.Add(1)
-		return
-	}
-	c.stats.remotePuts.Add(1)
 }

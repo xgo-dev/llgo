@@ -146,6 +146,7 @@ func runCacheStats(wd string, args []string, stdout, stderr io.Writer) int {
 	if strings.EqualFold(remoteURL, "off") || strings.EqualFold(remoteURL, "none") {
 		remoteURL = ""
 	}
+	remoteURL = dag.RedactRemoteURL(remoteURL)
 	remoteRO := false
 	switch strings.ToLower(pickEnvValue("LLGO_REMOTE_CACHE_READONLY", fileEnv, "")) {
 	case "1", "true", "yes", "on":

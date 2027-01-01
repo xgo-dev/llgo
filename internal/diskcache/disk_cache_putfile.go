@@ -39,8 +39,9 @@ func (c *DiskCache) PutFileWithDigest(actionID, outputID [32]byte, srcPath strin
 		if c.customNow {
 			_ = touchFileTime(aPath, now)
 		}
-		if c.remote != nil && !c.remoteReadOnly {
-			c.putRemote(actionID, outputID, size, dPath)
+		c.remoteMisses.Delete(actionID)
+		if c.uploader != nil {
+			c.enqueueRemotePut(actionID, outputID, size, dPath)
 		}
 		return ArtifactRef{Path: dPath, Digest: outputID, Size: size}, nil
 	}
@@ -113,8 +114,9 @@ func (c *DiskCache) PutFileWithDigest(actionID, outputID [32]byte, srcPath strin
 	if c.customNow {
 		_ = touchFileTime(aPath, now)
 	}
-	if c.remote != nil && !c.remoteReadOnly {
-		c.putRemote(actionID, outputID, size, dPath)
+	c.remoteMisses.Delete(actionID)
+	if c.uploader != nil {
+		c.enqueueRemotePut(actionID, outputID, size, dPath)
 	}
 	return ArtifactRef{Path: dPath, Digest: outputID, Size: size}, nil
 }

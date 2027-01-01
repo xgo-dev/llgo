@@ -366,13 +366,14 @@ func TestHTTPRemoteCASPopulateHitTamperAndFailOpen(t *testing.T) {
 		t.Fatalf("OpenRemoteBackend(B): %v", err)
 	}
 
-	// Machine A (cold) populates the remote CAS.
+	// Machine A (cold) populates the remote CAS asynchronously.
 	dcA, err := OpenDiskCache(filepath.Join(t.TempDir(), "machine-a"), DiskCacheOptions{
 		Remote: remoteA,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dcA.Close()
 	k1 := sha256.Sum256([]byte("remote-action-1"))
 	k2 := sha256.Sum256([]byte("remote-action-2"))
 	remotePayload := []byte("remote-compiled-cgu-bytes-v1")
@@ -383,6 +384,7 @@ func TestHTTPRemoteCASPopulateHitTamperAndFailOpen(t *testing.T) {
 	if _, err := dcA.Alias(k2, refA); err != nil {
 		t.Fatalf("dcA.Alias: %v", err)
 	}
+	dcA.FlushRemote()
 	if stA := dcA.Stats(); stA.RemotePuts != 2 || stA.RemoteErrors != 0 {
 		t.Fatalf("dcA stats = %+v, want RemotePuts=2 RemoteErrors=0", stA)
 	}
@@ -442,6 +444,7 @@ func TestHTTPRemoteCASPopulateHitTamperAndFailOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dcC.Close()
 	if _, hit, err := dcC.Get(k1); err != nil || hit {
 		t.Fatalf("tampered remote Get(k1) = (%v, %v), want clean miss", hit, err)
 	}
@@ -462,12 +465,14 @@ func TestHTTPRemoteCASPopulateHitTamperAndFailOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dcD.Close()
 	if _, hit, err := dcD.Get(k1); err != nil || hit {
 		t.Fatalf("HTTP 500 Get = (%v, %v), want fail-open miss", hit, err)
 	}
 	if _, err := dcD.PutBytes(k1, []byte("offline-fallback")); err != nil {
 		t.Fatalf("HTTP 500 PutBytes must succeed locally: %v", err)
 	}
+	dcD.FlushRemote()
 	if dcD.Stats().RemoteErrors < 2 {
 		t.Fatalf("expected RemoteErrors >= 2 on HTTP 500, got %+v", dcD.Stats())
 	}
@@ -490,12 +495,14 @@ func TestHTTPRemoteCASPopulateHitTamperAndFailOpen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dcDead.Close()
 	if _, hit, err := dcDead.Get(k1); err != nil || hit {
 		t.Fatalf("unreachable remote Get = (%v, %v), want fail-open miss", hit, err)
 	}
 	if _, err := dcDead.PutBytes(k1, []byte("still-works-offline")); err != nil {
 		t.Fatalf("unreachable remote PutBytes must succeed locally: %v", err)
 	}
+	dcDead.FlushRemote()
 	if dcDead.Stats().RemoteErrors < 2 {
 		t.Fatalf("expected RemoteErrors >= 2 on unreachable server, got %+v", dcDead.Stats())
 	}
@@ -521,11 +528,13 @@ func TestFileRemoteCASAndEnvResolution(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer dcA.Close()
 	k := sha256.Sum256([]byte("file-cas-action"))
 	want := []byte("shared-file-cas-blob-payload")
 	if _, err := dcA.PutBytes(k, want); err != nil {
 		t.Fatalf("dcA.PutBytes: %v", err)
 	}
+	dcA.FlushRemote()
 
 	rbB, err := OpenRemoteBackend(fileURL, RemoteOptions{ReadOnly: true})
 	if err != nil {

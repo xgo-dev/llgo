@@ -52,6 +52,9 @@ func (d *Driver) InspectSelectedPackages(
 	if err != nil {
 		return nil, metrics, err
 	}
+	if diskCache != d.diskCache {
+		defer diskCache.Close()
+	}
 	cacheStatsBefore := diskCache.Stats()
 	diskWriter := newAsyncDiskWriter(defaultAsyncDiskWorkers, defaultAsyncDiskQueueCap)
 	defer diskWriter.Close()
@@ -166,6 +169,7 @@ func (d *Driver) InspectSelectedPackages(
 	metrics.CGUsRebuilt = int(rebuilt.Load())
 	metrics.StageDurations.Total = time.Since(totalStart)
 	diskWriter.Close()
+	diskCache.FlushRemote()
 	cacheStatsAfter := diskCache.Stats()
 	metrics.SysrootHits = cacheStatsAfter.SysrootHits - cacheStatsBefore.SysrootHits
 	metrics.RemoteHits = cacheStatsAfter.RemoteHits - cacheStatsBefore.RemoteHits
