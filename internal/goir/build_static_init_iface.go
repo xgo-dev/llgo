@@ -14,8 +14,12 @@ type pendingStaticBoxed struct {
 }
 
 type staticIfaceState struct {
-	globalBoxed map[string][]pendingStaticBoxed
-	boxSyms     map[string]string // (concreteTID, rawBytes) -> Const Internal rodata global sym
+	globalBoxed       map[string][]pendingStaticBoxed
+	boxSyms           map[string]string // (concreteTID, rawBytes) -> Const Internal rodata global sym
+	strSyms           map[string]string // string literal content -> Const Internal rodata byte global sym
+	mapFillHelpers    map[string]string // templated map fill canonical key -> pkg.$mapfill.N sym
+	shapedCallIdents  map[*ast.Ident]bool
+	genericShapeCache map[string]*genericShapeInfo
 }
 
 func (b *pkgBuilder) recordGlobalBoxed(ownerSym string, items []pendingStaticBoxed) {

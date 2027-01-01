@@ -95,19 +95,20 @@ func isValueRecvMethodSym(sym string) bool {
 // FactoryOwnerSym, GlobalFuncCalls, GlobalIfaceCalls, IfaceCallSlots,
 // IndirectCallSigs, validImmutableGlobals) resolves through one set of helpers.
 type callResolution struct {
-	a                *analyzeState
-	reachFuncs       []funcRecord
-	funcID           map[string]int
-	calledSlots      []string
-	slotID           map[string]int
-	slotDelegIDs     [][]int
-	slotTargetIDs    [][]int
-	slotUnresolved   []string
-	funcSigIdx       closedFuncSigIndex
-	sigIdxByKey      map[string]int
-	paramMeta        paramCallMeta
-	paramIface       paramIfaceIndex
-	specialIfaceSlot []map[string]bool
+	a                       *analyzeState
+	reachFuncs              []funcRecord
+	funcID                  map[string]int
+	calledSlots             []string
+	slotID                  map[string]int
+	slotDelegIDs            [][]int
+	slotTargetIDs           [][]int
+	slotUnresolved          []string
+	slotClosedUnderDynIface []bool
+	funcSigIdx              closedFuncSigIndex
+	sigIdxByKey             map[string]int
+	paramMeta               paramCallMeta
+	paramIface              paramIfaceIndex
+	specialIfaceSlot        []map[string]bool
 
 	// Precomputed structural parametric call-graph facts shared by MayAtomic,
 	// MaySuspend, and Safepoint/Panic/Recover/Alloc solvers.
@@ -132,23 +133,24 @@ func (a *analyzeState) newCallResolution(
 	numFuncs := len(reachFuncs)
 	numSlots := len(calledSlots)
 	cr := &callResolution{
-		a:                    a,
-		reachFuncs:           reachFuncs,
-		funcID:               funcID,
-		calledSlots:          calledSlots,
-		slotID:               slotID,
-		slotDelegIDs:         slotDelegIDs,
-		slotTargetIDs:        make([][]int, numSlots),
-		slotUnresolved:       make([]string, numSlots),
-		funcSigIdx:           funcSigIdx,
-		sigIdxByKey:          sigIdxByKey,
-		paramMeta:            a.buildParamCallMeta(reachFuncs, funcID, calledSlots, funcSigIdx, sigIdxByKey, escRes),
-		specialIfaceSlot:     make([]map[string]bool, numFuncs),
-		paramMask:            make([]uint64, numFuncs),
-		paramFailReason:      make([]string, numFuncs),
-		factoryOwner:         make([]int, numFuncs),
-		factoryOwnerMask:     make([]uint64, numFuncs),
-		factoryConflictCalle: make([][]int, numFuncs),
+		a:                       a,
+		reachFuncs:              reachFuncs,
+		funcID:                  funcID,
+		calledSlots:             calledSlots,
+		slotID:                  slotID,
+		slotDelegIDs:            slotDelegIDs,
+		slotTargetIDs:           make([][]int, numSlots),
+		slotUnresolved:          make([]string, numSlots),
+		slotClosedUnderDynIface: a.computeSealedIfaceSlots(calledSlots),
+		funcSigIdx:              funcSigIdx,
+		sigIdxByKey:             sigIdxByKey,
+		paramMeta:               a.buildParamCallMeta(reachFuncs, funcID, calledSlots, funcSigIdx, sigIdxByKey, escRes),
+		specialIfaceSlot:        make([]map[string]bool, numFuncs),
+		paramMask:               make([]uint64, numFuncs),
+		paramFailReason:         make([]string, numFuncs),
+		factoryOwner:            make([]int, numFuncs),
+		factoryOwnerMask:        make([]uint64, numFuncs),
+		factoryConflictCalle:    make([][]int, numFuncs),
 	}
 	cr.paramIface = cr.buildParamIfaceIndex()
 	if a.attrTrace != nil {
@@ -197,7 +199,7 @@ func (cr *callResolution) mergeFactoryOwner(uid, owner int, mask uint64, calleeI
 	if owner < 0 || mask == 0 {
 		return false
 	}
-	if cr.a.effectiveSharedStd[cr.reachFuncs[uid].pkgPath] || cr.a.isOpenIfaceWorld() {
+	if cr.a.effectiveSharedStd[cr.reachFuncs[uid].pkgPath] || cr.a.opts.PluginHostOpenWorld {
 		if cr.paramFailReason[uid] == "" {
 			cr.paramFailReason[uid] = "factory-shared"
 			return true
@@ -237,14 +239,14 @@ func (cr *callResolution) initParametricStructure() {
 		}
 		isShared := a.effectiveSharedStd[rec.pkgPath]
 		if fs.ParamCallMask != 0 {
-			if !cr.funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" || a.isOpenIfaceWorld() {
+			if !cr.funcSigIdx.enabled || isShared || rec.pkgPath == "runtime" || a.opts.PluginHostOpenWorld {
 				cr.setParamFail(uid, "param-call-conservative")
 			} else {
 				cr.paramMask[uid] |= fs.ParamCallMask
 			}
 		}
 		if len(fs.ParamIfaceCalls) > 0 || len(fs.GlobalIfaceCalls) > 0 {
-			if a.isOpenIfaceWorld() || isShared || a.anyMissingReach {
+			if a.opts.PluginHostOpenWorld || isShared || a.anyMissingReach {
 				sl := ""
 				if len(fs.ParamIfaceCalls) > 0 {
 					sl = fs.ParamIfaceCalls[0].SlotKey
@@ -284,7 +286,7 @@ func (cr *callResolution) initParametricStructure() {
 			}
 		}
 		if fs.FactoryOwnerSym != "" && fs.FactoryOwnerParamMask != 0 {
-			if oid, ok := cr.funcID[fs.FactoryOwnerSym]; ok && !isShared && !a.isOpenIfaceWorld() {
+			if oid, ok := cr.funcID[fs.FactoryOwnerSym]; ok && !isShared && !a.opts.PluginHostOpenWorld {
 				cr.factoryOwner[uid] = oid
 				cr.factoryOwnerMask[uid] = fs.FactoryOwnerParamMask
 			} else {
@@ -455,7 +457,7 @@ func (cr *callResolution) propagateParametricStructure() {
 func (cr *callResolution) resolveGlobalFuncCall(uid int, gc goir.GlobalFuncCall) resolvedGlobalFunc {
 	a := cr.a
 	isShared := a.effectiveSharedStd[cr.reachFuncs[uid].pkgPath]
-	if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared && !a.isOpenIfaceWorld() {
+	if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared && !a.opts.PluginHostOpenWorld {
 		switch b.Kind {
 		case goir.ImmutableGlobalNil:
 			return resolvedGlobalFunc{kind: globalFuncNil}
@@ -481,18 +483,53 @@ func (cr *callResolution) resolveGlobalFuncCall(uid int, gc goir.GlobalFuncCall)
 	}
 }
 
+func (cr *callResolution) resolveEncodedIfaceRecv(spec string) string {
+	a := cr.a
+	if recv, ok := strings.CutPrefix(spec, "type:"); ok && recv != "" {
+		return recv
+	}
+	if callSym, ok := strings.CutPrefix(spec, "call:"); ok && callSym != "" {
+		return a.resolvedFactoryType[callSym]
+	}
+	if rest, ok := strings.CutPrefix(spec, "icall:"); ok {
+		if sep := strings.LastIndexByte(rest, '\x1f'); sep > 0 {
+			innerRecv := cr.resolveEncodedIfaceRecv(rest[:sep])
+			if innerRecv == "" {
+				return ""
+			}
+			rmap := a.liveRecvSlots[innerRecv]
+			if rmap == nil {
+				return ""
+			}
+			if tgt, okT := rmap[bareSlotKeyOf(rest[sep+1:])]; okT && tgt.method != "" {
+				return a.resolvedFactoryType[tgt.method]
+			}
+		}
+	}
+	return ""
+}
+
 func (cr *callResolution) resolveGlobalIfaceCall(uid int, gic goir.GlobalIfaceCall) resolvedGlobalIface {
 	a := cr.a
 	isShared := a.effectiveSharedStd[cr.reachFuncs[uid].pkgPath]
-	if b, ok := a.validImmutableGlobals[gic.GlobalSym]; ok && b.IsIface && !isShared && !a.isOpenIfaceWorld() {
-		switch b.Kind {
-		case goir.ImmutableGlobalNil:
-			return resolvedGlobalIface{kind: globalIfaceNil}
-		case goir.ImmutableGlobalIfaceConcrete:
+	if !isShared && !a.opts.PluginHostOpenWorld {
+		if recv := cr.resolveEncodedIfaceRecv(gic.GlobalSym); recv != "" {
 			return resolvedGlobalIface{
 				kind:         globalIfaceConcrete,
-				concreteRecv: b.StaticSym,
+				concreteRecv: recv,
 				slotKey:      gic.SlotKey,
+			}
+		}
+		if b, ok := a.validImmutableGlobals[gic.GlobalSym]; ok && b.IsIface {
+			switch b.Kind {
+			case goir.ImmutableGlobalNil:
+				return resolvedGlobalIface{kind: globalIfaceNil}
+			case goir.ImmutableGlobalIfaceConcrete:
+				return resolvedGlobalIface{
+					kind:         globalIfaceConcrete,
+					concreteRecv: b.StaticSym,
+					slotKey:      gic.SlotKey,
+				}
 			}
 		}
 	}
@@ -504,10 +541,13 @@ func (cr *callResolution) resolveGlobalIfaceCall(uid int, gic goir.GlobalIfaceCa
 
 func (cr *callResolution) resolveIfaceSlot(uid int, sl string) (si int, closed bool, reason string) {
 	a := cr.a
-	if a.isOpenIfaceWorld() || a.effectiveSharedStd[cr.reachFuncs[uid].pkgPath] {
+	if a.opts.PluginHostOpenWorld || a.effectiveSharedStd[cr.reachFuncs[uid].pkgPath] {
 		return -1, false, "open-or-shared-iface:" + sl
 	}
 	if si, ok := cr.slotID[sl]; ok {
+		if a.pf.caps.UsesDynamicIfaceMethod && !cr.slotClosedUnderDynIface[si] {
+			return -1, false, "open-or-shared-iface:" + sl
+		}
 		return si, true, ""
 	}
 	return -1, false, "unindexed-iface:" + sl
@@ -663,6 +703,12 @@ func (cr *callResolution) visitIfaceSlotForSetHash(
 	ifaceSetHash string,
 	visit func(kind ifaceTargetKind, id int, label, traceKey string) bool,
 ) {
+	if cr.a.pf.caps.UsesDynamicIfaceMethod {
+		if si, ok := cr.slotID[ref.slotKey]; !ok || !cr.slotClosedUnderDynIface[si] {
+			cr.visitFallbackSlot(ref.slotKey, visit)
+			return
+		}
+	}
 	key := "#" + ifaceSetHash
 	if _, known := cr.a.ifaceMethodSets[key]; !known {
 		cr.visitFallbackSlot(ref.slotKey, visit)
@@ -681,66 +727,4 @@ func (cr *callResolution) visitIfaceSlotForSetHash(
 			return
 		}
 	}
-}
-
-func (cr *callResolution) visitIfaceSlotForRecv(
-	ref paramIfaceSlotRef,
-	concreteRecv string,
-	visit func(kind ifaceTargetKind, id int, label, traceKey string) bool,
-) {
-	a := cr.a
-	bare := bareSlotKeyOf(ref.slotKey)
-	rmap := a.liveRecvSlots[concreteRecv]
-	if rmap == nil {
-		// Concrete types with zero methods (e.g. int, string, bool, plain data
-		// structs) are recorded in boxedConcrete when boxed into `any`, and can
-		// never satisfy a non-empty interface type assertion (`v.(fmt.Stringer)`).
-		if ref.viaTypeAssert && (cr.paramMeta.boxedConcrete[concreteRecv] || cr.paramMeta.boxedConcrete[canonicalRecvToBoxedKey(concreteRecv)]) {
-			return
-		}
-		visit(ifaceTargetUnknown, -1, "iface-unknown-recv:"+concreteRecv, "")
-		return
-	}
-	if reqSlots := a.ifaceMethodSets[ref.slotKey]; len(reqSlots) > 1 {
-		for _, req := range reqSlots {
-			if _, ok := rmap[req]; !ok {
-				if ref.viaTypeAssert {
-					return
-				}
-				visit(ifaceTargetUnknown, -1, "iface-missing-req:"+concreteRecv+"."+req, "")
-				return
-			}
-		}
-	}
-	tgt, ok := rmap[bare]
-	if !ok {
-		if ref.viaTypeAssert {
-			return
-		}
-		visit(ifaceTargetUnknown, -1, "iface-missing-method:"+concreteRecv+"."+bare, "")
-		return
-	}
-	if tgt.method != "" {
-		tid, okT := cr.funcID[tgt.method]
-		if !okT {
-			visit(ifaceTargetUnknown, -1, "iface-unindexed:"+tgt.method, "")
-			return
-		}
-		kind := ifaceTargetFunc
-		if strings.HasPrefix(concreteRecv, "*") && isValueRecvMethodSym(tgt.method) {
-			kind = ifaceTargetFuncWrap
-		}
-		visit(kind, tid, "iface-cb:"+tgt.method, "fn:"+tgt.method)
-		return
-	}
-	if tgt.embeddedSlot != "" {
-		esi, okS := cr.slotID[tgt.embeddedSlot]
-		if !okS {
-			visit(ifaceTargetUnknown, -1, "iface-unindexed-emb:"+tgt.embeddedSlot, "")
-			return
-		}
-		visit(ifaceTargetSlot, esi, "iface-emb:"+tgt.embeddedSlot, "slot:"+tgt.embeddedSlot)
-		return
-	}
-	visit(ifaceTargetUnknown, -1, "iface-empty-target:"+concreteRecv, "")
 }

@@ -141,11 +141,12 @@ func isNonSuspendingRuntimeSig(sym, pkgPath, sigKey string) bool {
 		sigKey != "func(unsafe.Pointer,unsafe.Pointer)->(bool)" {
 		return false
 	}
-	if pkgPath == "internal/sync" || pkgPath == "internal/runtime/maps" {
+	if pkgPath == "internal/sync" || pkgPath == "internal/runtime/maps" || pkgPath == "unique" {
 		return true
 	}
 	return strings.HasPrefix(sym, "(*internal/sync.HashTrieMap[") ||
-		strings.HasPrefix(sym, "(*internal/sync.entry[")
+		strings.HasPrefix(sym, "(*internal/sync.entry[") ||
+		strings.HasPrefix(sym, "(*unique.canonMap[")
 }
 
 // methodRecvNamedKey extracts the canonical named-type base key ("N(\"pkg.T\")")
@@ -468,7 +469,7 @@ type closedFuncSigIndex struct {
 // compiler-owned internal/sync HashTrieMap hash/equal hooks stay handled
 // independently by isNonSuspendingRuntimeSig.
 func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map[string]int, nodeBase int, noEsc []uint64) closedFuncSigIndex {
-	if a.isOpenIfaceWorld() || a.anyMissingReach {
+	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
 		return closedFuncSigIndex{}
 	}
 	sigSet := make(map[string]struct{})

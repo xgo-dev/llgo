@@ -194,16 +194,85 @@ func canonicalFuncSigKeyFrom(t Type, skipRecv bool) string {
 }
 
 // detectFactoryReturnType checks whether every constant-reachable BlockRet of f
-// returns a single concrete type boxed via OpMakeIface into return slot 0
-// (e.g. `New() Reader` -> `*pkg.Impl`), ignoring statically-dead constant
-// branches such as `if boring.Enabled`.
+// returns nil or a bounded set of concrete OpMakeIface / direct factory OpCall
+// sources into return slot 0 (e.g. `New() Reader` -> `*pkg.Impl`, `toType` ->
+// `*reflect.rtype`, `TypeOf` -> `call:reflect.toType`), ignoring statically-dead
+// constant branches such as `if boring.Enabled`.
 func detectFactoryReturnType(p *Package, f Func) string {
 	sig := f.Sig()
 	if sig.NumResults() == 0 || sig.Result(0).Kind() != TypeInterface {
 		return ""
 	}
 	live := ConstReachableBlocks(f)
-	var common string
+	var sources []string
+	var visit func(v Value, seen map[ssa.ValueID]bool) bool
+	addSource := func(src string) bool {
+		if src == "" {
+			return false
+		}
+		for _, ex := range sources {
+			if ex == src {
+				return true
+			}
+		}
+		if len(sources) >= 4 {
+			return false
+		}
+		sources = append(sources, src)
+		return true
+	}
+	visit = func(v Value, seen map[ssa.ValueID]bool) bool {
+		for v.Valid() {
+			if v.Op() == OpConvert && v.NumArgs() == 1 && v.Arg(0).Type().Kind() == TypeInterface {
+				v = v.Arg(0)
+				continue
+			}
+			if v.Op() == OpSelectN && v.AuxInt() == 0 && v.NumArgs() == 1 {
+				v = v.Arg(0)
+				continue
+			}
+			break
+		}
+		if !v.Valid() {
+			return false
+		}
+		switch v.Op() {
+		case OpConstNil, OpConstZero:
+			return true
+		case OpMakeIface:
+			if !p.validTypeID(v.AuxType()) {
+				return false
+			}
+			ct := p.Type(v.AuxType())
+			if ct.Kind() == TypeInterface {
+				return false
+			}
+			return addSource(ct.String())
+		case OpCall:
+			callee := v.SymName()
+			if callee == "" || callee == f.Sym() {
+				return false
+			}
+			return addSource("call:" + callee)
+		case OpPhi:
+			if seen == nil {
+				seen = make(map[ssa.ValueID]bool, 8)
+			}
+			if seen[v.ID()] {
+				return true
+			}
+			seen[v.ID()] = true
+			for ai := range v.NumArgs() {
+				if !visit(v.Arg(ai), seen) {
+					return false
+				}
+			}
+			return true
+		default:
+			return false
+		}
+	}
+
 	foundRet := false
 	for bi := range f.NumBlocks() {
 		if !live[bi] {
@@ -214,30 +283,115 @@ func detectFactoryReturnType(p *Package, f Func) string {
 			continue
 		}
 		foundRet = true
-		rv := f.Value(blk.Control(0))
-		if rv.Op() == OpSelectN && rv.AuxInt() == 0 {
-			rv = rv.Arg(0)
-		}
-		if rv.Op() != OpMakeIface || !p.validTypeID(rv.AuxType()) {
-			return ""
-		}
-		ct := p.Type(rv.AuxType())
-		if ct.Kind() == TypeInterface {
-			return ""
-		}
-		name := ct.String()
-		if name == "" {
-			return ""
-		}
-		if common == "" {
-			common = name
-		} else if common != name {
+		if !visit(f.Value(blk.Control(0)), nil) {
 			return ""
 		}
 	}
-	if !foundRet {
+	if !foundRet || len(sources) == 0 {
 		return ""
 	}
+	if len(sources) == 1 {
+		return sources[0]
+	}
+	slices.Sort(sources)
+	return strings.Join(sources, "|")
+}
+
+// resolveLocalIfaceGlobalOrFactory resolves an OpIfaceCall receiver to either:
+//   - an unexported interface global symbol (immutable global resolution),
+//   - "type:<ConcreteRecv>" when every non-nil def is a local OpMakeIface of the
+//     same concrete type, or
+//   - "call:<FactorySym>" when every non-nil def is a direct call to the same
+//     factory function (resolved to a concrete receiver by IPA).
+func resolveLocalIfaceGlobalOrFactory(p *Package, f Func, v Value) string {
+	if gSym := resolveLocalUnexportedIfaceGlobal(v); gSym != "" {
+		return gSym
+	}
+	var common string
+	var resolveOne func(cur Value, depth int, seen map[ssa.ValueID]bool) (string, bool)
+	resolveOne = func(cur Value, depth int, seen map[ssa.ValueID]bool) (string, bool) {
+		for cur.Valid() {
+			if cur.Op() == OpConvert && cur.NumArgs() == 1 && cur.Arg(0).Type().Kind() == TypeInterface {
+				cur = cur.Arg(0)
+				continue
+			}
+			if cur.Op() == OpSelectN && cur.AuxInt() == 0 && cur.NumArgs() == 1 {
+				cur = cur.Arg(0)
+				continue
+			}
+			break
+		}
+		if !cur.Valid() {
+			return "", false
+		}
+		switch cur.Op() {
+		case OpConstNil, OpConstZero:
+			return "", true
+		case OpMakeIface:
+			if !p.validTypeID(cur.AuxType()) {
+				return "", false
+			}
+			ct := p.Type(cur.AuxType())
+			if ct.Kind() == TypeInterface {
+				return "", false
+			}
+			name := ct.String()
+			if name == "" {
+				return "", false
+			}
+			return "type:" + name, true
+		case OpCall:
+			sym := cur.SymName()
+			if sym == "" {
+				return "", false
+			}
+			return "call:" + sym, true
+		case OpIfaceCall:
+			if depth >= 2 || cur.NumArgs() == 0 {
+				return "", false
+			}
+			slot, _ := ifaceCallSlotInfo(cur)
+			if slot == "" {
+				return "", false
+			}
+			inner, ok := resolveOne(cur.Arg(0), depth+1, nil)
+			if !ok || inner == "" {
+				return "", false
+			}
+			return "icall:" + inner + "\x1f" + slot, true
+		case OpPhi:
+			if seen == nil {
+				seen = make(map[ssa.ValueID]bool, 8)
+			}
+			if seen[cur.ID()] {
+				return "", true
+			}
+			seen[cur.ID()] = true
+			var phiCommon string
+			for ai := range cur.NumArgs() {
+				cand, ok := resolveOne(cur.Arg(ai), depth, seen)
+				if !ok {
+					return "", false
+				}
+				if cand == "" {
+					continue
+				}
+				if phiCommon == "" {
+					phiCommon = cand
+				} else if phiCommon != cand {
+					return "", false
+				}
+			}
+			return phiCommon, true
+		default:
+			return "", false
+		}
+	}
+	cand, ok := resolveOne(v, 0, nil)
+	if !ok {
+		return ""
+	}
+	common = cand
 	return common
 }
 

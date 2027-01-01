@@ -132,6 +132,7 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 				Decls:           parsed,
 				StaticFuncs:     make(map[string]*CFuncDecl),
 				OwnObjectMacros: make(map[string]bool, len(parsed.ObjectMacros)),
+				OwnTypedefs:     make(map[string]CType, len(parsed.Typedefs)),
 			}
 			for name, fn := range parsed.Funcs {
 				if fn != nil && fn.IsStatic && fn.HasBody {
@@ -142,6 +143,9 @@ func Analyze(ctx context.Context, files []*parser.ParsedFile, opts AnalyzeOption
 			}
 			for name := range parsed.ObjectMacros {
 				fp.OwnObjectMacros[name] = true
+			}
+			for name, td := range parsed.Typedefs {
+				fp.OwnTypedefs[name] = td
 			}
 			pa.FilePreambles = append(pa.FilePreambles, fp)
 			pa.Preamble.merge(parsed)

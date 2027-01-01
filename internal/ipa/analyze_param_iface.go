@@ -58,7 +58,7 @@ func (cr *callResolution) buildParamIfaceIndex() paramIfaceIndex {
 	}
 
 	for uid, rec := range reachFuncs {
-		if a.effectiveSharedStd[rec.pkgPath] || a.isOpenIfaceWorld() || a.anyMissingReach {
+		if a.effectiveSharedStd[rec.pkgPath] || a.opts.PluginHostOpenWorld || a.anyMissingReach {
 			continue
 		}
 		for _, pic := range rec.fs.ParamIfaceCalls {
@@ -112,7 +112,7 @@ func (cr *callResolution) buildParamIfaceIndex() paramIfaceIndex {
 	for changed := true; changed; {
 		changed = false
 		for uid, rec := range reachFuncs {
-			if a.effectiveSharedStd[rec.pkgPath] || a.isOpenIfaceWorld() || a.anyMissingReach {
+			if a.effectiveSharedStd[rec.pkgPath] || a.opts.PluginHostOpenWorld || a.anyMissingReach {
 				continue
 			}
 			for _, e := range rec.fs.ParamCallEdges {

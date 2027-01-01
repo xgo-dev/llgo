@@ -72,12 +72,14 @@ func (b *pkgBuilder) buildPkgInit() error {
 				allowPkgVarRead = false
 			}
 			curFL.allowPkgVarRead = allowPkgVarRead
+			curFL.isTopLevelPkgInit = true
 			curFL.trackInitRefs = true
 			curFL.initExtraRefs = curFL.initExtraRefs[:0]
 			if !curFL.funcPos.IsValid() && initItem.Rhs != nil {
 				curFL.funcPos = initItem.Rhs.Pos()
 			}
 			val := curFL.lowerExprAs(initItem.Rhs, v.Type())
+			curFL.isTopLevelPkgInit = false
 			if v.Name() != "_" {
 				gPtr := curFL.emitGlobalAddr(v)
 				curFL.emitStore(gPtr, val, initItem.Rhs.Pos())
@@ -88,12 +90,14 @@ func (b *pkgBuilder) buildPkgInit() error {
 			}
 			allowPkgVarRead = false
 			curFL.allowPkgVarRead = false
+			curFL.isTopLevelPkgInit = true
 			curFL.trackInitRefs = true
 			curFL.initExtraRefs = curFL.initExtraRefs[:0]
 			if !curFL.funcPos.IsValid() && initItem.Rhs != nil {
 				curFL.funcPos = initItem.Rhs.Pos()
 			}
 			vals := curFL.lowerMultiExpr(initItem.Rhs, len(lhsVars))
+			curFL.isTopLevelPkgInit = false
 			for i, v := range lhsVars {
 				if v.Name() == "_" || i >= len(vals) {
 					continue

@@ -15,12 +15,15 @@ func normalizeReceiverType(receiverType string) string {
 	return typ
 }
 
-func (a *analyzeState) buildFactoryMethods() {
-	if a.isOpenIfaceWorld() || len(a.sortedSlotTargets) == 0 {
+// resolveFactoryReturnTypes transitively resolves FactoryReturnType strings
+// (including "call:<callee>" forwarding and multi-arm "|"-separated sources)
+// into a single concrete receiver type per reachable factory function.
+func (a *analyzeState) resolveFactoryReturnTypes() {
+	if a.opts.PluginHostOpenWorld {
+		a.resolvedFactoryType = nil
 		return
 	}
-	byRetType := make(map[string][]string)
-	wantedPromotedBase := make(map[string]bool)
+	raw := make(map[string]string)
 	for _, pkgPath := range a.sortedPkgPaths {
 		if !a.pkgReachable[pkgPath] {
 			continue
@@ -31,7 +34,89 @@ func (a *analyzeState) buildFactoryMethods() {
 			if fs.Sym == "" || fs.FactoryReturnType == "" || !a.funcReachable[fs.Sym] {
 				continue
 			}
-			rt := normalizeReceiverType(fs.FactoryReturnType)
+			raw[fs.Sym] = fs.FactoryReturnType
+		}
+	}
+	if len(raw) == 0 {
+		a.resolvedFactoryType = nil
+		return
+	}
+	memo := make(map[string]string, len(raw))
+	state := make(map[string]uint8, len(raw)) // 1=visiting, 2=done
+	var resolve func(sym string) string
+	resolve = func(sym string) string {
+		if state[sym] == 2 {
+			return memo[sym]
+		}
+		if state[sym] == 1 {
+			return ""
+		}
+		spec, ok := raw[sym]
+		if !ok || spec == "" {
+			return ""
+		}
+		state[sym] = 1
+		var common string
+		valid := true
+		for _, part := range strings.Split(spec, "|") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				valid = false
+				break
+			}
+			var rt string
+			if callee, isCall := strings.CutPrefix(part, "call:"); isCall {
+				rt = resolve(callee)
+			} else {
+				rt = normalizeReceiverType(part)
+			}
+			if rt == "" {
+				valid = false
+				break
+			}
+			if common == "" {
+				common = rt
+			} else if common != rt {
+				valid = false
+				break
+			}
+		}
+		state[sym] = 2
+		if valid && common != "" {
+			memo[sym] = common
+			return common
+		}
+		return ""
+	}
+	resolved := make(map[string]string, len(raw))
+	for sym := range raw {
+		if rt := resolve(sym); rt != "" {
+			resolved[sym] = rt
+		}
+	}
+	a.resolvedFactoryType = resolved
+}
+
+func (a *analyzeState) buildFactoryMethods() {
+	if a.opts.PluginHostOpenWorld || len(a.sortedSlotTargets) == 0 {
+		return
+	}
+	if a.resolvedFactoryType == nil {
+		a.resolveFactoryReturnTypes()
+	}
+	byRetType := make(map[string][]string)
+	wantedPromotedBase := make(map[string]bool)
+	for _, pkgPath := range a.sortedPkgPaths {
+		if !a.pkgReachable[pkgPath] {
+			continue
+		}
+		s := a.pkgByPath[pkgPath]
+		for i := range s.Funcs {
+			fs := &s.Funcs[i]
+			if fs.Sym == "" || !a.funcReachable[fs.Sym] {
+				continue
+			}
+			rt := a.resolvedFactoryType[fs.Sym]
 			if rt == "" {
 				continue
 			}

@@ -82,23 +82,28 @@ type analyzeState struct {
 	visTypeQueue   []string
 	visTypeHead    int
 
-	sortedSlotTargets       map[string][]string
-	visTypeGraphBuilt       bool
-	typeChildren            map[string][]string
-	unexpOnlyField          map[string]map[string]bool
-	methodEdgesByRecv       map[string][]goir.MethodTypeEdge
-	methodRecvPkg           map[string]string
-	methodsByNamedRecv      map[string][]string
-	visTypeReachable        map[string]bool
-	visUnexpMethodKeys      map[string]bool
-	visConcreteUnexpMethods map[string][]string
-	visConcreteUnexpEdges   map[string][]deferredUnexpEdge
-	visConcreteLiveMethods  map[string][]string
-	visConcreteLiveEdges    map[string][]deferredUnexpEdge
-	validImmutableGlobals   map[string]goir.ImmutableGlobalBinding
-	trace                   *maySuspendTrace
-	attrTrace               *attrTraceSet
-	diag                    *diagTrace
+	sortedSlotTargets        map[string][]string
+	visTypeGraphBuilt        bool
+	typeChildren             map[string][]string
+	unexpOnlyField           map[string]map[string]bool
+	methodEdgesByRecv        map[string][]goir.MethodTypeEdge
+	methodRecvPkg            map[string]string
+	methodsByNamedRecv       map[string][]string
+	visTypeReachable         map[string]bool
+	visUnexpMethodKeys       map[string]bool
+	visConcreteUnexpMethods  map[string][]string
+	visConcreteUnexpEdges    map[string][]deferredUnexpEdge
+	visConcreteLiveMethods   map[string][]string
+	visConcreteNoSlotMethods map[string][]string
+	visConcreteLiveEdges     map[string][]deferredUnexpEdge
+	actualDirectTypeLinks    bool
+	reachableVisibleTypes    map[string]bool
+	sealedIfaceSlots         map[string]bool
+	resolvedFactoryType      map[string]string
+	validImmutableGlobals    map[string]goir.ImmutableGlobalBinding
+	trace                    *maySuspendTrace
+	attrTrace                *attrTraceSet
+	diag                     *diagTrace
 }
 
 func runAnalyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
@@ -123,47 +128,48 @@ func runAnalyzeState(summaries []*goir.RawSummary, opts PlanOptions, trace *mayS
 			inlineSummaries: make(map[string]goir.FuncSummary),
 			pkgSliceHash:    make(map[string][32]byte, len(summaries)),
 		},
-		pkgByPath:               make(map[string]*goir.RawSummary, len(summaries)),
-		pkgSeedAll:              make(map[string]bool),
-		pkgSkipCrossInline:      make(map[string]bool),
-		pkgSuppressLoopPreempt:  make(map[string]bool),
-		requestedSharedStd:      make(map[string]bool, len(opts.KeepAllSafeStd)),
-		effectiveSharedStd:      make(map[string]bool, len(opts.KeepAllSafeStd)),
-		funcBySym:               make(map[string]funcRecord, totalFuncs),
-		defToInitStmt:           make(map[string][]initStmtKey),
-		symRefsPkg:              make(map[string][]string),
-		importersOf:             make(map[string][]string),
-		inImportGraph:           make(map[string]bool, len(summaries)),
-		pkgReachable:            make(map[string]bool, len(summaries)),
-		pkgInitReachable:        make(map[string]bool, len(summaries)),
-		initStmtLive:            make(map[string][]bool, len(summaries)),
-		symReachable:            make(map[string]bool, totalFuncs),
-		funcReachable:           make(map[string]bool, totalFuncs),
-		slotCalled:              make(map[string]bool),
-		liveBoxedBySlot:         make(map[string]map[string]struct{}),
-		liveBoxedByMethodKey:    make(map[string]map[string]struct{}),
-		pkgMethodsByKey:         make(map[string]map[string][]string, len(summaries)),
-		liveMethodNames:         make(map[string]bool),
-		ifaceMethodSets:         make(map[string][]string),
-		qualSlotsByBare:         make(map[string][]string),
-		liveRecvSlots:           make(map[string]map[string]recvSlotTarget),
-		slotNoDevirt:            make(map[string]bool),
-		slotHasEmbeddedDeleg:    make(map[string]bool),
-		slotDelegations:         make(map[string]map[string]struct{}),
-		slotMaySusp:             make(map[string]bool),
-		slotSPBits:              make(map[string]uint8),
-		allMTActivated:          opts.PluginHostOpenWorld,
-		openMTActivated:         opts.PluginHostOpenWorld,
-		openLiveMTActivated:     opts.PluginHostOpenWorld,
-		methodMetaActivated:     opts.PluginHostOpenWorld,
-		visTypeReachable:        make(map[string]bool),
-		visUnexpMethodKeys:      make(map[string]bool),
-		visConcreteUnexpMethods: make(map[string][]string),
-		visConcreteLiveMethods:  make(map[string][]string),
-		rtSeeded:                make(map[string]bool, 16),
-		trace:                   trace,
-		attrTrace:               attrTrace,
-		diag:                    diag,
+		pkgByPath:                make(map[string]*goir.RawSummary, len(summaries)),
+		pkgSeedAll:               make(map[string]bool),
+		pkgSkipCrossInline:       make(map[string]bool),
+		pkgSuppressLoopPreempt:   make(map[string]bool),
+		requestedSharedStd:       make(map[string]bool, len(opts.KeepAllSafeStd)),
+		effectiveSharedStd:       make(map[string]bool, len(opts.KeepAllSafeStd)),
+		funcBySym:                make(map[string]funcRecord, totalFuncs),
+		defToInitStmt:            make(map[string][]initStmtKey),
+		symRefsPkg:               make(map[string][]string),
+		importersOf:              make(map[string][]string),
+		inImportGraph:            make(map[string]bool, len(summaries)),
+		pkgReachable:             make(map[string]bool, len(summaries)),
+		pkgInitReachable:         make(map[string]bool, len(summaries)),
+		initStmtLive:             make(map[string][]bool, len(summaries)),
+		symReachable:             make(map[string]bool, totalFuncs),
+		funcReachable:            make(map[string]bool, totalFuncs),
+		slotCalled:               make(map[string]bool),
+		liveBoxedBySlot:          make(map[string]map[string]struct{}),
+		liveBoxedByMethodKey:     make(map[string]map[string]struct{}),
+		pkgMethodsByKey:          make(map[string]map[string][]string, len(summaries)),
+		liveMethodNames:          make(map[string]bool),
+		ifaceMethodSets:          make(map[string][]string),
+		qualSlotsByBare:          make(map[string][]string),
+		liveRecvSlots:            make(map[string]map[string]recvSlotTarget),
+		slotNoDevirt:             make(map[string]bool),
+		slotHasEmbeddedDeleg:     make(map[string]bool),
+		slotDelegations:          make(map[string]map[string]struct{}),
+		slotMaySusp:              make(map[string]bool),
+		slotSPBits:               make(map[string]uint8),
+		allMTActivated:           opts.PluginHostOpenWorld,
+		openMTActivated:          opts.PluginHostOpenWorld,
+		openLiveMTActivated:      opts.PluginHostOpenWorld,
+		methodMetaActivated:      opts.PluginHostOpenWorld,
+		visTypeReachable:         make(map[string]bool),
+		visUnexpMethodKeys:       make(map[string]bool),
+		visConcreteUnexpMethods:  make(map[string][]string),
+		visConcreteLiveMethods:   make(map[string][]string),
+		visConcreteNoSlotMethods: make(map[string][]string),
+		rtSeeded:                 make(map[string]bool, 16),
+		trace:                    trace,
+		attrTrace:                attrTrace,
+		diag:                     diag,
 	}
 
 	a.indexSummaries(summaries)
@@ -187,10 +193,12 @@ func runAnalyzeState(summaries []*goir.RawSummary, opts PlanOptions, trace *mayS
 		a.drainWorklists()
 		a.finalizeSortedSlotTargets()
 	}
+	a.resolveFactoryReturnTypes()
 	a.propagateCallFacts()
 	if a.seedSuspendRuntimeRootsIfNeeded() {
 		a.drainWorklists()
 		a.finalizeSortedSlotTargets()
+		a.resolveFactoryReturnTypes()
 		a.propagateCallFacts()
 	}
 	a.buildIfaceSlots()
@@ -674,7 +682,7 @@ func (a *analyzeState) drainWorklists() {
 				a.recordFuncBoxedImpls(rec.pkgPath, s, fs)
 			}
 			for _, callee := range fs.DirectCalls {
-				if a.shouldDeferMakeMethodVal(rec.pkgPath, callee) {
+				if a.shouldDeferMakeMethodVal(rec.pkgPath, sym, callee) {
 					continue
 				}
 				a.checkBlockingNativeCallee(rec.pkgPath, callee)

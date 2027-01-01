@@ -263,12 +263,11 @@ func meetEscape(a, b EscapeSummary) EscapeSummary {
 }
 
 func (a *analyzeState) buildIfaceSlots() {
-	if a.isOpenIfaceWorld() {
-		// Open-world plugin hosts and dynamic interface method registrations
-		// forbid unconditional monomorphic/bimorphic devirtualization and
-		// closed-world interface escape specialization.
+	if a.opts.PluginHostOpenWorld {
+		// Open-world plugin hosts forbid closed-world interface slot facts.
 		return
 	}
+	dynIfaceOpen := a.pf.caps.UsesDynamicIfaceMethod
 	slotSet := make(map[string]struct{}, len(a.sortedSlotTargets)+len(a.slotHasEmbeddedDeleg)+len(a.slotCalled))
 	for sl := range a.sortedSlotTargets {
 		slotSet[sl] = struct{}{}
@@ -280,6 +279,9 @@ func (a *analyzeState) buildIfaceSlots() {
 		slotSet[sl] = struct{}{}
 	}
 	for sl := range slotSet {
+		if dynIfaceOpen && !a.sealedIfaceSlots[sl] {
+			continue
+		}
 		targets := a.sortedSlotTargets[sl]
 		hasDeleg := a.slotHasEmbeddedDeleg[sl]
 		if len(targets) == 0 && !hasDeleg {
@@ -291,7 +293,7 @@ func (a *analyzeState) buildIfaceSlots() {
 			continue
 		}
 		var sf IfaceSlotFacts
-		if !a.slotNoDevirt[sl] {
+		if !dynIfaceOpen && !a.slotNoDevirt[sl] {
 			switch len(targets) {
 			case 1:
 				sf.monoTarget = targets[0]
@@ -328,7 +330,7 @@ func (a *analyzeState) buildIfaceSlots() {
 		sf.noSafepoint = !anySP
 		sf.noPanic = !anyPanic
 		sf.noRecover = !anyRecover
-		if !hasDeleg && len(targets) > 0 {
+		if !dynIfaceOpen && !hasDeleg && len(targets) > 0 {
 			esc := a.pf.Func(targets[0]).Escape()
 			for i := 1; i < len(targets) && esc.Known(); i++ {
 				esc = meetEscape(esc, a.pf.Func(targets[i]).Escape())

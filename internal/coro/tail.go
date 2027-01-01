@@ -27,7 +27,7 @@ func isEffGateMutexSym(sym string) bool {
 // Stage 4 devirtualization/const-folding eliminated all suspend sites AND dead
 // reflection-retained methods whose IPA facts remain conservatively true).
 func computePostOptLocalMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, liveSet map[string]bool) map[string]bool {
-	if pkg == nil || facts == nil || facts.UsesDynamicIfaceMethod() {
+	if pkg == nil || facts == nil || facts.ProgramCaps().PluginHostOpenWorld {
 		return nil
 	}
 	pkgPath := pkg.PkgPath()

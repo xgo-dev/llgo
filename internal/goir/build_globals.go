@@ -278,6 +278,9 @@ func (b *pkgBuilder) collectTopLevelInstances() {
 		return cmp.Compare(a.Name, c.Name)
 	})
 	for _, id := range idents {
+		if b.staticIface.shapedCallIdents[id] {
+			continue
+		}
 		inst := b.info.Instances[id]
 		fn, ok := b.info.Uses[id].(*gotypes.Func)
 		if !ok || fn == nil {

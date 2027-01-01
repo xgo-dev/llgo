@@ -96,6 +96,13 @@ func (s *parametricEffectSolver) initSeeds(loopsNoSusp []bool) {
 	tr := s.trace
 
 	for si, sl := range cr.calledSlots {
+		if !cr.slotClosedUnderDynIface[si] {
+			s.slotMay[si] = true
+			if tr != nil {
+				tr.recordSlotEdge(sl, "open-or-shared-iface:"+sl, "")
+			}
+			continue
+		}
 		targets := a.sortedSlotTargets[sl]
 		if len(targets) == 0 && !a.slotHasEmbeddedDeleg[sl] && a.anyMissingReach {
 			s.slotMay[si] = true
@@ -160,18 +167,28 @@ func (s *parametricEffectSolver) initSeeds(loopsNoSusp []bool) {
 		}
 
 		for _, c := range fs.DirectCalls {
-			if c == "" || isPureStdIntrinsic(c) || goir.IsNoReturnTrapSym(c) {
+			if c == "" || isPureStdIntrinsic(c) || goir.IsNoReturnTrapSym(c) || a.shouldDeferMakeMethodVal(rec.pkgPath, fs.Sym, c) {
 				continue
 			}
 			if _, ok := cr.funcID[c]; !ok && !isArchSIMDIntrinsic(c) {
 				s.setBase(uid, "unknown-callee:"+c, "")
 			}
 		}
+		sOnly := cr.specialIfaceSlot[uid]
 		for _, sl := range fs.IfaceCallSlots {
-			if sl == "" {
+			if sl == "" || sOnly[sl] {
 				continue
 			}
 			if _, closed, reason := cr.resolveIfaceSlot(uid, sl); !closed {
+				s.setBase(uid, reason, "")
+			}
+		}
+		for _, gic := range fs.GlobalIfaceCalls {
+			rg := cr.resolveGlobalIfaceCall(uid, gic)
+			if rg.kind == globalIfaceNil || rg.kind == globalIfaceConcrete {
+				continue
+			}
+			if _, closed, reason := cr.resolveIfaceSlot(uid, rg.slotKey); !closed {
 				s.setBase(uid, reason, "")
 			}
 		}

@@ -18,7 +18,7 @@ var (
 	errCorruptPlan  = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 33
+const planCodecVersion uint32 = 34
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a two-envelope binary format: a compact summary envelope (header flags,
@@ -156,6 +156,12 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	for _, k := range ssrKeys {
 		dw.WriteInternedString(k)
 		dw.WriteInternedStrings(p.slotSuspRecvs[k])
+	}
+	safeKeys := slices.Sorted(maps.Keys(p.slotSafeRecvs))
+	dw.WriteCount(len(safeKeys))
+	for _, k := range safeKeys {
+		dw.WriteInternedString(k)
+		dw.WriteInternedStrings(p.slotSafeRecvs[k])
 	}
 	fcKeys := slices.Sorted(maps.Keys(p.factoryClosures))
 	dw.WriteCount(len(fcKeys))
@@ -463,6 +469,17 @@ func (p *ProgramFacts) decodeDetails() error {
 				break
 			}
 			p.slotSuspRecvs[k] = recvs
+		}
+	}
+	if nSafe := r.ReadCountMin(2); r.Err() == nil && nSafe > 0 {
+		p.slotSafeRecvs = make(map[string][]string, nSafe)
+		for range nSafe {
+			k := r.ReadInternedString()
+			recvs := r.ReadInternedStrings()
+			if r.Err() != nil {
+				break
+			}
+			p.slotSafeRecvs[k] = recvs
 		}
 	}
 	if nFC := r.ReadCountMin(2); r.Err() == nil && nFC > 0 {

@@ -95,9 +95,7 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 	if instBase != nil {
 		if id, ok := instBase.(*ast.Ident); ok {
 			if fn, ok := fl.b.info.Uses[id].(*gotypes.Func); ok && fn != nil {
-				sym, sig := fl.resolveFuncRef(id, fn)
-				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
-				return fl.emitCallToFuncObj(fn, sym, sig, args, call.Pos())
+				return fl.lowerDirectFuncCall(id, fn, call, false)
 			}
 		}
 		if selExpr, ok := instBase.(*ast.SelectorExpr); ok {
@@ -106,9 +104,7 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 					return res
 				}
 			} else if fn, ok := fl.b.info.Uses[selExpr.Sel].(*gotypes.Func); ok && fn != nil {
-				sym, sig := fl.resolveFuncRef(selExpr.Sel, fn)
-				args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), false, call.Pos())
-				return fl.emitCallToFuncObj(fn, sym, sig, args, call.Pos())
+				return fl.lowerDirectFuncCall(selExpr.Sel, fn, call, false)
 			}
 		}
 	}
@@ -116,13 +112,7 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 	// 5. Direct package-level function call (f(args...)).
 	if id, ok := funExpr.(*ast.Ident); ok {
 		if fn, ok := fl.b.info.Uses[id].(*gotypes.Func); ok && fn != nil {
-			sym, sig := fl.resolveFuncRef(id, fn)
-			if res, handled := fl.tryLowerRawCFuncPtrCall(fn, sig, call); handled {
-				return res
-			}
-			cVar := fl.isCVariadicFunc(fn)
-			args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), cVar, call.Pos())
-			return fl.emitCallToFuncObj(fn, sym, sig, args, call.Pos())
+			return fl.lowerDirectFuncCall(id, fn, call, true)
 		}
 	}
 
@@ -133,13 +123,7 @@ func (fl *funcLowerer) lowerCallExpr(call *ast.CallExpr) []int {
 				return res
 			}
 		} else if fn, ok := fl.b.info.Uses[selExpr.Sel].(*gotypes.Func); ok && fn != nil {
-			sym, sig := fl.resolveFuncRef(selExpr.Sel, fn)
-			if res, handled := fl.tryLowerRawCFuncPtrCall(fn, sig, call); handled {
-				return res
-			}
-			cVar := fl.isCVariadicFunc(fn)
-			args := fl.lowerCallArgs(sig, call.Args, call.Ellipsis.IsValid(), cVar, call.Pos())
-			return fl.emitCallToFuncObj(fn, sym, sig, args, call.Pos())
+			return fl.lowerDirectFuncCall(selExpr.Sel, fn, call, true)
 		}
 	}
 

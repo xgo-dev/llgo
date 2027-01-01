@@ -387,7 +387,7 @@ func (s *safepointSolver) stepFactoryCallSite(uid int, fc goir.FactoryCallSite) 
 // metadata needed by ipa.ValueMaySuspend so coro call-site classification
 // matches IPA's parametric MaySuspend solver identically.
 func (a *analyzeState) publishParametricFacts(cr *callResolution, suspRes parametricEffectResult) {
-	if a.isOpenIfaceWorld() || a.anyMissingReach {
+	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
 		return
 	}
 	neededSuspSlots := make(map[string]bool)
@@ -511,10 +511,16 @@ func (a *analyzeState) publishParametricFacts(cr *callResolution, suspRes parame
 	}
 	for sl := range neededSuspSlots {
 		var recvs []string
+		var safeRecvs []string
 		ref := paramIfaceSlotRef{slotKey: sl, viaTypeAssert: true}
+		refDirect := paramIfaceSlotRef{slotKey: sl, viaTypeAssert: false}
 		for recv := range a.liveRecvSlots {
 			if eff, _, _ := cr.ifaceSlotHasEffectForRecv(ref, recv, suspRes.may, suspRes.slotMay); eff {
 				recvs = append(recvs, recv)
+			} else if !a.pf.closedTypeDomain {
+				if effDir, _, _ := cr.ifaceSlotHasEffectForRecv(refDirect, recv, suspRes.may, suspRes.slotMay); !effDir {
+					safeRecvs = append(safeRecvs, recv)
+				}
 			}
 		}
 		slices.Sort(recvs)
@@ -522,5 +528,12 @@ func (a *analyzeState) publishParametricFacts(cr *callResolution, suspRes parame
 			a.pf.slotSuspRecvs = make(map[string][]string)
 		}
 		a.pf.slotSuspRecvs[sl] = recvs
+		if len(safeRecvs) > 0 {
+			slices.Sort(safeRecvs)
+			if a.pf.slotSafeRecvs == nil {
+				a.pf.slotSafeRecvs = make(map[string][]string)
+			}
+			a.pf.slotSafeRecvs[sl] = safeRecvs
+		}
 	}
 }
