@@ -480,55 +480,39 @@ static int bt_queue_recv(void *h, void *item, uint32_t block_time_ms) {
  * walks the radio slot table.  The BT controller's interrupt handler is
  * registered into a free slot of that same table (the WiFi blob occupies its
  * own slots), and enable/disable toggle the slot's bit in the mask. */
-static uint32_t s_bt_irq_used_mask;
+extern int espradio_s3_bt_isr_alloc(uint32_t source, void (*fn)(void *), void *arg, uint32_t *out_inum);
+extern void espradio_s3_bt_isr_free(uint32_t inum);
+extern void espradio_s3_bt_isr_enable(uint32_t inum, int enable);
 
 static int bt_interrupt_alloc(int cpu_id, int source, bt_intr_handler_t handler, void *arg, void **ret_handle) {
     (void)cpu_id;
-    (void)source;
-    uint32_t busy = s_bt_irq_used_mask | espradio_wifi_isr_slots() | espradio_wifi_isr_installed();
-    uint32_t slot = 0;
-    for (uint32_t cand = 16u; cand < 32u; cand++) {
-        if (!(busy & (1u << cand))) {
-            slot = cand;
-            break;
-        }
+    uint32_t inum = 0;
+    int rc = espradio_s3_bt_isr_alloc((uint32_t)source, (void (*)(void *))handler, arg, &inum);
+    if (rc != 0) {
+        return rc;
     }
-    if (slot == 0u) {
-        return ESP_ERR_NO_MEM;
-    }
-    s_bt_irq_used_mask |= (1u << slot);
-    espradio_set_isr((int32_t)slot, (void *)handler, arg);
-    espradio_mark_wifi_isr_slot((int32_t)slot);
-    espradio_mark_bt_isr_slot((int32_t)slot);
     if (ret_handle) {
-        *ret_handle = (void *)(uintptr_t)slot;
+        *ret_handle = (void *)(uintptr_t)inum;
     }
     return ESP_OK;
 }
 
 static int bt_interrupt_free(void *handle) {
-    uint32_t slot = (uint32_t)(uintptr_t)handle;
-    if (slot < 16u || slot >= 32u) return ESP_ERR_INVALID_ARG;
-    espradio_clear_wifi_isr_slot((int32_t)slot);
-    espradio_clear_bt_isr_slot((int32_t)slot);
-    espradio_set_isr((int32_t)slot, NULL, NULL);
-    s_bt_irq_used_mask &= ~(1u << slot);
+    uint32_t inum = (uint32_t)(uintptr_t)handle;
+    if (inum < 19u || inum > 21u) return ESP_ERR_INVALID_ARG;
+    espradio_s3_bt_isr_free(inum);
     return ESP_OK;
 }
 
 static int bt_interrupt_enable(void *handle) {
-    uint32_t slot = (uint32_t)(uintptr_t)handle;
-    if (slot >= 16u && slot < 32u) {
-        espradio_mark_wifi_isr_slot((int32_t)slot);
-    }
+    uint32_t inum = (uint32_t)(uintptr_t)handle;
+    espradio_s3_bt_isr_enable(inum, 1);
     return ESP_OK;
 }
 
 static int bt_interrupt_disable(void *handle) {
-    uint32_t slot = (uint32_t)(uintptr_t)handle;
-    if (slot >= 16u && slot < 32u) {
-        espradio_clear_wifi_isr_slot((int32_t)slot);
-    }
+    uint32_t inum = (uint32_t)(uintptr_t)handle;
+    espradio_s3_bt_isr_enable(inum, 0);
     return ESP_OK;
 }
 
@@ -680,13 +664,14 @@ static struct btdm_osi_funcs_t s_osi_funcs;
 static esp_bt_controller_status_t s_bt_status = ESP_BT_CONTROLLER_STATUS_IDLE;
 
 static void bt_hw_power_and_clock_on(void) {
-    /* Power up BT digital domain and release isolation. */
+    /* Power up the BT digital domain and release isolation. */
     REG32(S3_RTC_DIG_PWC_REG) &= ~S3_DIG_PWC_BT_FORCE_PD;
     REG32(S3_RTC_DIG_ISO_REG) &= ~(S3_DIG_ISO_FORCE_OFF | S3_DIG_ISO_BT_FORCE_ISO);
-    /* Ensure common WiFi/BT clocks are enabled via shared HAL. */
+    /* Shared WiFi/BT modem power-up (settle delay, full modem reset pulse,
+     * common clocks), matching IDF esp_bt_power_domain_on(). */
     espradio_hal_init_clocks_go();
     REG32(S3_WIFI_CLK_EN_REG) |= S3_BT_CLK_EN_MASK;
-    /* Pulse BT peripheral resets cleanly. */
+    /* periph_module_reset(PERIPH_BT_MODULE) equivalent: BT BB/MAC/LP resets. */
     REG32(S3_WIFI_RST_EN_REG) |= S3_BT_RST_MASK;
     __asm__ volatile("memw" ::: "memory");
     REG32(S3_WIFI_RST_EN_REG) &= ~S3_BT_RST_MASK;

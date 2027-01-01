@@ -31,6 +31,8 @@
 #define S3_HAL_WIFI_RST_MASK ((1u << 0) | (1u << 1) | (1u << 2))
 #define S3_HAL_WIFI_MAC_RST  (1u << 2)
 
+extern void ets_delay_us(uint32_t us);
+
 /* Interrupt masking on Xtensa: raise PS.INTLEVEL to 15 and return the old PS. */
 uint32_t espradio_c3_int_disable(void) {
     uint32_t prev;
@@ -60,9 +62,18 @@ void espradio_hal_init_clocks_go(void) {
     uint32_t s = espradio_c3_int_disable();
     uint32_t next = ++s_hal_wifi_clock_refcnt;
     if (next == 1u) {
+        /* Match IDF esp_wifi_bt_power_domain_on(): the modem domain needs
+         * settle time after power-down is released, and the full modem reset
+         * field (WiFi BB/FE/MAC plus BT BB/MAC/LP) must be pulsed. Without
+         * this the BT baseband never raises a radio event even though the
+         * HCI command path succeeds. */
         REG32(S3_RTC_DIG_PWC_REG) &= ~S3_DIG_PWC_WIFI_FORCE_PD;
-        REG32(S3_WIFI_RST_EN_REG) |= S3_HAL_WIFI_RST_MASK;
-        REG32(S3_WIFI_RST_EN_REG) &= ~S3_HAL_WIFI_RST_MASK;
+        ets_delay_us(10);
+        REG32(S3_WIFI_CLK_EN_REG) |= 0x78078Fu; /* SYSTEM_WIFI_CLK_WIFI_BT_COMMON_M */
+        REG32(S3_WIFI_RST_EN_REG) |= S3_MODEM_RESET_FIELD_WHEN_PU;
+        __asm__ volatile("memw" ::: "memory");
+        REG32(S3_WIFI_RST_EN_REG) &= ~S3_MODEM_RESET_FIELD_WHEN_PU;
+        __asm__ volatile("memw" ::: "memory");
         REG32(S3_RTC_DIG_ISO_REG) &= ~S3_DIG_ISO_WIFI_FORCE_ISO;
         REG32(S3_WIFI_CLK_EN_REG) |= S3_HAL_WIFI_CLK_EN;
         __asm__ volatile("memw" ::: "memory");

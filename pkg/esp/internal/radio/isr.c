@@ -206,6 +206,19 @@ __attribute__((weak))
 void espradio_wifi_isr_post_mask(void) {}
 
 static volatile uint32_t s_wifi_isr_count;
+void espradio_invoke_isr_slot(int n) {
+    if (n < 0 || n >= 32) return;
+    void (*fn)(void *) = s_isr_fn[n];
+    void *arg = s_isr_arg[n];
+    if (!fn) return;
+    uint32_t prev = s_in_isr;
+    s_in_isr = 1u;
+    ESPRADIO_MEMORY_BARRIER();
+    fn(arg);
+    ESPRADIO_MEMORY_BARRIER();
+    s_in_isr = prev;
+}
+
 void espradio_call_wifi_isr(void) {
     s_wifi_isr_count++;
     s_in_isr = 1;

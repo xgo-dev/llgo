@@ -476,6 +476,13 @@ _window_underflow12:
 
     .org _vector_table + 0x180
 _level2_vector:
+    j llgo_s3_level2_vector
+
+// Default level-2 target: the radio package overrides it with the hardware
+// BT ISR entry when it is linked in.
+    .weak llgo_s3_level2_vector
+    .type llgo_s3_level2_vector,@function
+llgo_s3_level2_vector:
     j _trap_halt
 
     .org _vector_table + 0x1C0
