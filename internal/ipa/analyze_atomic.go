@@ -384,6 +384,9 @@ func (a *analyzeState) computeMayAtomic(
 			}
 		}
 	}
+	if a.diag != nil {
+		a.recordAtomicDiag(reachFuncs, funcID, calledSlots, slotID, slotDelegIDs, funcSigIdx, sigIdxByKey, mayAt, pairs)
+	}
 	return mayAt[:numFuncs], mayAt[sigBase : sigBase+len(funcSigIdx.sigs)]
 }
 

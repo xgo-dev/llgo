@@ -56,7 +56,7 @@ type StageDurations struct {
 	Link           time.Duration
 	Total          time.Duration
 
-	// GoIR materialization, action setup and IPC outside Stages 4–6.
+	// GoIR materialization, action setup and IPC outside midend and lowering.
 	CodegenOverhead time.Duration
 }
 
@@ -134,6 +134,18 @@ func (d *Driver) compilerAPI() compiler.Compiler {
 		return d.compiler
 	}
 	return &compiler.Local{Backend: d.backend}
+}
+
+func (d *Driver) isExecCompiler() bool {
+	switch c := d.compiler.(type) {
+	case *compiler.Exec:
+		return true
+	case *recordingCompiler:
+		_, ok := c.Compiler.(*compiler.Exec)
+		return ok
+	default:
+		return false
+	}
 }
 
 var _ build.Driver = (*Driver)(nil)
@@ -316,6 +328,16 @@ func (d *Driver) buildWithGraph(
 	ctx context.Context,
 	cfg build.Config,
 	preloaded *packages.Graph,
+	patterns ...string,
+) (*build.Result, *BuildMetrics, error) {
+	return d.buildWithGraphAndDiag(ctx, cfg, preloaded, nil, patterns...)
+}
+
+func (d *Driver) buildWithGraphAndDiag(
+	ctx context.Context,
+	cfg build.Config,
+	preloaded *packages.Graph,
+	diagReq *buildDiagRequest,
 	patterns ...string,
 ) (*build.Result, *BuildMetrics, error) {
 	if d == nil || d.closed.Load() {
@@ -672,6 +694,11 @@ func (d *Driver) buildWithGraph(
 	}
 	linkKey := LinkKey(linkCfgDigest, inputDigests)
 	pkgRefs = nil
+	if diagReq != nil {
+		if derr := d.populateBuildDiag(ctx, cfg, prepared, diskCache, diskWriter, sched.maxWorkers, diagReq); derr != nil {
+			return nil, metrics, derr
+		}
+	}
 	releasePreparedForLink(prepared)
 	diskWriter.Go(func() { _ = d.statIndex.SaveFile(statIndexPath) })
 

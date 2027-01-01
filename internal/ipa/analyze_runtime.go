@@ -55,6 +55,9 @@ func (a *analyzeState) seedRuntimeGroup(tag string, syms []string) bool {
 			continue
 		}
 		a.markFuncReachable(sym)
+		if a.diag != nil {
+			a.diag.recordRuntimeSeed(tag, sym)
+		}
 		added = true
 	}
 	return added

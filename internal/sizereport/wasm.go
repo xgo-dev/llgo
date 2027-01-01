@@ -242,6 +242,10 @@ func readWasmSizeBytes(r io.Reader, size int64) ([]byte, error) {
 }
 
 func collectWasmSize(path string, raw []byte, pkgs []Package, level string, strippedNames map[uint32]string) (*Report, error) {
+	return collectWasmSizeWithDetails(path, raw, pkgs, level, strippedNames, false)
+}
+
+func collectWasmSizeWithDetails(path string, raw []byte, pkgs []Package, level string, strippedNames map[uint32]string, includeDetails bool) (*Report, error) {
 	if len(raw) < 8 || !bytes.Equal(raw[:8], []byte{0, 'a', 's', 'm', 1, 0, 0, 0}) {
 		return nil, fmt.Errorf("invalid WebAssembly header")
 	}
@@ -363,21 +367,29 @@ func collectWasmSize(path string, raw []byte, pkgs []Package, level string, stri
 			return nil, err
 		}
 	}
+	var symAcc *symAccumulator
 	if payload, ok := sections[10]; ok {
 		sub := wasmSizeReader{data: payload}
 		count := sub.uint(32)
 		res := newNameResolver(level, pkgs)
+		if includeDetails {
+			symAcc = newSymAccumulator(res)
+		}
 		for i := uint64(0); i < count && sub.err == nil; i++ {
 			size := sub.uint(32)
 			sub.take(size)
 			name := "(unknown code)"
 			index := importedFunctions + i
-			if n := functionName(index); n != "" {
-				name = res.resolve(n)
+			rawName := functionName(index)
+			if rawName != "" {
+				name = res.resolve(rawName)
 			} else if level == LevelFull {
 				name = fmt.Sprintf("(unknown function %d)", index)
 			}
 			report.add(name, sectionText, size)
+			if symAcc != nil && rawName != "" {
+				symAcc.add(rawName, "code", CatText, size)
+			}
 		}
 		if err := sub.done(); err != nil {
 			return nil, err
@@ -408,5 +420,33 @@ func collectWasmSize(path string, raw []byte, pkgs []Package, level string, stri
 	// Every other byte (header, section/vector/body lengths, imports, types,
 	// globals, etc.) remains visible instead of disappearing into Flash totals.
 	w.StructureBytes = uint64(len(raw)) - w.CustomBytes - report.Total.Code - report.Total.Data
+	if includeDetails {
+		allSecs := make([]Section, 0, len(w.Sections))
+		for _, ws := range w.Sections {
+			if ws.Size == 0 {
+				continue
+			}
+			cat := CatOther
+			alloc := false
+			switch ws.ID {
+			case 10:
+				cat, alloc = CatText, true
+			case 11:
+				cat, alloc = CatData, true
+			case 0:
+				cat = classifySectionCategory(ws.Name, "", sectionUnknown, false)
+			}
+			allSecs = append(allSecs, Section{
+				Name:     ws.Name,
+				Category: cat,
+				Size:     ws.Size,
+				Alloc:    alloc,
+			})
+		}
+		report.Sections = sortSections(allSecs)
+		if symAcc != nil {
+			report.Symbols = symAcc.sorted()
+		}
+	}
 	return report, nil
 }

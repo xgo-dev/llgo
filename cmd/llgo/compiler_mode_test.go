@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -180,4 +181,62 @@ func main() {
 		write(t, "main_test.go", "package main\nimport \"testing\"\nfunc TestB(t *testing.T){ t.Log(42) }\n")
 		check("test", "exec", "-count=1", "-metrics")
 	})
+}
+
+func TestOverlaySingleFileIncrementalBuild(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("native CLI link and run test requires a Unix host")
+	}
+	if _, err := exec.LookPath("clang"); err != nil {
+		t.Skip("clang not available on PATH")
+	}
+	llgo := filepath.Join(t.TempDir(), "llgo")
+	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", llgo, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build llgo: %v\n%s", err, out)
+	}
+
+	dir := t.TempDir()
+	cache := filepath.Join(t.TempDir(), "cache")
+	bin := filepath.Join(t.TempDir(), "app")
+	if err := os.MkdirAll(filepath.Join(dir, "dep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mainSrc := "package main\nimport \"example.com/ovcli/dep\"\nfunc main() { println(dep.Val()) }\n"
+	write("go.mod", "module example.com/ovcli\n\ngo 1.24\n")
+	write("dep/dep.go", "package dep\nfunc Val() string { return \"v1\" }\n")
+	write("main.go", mainSrc)
+
+	run := func(extra ...string) string {
+		t.Helper()
+		args := append([]string{"build", "-v", "-O2", "-cache-dir=" + cache, "-o", bin}, extra...)
+		args = append(args, ".")
+		cmd := exec.CommandContext(t.Context(), llgo, args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("llgo %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+
+	_ = run()
+
+	touched := filepath.Join(t.TempDir(), "main_touched.go")
+	if err := os.WriteFile(touched, []byte(mainSrc+"// 1-line comment\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ovPath := filepath.Join(dir, "overlay.json")
+	if err := os.WriteFile(ovPath, []byte(fmt.Sprintf(`{"Replace": {"main.go": %q}}`, touched)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	log := run("-overlay=" + ovPath)
+	if !strings.Contains(log, "pkgs_stage2=1 ") {
+		t.Fatalf("expected 1-comment -overlay edit to rebuild strictly 1 package, got:\n%s", log)
+	}
 }

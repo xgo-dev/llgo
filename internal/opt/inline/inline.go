@@ -494,7 +494,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		callLine := int64(callVal.Loc().Line)
 		budget := budgetForSite(caller.Sym(), callLine, callee, loopDepth, crossPkg, isThinWrapperCall)
 		if opts.OptimizeSize {
-			budget = sizeInlineSiteBudget(caller, callVal, callee, sizeInfo, crossPkg, localCallCount[callee.Sym()], loopDepth, budget, facts)
+			budget = sizeInlineSiteBudget(caller, callVal, argOffset, callee, sizeInfo, crossPkg, localCallCount[callee.Sym()], loopDepth, budget, facts)
 		}
 		if cost < 0 || cost > budget {
 			return false

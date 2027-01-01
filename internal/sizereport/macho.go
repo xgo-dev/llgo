@@ -35,20 +35,20 @@ const (
 	machoNSect = 0x0e // N_SECT: defined in section n_sect
 )
 
-func collectMachOSize(path string, pkgs []Package, level string) (*Report, error) {
+func collectMachOSize(path string, pkgs []Package, level string, includeDetails bool) (*Report, error) {
 	f, err := macho.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading Mach-O size: %w", err)
 	}
 	defer f.Close()
-	report := buildMachOSizeReport(path, f, pkgs, level)
+	report := buildMachOSizeReport(path, f, pkgs, level, includeDetails)
 	if report == nil || len(report.Modules) == 0 {
 		return nil, fmt.Errorf("size report: no allocatable sections found in %s", path)
 	}
 	return report, nil
 }
 
-func collectMachOFatSize(path string, pkgs []Package, level string) (*Report, error) {
+func collectMachOFatSize(path string, pkgs []Package, level string, includeDetails bool) (*Report, error) {
 	// Java class files share 0xcafebabe with universal Mach-O, placing a major
 	// class version (>= 45) where Mach-O stores nfat_arch.
 	if fh, err := os.Open(path); err == nil {
@@ -71,7 +71,7 @@ func collectMachOFatSize(path string, pkgs []Package, level string) (*Report, er
 		return nil, fmt.Errorf("size report: empty universal Mach-O %s", path)
 	}
 	f := selectFatArch(fat.Arches)
-	report := buildMachOSizeReport(path, f, pkgs, level)
+	report := buildMachOSizeReport(path, f, pkgs, level, includeDetails)
 	if report == nil || len(report.Modules) == 0 {
 		return nil, fmt.Errorf("size report: no allocatable sections found in %s", path)
 	}
@@ -117,6 +117,7 @@ func machoSectionKind(sec *macho.Section) sectionKind {
 		ln := strings.ToLower(sec.Name)
 		if strings.Contains(ln, "unwind") || strings.Contains(ln, "eh_frame") ||
 			strings.Contains(ln, "except_tab") || strings.Contains(ln, "pclntab") ||
+			strings.Contains(ln, "llgo_pcln") ||
 			strings.Contains(ln, "typelink") || strings.Contains(ln, "itablink") {
 			return sectionROData
 		}
@@ -124,23 +125,54 @@ func machoSectionKind(sec *macho.Section) sectionKind {
 	return classifySection(sec.Name, sec.Seg)
 }
 
-func buildMachOSizeReport(path string, f *macho.File, pkgs []Package, level string) *Report {
+func buildMachOSizeReport(path string, f *macho.File, pkgs []Package, level string, includeDetails bool) *Report {
 	data := &readelfData{
 		sections: make(map[int]*sectionInfo),
 		symbols:  make(map[int][]symbolInfo),
 	}
+	var allSecs []Section
 	for i, sec := range f.Sections {
+		if sec == nil || sec.Size == 0 {
+			continue
+		}
 		kind := machoSectionKind(sec)
-		if kind == sectionUnknown || sec.Size == 0 {
+		isDebug := sec.Seg == "__DWARF" || sec.Flags&machoAttrDebug != 0
+		cat := classifySectionCategory(sec.Name, sec.Seg, kind, isDebug)
+		if includeDetails {
+			allSecs = append(allSecs, Section{
+				Segment:  sec.Seg,
+				Name:     sec.Name,
+				Category: cat,
+				Size:     sec.Size,
+				Alloc:    kind != sectionUnknown,
+			})
+		}
+		if kind == sectionUnknown {
 			continue
 		}
 		data.sections[i] = &sectionInfo{
-			Index:   i,
-			Name:    sec.Name,
-			Segment: sec.Seg,
-			Address: sec.Addr,
-			Size:    sec.Size,
-			Kind:    kind,
+			Index:    i,
+			Name:     sec.Name,
+			Segment:  sec.Seg,
+			Category: cat,
+			Address:  sec.Addr,
+			Size:     sec.Size,
+			Kind:     kind,
+		}
+	}
+	if includeDetails {
+		for _, load := range f.Loads {
+			seg, ok := load.(*macho.Segment)
+			if !ok || seg.Nsect != 0 || seg.Filesz == 0 || seg.Name == "__PAGEZERO" {
+				continue
+			}
+			allSecs = append(allSecs, Section{
+				Segment:  seg.Name,
+				Name:     strings.ToLower(seg.Name),
+				Category: CatOther,
+				Size:     seg.Filesz,
+				Alloc:    false,
+			})
 		}
 	}
 	if f.Symtab != nil {
@@ -152,6 +184,12 @@ func buildMachOSizeReport(path string, f *macho.File, pkgs []Package, level stri
 			if secIdx < 0 || data.sections[secIdx] == nil || sym.Name == "" {
 				continue
 			}
+			sec := data.sections[secIdx]
+			// Skip linker segment-header markers (such as __mh_execute_header)
+			// whose addresses lie outside the section's byte range.
+			if sym.Value < sec.Address || sym.Value >= sec.Address+sec.Size {
+				continue
+			}
 			data.symbols[secIdx] = append(data.symbols[secIdx], symbolInfo{
 				Name:         sym.Name,
 				SectionIndex: secIdx,
@@ -159,5 +197,9 @@ func buildMachOSizeReport(path string, f *macho.File, pkgs []Package, level stri
 			})
 		}
 	}
-	return buildSizeReport(path, data, pkgs, level)
+	report := buildSizeReportWithDetails(path, data, pkgs, level, includeDetails)
+	if report != nil && includeDetails {
+		report.Sections = sortSections(allSecs)
+	}
+	return report
 }

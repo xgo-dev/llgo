@@ -60,11 +60,12 @@ type CompileRequest struct {
 	ToolChecks    *ToolCheckOptions // nil for normal builds
 
 	// These local hints never enter the wire format or replay recordings.
-	fset      *token.FileSet
-	parsed    []*parser.ParsedFile
-	parseHook func(string)
-	depPaths  []string
-	depLookup func(string) ([]byte, bool)
+	fset       *token.FileSet
+	parsed     []*parser.ParsedFile
+	parseHook  func(string)
+	exportHook func(data []byte, hash [32]byte) error
+	depPaths   []string
+	depLookup  func(string) ([]byte, bool)
 }
 
 // SetDepExportLookup lets local compiles load L1 data on demand. The driver
@@ -142,6 +143,13 @@ func (r *CompileRequest) ReuseParsedFiles(fset *token.FileSet, files []*parser.P
 // SetParseHook observes fresh parses by the in-process compiler.
 func (r *CompileRequest) SetParseHook(hook func(string)) {
 	r.parseHook = hook
+}
+
+// SetExportHook observes L1 export data as soon as type checking completes in
+// Local.CompilePackage, before GoIR construction begins. Returning an error
+// aborts GoIR construction cleanly.
+func (r *CompileRequest) SetExportHook(hook func(data []byte, hash [32]byte) error) {
+	r.exportHook = hook
 }
 
 // CompileOutput contains the frontend results that accompany the frozen GoIR.
@@ -309,9 +317,14 @@ func (*Local) CompilePackage(ctx context.Context, req *CompileRequest) (*Compile
 			break
 		}
 	}
+	res.ParseTypeTime = time.Since(res.Start)
 	if req.ExportOnly {
-		res.ParseTypeTime = time.Since(res.Start)
 		return res, nil
+	}
+	if req.exportHook != nil {
+		if err := req.exportHook(res.ExportData, res.ExportHash); err != nil {
+			return nil, err
+		}
 	}
 	if req.HasAsm {
 		res.AsmSigs = plan9asm.ExtractSigs(req.PkgPath, files, dirs, info, &spec)
@@ -320,7 +333,6 @@ func (*Local) CompilePackage(ctx context.Context, req *CompileRequest) (*Compile
 	}
 
 	start := time.Now()
-	res.ParseTypeTime = start.Sub(res.Start)
 	res.Package, err = goir.BuildPackage(goir.BuildConfig{
 		Dirs:          dirs,
 		GOOS:          spec.GOOS,
