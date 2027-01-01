@@ -93,9 +93,16 @@ func EmitESPImageWithDetail(infile, outfile, format, fmtDetail string) error {
 
 	chip := strings.TrimSuffix(format, "-img")
 	makeImage := chip != format
+	s3Boot := chip == "esp32s3-flash"
 	flashMapped := chip == "esp32c3-flash"
 	if flashMapped {
 		chip = "esp32c3"
+	}
+	if s3Boot {
+		chip = "esp32s3"
+		// The app image is written to an ESP-IDF app partition; the
+		// bootloader validates the app descriptor and maps the segments.
+		makeImage = false
 	}
 	flashSizeMB, err := parseESPFlashSize(fmtDetail)
 	if err != nil {
@@ -128,7 +135,7 @@ func EmitESPImageWithDetail(infile, outfile, format, fmtDetail string) error {
 				continue
 			}
 		}
-		if chip == "esp32s3" && esp32s3FlashRegion(addr) {
+		if chip == "esp32s3" && !s3Boot && esp32s3FlashRegion(addr) {
 			for len(data)%4 != 0 {
 				data = append(data, 0)
 			}
@@ -146,12 +153,34 @@ func EmitESPImageWithDetail(infile, outfile, format, fmtDetail string) error {
 	}
 
 	sort.SliceStable(segments, func(i, j int) bool { return segments[i].addr < segments[j].addr })
+	if s3Boot {
+		// The IDF bootloader expects the RAM data segment first (the app
+		// descriptor is at its start, image offset 0x20), followed by the
+		// mapped DROM and IROM segments.
+		rank := func(addr uint32) int {
+			switch {
+			case addr >= 0x3C000000 && addr < 0x3D000000:
+				return 2 // DROM (bootloader expects it before IROM)
+			case addr >= 0x42000000 && addr < 0x44000000:
+				return 3 // IROM
+			default:
+				return 1 // RAM
+			}
+		}
+		sort.SliceStable(segments, func(i, j int) bool {
+			ri, rj := rank(segments[i].addr), rank(segments[j].addr)
+			if ri != rj {
+				return ri < rj
+			}
+			return segments[i].addr < segments[j].addr
+		})
+	}
 
 	// ESP32-S3: compute the flash offsets of the IROM/DROM sections and patch
 	// their physical page addresses into the RAM image where startup reads them.
 	var s3Irom, s3Drom *espImageSegment
 	var s3IromOffset, s3DromOffset int
-	if chip == "esp32s3" && len(flashSegments) > 0 {
+	if chip == "esp32s3" && !s3Boot && len(flashSegments) > 0 {
 		s3Irom, s3Drom, s3IromOffset, s3DromOffset, err = prepareESP32S3Flash(inf, segments, flashSegments, flashCap)
 		if err != nil {
 			return err
@@ -294,7 +323,7 @@ func EmitESPImageWithDetail(infile, outfile, format, fmtDetail string) error {
 			return err
 		}
 	}
-	if chip == "esp32s3" && s3Irom != nil && s3Drom != nil {
+	if chip == "esp32s3" && !s3Boot && s3Irom != nil && s3Drom != nil {
 		appendESP32S3FlashSections(outf, s3Irom, s3IromOffset, s3Drom, s3DromOffset)
 	}
 	if outf.Len() > flashCap {

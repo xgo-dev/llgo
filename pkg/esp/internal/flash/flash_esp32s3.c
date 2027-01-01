@@ -43,8 +43,9 @@ typedef void (*rom_cache_inv_all_fn)(void);
 /* esp_rom_spiflash_config_param writes the six-word legacy chip-info struct
  * through the pointer at rom_spiflash_legacy_data (0x3fceffe4). The ROM
  * bootloader leaves chip_size at its 2 MiB default for a raw app image, so
- * configure it to the 4 MiB part the S3 target supports before any flash op
- * (otherwise ROM spiflash refuses addresses at or above 2 MiB). */
+ * raise it to at least 16 MiB (the S3 flash part) before any flash op;
+ * otherwise ROM spiflash refuses addresses at or above the old size (for
+ * example the 0x400000 model partition). */
 #define ROM_SPIFLASH_LEGACY_DATA_PTR (*(volatile uint32_t *const)0x3fceffe4u)
 #define ROM_SPIFLASH_CONFIG_PARAM ((rom_spiflash_config_param_fn)0x4004aeb4u)
 
@@ -112,7 +113,11 @@ static void flash_configure_chip(void) {
     }
     uint32_t data = ROM_SPIFLASH_LEGACY_DATA_PTR;
     uint32_t device_id = *(volatile uint32_t *)data;
-    ROM_SPIFLASH_CONFIG_PARAM(device_id, 4u << 20, 64u << 10, 4u << 10, 256u, 0xFFFFu);
+    uint32_t chip_size = *(volatile uint32_t *)(data + 4u);
+    if (chip_size < 16u << 20) {
+        chip_size = 16u << 20;
+    }
+    ROM_SPIFLASH_CONFIG_PARAM(device_id, chip_size, 64u << 10, 4u << 10, 256u, 0xFFFFu);
     s_chip_configured = 1;
 }
 

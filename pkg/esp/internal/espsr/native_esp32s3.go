@@ -21,7 +21,7 @@
 // correctly.
 package espsr
 
-// #cgo llgo LDFLAGS: -Wl,--start-group ${SRCDIR}/_lib-s3/libwakenet.a ${SRCDIR}/_lib-s3/libdl_lib.a ${SRCDIR}/_lib-s3/libc_speech_features.a ${SRCDIR}/_lib-s3/libfbs_model.a ${SRCDIR}/_lib-s3/libhufzip.a ${SRCDIR}/_lib-s3/libespsr_cpp_llgo.a ${SRCDIR}/_lib-s3/libespsr_gnu.a -Wl,--end-group -Wl,--wrap=heap_caps_malloc -Wl,--wrap=heap_caps_calloc -Wl,--wrap=heap_caps_free -Wl,--wrap=heap_caps_aligned_alloc -Wl,--wrap=heap_caps_aligned_calloc -Wl,--wrap=heap_caps_aligned_free -Wl,--wrap=heap_caps_get_largest_free_block -Wl,--wrap=heap_caps_get_free_size -Wl,--wrap=heap_caps_get_minimum_free_size -Wl,--wrap=malloc -Wl,--wrap=_malloc_r -Wl,--wrap=_calloc_r -Wl,--wrap=_realloc_r -Wl,--wrap=_free_r -Wl,--wrap=_sbrk -Wl,--wrap=_sbrk_r -Wl,--allow-multiple-definition
+// #cgo llgo LDFLAGS: -Wl,--start-group ${SRCDIR}/_lib-s3/libwakenet.a ${SRCDIR}/_lib-s3/libdl_lib.a ${SRCDIR}/_lib-s3/libc_speech_features.a ${SRCDIR}/_lib-s3/libfbs_model.a ${SRCDIR}/_lib-s3/libhufzip.a ${SRCDIR}/_lib-s3/libespsr_cpp_llgo.a ${SRCDIR}/_lib-s3/libespsr_gnu.a -Wl,--end-group -Wl,--wrap=heap_caps_malloc -Wl,--wrap=heap_caps_calloc -Wl,--wrap=heap_caps_free -Wl,--wrap=heap_caps_aligned_alloc -Wl,--wrap=heap_caps_aligned_calloc -Wl,--wrap=heap_caps_aligned_free -Wl,--wrap=heap_caps_get_largest_free_block -Wl,--wrap=heap_caps_get_free_size -Wl,--wrap=heap_caps_get_minimum_free_size -Wl,--wrap=_sbrk -Wl,--wrap=_sbrk_r -Wl,--allow-multiple-definition
 import "C"
 
 import _ "unsafe"

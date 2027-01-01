@@ -338,6 +338,54 @@ func TestESPImageFlashSizeHeader(t *testing.T) {
 	}
 }
 
+func TestESP32S3FlashBootloaderImage(t *testing.T) {
+	dir := t.TempDir()
+	// The linker script places the mapped segments at file-offset-congruent
+	// virtual addresses; keep that invariant in the synthetic layout.
+	elfPath := writeSyntheticELF32(t, filepath.Join(dir, "s3-flash.elf"), syntheticELFSpec{
+		machine: elf.EM_XTENSA,
+		entry:   0x40380000,
+		sections: []syntheticSection{
+			{name: ".rodata", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC, addr: 0x3c00002c, data: []byte{0x31, 0x32, 0x33, 0x34}},
+			{name: ".data", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_WRITE, addr: 0x3fc8c000, data: []byte{1, 2, 3, 4}},
+			{name: ".text", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, addr: 0x42000038, data: []byte{5, 6, 7, 8}},
+		},
+	})
+	out := filepath.Join(dir, "s3-flash.bin")
+	if err := EmitESPImageWithDetail(elfPath, out, "esp32s3-flash", "16"); err != nil {
+		t.Fatalf("EmitESPImageWithDetail(esp32s3-flash): %v", err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw[0] != 0xE9 || raw[1] != 3 || raw[3] != 0x4f {
+		t.Fatalf("esp32s3-flash header = %x, want 3 segments and 16 MiB flash", raw[:8])
+	}
+	if got := binary.LittleEndian.Uint16(raw[12:14]); got != 0x0009 {
+		t.Fatalf("esp32s3-flash chip id = %#x, want 0x0009", got)
+	}
+	// Segments must be RAM (.data), DROM (.rodata), IROM (.text) in that
+	// order; each mapped segment's file data offset must agree with its load
+	// address modulo the fixed 64 KiB S3 MMU page size.
+	off := 24
+	wantAddr := []uint32{0x3fc8c000, 0x3c00002c, 0x42000038}
+	for i, want := range wantAddr {
+		if off+8 > len(raw) {
+			t.Fatalf("segment %d header truncated", i)
+		}
+		addr := binary.LittleEndian.Uint32(raw[off : off+4])
+		length := binary.LittleEndian.Uint32(raw[off+4 : off+8])
+		if addr != want {
+			t.Fatalf("segment %d load addr = %#x, want %#x", i, addr, want)
+		}
+		if i > 0 && (off+8)%0x10000 != int(addr%0x10000) {
+			t.Fatalf("segment %d data offset %#x not congruent with load addr %#x", i, off+8, addr)
+		}
+		off += 8 + int(length)
+	}
+}
+
 func TestESP32S31ImageHeaderAndSegmentAlignment(t *testing.T) {
 	dir := t.TempDir()
 	elfPath := writeSyntheticELF32(t, filepath.Join(dir, "s31.elf"), syntheticELFSpec{

@@ -15,6 +15,12 @@ import "C"
 
 var _ = espsr.EnsureLinked
 
+//go:linkname psramHeapStart C.llgo_psram_heap_start
+func psramHeapStart() uintptr
+
+//go:linkname psramHeapEnd C.llgo_psram_heap_end
+func psramHeapEnd() uintptr
+
 //go:linkname cModelInit C.llgo_wn_model_init
 func cModelInit(root *byte, name *uint8, nameLen int32) int32
 
@@ -116,7 +122,19 @@ func bringUp(cfg Config) error {
 	if part.Size < span {
 		span = part.Size
 	}
-	buf := make([]byte, span)
+	// The model container is ~580 KiB, larger than the internal SRAM heap on
+	// both targets.  Keep it in the PSRAM window brought up by the board C
+	// glue (0/0 when PSRAM is absent or failed); fall back to the Go heap for
+	// builds without PSRAM.
+	var buf []byte
+	if start := psramHeapStart(); start != 0 {
+		if end := psramHeapEnd(); end > start && end-start >= uintptr(span) {
+			buf = unsafe.Slice((*byte)(unsafe.Pointer(start)), span)
+		}
+	}
+	if buf == nil {
+		buf = make([]byte, span)
+	}
 	if err := flash.Default().Read(part.Offset, buf); err != nil {
 		return err
 	}

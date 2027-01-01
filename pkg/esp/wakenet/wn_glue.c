@@ -86,8 +86,6 @@ int32_t llgo_wn_model_init(const void *root, const uint8_t *name, int32_t name_l
     if (s_models == NULL || s_models->num == 0) {
         return -6;
     }
-    for (int i = 0; i < s_models->num; i++) {
-        }
     if (name_len > 0) {
         if (name_len >= SRMODEL_STRING_LENGTH) {
             return -7;

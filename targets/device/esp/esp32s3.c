@@ -17,6 +17,42 @@
 #include <stdint.h>
 #include <sys/types.h>
 
+#ifdef ESP32S3_BOOTLOADER
+/* ESP-IDF app descriptor for the second-stage bootloader.  The S3 MMU page
+ * size is fixed at 64 KiB (log2 = 16). */
+typedef struct {
+    unsigned int magic_word;
+    unsigned int secure_version;
+    unsigned int reserv1[2];
+    char version[32];
+    char project_name[32];
+    char time[16];
+    char date[16];
+    char idf_ver[32];
+    unsigned char app_elf_sha256[32];
+    unsigned short min_efuse_blk_rev_full;
+    unsigned short max_efuse_blk_rev_full;
+    unsigned char mmu_page_size;
+    unsigned char spi_flash_mode;
+    unsigned char reserv3[2];
+    unsigned int reserv2[18];
+} esp_app_desc_t;
+
+__attribute__((section(".appdesc"), used, aligned(4)))
+const esp_app_desc_t llgo_app_desc = {
+    .magic_word = 0xABCD5432u,
+    .version = "1.0.0",
+    .project_name = "llgo",
+    .time = "00:00:00",
+    .date = "Jan  1 2025",
+    .idf_ver = "llgo-baremetal",
+    .min_efuse_blk_rev_full = 0,
+    .max_efuse_blk_rev_full = 0xFFFF,
+    .mmu_page_size = 16, /* log2(64 KiB), the S3 MMU page size */
+    .spi_flash_mode = 2, /* DIO, matching the image header */
+};
+#endif
+
 /* USB-Serial/JTAG: EP1 at +0x0, EP1_CONF at +0x4.
  * EP1_CONF: bit0 wr_done (flush), bit1 serial_in_ep_data_free (TX room). */
 #define ESP_USB_SJ_BASE 0x60038000u

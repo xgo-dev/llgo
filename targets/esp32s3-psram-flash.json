@@ -1,0 +1,14 @@
+{
+	"inherits": [
+		"esp32s3-psram"
+	],
+	"build-tags": [
+		"esp32s3.flash"
+	],
+	"cflags": [
+		"-DESP32S3_BOOTLOADER=1"
+	],
+	"flash-command": "esptool.py --chip=esp32s3 --port {port} --connect-attempts 1 write_flash 0x10000 {bin}",
+	"linkerscript": "targets/esp32s3-psram-flash.memory.ld",
+	"binary-format": "esp32s3-flash"
+}

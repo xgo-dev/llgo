@@ -319,7 +319,7 @@ if [[ "$quick" != 1 ]]; then
 				fail=1
 			fi
 		done
-		for target in esp32s31-f-flash esp32s3-psram; do
+		for target in esp32s31-f-flash esp32s3-psram esp32s3-psram-flash; do
 			log="$tmp/build-esp-wakenet-dev-$target.log"
 			if (cd "$root/_demo/esp-wakenet-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -o "$tmp/esp-wakenet-dev-$target.elf" .) >"$log" 2>&1; then
 				echo "PASS build esp-wakenet-dev ($target)"

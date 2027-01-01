@@ -7,7 +7,10 @@ import "github.com/xgo-dev/llgo/pkg/esp/wakenet"
 
 func main() {
 	println("wakenet: start")
-	if err := wakenet.Init(wakenet.Config{}); err != nil {
+	if err := wakenet.Init(wakenet.Config{
+		Model:          wakenet.ModelNihaoXiaozhi,
+		ThresholdMilli: 500,
+	}); err != nil {
 		println("wakenet: init failed:", err.Error())
 		println("wakenet: DONE")
 		return
@@ -17,21 +20,37 @@ func main() {
 	if n <= 0 {
 		n = 512
 	}
+	// Feed the embedded 16 kHz mono "你好小智。小智小智。" utterance in
+	// engine-sized chunks.  Decode one chunk at a time so the probe does not
+	// keep a second copy of the whole clip on the heap.
+	total := len(wakewordPCMRaw) / 2
 	pcm := make([]int16, n)
-	for i := range pcm {
-		// A small 440 Hz triangle tone; the engine extracts its own features.
-		p := (i * 440 * 65536 / 16000) & 0xffff
-		v := p
-		if v > 32767 {
-			v = 65535 - v
+	detected := false
+	for off := 0; off < total; off += n {
+		cnt := n
+		if off+cnt > total {
+			cnt = total - off
 		}
-		pcm[i] = int16((v - 16384) * 4000 / 16384)
+		for i := 0; i < cnt; i++ {
+			j := 2 * (off + i)
+			pcm[i] = int16(uint16(wakewordPCMRaw[j]) | uint16(wakewordPCMRaw[j+1])<<8)
+		}
+		for i := cnt; i < n; i++ {
+			pcm[i] = 0
+		}
+		st, err := wakenet.Detect(pcm)
+		if err != nil {
+			println("wakenet: detect failed:", err.Error())
+			break
+		}
+		if st == wakenet.StateDetected {
+			detected = true
+			println("wakenet: DETECTED at chunk", off/n, "state=", st)
+			break
+		}
 	}
-	st, err := wakenet.Detect(pcm)
-	if err != nil {
-		println("wakenet: detect failed:", err.Error())
-	} else {
-		println("wakenet: detect state=", st)
+	if !detected {
+		println("wakenet: no detect")
 	}
 	if err := wakenet.Close(); err != nil {
 		println("wakenet: close failed:", err.Error())

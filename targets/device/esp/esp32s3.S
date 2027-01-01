@@ -50,7 +50,6 @@
 .Lswd_disable:
     .long 0x40000000
 
-#ifdef ESP32S3_XIP
 .Lrom_config_icache:
     .long 0x40001a1c
 .Lrom_config_dcache:
@@ -63,20 +62,22 @@
     .long 0x4000186c
 .LCache_Disable_DCache:
     .long 0x40001884
-.LCache_MMU_Init:
-    .long 0x40001998
 .LCache_Set_IDROM_MMU_Size:
     .long 0x40001914
 .LCache_Enable_ICache:
     .long 0x40001878
 .LCache_Enable_DCache:
     .long 0x40001890
-.Lmmu_table_base:
-    .long 0x600C5000
 .Licache_ctrl1_reg:
     .long 0x600C4064
 .Ldcache_ctrl1_reg:
     .long 0x600C4004
+
+#if defined(ESP32S3_XIP) && !defined(ESP32S3_BOOTLOADER)
+.LCache_MMU_Init:
+    .long 0x40001998
+.Lmmu_table_base:
+    .long 0x600C5000
 .Lirom_flash_addr:
     .long _irom_flash_addr
 .Ldrom_flash_addr:
@@ -118,8 +119,11 @@ call_start_cpu0:
     wsr.ps a2
     rsync
 
-    // ---- 2. Enable FPU (coprocessor 0) ----
-    movi a2, 1
+    // ---- 2. Enable FPU (coprocessor 0) and cop_ai (coprocessor 3) ----
+    // The TIE728 vector instructions (ee.*, used by esp-dl/esp-sr kernels on
+    // ESP32-S3) are coprocessor 3; leaving its CPENABLE bit clear raises a
+    // CP3-disabled exception on the first vector instruction.
+    movi a2, 0x9
     wsr.cpenable a2
     rsync
 
@@ -183,7 +187,7 @@ call_start_cpu0:
     memw
     s32i a4, a2, 0
 
-#ifdef ESP32S3_XIP
+#if defined(ESP32S3_XIP) && !defined(ESP32S3_BOOTLOADER)
     // ---- 5. Configure flash cache and map IROM/DROM ----
     // Phase A: cache geometry (ICache 16 KiB/8-way/32B, DCache 32 KiB/8-way/32B).
     movi a6, 1
@@ -304,6 +308,69 @@ call_start_cpu0:
     //         calibration polls a modem register that never updates without
     //         the PLL running, so the clock tree must be up before the Go
     //         runtime starts (and the runtime assumes 240 MHz from then on). ----
+#ifdef ESP32S3_BOOTLOADER
+    /* The second-stage bootloader maps the app's DROM/IROM pages, but the
+       ROM cache geometry and IDROM MMU split are still at their reset values.
+       Configure them before fetching any code from IROM (the XIP path below
+       does the same before mapping). */
+    movi a6, 1
+    slli a6, a6, 14
+    movi a7, 8
+    movi a8, 32
+    mov a5, a1
+    l32r a4, .Lrom_config_icache
+    callx4 a4
+
+    mov a5, a1
+    l32r a4, .Lrom_suspend_dcache
+    callx4 a4
+
+    movi a6, 1
+    slli a6, a6, 15
+    movi a7, 8
+    movi a8, 32
+    mov a5, a1
+    l32r a4, .Lrom_config_dcache
+    callx4 a4
+
+    movi a6, 0
+    mov a5, a1
+    l32r a4, .LCache_Resume_DCache
+    callx4 a4
+
+    mov a5, a1
+    l32r a4, .LCache_Disable_ICache
+    callx4 a4
+    mov a5, a1
+    l32r a4, .LCache_Disable_DCache
+    callx4 a4
+
+    /* Reserve IROM entries [0, 64); DROM starts at entry 64 to match
+       _drom_mmu_index in the flash linker script. */
+    movi a6, 64 * 4
+    movi a7, 0x800 - 64 * 4
+    mov a5, a1
+    l32r a4, .LCache_Set_IDROM_MMU_Size
+    callx4 a4
+
+    /* Clear bus-shut bits so core 0 can reach both caches. */
+    l32r a8, .Licache_ctrl1_reg
+    movi a9, 0
+    s32i a9, a8, 0
+    l32r a8, .Ldcache_ctrl1_reg
+    s32i a9, a8, 0
+    memw
+
+    movi a6, 0
+    mov a5, a1
+    l32r a4, .LCache_Enable_ICache
+    callx4 a4
+    movi a6, 0
+    mov a5, a1
+    l32r a4, .LCache_Enable_DCache
+    callx4 a4
+    isync
+#endif
     mov a5, a1
     l32r a4, .Lclk_init_addr
     callx4 a4

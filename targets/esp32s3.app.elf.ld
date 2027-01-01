@@ -27,6 +27,10 @@ SECTIONS
 
   .data :
   {
+    /* ESP-IDF application descriptor (bootloader path): the image writer
+       emits .data as the first RAM segment, so this lands at image offset
+       0x20 where the bootloader validates the app. */
+    KEEP(*(.appdesc))
     _data_start = .;
     *(.data .data.* .gnu.linkonce.d.*)
     *(.dram1 .dram1.*)

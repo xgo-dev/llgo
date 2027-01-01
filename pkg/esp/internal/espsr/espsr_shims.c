@@ -304,15 +304,63 @@ __attribute__((weak)) void esp_log(const char *fmt, ...) { (void)fmt; }
  * standalone wake-word link does not overlap the Go heap; radio links provide
  * strong wrappers and drop this one. */
 #include <stddef.h>
+#include <stdint.h>
 #ifndef LLGO_ESPSR_SBRK_BYTES
+#if defined(__XTENSA__)
+/* The S3 bootloader keeps its stack in the top of SRAM1 and the app's static
+ * RAM must end below the bootloader iram_loader region (0x403CB700 IRAM
+ * view).  The 256 KiB espsr pools already cover the engine's working set, so
+ * a small newlib sbrk pool is enough for model_path's bookkeeping and keeps
+ * .bss under that limit. */
+#define LLGO_ESPSR_SBRK_BYTES (8u * 1024u)
+#else
 #define LLGO_ESPSR_SBRK_BYTES (64u * 1024u)
+#endif
 #endif
 static unsigned char s_espsr_sbrk_pool[LLGO_ESPSR_SBRK_BYTES]
     __attribute__((aligned(16), section(".bss.llgo_espsr_sbrk")));
 static size_t s_espsr_sbrk_off;
 
+/* On PSRAM targets give newlib's malloc (model_path, cJSON, the engine's
+ * C++ objects) a large arena after the wakenet model window instead of
+ * exhausting the tiny internal SRAM sbrk pool.  The first 2 MiB of the
+ * PSRAM window are left to the board's model container; the rest is a bump
+ * arena for newlib.  Targets without PSRAM fall back to the SRAM pool. */
+extern uintptr_t llgo_psram_heap_start(void) __attribute__((weak));
+extern uintptr_t llgo_psram_heap_end(void) __attribute__((weak));
+static uintptr_t s_psram_sbrk_base, s_psram_sbrk_end;
+static size_t s_psram_sbrk_off;
+static int s_psram_sbrk_tried;
+
+static int psram_sbrk_init(void) {
+    if (!s_psram_sbrk_tried) {
+        s_psram_sbrk_tried = 1;
+        if (llgo_psram_heap_start && llgo_psram_heap_end) {
+            uintptr_t start = llgo_psram_heap_start();
+            uintptr_t end = llgo_psram_heap_end();
+            uintptr_t base = start + 2u * 1024u * 1024u;
+            if (start != 0 && end > base) {
+                s_psram_sbrk_base = base;
+                s_psram_sbrk_end = end;
+            }
+        }
+    }
+    return s_psram_sbrk_base != 0;
+}
+
 __attribute__((weak)) void *__wrap__sbrk(ptrdiff_t incr) {
-    if (incr < 0 || (size_t)incr > sizeof(s_espsr_sbrk_pool) - s_espsr_sbrk_off) {
+    if (incr < 0) {
+        return (void *)-1;
+    }
+    if (psram_sbrk_init()) {
+        if ((size_t)incr > s_psram_sbrk_end - (s_psram_sbrk_base + s_psram_sbrk_off)) {
+            return (void *)-1;
+        }
+        void *p = (void *)(s_psram_sbrk_base + s_psram_sbrk_off);
+        s_psram_sbrk_off += (size_t)incr;
+        return p;
+    }
+    if ((size_t)incr > sizeof(s_espsr_sbrk_pool) - s_espsr_sbrk_off) {
         return (void *)-1;
     }
     void *p = &s_espsr_sbrk_pool[s_espsr_sbrk_off];
