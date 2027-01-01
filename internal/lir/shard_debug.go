@@ -131,6 +131,18 @@ func filterShardDebugFromPlan(
 	globalIdxs []int,
 	tr *typeRemapper,
 ) *DebugInfo {
+	return filterShardDebugFromPlanWithMove(srcCGU, sc, subprogIdxs, globalIdxs, tr, false, nil)
+}
+
+func filterShardDebugFromPlanWithMove(
+	srcCGU *CGU,
+	sc *CGU,
+	subprogIdxs []int,
+	globalIdxs []int,
+	tr *typeRemapper,
+	move bool,
+	replicatedSym map[string]bool,
+) *DebugInfo {
 	src := srcCGU.Debug
 	if len(subprogIdxs) == 0 && len(globalIdxs) == 0 {
 		// Clear any locations on decl-only funcs in data shards.
@@ -162,25 +174,44 @@ func filterShardDebugFromPlan(
 
 	for _, spIdx := range subprogIdxs {
 		sp := &src.Subprograms[spIdx]
+		ownedMove := move && sp.IsDefined && !replicatedSym[sp.Sym]
 		cp := *sp
 		cp.Loc = dr.mapLoc(sp.Loc)
 		cp.RetDebugType = dr.mapDebugType(sp.RetDebugType)
 		if len(sp.Vars) > 0 {
-			cp.Vars = make([]DebugVar, len(sp.Vars))
-			for vi, dv := range sp.Vars {
-				dv.TypeID = tr.remap(dv.TypeID)
-				dv.DebugType = dr.mapDebugType(dv.DebugType)
-				dv.Loc = dr.mapLoc(dv.Loc)
-				cp.Vars[vi] = dv
+			if ownedMove {
+				for vi := range cp.Vars {
+					cp.Vars[vi].TypeID = tr.remap(cp.Vars[vi].TypeID)
+					cp.Vars[vi].DebugType = dr.mapDebugType(cp.Vars[vi].DebugType)
+					cp.Vars[vi].Loc = dr.mapLoc(cp.Vars[vi].Loc)
+				}
+			} else {
+				cp.Vars = make([]DebugVar, len(sp.Vars))
+				for vi, dv := range sp.Vars {
+					dv.TypeID = tr.remap(dv.TypeID)
+					dv.DebugType = dr.mapDebugType(dv.DebugType)
+					dv.Loc = dr.mapLoc(dv.Loc)
+					cp.Vars[vi] = dv
+				}
 			}
 		}
 		if len(sp.InlSites) > 0 {
-			cp.InlSites = make([]DebugInlSite, len(sp.InlSites))
-			for ii, inl := range sp.InlSites {
-				inl.CalleeLoc = dr.mapLoc(inl.CalleeLoc)
-				inl.CallLoc = dr.mapLoc(inl.CallLoc)
-				cp.InlSites[ii] = inl
+			if ownedMove {
+				for ii := range cp.InlSites {
+					cp.InlSites[ii].CalleeLoc = dr.mapLoc(cp.InlSites[ii].CalleeLoc)
+					cp.InlSites[ii].CallLoc = dr.mapLoc(cp.InlSites[ii].CallLoc)
+				}
+			} else {
+				cp.InlSites = make([]DebugInlSite, len(sp.InlSites))
+				for ii, inl := range sp.InlSites {
+					inl.CalleeLoc = dr.mapLoc(inl.CalleeLoc)
+					inl.CallLoc = dr.mapLoc(inl.CallLoc)
+					cp.InlSites[ii] = inl
+				}
 			}
+		}
+		if ownedMove {
+			*sp = DebugSubprogram{}
 		}
 		out.Subprograms = append(out.Subprograms, cp)
 	}

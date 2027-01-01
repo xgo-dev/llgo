@@ -97,20 +97,12 @@ func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec, omitTLS 
 	}
 
 	bySym := make(map[string]*lir.Func, len(cgu.Funcs))
-	funcKnown := make(map[string]bool, len(cgu.Funcs))
-	origParams := make(map[string][]lir.ParamSpec, len(cgu.Funcs))
-	origResults := make(map[string][]lir.TypeID, len(cgu.Funcs))
 	funcReceivesTLS := make(map[string]bool, len(cgu.Funcs))
 	for _, fn := range cgu.Funcs {
 		if fn == nil {
 			continue
 		}
 		bySym[fn.Spec.Sym] = fn
-		funcKnown[fn.Spec.Sym] = true
-		origParams[fn.Spec.Sym] = slices.Clone(fn.Spec.Sig.Params)
-		if len(fn.Spec.Sig.Results) > 0 {
-			origResults[fn.Spec.Sym] = slices.Clone(fn.Spec.Sig.Results)
-		}
 		if fn.Spec.Sig.CallConv == lir.CCGo && !isSwiftSelfReloadEntrySym(fn.Spec.Sym) && !omitTLS[fn.Spec.Sym] {
 			funcReceivesTLS[fn.Spec.Sym] = true
 		}
@@ -121,7 +113,7 @@ func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec, omitTLS 
 		if sym == "" || isSwiftSelfReloadEntrySym(sym) {
 			return false
 		}
-		if funcKnown[sym] {
+		if _, known := bySym[sym]; known {
 			return funcReceivesTLS[sym]
 		}
 		cc := lir.CallConv(v.AuxInt)
@@ -139,9 +131,7 @@ func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec, omitTLS 
 		return cc == lir.CCGo
 	}
 
-	// Precompute real-TLS reload needs for non-swiftself entry functions before
-	// rewriting any function body, then release bySym so old pre-rewrite *lir.Func
-	// instances can be garbage-collected immediately as each function is replaced.
+	// Precompute real-TLS reload needs for non-swiftself entry functions.
 	var entryNeedsRealTLS map[string]bool
 	for _, fn := range cgu.Funcs {
 		if fn == nil || fn.NumBlocks() == 0 || funcReceivesTLS[fn.Spec.Sym] {
@@ -154,33 +144,34 @@ func applySwiftSelfTLS(cgu *lir.CGU, wordSize int64, spec *target.Spec, omitTLS 
 			entryNeedsRealTLS[fn.Spec.Sym] = true
 		}
 	}
-	bySym = nil
 
-	// Update declarations and determine which defined functions need body rewrites.
+	// Rewrite function bodies in place while bySym[*].Spec.Sig still reflects
+	// original signatures (zero function cloning, zero DomTree construction,
+	// zero whole-package signature map cloning), then append tlsParamSpec.
 	needGTLSDecl := false
-	for fi := range cgu.Funcs {
-		fn := cgu.Funcs[fi]
-		if fn == nil {
-			continue
-		}
-		receivesTLS := funcReceivesTLS[fn.Spec.Sym]
-		if receivesTLS {
-			fn.Spec.Sig.Params = append(fn.Spec.Sig.Params, tlsParamSpec)
-		}
-		if fn.NumBlocks() == 0 {
+	var argBuf []ssa.ValueID
+	for _, fn := range cgu.Funcs {
+		if fn == nil || fn.NumBlocks() == 0 {
 			continue
 		}
 		if !funcNeedsSwiftSelfBodyRewrite(fn, calleeUsesSwiftSelf, indirectUsesSwiftSelf) {
 			continue
 		}
-		reloaded := rewriteFuncWithSwiftSelfTLS(
-			cgu, fi, fn, receivesTLS, entryNeedsRealTLS[fn.Spec.Sym], tlsParamSpec, tlsLayout,
-			voidT, ptrT, origParams, origResults, calleeUsesSwiftSelf, indirectUsesSwiftSelf,
+		receivesTLS := funcReceivesTLS[fn.Spec.Sym]
+		reloaded := rewriteFuncWithSwiftSelfTLSInPlace(
+			cgu, fn, receivesTLS, entryNeedsRealTLS[fn.Spec.Sym], tlsParamSpec, tlsLayout,
+			voidT, ptrT, bySym, calleeUsesSwiftSelf, indirectUsesSwiftSelf, &argBuf,
 		)
 		if reloaded {
 			needGTLSDecl = true
 		}
 	}
+	for _, fn := range cgu.Funcs {
+		if fn != nil && funcReceivesTLS[fn.Spec.Sym] {
+			fn.Spec.Sig.Params = append(fn.Spec.Sig.Params, tlsParamSpec)
+		}
+	}
+	bySym = nil
 
 	// Prune now-unreferenced available_externally TLS/closureCtx hooks so pure
 	// Go CGUs carry zero dead TLS helpers.
@@ -366,89 +357,61 @@ func funcNeedsRealTLSReload(
 	return false
 }
 
-func rewriteFuncWithSwiftSelfTLS(
+func rewriteFuncWithSwiftSelfTLSInPlace(
 	cgu *lir.CGU,
-	fnIdx int,
-	preFn *lir.Func,
+	fn *lir.Func,
 	receivesTLS bool,
 	needsRealTLSReload bool,
 	tlsParamSpec lir.ParamSpec,
 	tlsLayout gc.TLSLayout,
 	voidT, ptrT lir.TypeID,
-	origParams map[string][]lir.ParamSpec,
-	origResults map[string][]lir.TypeID,
+	bySym map[string]*lir.Func,
 	calleeUsesSwiftSelf func(*lir.Func, *lir.Value) bool,
 	indirectUsesSwiftSelf func(*lir.Func, *lir.Value) bool,
+	argBuf *[]ssa.ValueID,
 ) (reloadedGTLS bool) {
-	postFn := cgu.NewDetachedFunc(preFn.Spec)
-	postFn.Reserve(preFn.NumBlocks(), preFn.NumValues()+8, preFn.NumValues()*2+16)
-	cgu.Funcs[fnIdx] = postFn
-
-	nBlocks := preFn.NumBlocks()
-	for range nBlocks {
-		postFn.AddBlock()
-	}
-
-	invoked := make(map[ssa.ValueID]bool)
+	nBlocks := fn.NumBlocks()
+	var invoked map[ssa.ValueID]bool
 	for bi := range nBlocks {
-		ob := preFn.BlockAt(bi)
-		if ob.Kind() == lir.BlockInvoke && ob.NumControls() > 0 {
-			invoked[ob.Control(0)] = true
+		b := fn.BlockAt(bi)
+		if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
+			if invoked == nil {
+				invoked = make(map[ssa.ValueID]bool, 4)
+			}
+			invoked[b.Control(0)] = true
 		}
 	}
 
 	b0 := ssa.BlockID(0)
+	b0View := fn.Block(b0)
+	insertPos := 0
+	for insertPos < b0View.NumValues() && b0View.Value(insertPos).Op == lir.OpParam {
+		insertPos++
+	}
+
 	var tlsVal ssa.ValueID
+	skipStart := insertPos
+	skipEnd := insertPos
 	if receivesTLS {
-		tlsIdx := int64(len(postFn.Spec.Sig.Params) - 1)
-		tlsVal = postFn.AddValue(b0, lir.OpParam, ptrT, tlsIdx, "tls")
+		tlsIdx := int64(len(fn.Spec.Sig.Params))
+		tlsVal = fn.InsertValueAt(b0, insertPos, lir.OpParam, ptrT, tlsIdx, "tls")
+		skipEnd = insertPos + 1
 	} else if !needsRealTLSReload {
 		i8T := findOrAddScalarType(cgu, lir.PhysI8, 1, 1)
 		wordT := findOrAddScalarType(cgu, lir.PhysI32, 4, 4)
 		if cgu.AddrSize == 8 {
 			wordT = findOrAddScalarType(cgu, lir.PhysI64, 8, 8)
 		}
-		tlsVal = postFn.AddValue(b0, lir.OpStackAlloc, ptrT, tlsLayout.Size, "local_dummy_tls")
-		postFn.Value(tlsVal).AddFlags(lir.EncodeAlignFlag(tlsLayout.Align))
-		zeroB := postFn.AddValue(b0, lir.OpConstInt, i8T, 0, "")
-		szVal := postFn.AddValue(b0, lir.OpConstInt, wordT, tlsLayout.Size, "")
-		postFn.AddValue(b0, lir.OpMemset, voidT, tlsLayout.Align, "", tlsVal, zeroB, szVal)
+		tlsVal = fn.InsertValueAt(b0, insertPos, lir.OpStackAlloc, ptrT, tlsLayout.Size, "local_dummy_tls")
+		fn.Value(tlsVal).AddFlags(lir.EncodeAlignFlag(tlsLayout.Align))
+		zeroB := fn.InsertValueAt(b0, insertPos+1, lir.OpConstInt, i8T, 0, "")
+		szVal := fn.InsertValueAt(b0, insertPos+2, lir.OpConstInt, wordT, tlsLayout.Size, "")
+		fn.InsertValueAt(b0, insertPos+3, lir.OpMemset, voidT, tlsLayout.Align, "", tlsVal, zeroB, szVal)
+		skipEnd = insertPos + 4
 	} else {
-		tlsVal = postFn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gTLS")
+		tlsVal = fn.InsertValueAt(b0, insertPos, lir.OpSymAddr, ptrT, 0, "runtime.gTLS")
 		reloadedGTLS = true
-	}
-
-	// Visit reachable blocks in RPO first so all defining values are mapped
-	// before non-Phi uses, then visit any unreachable blocks so cgu.Verify
-	// validates every value cleanly.
-	rpo := preFn.DomTree().RPO()
-	visited := make([]bool, nBlocks)
-	order := make([]ssa.BlockID, 0, nBlocks)
-	for _, bid := range rpo {
-		visited[bid] = true
-		order = append(order, bid)
-	}
-	for bi := range nBlocks {
-		if !visited[bi] {
-			order = append(order, ssa.BlockID(bi))
-		}
-	}
-
-	valMap := make([]ssa.ValueID, preFn.NumValues())
-	type deferredArgs struct {
-		preID  ssa.ValueID
-		postID ssa.ValueID
-		addTLS bool
-	}
-	var deferred []deferredArgs
-
-	copyValDebug := func(dst, src *lir.Value) {
-		if src.Loc.FileIdx != 0 || src.Loc.Line != 0 || src.Loc.Col != 0 {
-			dst.SetLoc(src.Loc)
-		}
-		if src.InlSite != 0 {
-			dst.SetInlSite(src.InlSite)
-		}
+		skipEnd = insertPos + 1
 	}
 
 	buildSwiftSelfCallSig := func(v *lir.Value, isIndirect bool) lir.FuncSig {
@@ -457,7 +420,7 @@ func rewriteFuncWithSwiftSelfTLS(
 			argStart = 1
 		}
 		nOrigArgs := v.NumArgs() - argStart
-		if cs, ok := preFn.CallSig(v.ID); ok && len(cs.Params) == nOrigArgs {
+		if cs, ok := fn.CallSig(v.ID); ok && len(cs.Params) == nOrigArgs {
 			newCS := cs
 			newCS.CallConv = lir.CCGo
 			newCS.Params = make([]lir.ParamSpec, nOrigArgs+1)
@@ -470,15 +433,16 @@ func rewriteFuncWithSwiftSelfTLS(
 			Params:   make([]lir.ParamSpec, nOrigArgs+1),
 		}
 		if !isIndirect {
-			if op, ok := origParams[v.AuxSym]; ok && len(op) == nOrigArgs {
-				copy(newCS.Params, op)
+			callee := bySym[v.AuxSym]
+			if callee != nil && len(callee.Spec.Sig.Params) == nOrigArgs {
+				copy(newCS.Params, callee.Spec.Sig.Params)
 			} else {
 				for i := range nOrigArgs {
 					newCS.Params[i] = lir.ParamSpec{TypeID: v.Arg(argStart + i).TypeID}
 				}
 			}
-			if res := origResults[v.AuxSym]; len(res) > 0 {
-				newCS.Results = slices.Clone(res)
+			if callee != nil && len(callee.Spec.Sig.Results) > 0 {
+				newCS.Results = slices.Clone(callee.Spec.Sig.Results)
 			} else if v.Type().Kind() != lir.PhysVoid {
 				newCS.Results = []lir.TypeID{v.TypeID}
 			}
@@ -494,222 +458,83 @@ func rewriteFuncWithSwiftSelfTLS(
 		return newCS
 	}
 
-	var argBuf []ssa.ValueID
-	for _, bid := range order {
-		ob := preFn.Block(bid)
-		for vi := range ob.NumValues() {
-			v := ob.Value(vi)
+	var repl map[ssa.ValueID]ssa.ValueID
+	markReplaced := func(oldID ssa.ValueID) {
+		if repl == nil {
+			repl = make(map[ssa.ValueID]ssa.ValueID, 4)
+		}
+		repl[oldID] = tlsVal
+	}
 
-			// Rewrite OpSymAddr("runtime.gTLS") directly to %tls (+ optional offset).
+	for bi := range nBlocks {
+		bid := ssa.BlockID(bi)
+		b := fn.Block(bid)
+		for vi := 0; vi < b.NumValues(); vi++ {
+			if bid == b0 && vi >= skipStart && vi < skipEnd {
+				continue
+			}
+			vid := b.ValueID(vi)
+			v := fn.Value(vid)
+
 			if v.Op == lir.OpSymAddr && v.AuxSym == "runtime.gTLS" {
 				if v.AuxInt == 0 {
 					if v.TypeID == ptrT {
-						valMap[v.ID] = tlsVal
+						markReplaced(vid)
 					} else {
-						nid := postFn.AddValue(bid, lir.OpBitCast, v.TypeID, 0, "", tlsVal)
-						copyValDebug(postFn.Value(nid), v)
-						valMap[v.ID] = nid
+						fn.MutateValue(vid, lir.OpBitCast, v.TypeID, 0, "", tlsVal)
 					}
 				} else {
-					nid := postFn.AddValue(bid, lir.OpFieldPtr, v.TypeID, v.AuxInt, "", tlsVal)
-					copyValDebug(postFn.Value(nid), v)
-					valMap[v.ID] = nid
+					fn.MutateValue(vid, lir.OpFieldPtr, v.TypeID, v.AuxInt, "", tlsVal)
 				}
 				continue
 			}
 
-			// Rewrite runtime.tlsPtr / getClosureCtx / setClosureCtx directly onto %tls.
-			if v.Op == lir.OpCall && !invoked[v.ID] && isInlineTLSHookCall(v) {
+			if v.Op == lir.OpCall && !invoked[vid] && isInlineTLSHookCall(v) {
 				switch v.AuxSym {
 				case "runtime.tlsPtr":
 					if v.TypeID == ptrT {
-						valMap[v.ID] = tlsVal
+						markReplaced(vid)
 					} else {
-						nid := postFn.AddValue(bid, lir.OpBitCast, v.TypeID, 0, "", tlsVal)
-						copyValDebug(postFn.Value(nid), v)
-						valMap[v.ID] = nid
+						fn.MutateValue(vid, lir.OpBitCast, v.TypeID, 0, "", tlsVal)
 					}
 				case "runtime.getClosureCtx":
-					slot := postFn.AddValue(bid, lir.OpFieldPtr, ptrT, tlsLayout.ClosureCtxOffset, "tls.closureCtx", tlsVal)
-					nid := postFn.AddValue(bid, lir.OpLoad, v.TypeID, cgu.AddrSize, "", slot)
-					copyValDebug(postFn.Value(nid), v)
-					valMap[v.ID] = nid
+					retT := v.TypeID
+					slot := fn.InsertValueAt(bid, vi, lir.OpFieldPtr, ptrT, tlsLayout.ClosureCtxOffset, "tls.closureCtx", tlsVal)
+					vi++
+					fn.MutateValue(vid, lir.OpLoad, retT, cgu.AddrSize, "", slot)
 				case "runtime.setClosureCtx":
-					slot := postFn.AddValue(bid, lir.OpFieldPtr, ptrT, tlsLayout.ClosureCtxOffset, "tls.closureCtx", tlsVal)
-					arg := valMap[v.ArgID(0)]
-					var nid ssa.ValueID
-					if arg == ssa.NoValue {
-						nid = postFn.AddValue(bid, lir.OpStore, voidT, cgu.AddrSize, "", slot, tlsVal)
-						deferred = append(deferred, deferredArgs{preID: v.ID, postID: nid})
-					} else {
-						nid = postFn.AddValue(bid, lir.OpStore, voidT, cgu.AddrSize, "", slot, arg)
-					}
-					copyValDebug(postFn.Value(nid), v)
-					valMap[v.ID] = nid
+					valArg := v.ArgID(0)
+					slot := fn.InsertValueAt(bid, vi, lir.OpFieldPtr, ptrT, tlsLayout.ClosureCtxOffset, "tls.closureCtx", tlsVal)
+					vi++
+					fn.MutateValue(vid, lir.OpStore, voidT, cgu.AddrSize, "", slot, valArg)
 				}
 				continue
 			}
 
 			addTLS := false
-			if v.Op == lir.OpCall && calleeUsesSwiftSelf(preFn, v) {
+			if v.Op == lir.OpCall && calleeUsesSwiftSelf(fn, v) {
 				addTLS = true
-			} else if v.Op == lir.OpCallIndirect && indirectUsesSwiftSelf(preFn, v) {
+			} else if v.Op == lir.OpCallIndirect && indirectUsesSwiftSelf(fn, v) {
 				addTLS = true
 			}
-
-			needDefer := v.Op == lir.OpPhi
-			argBuf = argBuf[:0]
-			if !needDefer {
-				for ai := range v.NumArgs() {
-					ma := valMap[v.ArgID(ai)]
-					if ma == ssa.NoValue {
-						needDefer = true
-						break
-					}
-					argBuf = append(argBuf, ma)
-				}
+			if !addTLS {
+				continue
 			}
-
-			var nid ssa.ValueID
-			if needDefer {
-				nid = postFn.AddValue(bid, v.Op, v.TypeID, v.AuxInt, v.AuxSym)
-				deferred = append(deferred, deferredArgs{preID: v.ID, postID: nid, addTLS: addTLS})
-			} else {
-				if addTLS {
-					argBuf = append(argBuf, tlsVal)
-				}
-				nid = postFn.AddValue(bid, v.Op, v.TypeID, v.AuxInt, v.AuxSym, argBuf...)
+			newCS := buildSwiftSelfCallSig(v, v.Op == lir.OpCallIndirect)
+			buf := (*argBuf)[:0]
+			for ai := range v.NumArgs() {
+				buf = append(buf, v.ArgID(ai))
 			}
-			nv := postFn.Value(nid)
-			nv.Flags = v.Flags
-			copyValDebug(nv, v)
-			if addTLS {
-				postFn.SetCallSig(nid, buildSwiftSelfCallSig(v, v.Op == lir.OpCallIndirect))
-			} else if cs, ok := preFn.CallSig(v.ID); ok {
-				postFn.SetCallSig(nid, cs)
-			}
-			valMap[v.ID] = nid
+			buf = append(buf, tlsVal)
+			*argBuf = buf
+			fn.SetValueArgs(vid, buf...)
+			fn.SetCallSig(vid, newCS)
 		}
 	}
 
-	// Copy terminators in exact original block order first so postFn's block
-	// predecessor lists are populated before wiring OpPhi operands.
-	var ctrlBuf []ssa.ValueID
-	var succBuf []ssa.BlockID
-	var caseBuf []int64
-	for bi := range nBlocks {
-		bid := ssa.BlockID(bi)
-		ob := preFn.Block(bid)
-		ctrlBuf = ctrlBuf[:0]
-		for ci := range ob.NumControls() {
-			ctrlBuf = append(ctrlBuf, valMap[ob.Control(ci)])
-		}
-		succBuf = succBuf[:0]
-		for si := range ob.NumSuccs() {
-			succBuf = append(succBuf, ob.Succ(si))
-		}
-		caseBuf = caseBuf[:0]
-		for ci := range ob.NumSwitchCases() {
-			caseBuf = append(caseBuf, ob.SwitchCase(ci))
-		}
-		postFn.SetBlock(bid, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
-		pb := postFn.Block(bid)
-		if tl := ob.TermLoc(); tl.FileIdx != 0 || tl.Line != 0 || tl.Col != 0 {
-			pb.SetTermLoc(tl)
-		}
-		if ti := ob.TermInlSite(); ti != 0 {
-			pb.SetTermInlSite(ti)
-		}
+	if len(repl) > 0 {
+		fn.EliminateValues(repl)
 	}
-
-	// Wire all deferred operands (OpPhi remapped to postFn's exact predecessor
-	// order, plus any unreachable-block forward references).
-	for _, d := range deferred {
-		ov := preFn.Value(d.preID)
-		pv := postFn.Value(d.postID)
-		argBuf = argBuf[:0]
-		if ov.Op == lir.OpPhi {
-			ob := preFn.Block(ov.BlockID)
-			pb := postFn.Block(ov.BlockID)
-			usedPre := make([]bool, ob.NumPreds())
-			for pi := range pb.NumPreds() {
-				wantPred := pb.Pred(pi)
-				matched := -1
-				for oi := range ob.NumPreds() {
-					if !usedPre[oi] && ob.Pred(oi) == wantPred {
-						usedPre[oi] = true
-						matched = oi
-						break
-					}
-				}
-				if matched >= 0 && matched < ov.NumArgs() {
-					argBuf = append(argBuf, valMap[ov.ArgID(matched)])
-				} else if pi < ov.NumArgs() {
-					argBuf = append(argBuf, valMap[ov.ArgID(pi)])
-				}
-			}
-		} else if pv.Op == lir.OpStore && ov.Op == lir.OpCall && ov.AuxSym == "runtime.setClosureCtx" {
-			// Rewritten setClosureCtx store keeps slot arg[0] and remaps value arg[1].
-			argBuf = append(argBuf, pv.ArgID(0), valMap[ov.ArgID(0)])
-		} else {
-			for ai := range ov.NumArgs() {
-				argBuf = append(argBuf, valMap[ov.ArgID(ai)])
-			}
-			if d.addTLS {
-				argBuf = append(argBuf, tlsVal)
-			}
-		}
-		postFn.SetValueArgs(d.postID, argBuf...)
-	}
-
-	postFn.DebugMeta = remapSwiftSelfDebugMeta(preFn.DebugMeta, valMap)
+	fn.NormalizePredOrder()
 	return reloadedGTLS
-}
-
-func remapSwiftSelfDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.FuncDebugMeta {
-	if src == nil {
-		return nil
-	}
-	dst := &lir.FuncDebugMeta{
-		Name:         src.Name,
-		Loc:          src.Loc,
-		IsGlue:       src.IsGlue,
-		RetDebugType: src.RetDebugType,
-	}
-	lookup := func(id ssa.ValueID) ssa.ValueID {
-		if id == ssa.NoValue || int(id) >= len(valMap) {
-			return ssa.NoValue
-		}
-		return valMap[id]
-	}
-	if len(src.Vars) > 0 {
-		dst.Vars = make([]lir.FuncVarMeta, 0, len(src.Vars))
-		for _, vm := range src.Vars {
-			cp := vm
-			switch vm.LocKind {
-			case lir.DebugLocValue:
-				cp.ValueID = lookup(vm.ValueID)
-				if cp.ValueID == ssa.NoValue && cp.ArgIdx == 0 {
-					continue
-				}
-			case lir.DebugLocAddr:
-				cp.ValueID = lookup(vm.ValueID)
-				if cp.ValueID == ssa.NoValue {
-					continue
-				}
-			}
-			dst.Vars = append(dst.Vars, cp)
-		}
-	}
-	if len(src.InlSites) > 0 {
-		dst.InlSites = make([]lir.DebugInlSite, len(src.InlSites))
-		for i, inl := range src.InlSites {
-			cp := inl
-			if cp.CallVal != ssa.NoValue {
-				cp.CallVal = lookup(cp.CallVal)
-			}
-			dst.InlSites[i] = cp
-		}
-	}
-	return dst
 }

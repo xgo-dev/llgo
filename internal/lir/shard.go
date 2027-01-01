@@ -12,6 +12,7 @@ import (
 // Default thresholds for deterministic hybrid CGU sharding.
 const (
 	DefaultTargetShardWeight  = 49152 // Combined weighted codegen cost threshold per shard
+	DefaultMaxBucketWeight    = 98304 // Target upper LIR weight per bucket for wide-sharded giant packages (~6-8 MiB .ll)
 	DefaultSoloFuncWeight     = 24576 // Single-unit weighted cost threshold for dedicated solo shard
 	DefaultMaxShards          = 4     // Maximum hash-bucket shards (excluding data & solo shards)
 	DefaultMinFuncsToShard    = 220   // Small/medium-package bypass when no oversized solo unit exists
@@ -24,8 +25,9 @@ type ShardOptions struct {
 	TargetShardWeight  int
 	SoloFuncWeight     int
 	MaxShards          int
+	MaxShardWeight     int // Optional target upper LIR weight per bucket (0 = DefaultMaxBucketWeight when MaxShards > DefaultMaxShards)
 	MinFuncsToShard    int
-	FixedBuckets       int // Optional explicit bucket count K (0 = stable tier by ordinary unit count)
+	FixedBuckets       int // Optional explicit bucket count K (0 = stable tier by ordinary unit count and weight)
 	MinDataShardWeight int // Minimum shared-global weight for a separate #data shard (0 = default)
 }
 
@@ -266,4 +268,52 @@ func cloneFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
 		nf.DebugMeta = dm
 	}
 	return nf
+}
+
+func remapFuncSigInPlace(sig *FuncSig, tr *typeRemapper) {
+	for i := range sig.Params {
+		sig.Params[i].TypeID = tr.remap(sig.Params[i].TypeID)
+		if sig.Params[i].LogicalType != 0 {
+			sig.Params[i].LogicalType = tr.remap(sig.Params[i].LogicalType)
+		}
+	}
+	for i := range sig.Results {
+		sig.Results[i] = tr.remap(sig.Results[i])
+	}
+	for i := range sig.ResultSpecs {
+		sig.ResultSpecs[i].TypeID = tr.remap(sig.ResultSpecs[i].TypeID)
+		if sig.ResultSpecs[i].LogicalType != 0 {
+			sig.ResultSpecs[i].LogicalType = tr.remap(sig.ResultSpecs[i].LogicalType)
+		}
+	}
+}
+
+func moveFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
+	dst.requireMutable()
+	src.cgu = dst
+	src.Spec = spec
+	for i := range src.values {
+		if src.values[i].Op != OpInvalid {
+			src.values[i].TypeID = tr.remap(src.values[i].TypeID)
+		}
+	}
+	if len(src.callSigs) > 0 {
+		ids := make([]ssa.ValueID, 0, len(src.callSigs))
+		for vid := range src.callSigs {
+			ids = append(ids, vid)
+		}
+		slices.Sort(ids)
+		for _, vid := range ids {
+			cs := src.callSigs[vid]
+			remapFuncSigInPlace(&cs, tr)
+			src.callSigs[vid] = cs
+		}
+	}
+	if src.DebugMeta != nil {
+		for i := range src.DebugMeta.Vars {
+			src.DebugMeta.Vars[i].TypeID = tr.remap(src.DebugMeta.Vars[i].TypeID)
+		}
+	}
+	dst.Funcs = append(dst.Funcs, src)
+	return src
 }

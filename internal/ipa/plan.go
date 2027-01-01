@@ -164,8 +164,8 @@ func (p *ProgramFacts) EstimatedBytes() int64 {
 	for k := range p.pkgSliceHash {
 		n += 64 + int64(len(k))
 	}
-	if len(p.detailRaw) > 0 && !p.detailDecoded {
-		return n + int64(len(p.detailRaw))*4
+	if p.hasLazyDetails && !p.detailDecoded.Load() {
+		return n + p.detailRawLen*4
 	}
 	for k, ff := range p.funcs {
 		n += 96 + int64(len(k)) + int64(len(ff.escape.retSlotParamMasks))*8
@@ -202,9 +202,6 @@ func (p *ProgramFacts) EstimatedBytes() int64 {
 	}
 	for tk := range p.visibleTypes {
 		n += 32 + int64(len(tk))
-	}
-	for k := range p.pkgSliceHash {
-		n += 64 + int64(len(k))
 	}
 	return n
 }

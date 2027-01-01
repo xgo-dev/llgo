@@ -1,6 +1,7 @@
 package llvm
 
 import (
+	"bytes"
 	"strconv"
 	"strings"
 
@@ -221,6 +222,21 @@ func (e *emitter) debugLocForBlock(fs *funcState, b *lir.Block) int {
 	return e.debugLocFor(fs, b.TermLoc(), b.TermInlSite())
 }
 
+var (
+	dbgPrefix2Spaces  = []byte("  ")
+	dbgPrefix4Spaces  = []byte("    ")
+	dbgPrefixToLabel  = []byte("          to label ")
+	dbgPrefixCatch    = []byte("          catch ")
+	dbgLineCleanup    = []byte("          cleanup")
+	dbgSepAssign      = []byte(" = ")
+	dbgLineCloseBrack = []byte("]")
+	dbgPrefixSwitch   = []byte("switch ")
+	dbgPrefixInvoke   = []byte("invoke ")
+	dbgPrefixLandPad  = []byte("landingpad ")
+	dbgPrefixAlloca   = []byte("alloca ")
+	dbgPrefixPhi      = []byte("phi ")
+)
+
 // emitWithDbgLoc runs fn while capturing its emitted LLVM IR into e.dbgBuf,
 // then appends `, !dbg !<locID>` to every emitted instruction line (respecting
 // multi-line invoke, switch, and landingpad syntax and skipping labels/allocas).
@@ -235,12 +251,12 @@ func (e *emitter) emitWithDbgLoc(locID int, fn func() error) error {
 	if err != nil {
 		return err
 	}
-	e.writeWithDbgLoc(e.dbgBuf.String(), locID)
+	e.writeWithDbgLoc(e.dbgBuf.Bytes(), locID)
 	return nil
 }
 
-func (e *emitter) writeWithDbgLoc(chunk string, locID int) {
-	if chunk == "" {
+func (e *emitter) writeWithDbgLoc(chunk []byte, locID int) {
+	if len(chunk) == 0 {
 		return
 	}
 	var suffixBuf [32]byte
@@ -249,49 +265,49 @@ func (e *emitter) writeWithDbgLoc(chunk string, locID int) {
 
 	rest := chunk
 	for len(rest) > 0 {
-		nl := strings.IndexByte(rest, '\n')
-		var line, nextRest string
+		nl := bytes.IndexByte(rest, '\n')
+		var line, nextRest []byte
 		if nl < 0 {
 			line = rest
-			nextRest = ""
+			nextRest = nil
 		} else {
 			line = rest[:nl]
 			nextRest = rest[nl+1:]
 		}
-		if nextRest == "" && nl < 0 && line == "" {
+		if len(nextRest) == 0 && nl < 0 && len(line) == 0 {
 			break
 		}
 		attach := false
-		if strings.HasPrefix(line, "  ") {
-			if strings.HasPrefix(line, "    ") {
+		if bytes.HasPrefix(line, dbgPrefix2Spaces) {
+			if bytes.HasPrefix(line, dbgPrefix4Spaces) {
 				// Continuation line of invoke, landingpad, or switch case.
-				if strings.HasPrefix(line, "          to label ") || strings.HasPrefix(line, "          catch ") {
+				if bytes.HasPrefix(line, dbgPrefixToLabel) || bytes.HasPrefix(line, dbgPrefixCatch) {
 					attach = true
-				} else if line == "          cleanup" {
-					nextIsCatch := strings.HasPrefix(nextRest, "          catch ")
+				} else if bytes.Equal(line, dbgLineCleanup) {
+					nextIsCatch := bytes.HasPrefix(nextRest, dbgPrefixCatch)
 					attach = !nextIsCatch
 				}
 			} else {
 				trimmed := line[2:]
 				rhs := trimmed
-				if eq := strings.Index(trimmed, " = "); eq >= 0 {
+				if eq := bytes.Index(trimmed, dbgSepAssign); eq >= 0 {
 					rhs = trimmed[eq+3:]
 				}
 				switch {
-				case trimmed == "]":
+				case bytes.Equal(trimmed, dbgLineCloseBrack):
 					attach = true
-				case strings.HasPrefix(rhs, "switch "),
-					strings.HasPrefix(rhs, "invoke "),
-					strings.HasPrefix(rhs, "landingpad "),
-					strings.HasPrefix(rhs, "alloca "),
-					strings.HasPrefix(rhs, "phi "):
+				case bytes.HasPrefix(rhs, dbgPrefixSwitch),
+					bytes.HasPrefix(rhs, dbgPrefixInvoke),
+					bytes.HasPrefix(rhs, dbgPrefixLandPad),
+					bytes.HasPrefix(rhs, dbgPrefixAlloca),
+					bytes.HasPrefix(rhs, dbgPrefixPhi):
 					attach = false
 				default:
 					attach = true
 				}
 			}
 		}
-		e.out.WriteString(line)
+		e.out.Write(line)
 		if attach {
 			e.out.Write(suffix)
 		}

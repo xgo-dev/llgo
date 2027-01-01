@@ -1,6 +1,7 @@
 package lir
 
 import (
+	"cmp"
 	"math"
 	"slices"
 
@@ -275,6 +276,152 @@ func (f *Func) AddValue(blk ssa.BlockID, op Op, typeID TypeID, auxInt int64, aux
 	})
 	f.blocks[blk].values = append(f.blocks[blk].values, id)
 	return id
+}
+
+// InsertValueAt allocates a new instruction in block blk and inserts it at
+// position pos inside blk's value list (0 <= pos <= blk.NumValues()).
+func (f *Func) InsertValueAt(blk ssa.BlockID, pos int, op Op, typeID TypeID, auxInt int64, auxSym string, args ...ssa.ValueID) ssa.ValueID {
+	f.requireMutable()
+	if uint64(blk) >= uint64(len(f.blocks)) {
+		panic("lir: Func.InsertValueAt BlockID out of range")
+	}
+	b := &f.blocks[blk]
+	if pos < 0 || pos > len(b.values) {
+		panic("lir: Func.InsertValueAt position out of range")
+	}
+	id := f.AddValue(blk, op, typeID, auxInt, auxSym, args...)
+	// AddValue appended id at the end of b.values; rotate it into pos.
+	if pos < len(b.values)-1 {
+		copy(b.values[pos+1:], b.values[pos:len(b.values)-1])
+		b.values[pos] = id
+	}
+	return id
+}
+
+// MutateValue rewrites an existing instruction id in place (preserving its ID,
+// BlockID, Loc, and InlSite while resetting Flags and updating its operands).
+func (f *Func) MutateValue(id ssa.ValueID, op Op, typeID TypeID, auxInt int64, auxSym string, args ...ssa.ValueID) {
+	f.requireMutable()
+	if id == ssa.NoValue || uint64(id) >= uint64(len(f.values)) {
+		panic("lir: Func.MutateValue ValueID out of range")
+	}
+	v := &f.values[id]
+	v.Op = op
+	v.TypeID = typeID
+	v.AuxInt = auxInt
+	v.AuxSym = auxSym
+	v.Flags = 0
+	if op != OpCall && op != OpCallIndirect {
+		delete(f.callSigs, id)
+	}
+	f.SetValueArgs(id, args...)
+}
+
+// EliminateValues removes every key in repl from block value lists, rewrites
+// all live operand, terminator-control, and DebugMeta uses to repl[oldID], and
+// resets removed slots to OpInvalid.
+func (f *Func) EliminateValues(repl map[ssa.ValueID]ssa.ValueID) {
+	f.requireMutable()
+	if len(repl) == 0 {
+		return
+	}
+	for bi := range f.blocks {
+		b := &f.blocks[bi]
+		kept := b.values[:0]
+		for _, vid := range b.values {
+			if _, drop := repl[vid]; drop {
+				continue
+			}
+			kept = append(kept, vid)
+			v := &f.values[vid]
+			if v.argLen > 0 {
+				args := f.args[v.argOff : v.argOff+uint32(v.argLen)]
+				for ai, aid := range args {
+					if nid, ok := repl[aid]; ok {
+						args[ai] = nid
+					}
+				}
+			}
+		}
+		b.values = kept
+		for ci, cid := range b.controls {
+			if nid, ok := repl[cid]; ok {
+				b.controls[ci] = nid
+			}
+		}
+	}
+	if f.DebugMeta != nil {
+		for i := range f.DebugMeta.Vars {
+			if nid, ok := repl[f.DebugMeta.Vars[i].ValueID]; ok {
+				f.DebugMeta.Vars[i].ValueID = nid
+			}
+		}
+		for i := range f.DebugMeta.InlSites {
+			if nid, ok := repl[f.DebugMeta.InlSites[i].CallVal]; ok {
+				f.DebugMeta.InlSites[i].CallVal = nid
+			}
+		}
+	}
+	for oldID := range repl {
+		if oldID != ssa.NoValue && uint64(oldID) < uint64(len(f.values)) {
+			f.values[oldID] = Value{ID: oldID, Op: OpInvalid, fn: f}
+			delete(f.callSigs, oldID)
+		}
+	}
+}
+
+// NormalizePredOrder stably sorts each block's predecessor list (and matching
+// OpPhi operand order) into ascending BlockID order in place, skipping blocks
+// whose predecessors are already sorted.
+func (f *Func) NormalizePredOrder() {
+	f.requireMutable()
+	var perm []int
+	var newPreds []ssa.BlockID
+	var newArgs []ssa.ValueID
+	for bi := range f.blocks {
+		b := &f.blocks[bi]
+		n := len(b.preds)
+		if n <= 1 {
+			continue
+		}
+		sorted := true
+		for i := 1; i < n; i++ {
+			if b.preds[i] < b.preds[i-1] {
+				sorted = false
+				break
+			}
+		}
+		if sorted {
+			continue
+		}
+		perm = perm[:0]
+		for i := range n {
+			perm = append(perm, i)
+		}
+		slices.SortStableFunc(perm, func(i, j int) int {
+			return cmp.Compare(b.preds[i], b.preds[j])
+		})
+		newPreds = newPreds[:0]
+		for _, idx := range perm {
+			newPreds = append(newPreds, b.preds[idx])
+		}
+		copy(b.preds, newPreds)
+		for _, vid := range b.values {
+			v := &f.values[vid]
+			if v.Op != OpPhi {
+				break
+			}
+			if int(v.argLen) != n {
+				continue
+			}
+			args := f.args[v.argOff : v.argOff+uint32(v.argLen)]
+			newArgs = newArgs[:0]
+			for _, idx := range perm {
+				newArgs = append(newArgs, args[idx])
+			}
+			copy(args, newArgs)
+		}
+	}
 }
 
 // SetValueArgs replaces the operand list of an existing instruction id (used

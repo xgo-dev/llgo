@@ -69,6 +69,7 @@ func Emit(cgu *lir.CGU, opts Options) error {
 		}
 		sp := buildSubprogram(cgu, fn, opts.LineTablesOnly)
 		di.Subprograms = append(di.Subprograms, sp)
+		fn.DebugMeta = nil
 	}
 
 	cgu.Debug = di
@@ -111,13 +112,12 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugS
 		sp.Line = dm.Loc.Line
 		sp.RetDebugType = dm.RetDebugType
 		if len(dm.InlSites) > 0 {
-			sp.InlSites = make([]lir.DebugInlSite, len(dm.InlSites))
-			for i, inl := range dm.InlSites {
-				if inl.Line == 0 && inl.CallLoc.Line != 0 {
-					inl.Line = inl.CallLoc.Line
+			for i := range dm.InlSites {
+				if dm.InlSites[i].Line == 0 && dm.InlSites[i].CallLoc.Line != 0 {
+					dm.InlSites[i].Line = dm.InlSites[i].CallLoc.Line
 				}
-				sp.InlSites[i] = inl
 			}
+			sp.InlSites = dm.InlSites
 		}
 		if lineTablesOnly {
 			return sp

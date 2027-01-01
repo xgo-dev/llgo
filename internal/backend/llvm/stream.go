@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -19,11 +20,12 @@ import (
 
 const streamIRBufBytes = 256 << 10
 
-// irWriter either buffers emitted LLVM textual IR into a strings.Builder (for
-// EmitIR) or streams it directly into a bufio.Writer (for clang stdin pipes or
-// temp files) without materializing the full module text in Go heap.
+// irWriter either buffers emitted LLVM textual IR into a reusable byte slice
+// (for EmitIR or scratch debug-location capture) or streams it directly into a
+// bufio.Writer (for clang stdin pipes or temp files) without materializing the
+// full module text in Go heap.
 type irWriter struct {
-	sb  strings.Builder
+	buf []byte
 	bw  *bufio.Writer
 	err error
 }
@@ -39,7 +41,8 @@ func (w *irWriter) WriteString(s string) (int, error) {
 		}
 		return n, err
 	}
-	return w.sb.WriteString(s)
+	w.buf = append(w.buf, s...)
+	return len(s), nil
 }
 
 func (w *irWriter) WriteByte(c byte) error {
@@ -53,7 +56,8 @@ func (w *irWriter) WriteByte(c byte) error {
 		}
 		return nil
 	}
-	return w.sb.WriteByte(c)
+	w.buf = append(w.buf, c)
+	return nil
 }
 
 func (w *irWriter) Write(p []byte) (int, error) {
@@ -67,22 +71,27 @@ func (w *irWriter) Write(p []byte) (int, error) {
 		}
 		return n, err
 	}
-	return w.sb.Write(p)
+	w.buf = append(w.buf, p...)
+	return len(p), nil
 }
 
 func (w *irWriter) Grow(n int) {
-	if w.bw == nil {
-		w.sb.Grow(n)
+	if w.bw == nil && n > 0 {
+		w.buf = slices.Grow(w.buf, n)
 	}
 }
 
 func (w *irWriter) Reset() {
-	w.sb.Reset()
+	w.buf = w.buf[:0]
 	w.err = nil
 }
 
+func (w *irWriter) Bytes() []byte {
+	return w.buf
+}
+
 func (w *irWriter) String() string {
-	return w.sb.String()
+	return string(w.buf)
 }
 
 func (w *irWriter) Flush() error {

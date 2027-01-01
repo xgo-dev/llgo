@@ -122,6 +122,7 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 		attrGroupID:      make(map[string]int),
 		profLikelyMD:     -1,
 		profUnlikelyMD:   -1,
+		dbgBuf:           irWriter{buf: make([]byte, 0, 512)},
 		out:              irWriter{bw: bw},
 	}
 

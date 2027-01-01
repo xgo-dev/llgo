@@ -458,7 +458,7 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 	// passes do not retain a permanent *ssa.DomTree on their funcData record.
 	var dt *ssa.DomTree
 	if f.rec.committed {
-		dt = f.rec.domCache.Load()
+		dt = f.rec.cachedDomTree()
 	}
 	if dt == nil {
 		if domCache != nil {

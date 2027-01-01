@@ -457,7 +457,7 @@ func loadL2RawSummary(l2 *l2Entry, diskCache *DiskCache) *goir.RawSummary {
 		return nil
 	}
 	if gpkg := l2.pkgSnapshot(); gpkg != nil {
-		if sum := gpkg.Summary(); sum != nil {
+		if sum := gpkg.SummaryView(); sum != nil {
 			return sum
 		}
 	}
