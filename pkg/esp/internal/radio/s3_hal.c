@@ -161,6 +161,20 @@ int espradio_c3_wifi_disconnect(void) {
     return (int)esp_wifi_disconnect_internal();
 }
 
+int espradio_c3_wifi_connect_internal(void) {
+    extern esp_err_t esp_wifi_connect_internal(void);
+    return (int)esp_wifi_connect_internal();
+}
+
+/* Keep the radio package linkable on S3 BLE-only images, where the
+ * Bluedroid compat shim that normally provides this weak hook is absent. */
+__attribute__((weak)) void llgo_gc_set_alloc_hooks(void *m, void *c, void *r, void *f) {
+    (void)m;
+    (void)c;
+    (void)r;
+    (void)f;
+}
+
 int espradio_c3_wifi_get_rssi(int *out_rssi) {
     return (int)esp_wifi_sta_get_rssi(out_rssi);
 }

@@ -284,6 +284,12 @@ if [[ "$quick" != 1 ]]; then
 		build_targets="esp32c3-basic esp32c3-emu esp32c3-flash-basic esp32c3-flash esp32s3 esp32s3-psram esp32s31-flash esp32s31-basic"
 		for demo in esp-hello-dev esp-periph-dev; do
 			for target in $build_targets; do
+				# SRAM-only C3 profiles reserve 128 KiB of DRAM for the default GC
+				# heap (the emulator probes need that window); the large
+				# periph-dev image only fits the XIP flash-basic/flash profiles.
+				if [[ "$demo" == esp-periph-dev && ( "$target" == esp32c3-basic || "$target" == esp32c3-emu ) ]]; then
+					continue
+				fi
 				log="$tmp/build-$demo-$target.log"
 				output=( -o "$tmp/$demo-$target.elf" )
 				if [[ "$no_emu" == 0 && -n "$s31_idf_build" && "$demo/$target" == esp-hello-dev/esp32s31-flash ]]; then
