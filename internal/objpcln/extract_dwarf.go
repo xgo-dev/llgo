@@ -21,6 +21,58 @@ type cguFuncMeta struct {
 	flags  uint32
 }
 
+// stripOutlineSuffix strips a compiler-synthesized "$outline#<digits>" or
+// ".init$p<digits>" suffix, returning the parent symbol and true when matched.
+func stripOutlineSuffix(s string) (string, bool) {
+	if idx := strings.LastIndex(s, "$outline#"); idx > 0 {
+		rest := s[idx+len("$outline#"):]
+		if isAllASCIIDigits(rest) {
+			return s[:idx], true
+		}
+	}
+	if idx := strings.LastIndex(s, ".init$p"); idx > 0 {
+		rest := s[idx+len(".init$p"):]
+		if isAllASCIIDigits(rest) {
+			return s[:idx+len(".init")], true
+		}
+	}
+	return s, false
+}
+
+func isAllASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// isOutlineHelperSym reports whether sym (optionally carrying trailing
+// coroutine suffixes) identifies a compiler-synthesized outline or init-chunk
+// helper whose immediate parent frame shares the same logical Go function name.
+func isOutlineHelperSym(sym string) bool {
+	s := sym
+	for {
+		switch {
+		case strings.HasSuffix(s, "$rescoro"):
+			s = strings.TrimSuffix(s, "$rescoro")
+		case strings.HasSuffix(s, "$sb$resume"):
+			s = strings.TrimSuffix(s, "$sb$resume")
+		case strings.HasSuffix(s, "$resume"):
+			s = strings.TrimSuffix(s, "$resume")
+		case strings.HasSuffix(s, "$coro"):
+			s = strings.TrimSuffix(s, "$coro")
+		default:
+			_, ok := stripOutlineSuffix(s)
+			return ok
+		}
+	}
+}
+
 func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[string]cguFuncMeta {
 	if cgu == nil {
 		return nil
@@ -79,6 +131,9 @@ func buildCGUFuncMap(format ObjectFormat, ptrSize int64, cgu *lir.CGU) map[strin
 			if !hasLine {
 				flags |= FlagWrapper
 			}
+		}
+		if flags&FlagSkip == 0 && (isOutlineHelperSym(sym) || isOutlineHelperSym(fn.Spec.OwnerSym)) {
+			flags |= FlagOutline
 		}
 		goName := FormatGoFuncName(cgu.ID, sym)
 		if fn.Spec.OwnerSym != "" {

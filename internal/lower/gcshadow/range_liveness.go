@@ -78,14 +78,8 @@ func bitsOR(dst, src []uint64) bool {
 	return changed
 }
 
-func bitsSet(dst []uint64, idx int) {
-	dst[idx>>6] |= uint64(1) << uint(idx&63)
-}
-
-func bitsClear(dst []uint64, idx int) {
-	dst[idx>>6] &^= uint64(1) << uint(idx&63)
-}
-
+func bitsSet(dst []uint64, idx int)   { dst[idx>>6] |= uint64(1) << uint(idx&63) }
+func bitsClear(dst []uint64, idx int) { dst[idx>>6] &^= uint64(1) << uint(idx&63) }
 func bitsHas(src []uint64, idx int) bool {
 	return len(src) > idx>>6 && (src[idx>>6]&(uint64(1)<<uint(idx&63))) != 0
 }
@@ -143,25 +137,19 @@ func isChanRecvOutCall(v *lir.Value) bool {
 
 // analyzeStackRangeLiveness computes per-safepoint direct-use (strong) and
 // address-escaped (demand-scanned) liveness bitsets for all StackRange slots.
-func analyzeStackRangeLiveness(
-	cgu *lir.CGU,
-	preFn *lir.Func,
-	rpo []ssa.BlockID,
-	reachable []bool,
-	in *Input,
-	activeRanges []StackRange,
-) *rangeLivenessPlan {
+func analyzeStackRangeLiveness(cgu *lir.CGU, preFn *lir.Func, rpo []ssa.BlockID, reachable []bool, in *Input, activeRanges []StackRange) *rangeLivenessPlan {
 	if len(activeRanges) == 0 || len(in.RootInput.Safepoints) == 0 {
 		return nil
 	}
 
 	slotIdx := make(map[ssa.ValueID]int, len(activeRanges))
-	var slotIDs []ssa.ValueID
-	var slotCount []int
-	var slotOffsetZero []bool
-	var slotCoverBytes []int64
-	var slotCoverUnknown []bool
-	var slotNoDemand []bool
+	var (
+		slotIDs                          []ssa.ValueID
+		slotCount                        []int
+		slotOffsetZero, slotCoverUnknown []bool
+		slotNoDemand                     []bool
+		slotCoverBytes                   []int64
+	)
 	for _, sr := range activeRanges {
 		idx, ok := slotIdx[sr.Slot]
 		if !ok {
@@ -207,22 +195,54 @@ func analyzeStackRangeLiveness(
 	}
 
 	// Build slot provenance bitsets for non-GCRoot LIR values derived from any
-	// tracked OpStackAlloc slot. Values already tracked in RootInput.GCRoots are
-	// rooted through ShadowFrame.Slots instead, so references from them mark the
-	// slot address-escaped rather than directly aliased.
+	// tracked OpStackAlloc slot using a flat noscan backing slice + int32 row
+	// index instead of nVals separate heap allocations. Values already tracked
+	// in RootInput.GCRoots are rooted through ShadowFrame.Slots instead, so
+	// references from them mark the slot address-escaped rather than directly
+	// aliased.
 	nVals := preFn.NumValues()
-	valSlots := make([][]uint64, nVals)
-	ensureValBits := func(id ssa.ValueID) []uint64 {
-		b := valSlots[id]
-		if b == nil {
-			b = make([]uint64, words)
-			valSlots[id] = b
+	valSlotIdx := make([]int32, nVals)
+	valBits := make([]uint64, 0, min(nVals, max(numSlots*4, 64))*words)
+	valRow := func(id ssa.ValueID) []uint64 {
+		if int(id) < 0 || int(id) >= nVals {
+			return nil
 		}
-		return b
+		row := valSlotIdx[id]
+		if row == 0 {
+			return nil
+		}
+		off := int(row-1) * words
+		return valBits[off : off+words]
+	}
+	ensureValRow := func(id ssa.ValueID) int {
+		row := valSlotIdx[id]
+		if row == 0 {
+			off := len(valBits)
+			if cap(valBits)-off < words {
+				nextCap := max(cap(valBits)*2, words*64)
+				grown := make([]uint64, off, nextCap)
+				copy(grown, valBits)
+				valBits = grown
+			}
+			valBits = valBits[:off+words]
+			clear(valBits[off : off+words])
+			row = int32(off/words) + 1
+			valSlotIdx[id] = row
+		}
+		return int(row-1) * words
+	}
+	orValFrom := func(dstID, srcID ssa.ValueID) bool {
+		if int(srcID) < 0 || int(srcID) >= nVals || valSlotIdx[srcID] == 0 {
+			return false
+		}
+		dstOff := ensureValRow(dstID)
+		srcOff := int(valSlotIdx[srcID]-1) * words
+		return bitsOR(valBits[dstOff:dstOff+words], valBits[srcOff:srcOff+words])
 	}
 	for i, sid := range slotIDs {
 		if int(sid) < nVals {
-			bitsSet(ensureValBits(sid), i)
+			off := ensureValRow(sid)
+			bitsSet(valBits[off:off+words], i)
 		}
 	}
 	for changed := true; changed; {
@@ -234,37 +254,26 @@ func analyzeStackRangeLiveness(
 				if in.RootInput.GCRoots[vid] {
 					continue
 				}
-				if base, ok := in.RootInput.BaseOf[vid]; ok && int(base) < nVals && valSlots[base] != nil {
-					if bitsOR(ensureValBits(vid), valSlots[base]) {
+				if base, ok := in.RootInput.BaseOf[vid]; ok {
+					if orValFrom(vid, base) {
 						changed = true
 					}
 				}
 				switch preFn.ValOp(vid) {
 				case lir.OpFieldPtr, lir.OpGEP, lir.OpBitCast, lir.OpSelectN:
-					if preFn.NumValueArgs(vid) > 0 {
-						a := preFn.ValueArg(vid, 0)
-						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensureValBits(vid), valSlots[a]) {
-								changed = true
-							}
-						}
+					if preFn.NumValueArgs(vid) > 0 && orValFrom(vid, preFn.ValueArg(vid, 0)) {
+						changed = true
 					}
 				case lir.OpInsertValue, lir.OpPhi:
 					for ai := range preFn.NumValueArgs(vid) {
-						a := preFn.ValueArg(vid, ai)
-						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensureValBits(vid), valSlots[a]) {
-								changed = true
-							}
+						if orValFrom(vid, preFn.ValueArg(vid, ai)) {
+							changed = true
 						}
 					}
 				case lir.OpSelect:
 					for ai := 1; ai < preFn.NumValueArgs(vid); ai++ {
-						a := preFn.ValueArg(vid, ai)
-						if int(a) < nVals && valSlots[a] != nil {
-							if bitsOR(ensureValBits(vid), valSlots[a]) {
-								changed = true
-							}
+						if orValFrom(vid, preFn.ValueArg(vid, ai)) {
+							changed = true
 						}
 					}
 				}
@@ -284,7 +293,7 @@ func analyzeStackRangeLiveness(
 				if int(val) < 0 || int(val) >= nVals {
 					return false
 				}
-				if valSlots[val] != nil && bitsHas(valSlots[val], sIdx) {
+				if row := valRow(val); row != nil && bitsHas(row, sIdx) {
 					return false
 				}
 				return cgu.Type(preFn.ValTypeID(val)).Size() >= reqBytes
@@ -300,7 +309,7 @@ func analyzeStackRangeLiveness(
 		case lir.OpMemcpy, lir.OpMemmove:
 			if v.NumArgs() == 3 && v.ArgID(0) == sid {
 				src := v.ArgID(1)
-				if int(src) >= 0 && int(src) < nVals && valSlots[src] != nil && bitsHas(valSlots[src], sIdx) {
+				if row := valRow(src); row != nil && bitsHas(row, sIdx) {
 					return false
 				}
 				szID := v.ArgID(2)
@@ -343,17 +352,15 @@ func analyzeStackRangeLiveness(
 			return -1, -1, false
 		}
 		for _, ka := range in.RootInput.KeepAlives[v.ID] {
-			if int(ka) < nVals && valSlots[ka] != nil && bitsHas(valSlots[ka], k) {
+			if row := valRow(ka); row != nil && bitsHas(row, k) {
 				return -1, -1, false
 			}
 		}
 		for ai := range v.NumArgs() {
-			if ai == sretArgIdx {
-				continue
-			}
-			a := v.ArgID(ai)
-			if int(a) < nVals && valSlots[a] != nil && bitsHas(valSlots[a], k) {
-				return -1, -1, false
+			if ai != sretArgIdx {
+				if row := valRow(v.ArgID(ai)); row != nil && bitsHas(row, k) {
+					return -1, -1, false
+				}
 			}
 		}
 		return sretArgIdx, k, true
@@ -382,8 +389,8 @@ func analyzeStackRangeLiveness(
 				if !reachable[pred] {
 					continue
 				}
-				arg := preFn.ValueArg(vid, pi)
-				if int(arg) >= nVals || valSlots[arg] == nil {
+				argRow := valRow(preFn.ValueArg(vid, pi))
+				if argRow == nil {
 					continue
 				}
 				k := edgeKey{from: pred, to: bid}
@@ -392,29 +399,32 @@ func analyzeStackRangeLiveness(
 					u = make([]uint64, words)
 					phiEdgeUse[k] = u
 				}
-				bitsOR(u, valSlots[arg])
+				bitsOR(u, argRow)
 				if isRootPhi {
 					e := phiEdgeEsc[k]
 					if e == nil {
 						e = make([]uint64, words)
 						phiEdgeEsc[k] = e
 					}
-					bitsOR(e, valSlots[arg])
+					bitsOR(e, argRow)
 				}
 			}
 		}
 	}
 
-	// Backward dataflow for direct slot liveness.
-	directIn := make([][]uint64, nBlocks)
-	for _, bid := range rpo {
-		directIn[bid] = make([]uint64, words)
+	// Backward dataflow for direct slot liveness using flat backing storage.
+	directInBuf := make([]uint64, nBlocks*words)
+	directIn := func(bid ssa.BlockID) []uint64 {
+		off := int(bid) * words
+		return directInBuf[off : off+words]
 	}
 	spDirect := make(map[ssa.ValueID][]uint64, len(in.RootInput.Safepoints))
+	spDirectBuf := make([]uint64, 0, len(in.RootInput.Safepoints)*words)
 	chanRecvKilled := make([]bool, numSlots)
 	fullOverwriteSeen := make([]bool, numSlots)
 	cur := make([]uint64, words)
 	spTmp := make([]uint64, words)
+	kaMaskBuf := make([]uint64, words)
 
 	runBackwardBlock := func(bid ssa.BlockID, recordSP bool) bool {
 		clear(cur)
@@ -424,15 +434,14 @@ func analyzeStackRangeLiveness(
 			if !reachable[succ] {
 				continue
 			}
-			bitsOR(cur, directIn[succ])
+			bitsOR(cur, directIn(succ))
 			if u := phiEdgeUse[edgeKey{from: bid, to: succ}]; u != nil {
 				bitsOR(cur, u)
 			}
 		}
 		for ci := range b.NumControls() {
-			ctrl := b.Control(ci)
-			if int(ctrl) < nVals && valSlots[ctrl] != nil {
-				bitsOR(cur, valSlots[ctrl])
+			if row := valRow(b.Control(ci)); row != nil {
+				bitsOR(cur, row)
 			}
 		}
 		var vVal lir.Value
@@ -444,7 +453,7 @@ func analyzeStackRangeLiveness(
 			}
 			var deferDrainLive []uint64
 			if hasDeferDrain && (v.Op == lir.OpCall || v.Op == lir.OpCallIndirect) && !v.HasFlag(lir.FlagNoUnwind) {
-				deferDrainLive = directIn[in.DeferDrainBlk]
+				deferDrainLive = directIn(in.DeferDrainBlk)
 				bitsOR(cur, deferDrainLive)
 			}
 			sretArgIdx, sretSlotK, isSRetOut := goSRetOutArg(v, deferDrainLive)
@@ -454,16 +463,17 @@ func analyzeStackRangeLiveness(
 					fullOverwriteSeen[sretSlotK] = true
 				}
 			}
-			var kaMask []uint64
+			hasKA := false
 			if kas := in.RootInput.KeepAlives[v.ID]; len(kas) > 0 {
 				for _, ka := range kas {
-					if int(ka) < nVals && valSlots[ka] != nil {
-						bitsOR(cur, valSlots[ka])
+					if row := valRow(ka); row != nil {
+						bitsOR(cur, row)
 						if recordSP {
-							if kaMask == nil {
-								kaMask = make([]uint64, words)
+							if !hasKA {
+								clear(kaMaskBuf)
+								hasKA = true
 							}
-							bitsOR(kaMask, valSlots[ka])
+							bitsOR(kaMaskBuf, row)
 						}
 					}
 				}
@@ -474,34 +484,32 @@ func analyzeStackRangeLiveness(
 					if isSRetOut && ai == sretArgIdx {
 						continue
 					}
-					arg := v.ArgID(ai)
-					if int(arg) >= nVals || valSlots[arg] == nil {
+					row := valRow(v.ArgID(ai))
+					if row == nil {
 						continue
 					}
 					handoff := isGoCallArgHandoff(preFn, v, ai)
-					for w, word := range valSlots[arg] {
+					for w, word := range row {
 						for m := word; m != 0; m &= m - 1 {
 							bit := m & -m
 							sIdx := (w << 6) + bits.TrailingZeros64(bit)
-							if !handoff || !demandEligible[sIdx] || (kaMask != nil && bitsHas(kaMask, sIdx)) {
+							if !handoff || !demandEligible[sIdx] || (hasKA && bitsHas(kaMaskBuf, sIdx)) {
 								spTmp[w] |= bit
 							}
 						}
 					}
 				}
-				cp := make([]uint64, words)
-				copy(cp, spTmp)
-				spDirect[v.ID] = cp
+				off := len(spDirectBuf)
+				spDirectBuf = append(spDirectBuf, spTmp...)
+				spDirect[v.ID] = spDirectBuf[off : off+words]
 			}
 			// Apply kills and direct uses moving before v.
 			if isSRetOut {
 				for ai := range v.NumArgs() {
-					if ai == sretArgIdx {
-						continue
-					}
-					a := v.ArgID(ai)
-					if int(a) < nVals && valSlots[a] != nil {
-						bitsOR(cur, valSlots[a])
+					if ai != sretArgIdx {
+						if row := valRow(v.ArgID(ai)); row != nil {
+							bitsOR(cur, row)
+						}
 					}
 				}
 				continue
@@ -512,12 +520,10 @@ func analyzeStackRangeLiveness(
 					chanRecvKilled[k] = true
 				}
 				for ai := range v.NumArgs() {
-					if ai == 1 {
-						continue
-					}
-					a := v.ArgID(ai)
-					if int(a) < nVals && valSlots[a] != nil {
-						bitsOR(cur, valSlots[a])
+					if ai != 1 {
+						if row := valRow(v.ArgID(ai)); row != nil {
+							bitsOR(cur, row)
+						}
 					}
 				}
 				continue
@@ -529,9 +535,8 @@ func analyzeStackRangeLiveness(
 						bitsClear(cur, k)
 						fullOverwriteSeen[k] = true
 					}
-					val := v.ArgID(1)
-					if int(val) < nVals && valSlots[val] != nil {
-						bitsOR(cur, valSlots[val])
+					if row := valRow(v.ArgID(1)); row != nil {
+						bitsOR(cur, row)
 					}
 				}
 			case lir.OpMemset:
@@ -548,24 +553,22 @@ func analyzeStackRangeLiveness(
 						fullOverwriteSeen[k] = true
 					}
 					for ai := 1; ai < 3; ai++ {
-						a := v.ArgID(ai)
-						if int(a) < nVals && valSlots[a] != nil {
-							bitsOR(cur, valSlots[a])
+						if row := valRow(v.ArgID(ai)); row != nil {
+							bitsOR(cur, row)
 						}
 					}
 				}
 			case lir.OpFieldPtr, lir.OpGEP, lir.OpBitCast:
-				// Pure address derivation; reads/escapes are tracked via valSlots[v.ID].
+				// Pure address derivation; reads/escapes are tracked via valRow(v.ID).
 			default:
 				for ai := range v.NumArgs() {
-					a := v.ArgID(ai)
-					if int(a) < nVals && valSlots[a] != nil {
-						bitsOR(cur, valSlots[a])
+					if row := valRow(v.ArgID(ai)); row != nil {
+						bitsOR(cur, row)
 					}
 				}
 			}
 		}
-		return bitsOR(directIn[bid], cur)
+		return bitsOR(directIn(bid), cur)
 	}
 
 	for changed := true; changed; {
@@ -580,17 +583,22 @@ func analyzeStackRangeLiveness(
 		runBackwardBlock(bid, true)
 	}
 
-	// Forward dataflow for address-escaped stack slots.
-	escIn := make([][]uint64, nBlocks)
-	escOut := make([][]uint64, nBlocks)
-	for _, bid := range rpo {
-		escIn[bid] = make([]uint64, words)
-		escOut[bid] = make([]uint64, words)
+	// Forward dataflow for address-escaped stack slots using flat backing storage.
+	escInBuf := make([]uint64, nBlocks*words)
+	escOutBuf := make([]uint64, nBlocks*words)
+	escIn := func(bid ssa.BlockID) []uint64 {
+		off := int(bid) * words
+		return escInBuf[off : off+words]
+	}
+	escOut := func(bid ssa.BlockID) []uint64 {
+		off := int(bid) * words
+		return escOutBuf[off : off+words]
 	}
 	spEsc := make(map[ssa.ValueID][]uint64, len(in.RootInput.Safepoints))
+	spEscBuf := make([]uint64, 0, len(in.RootInput.Safepoints)*words)
 
 	runForwardBlock := func(bid ssa.BlockID, recordSP bool) bool {
-		copy(cur, escIn[bid])
+		copy(cur, escIn(bid))
 		b := preFn.Block(bid)
 		changed := false
 		var vVal lir.Value
@@ -603,34 +611,32 @@ func analyzeStackRangeLiveness(
 			if v.Op == lir.OpCall || v.Op == lir.OpCallIndirect {
 				// Direct Go call handoff exposes &slot to the callee during the call itself.
 				for ai := range v.NumArgs() {
-					a := v.ArgID(ai)
-					if int(a) < nVals && valSlots[a] != nil && isGoCallArgHandoff(preFn, v, ai) {
-						bitsOR(cur, valSlots[a])
+					if row := valRow(v.ArgID(ai)); row != nil && isGoCallArgHandoff(preFn, v, ai) {
+						bitsOR(cur, row)
 					}
 				}
 				if hasDeferDrain && !v.HasFlag(lir.FlagNoUnwind) {
-					if bitsOR(escIn[in.DeferDrainBlk], cur) {
+					if bitsOR(escIn(in.DeferDrainBlk), cur) {
 						changed = true
 					}
 				}
 				if recordSP && in.RootInput.Safepoints[v.ID] {
-					cp := make([]uint64, words)
-					copy(cp, cur)
-					spEsc[v.ID] = cp
+					off := len(spEscBuf)
+					spEscBuf = append(spEscBuf, cur...)
+					spEsc[v.ID] = spEscBuf[off : off+words]
 				}
 				if !(v.Op == lir.OpCall && isNonEscapingRuntimeCall(v.AuxSym)) {
 					var deferDrainLive []uint64
 					if hasDeferDrain && !v.HasFlag(lir.FlagNoUnwind) {
-						deferDrainLive = directIn[in.DeferDrainBlk]
+						deferDrainLive = directIn(in.DeferDrainBlk)
 					}
 					sretArgIdx, _, isSRetOut := goSRetOutArg(v, deferDrainLive)
 					for ai := range v.NumArgs() {
 						if isSRetOut && ai == sretArgIdx {
 							continue
 						}
-						a := v.ArgID(ai)
-						if int(a) < nVals && valSlots[a] != nil {
-							bitsOR(cur, valSlots[a])
+						if row := valRow(v.ArgID(ai)); row != nil {
+							bitsOR(cur, row)
 						}
 					}
 				}
@@ -638,59 +644,54 @@ func analyzeStackRangeLiveness(
 			}
 			if kas := in.RootInput.KeepAlives[v.ID]; len(kas) > 0 {
 				for _, ka := range kas {
-					if int(ka) < nVals && valSlots[ka] != nil {
-						bitsOR(cur, valSlots[ka])
+					if row := valRow(ka); row != nil {
+						bitsOR(cur, row)
 					}
 				}
 			}
 			if recordSP && in.RootInput.Safepoints[v.ID] {
-				cp := make([]uint64, words)
-				copy(cp, cur)
-				spEsc[v.ID] = cp
+				off := len(spEscBuf)
+				spEscBuf = append(spEscBuf, cur...)
+				spEsc[v.ID] = spEscBuf[off : off+words]
 			}
 			switch v.Op {
 			case lir.OpSelect:
 				if in.RootInput.GCRoots[v.ID] {
 					for ai := 1; ai < v.NumArgs(); ai++ {
-						a := v.ArgID(ai)
-						if int(a) < nVals && valSlots[a] != nil {
-							bitsOR(cur, valSlots[a])
+						if row := valRow(v.ArgID(ai)); row != nil {
+							bitsOR(cur, row)
 						}
 					}
 				}
 			case lir.OpInsertValue:
 				if in.RootInput.GCRoots[v.ID] {
 					for ai := range v.NumArgs() {
-						a := v.ArgID(ai)
-						if int(a) < nVals && valSlots[a] != nil {
-							bitsOR(cur, valSlots[a])
+						if row := valRow(v.ArgID(ai)); row != nil {
+							bitsOR(cur, row)
 						}
 					}
 				}
 			case lir.OpStore, lir.OpAtomicStore, lir.OpAtomicRMW:
 				if v.NumArgs() >= 2 {
-					a := v.ArgID(1)
-					if int(a) < nVals && valSlots[a] != nil {
-						bitsOR(cur, valSlots[a])
+					if row := valRow(v.ArgID(1)); row != nil {
+						bitsOR(cur, row)
 					}
 				}
 			case lir.OpAtomicCmpXchg:
 				for ai := 1; ai < min(v.NumArgs(), 3); ai++ {
-					a := v.ArgID(ai)
-					if int(a) < nVals && valSlots[a] != nil {
-						bitsOR(cur, valSlots[a])
+					if row := valRow(v.ArgID(ai)); row != nil {
+						bitsOR(cur, row)
 					}
 				}
 			case lir.OpPtrToInt:
 				if v.NumArgs() >= 1 {
-					a := v.ArgID(0)
-					if int(a) < nVals && valSlots[a] != nil {
-						bitsOR(cur, valSlots[a])
+					if row := valRow(v.ArgID(0)); row != nil {
+						bitsOR(cur, row)
 					}
 				}
 			}
 		}
-		if bitsOR(escOut[bid], cur) {
+		if bitsOR(escOut(bid), cur) {
 			changed = true
 		}
 		for si := range b.NumSuccs() {
@@ -698,11 +699,11 @@ func analyzeStackRangeLiveness(
 			if !reachable[succ] {
 				continue
 			}
-			if bitsOR(escIn[succ], escOut[bid]) {
+			if bitsOR(escIn(succ), escOut(bid)) {
 				changed = true
 			}
 			if e := phiEdgeEsc[edgeKey{from: bid, to: succ}]; e != nil {
-				if bitsOR(escIn[succ], e) {
+				if bitsOR(escIn(succ), e) {
 					changed = true
 				}
 			}
@@ -723,12 +724,13 @@ func analyzeStackRangeLiveness(
 	}
 
 	// Any slot that has a full-size overwrite (OpStore/OpMemset/OpMemcpy/OpMemmove,
-	// not chan-recv out-param) and is dead at function entry (directIn[0] == 0)
+	// not chan-recv out-param) and is dead at function entry (directIn(0) == 0)
 	// cannot be read, escaped, or observed live at any safepoint before every
 	// byte has been overwritten, so prologue entry zeroing is redundant.
 	var skipEntryZero map[ssa.ValueID]bool
+	entryDirect := directIn(0)
 	for sIdx, sid := range slotIDs {
-		if fullOverwriteSeen[sIdx] && !chanRecvKilled[sIdx] && !bitsHas(directIn[0], sIdx) {
+		if fullOverwriteSeen[sIdx] && !chanRecvKilled[sIdx] && !bitsHas(entryDirect, sIdx) {
 			if skipEntryZero == nil {
 				skipEntryZero = make(map[ssa.ValueID]bool)
 			}

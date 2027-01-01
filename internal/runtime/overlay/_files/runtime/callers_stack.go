@@ -402,34 +402,11 @@ func rtIsSchedResumeEntry(fnAddr uintptr) bool {
 // at runtime.rtStepGResume, matching Go's logical goroutine stack regardless
 // of which OS thread (gMainM vs worker M) resumed gp.
 func rtAppendResumedGoroutineTail(pc []uintptr, remSkip, written *int) {
-	gp := rtCurrentG()
-	if gp != nil && !gp.isCoro && gp.rootFrame != nil && gp.activeFrame != nil && gp.rootFrame != gp.activeFrame {
-		var small [rtStackSmallCap]uintptr
-		n := rtCollectCoroChainPCs(gp.rootFrame, gp.activeFrame, &small[0], len(small))
-		pcs := small[:n]
-		if n == len(small) {
-			big := make([]uintptr, rtMaxUnwindFrames)
-			n = rtCollectCoroChainPCs(gp.rootFrame, gp.activeFrame, &big[0], len(big))
-			pcs = big[:n]
-		}
-		for i := 0; i < len(pcs); i++ {
-			if !rtAppendCallerPC(pc, remSkip, written, pcs[i], 0) {
-				return
-			}
-		}
-	}
-	_ = rtAppendCallerPC(pc, remSkip, written, rtGoexitVirtPC()+1, 0)
+	rtAppendResumedGoroutineTailSkip(pc, remSkip, written, "")
 }
 
 func rtStopAtCoroOrSchedResume(fnAddr uintptr, flags uint32, pc []uintptr, remSkip, written *int) bool {
-	if rtIsCoroBoundaryEntry(fnAddr, flags) {
-		return true
-	}
-	if rtIsSchedResumeEntry(fnAddr) {
-		rtAppendResumedGoroutineTail(pc, remSkip, written)
-		return true
-	}
-	return false
+	return rtStopAtCoroOrSchedResumeSkip(fnAddr, flags, pc, remSkip, written, "")
 }
 
 func rtCaptureSelfCoroAncestors(gp *g, small *[rtStackSmallCap]uintptr) []uintptr {

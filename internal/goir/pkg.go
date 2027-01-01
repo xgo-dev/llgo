@@ -171,6 +171,7 @@ type Package struct {
 	coroFrames    map[string]CoroFrameMeta
 	coroByResume  map[string]string
 	derivedFacts  map[string]DerivedFuncFacts
+	pgoHot        map[string]bool
 }
 
 // NewPackage creates a mutable root Package with the target's Go word width
@@ -537,6 +538,7 @@ func (p *Package) DeriveScratch() *Package {
 		coroFrames:    cloneCoroFramesMap(p.coroFrames),
 		coroByResume:  maps.Clone(p.coroByResume),
 		derivedFacts:  cloneDerivedFactsMap(p.derivedFacts),
+		pgoHot:        maps.Clone(p.pgoHot),
 	}
 }
 

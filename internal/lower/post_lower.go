@@ -103,6 +103,7 @@ func (fl *funcLowerer) postLowerValue(gb goir.Block, vi int, v goir.Value, befor
 const (
 	hugeLoopFreeInitOptSizeThreshold = 1000
 	hugeLoopFreeInitOptNoneThreshold = 32768
+	hugeLoopFreeOptNoneValues        = 16384
 )
 
 // newStaticIfaceSymResolvers returns memoized RTTI type-descriptor and itab
@@ -167,12 +168,28 @@ func hugeLoopFreeInitAttr(pkgPath string, fn goir.Func) lir.FuncAttr {
 	return lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
 }
 
+func hugeLoopFreeOptAttr(pkg *goir.Package, fn goir.Func) lir.FuncAttr {
+	if !fn.IsDefined() {
+		return 0
+	}
+	if attr := hugeLoopFreeInitAttr(pkg.PkgPath(), fn); attr != 0 {
+		return attr
+	}
+	if isLowerInitSym(pkg.PkgPath(), fn.Sym()) || pkg.Policy().IsRuntimePkg() || fn.NumValues() <= hugeLoopFreeOptNoneValues {
+		return 0
+	}
+	if pkg.IsPGOHot(fn.Sym()) || goFuncHasLoop(fn) {
+		return 0
+	}
+	return lir.AttrNoInline | lir.AttrOptNone | lir.AttrCold
+}
+
 func isLowerInitSym(pkgPath, sym string) bool {
 	if sym == pkgPath+".init" {
 		return true
 	}
 	if rest, ok := strings.CutPrefix(sym, pkgPath+".init"); ok && len(rest) > 0 {
-		return rest[0] == '#' || rest[0] == '.'
+		return rest[0] == '#' || rest[0] == '.' || strings.HasPrefix(rest, "$p")
 	}
 	return false
 }

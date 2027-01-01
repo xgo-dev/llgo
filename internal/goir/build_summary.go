@@ -243,7 +243,7 @@ func boxedMethodSet(impls []IfaceImpl) map[string]bool {
 func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, internalGlobals map[string]bool, ifaceMethodSets *map[string][]string, bodyHasher *funcBodyHasher) FuncSummary {
 	sym := f.Sym()
 	pkgPath := p.PkgPath()
-	isInit := sym == pkgPath+".init" || strings.HasPrefix(sym, pkgPath+".init#")
+	isInit := isPkgInitSym(pkgPath, sym)
 	isMain := pkgPath == "main" && sym == "main.main"
 	// Entry package `main` cannot be imported by any other package, so only its
 	// boxed interface methods (eligible for closed-world devirtualization in

@@ -161,6 +161,15 @@ func DefaultPasses() []Pass {
 				})
 			},
 		},
+		{
+			Name: "outline",
+			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				if opts.FastO0 {
+					return nil
+				}
+				return runOutline(work, facts, opts)
+			},
+		},
 	}
 }
 

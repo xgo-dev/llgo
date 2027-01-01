@@ -100,6 +100,8 @@ func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked
 	base := unsafe.Pointer(dst)
 	fbase := unsafe.Pointer(flags)
 	wrapCur := mp.ehWrap.n
+	var prevOutline pclnRawEntry
+	hasPrevOutline := false
 	n := 0
 	for fp != 0 && n < maxN {
 		if (fp&(ptrSz-1)) != 0 || fp < lo || fp+2*ptrSz > hi {
@@ -120,7 +122,20 @@ func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked
 			// PCLN is authoritative for savedLR's actual function: never drop a
 			// non-skip frameless helper that inherited a marked outer wrapper FP.
 			skipFrame = (pe.flags & pclnFlagSkip) != 0
+			if !skipFrame {
+				if hasPrevOutline {
+					hasPrevOutline = false
+					if ehPCLNEntryNamesEqual(pe, prevOutline) {
+						skipFrame = true
+					}
+				}
+				if !skipFrame && pe.flags&pclnFlagOutline != 0 {
+					prevOutline = pe
+					hasPrevOutline = true
+				}
+			}
 		} else if nextFP != 0 {
+			hasPrevOutline = false
 			wk := ehWrapCursorKind(mp, &wrapCur, nextFP)
 			if wk == ehWrapKindSingleBody || wk == ehWrapKindDeferUnwind {
 				if dropMarked || fbase == nil {
@@ -129,6 +144,8 @@ func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked
 					flag = byte(wk)
 				}
 			}
+		} else {
+			hasPrevOutline = false
 		}
 		if !skipFrame {
 			*(*uintptr)(unsafe.Add(base, uintptr(n)*ptrSz)) = savedLR

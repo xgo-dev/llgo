@@ -190,6 +190,42 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 
 //go:nosplit
 //go:nowritebarrierrec
+func ehFormatEntryName(buf *[ehStrBufCap]byte, pe pclnRawEntry) int {
+	if pe.payload == nil {
+		return 0
+	}
+	if pe.flags&pclnFlagCompact != 0 {
+		return ehPCLNFormatV2FuncName(buf, uintptr(pe.payload))
+	}
+	ptr, n, _ := ehPCLNReadStrSpan(uintptr(pe.payload))
+	return ehBufAppendBytes(buf, 0, ptr, n)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehBufEqual(a *[ehStrBufCap]byte, aLen int, b *[ehStrBufCap]byte, bLen int) bool {
+	if aLen != bLen || aLen <= 0 {
+		return false
+	}
+	for i := 0; i < aLen; i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehPCLNEntryNamesEqual(a, b pclnRawEntry) bool {
+	var bufA, bufB [ehStrBufCap]byte
+	nA := ehFormatEntryName(&bufA, a)
+	nB := ehFormatEntryName(&bufB, b)
+	return ehBufEqual(&bufA, nA, &bufB, nB)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func ehBufEquals(buf *[ehStrBufCap]byte, n int, lit string) bool {
 	if n != len(lit) {
 		return false
@@ -367,6 +403,8 @@ func ehPrintTrace(tr *ehPanicTrace) {
 	printed := 0
 	var nameBuf, fileBuf [ehStrBufCap]byte
 	var refs [ehMaxInlineDepth]ehPCLNFrameRef
+	var prevOutline pclnRawEntry
+	hasPrevOutline := false
 	for i := 0; i < n; i++ {
 		rawPC := tr.pcs[i]
 		entry := tr.entries[i]
@@ -382,6 +420,7 @@ func ehPrintTrace(tr *ehPanicTrace) {
 			if rtIsFaultTrampolinePC(rawPC, entry) {
 				continue
 			}
+			hasPrevOutline = false
 			if printed > 0 {
 				continue
 			}
@@ -396,18 +435,29 @@ func ehPrintTrace(tr *ehPanicTrace) {
 		}
 		nLog := ehPCLNExpandNoAlloc(pe, q, &refs)
 		if nLog == 0 {
-			if pe.flags&pclnFlagCompact != 0 {
-				nLen := ehPCLNFormatV2FuncName(&nameBuf, uintptr(pe.payload))
-				if printed > 0 && ehIsStopFrameName(&nameBuf, nLen) {
-					break
-				}
-				if pe.flags&pclnFlagSkip != 0 || ehIsSkipFrameName(&nameBuf, nLen, printed) {
+			nLen := ehFormatEntryName(&nameBuf, pe)
+			if printed > 0 && ehIsStopFrameName(&nameBuf, nLen) {
+				break
+			}
+			if pe.flags&pclnFlagSkip != 0 || ehIsSkipFrameName(&nameBuf, nLen, printed) {
+				continue
+			}
+			if hasPrevOutline {
+				hasPrevOutline = false
+				if ehPCLNEntryNamesEqual(pe, prevOutline) {
+					if pe.flags&pclnFlagMainEntry != 0 {
+						break
+					}
 					continue
 				}
+			}
+			if pe.flags&pclnFlagCompact != 0 {
 				ehPrintOneFrame(&nameBuf, nLen, &fileBuf, 0, 0, rawPC, pe.fnAddr)
 				printed++
-			} else if pe.flags&pclnFlagSkip != 0 {
-				continue
+				if pe.flags&pclnFlagOutline != 0 {
+					prevOutline = pe
+					hasPrevOutline = true
+				}
 			}
 			if pe.flags&pclnFlagMainEntry != 0 {
 				break
@@ -415,6 +465,7 @@ func ehPrintTrace(tr *ehPanicTrace) {
 			continue
 		}
 		stop := false
+		emittedAny := false
 		for k := 0; k < nLog; k++ {
 			ref := &refs[k]
 			nLen := ehFormatFrameName(&nameBuf, ref)
@@ -428,9 +479,22 @@ func ehPrintTrace(tr *ehPanicTrace) {
 			if nLog == 1 && pe.flags&pclnFlagSkip != 0 {
 				continue
 			}
+			if hasPrevOutline {
+				hasPrevOutline = false
+				var prevBuf [ehStrBufCap]byte
+				prevLen := ehFormatEntryName(&prevBuf, prevOutline)
+				if ehBufEqual(&nameBuf, nLen, &prevBuf, prevLen) {
+					continue
+				}
+			}
 			fLen := ehFormatFrameFile(&fileBuf, ref)
 			ehPrintOneFrame(&nameBuf, nLen, &fileBuf, fLen, ref.line, rawPC, ref.entry)
 			printed++
+			emittedAny = true
+		}
+		if emittedAny && !stop && pe.flags&pclnFlagOutline != 0 && pe.flags&pclnFlagSkip == 0 {
+			prevOutline = pe
+			hasPrevOutline = true
 		}
 		if stop || pe.flags&pclnFlagMainEntry != 0 {
 			break
