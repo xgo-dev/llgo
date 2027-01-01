@@ -218,6 +218,9 @@ func TestIRGate_ImplicitNilWBAndColdInline(t *testing.T) {
 		if strings.Contains(fn.raw, "runtime.checkNil") || strings.Contains(fn.raw, "runtime.panicNil") {
 			t.Fatalf("%s must elide explicit nil check via HW page-0 fault:\n%s", sym, fn.raw)
 		}
+		if !strings.Contains(fn.raw, "load volatile ") {
+			t.Fatalf("%s implicit HW nil-check load must be volatile to prevent LLVM DCE/poison folding:\n%s", sym, fn.raw)
+		}
 	}
 	derefBig := mainMod.funcs["main.DerefBig"]
 	if derefBig == nil || !strings.Contains(derefBig.raw, `"runtime.panicNil"`) {
@@ -435,8 +438,19 @@ func deferSameFuncWithInvoke(p *Pair) (rec any) {
 	return p.B
 }
 
+//go:noinline
+func condDerefNoSink(p *Pair, cond bool) int {
+	ok := p.B >= 0
+	if !cond || !ok {
+		return 5
+	}
+	return 6
+}
+
 func main() {
 	checkNilPanic("leafLoad", func() { sink = leafLoad(nil) })
+	checkNilPanic("leafLoadUnused", func() { _ = leafLoad(nil) })
+	checkNilPanic("condDerefNoSink", func() { _ = condDerefNoSink(nil, false) })
 	checkNilPanic("shrinkWrappedLoad", func() { sink = shrinkWrappedLoad(nil, false) })
 	checkNilPanic("leafStore", func() { leafStore(nil, 7) })
 	checkNilPanic("bigStructLoad", func() { sink = bigStructLoad(nil) })

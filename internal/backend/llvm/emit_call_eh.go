@@ -145,6 +145,8 @@ func (e *emitter) emitCall(fs *funcState, v *lir.Value, isInvoke bool, normBlk, 
 			e.out.WriteString("musttail call ")
 		case v.Flags&FlagTail != 0:
 			e.out.WriteString("tail call ")
+		case v.Flags&FlagNoUnwind == 0 || isNoMergeDebugRuntimeSym(v.AuxSym):
+			e.out.WriteString("notail call ")
 		default:
 			e.out.WriteString("call ")
 		}
@@ -287,6 +289,8 @@ func (e *emitter) emitCallIndirect(fs *funcState, v *lir.Value, isInvoke bool, n
 			e.out.WriteString("musttail call ")
 		case v.Flags&FlagTail != 0:
 			e.out.WriteString("tail call ")
+		case v.Flags&FlagNoUnwind == 0 || isNoMergeDebugRuntimeSym(v.AuxSym):
+			e.out.WriteString("notail call ")
 		default:
 			e.out.WriteString("call ")
 		}

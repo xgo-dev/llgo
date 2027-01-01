@@ -87,10 +87,10 @@ bb0:
 
 define hidden i64 @"main.AsyncFuncVal"(ptr captures(none) %arg0, ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = load ptr, ptr %arg0, align 8
+  %v0 = load volatile ptr, ptr %arg0, align 8
   %v1 = getelementptr i8, ptr %arg3, i64 32
   store ptr %arg0, ptr %v1, align 8
-  %v2 = call i64 (ptr, i64, ptr) %v0(ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v2 = notail call i64 (ptr, i64, ptr) %v0(ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v3 = getelementptr i8, ptr %arg3, i64 60
   %v4 = load i32, ptr %v3, align 4
   %v5 = icmp ne i32 %v4, 0
@@ -136,7 +136,7 @@ bb0:
   %v8 = getelementptr inbounds i8, ptr %v7, i64 8
   %v9 = load i64, ptr %v8, align 8
   %v10 = inttoptr i64 %v9 to ptr
-  %v11 = call i32 (ptr, ptr, ptr, ptr) %v10(ptr %arg0, ptr %v7, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v11 = notail call i32 (ptr, ptr, ptr, ptr) %v10(ptr %arg0, ptr %v7, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v12 = getelementptr i8, ptr %arg3, i64 60
   %v13 = load i32, ptr %v12, align 4
   %v14 = icmp ne i32 %v13, 0
@@ -189,7 +189,7 @@ bb9:
 
 define hidden i64 @"main.PureFuncVal"(ptr captures(none) %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
-  %v0 = load ptr, ptr %arg0, align 8
+  %v0 = load volatile ptr, ptr %arg0, align 8
   %v1 = getelementptr i8, ptr %arg2, i64 32
   store ptr %arg0, ptr %v1, align 8
   %v2 = call i64 (i64, i64, ptr) %v0(i64 %arg1, i64 2, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
@@ -293,7 +293,7 @@ bb0:
 
 define hidden i64 @"main.AsyncMethodVal"(ptr captures(none) %arg0, ptr captures(none) %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = call i64 @"(*main.asyncWorkerA).DoAsync"(ptr captures(none) readonly %arg0, ptr captures(none) %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v0 = notail call i64 @"(*main.asyncWorkerA).DoAsync"(ptr captures(none) readonly %arg0, ptr captures(none) %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v1 = getelementptr inbounds i8, ptr %arg3, i64 8
   %v2 = load ptr, ptr %v1, align 8
   %v3 = icmp ne ptr %v2, null
@@ -331,7 +331,7 @@ bb0:
   %v8 = getelementptr inbounds i8, ptr %v7, i64 8
   %v9 = load i64, ptr %v8, align 8
   %v10 = inttoptr i64 %v9 to ptr
-  %v11 = call i32 (ptr, ptr, ptr, ptr) %v10(ptr %arg0, ptr %v7, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v11 = notail call i32 (ptr, ptr, ptr, ptr) %v10(ptr %arg0, ptr %v7, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v12 = getelementptr i8, ptr %arg3, i64 60
   %v13 = load i32, ptr %v12, align 4
   %v14 = icmp ne i32 %v13, 0
@@ -384,14 +384,14 @@ bb9:
 
 define hidden i64 @"main.PureMethodVal"(ptr captures(none) %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
-  %v0 = call i64 @"(*main.asyncWorkerA).DoPure"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v0 = notail call i64 @"(*main.asyncWorkerA).DoPure"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v1 = add i64 %v0, 1
   ret i64 %v1
 }
 
 define hidden i64 @"main.AsyncMethodExpr"(ptr captures(none) readonly %arg0, ptr captures(none) %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = call i64 @"(*main.asyncWorkerA).DoAsync"(ptr captures(none) readonly %arg0, ptr captures(none) %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v0 = notail call i64 @"(*main.asyncWorkerA).DoAsync"(ptr captures(none) readonly %arg0, ptr captures(none) %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v1 = getelementptr inbounds i8, ptr %arg3, i64 8
   %v2 = load ptr, ptr %v1, align 8
   %v3 = icmp ne ptr %v2, null
@@ -429,7 +429,7 @@ bb0:
   %v8 = getelementptr inbounds i8, ptr %v7, i64 8
   %v9 = load i64, ptr %v8, align 8
   %v10 = inttoptr i64 %v9 to ptr
-  %v11 = call i32 (ptr, ptr, ptr, ptr) %v10(ptr %arg0, ptr %v7, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v11 = notail call i32 (ptr, ptr, ptr, ptr) %v10(ptr %arg0, ptr %v7, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v12 = getelementptr i8, ptr %arg3, i64 60
   %v13 = load i32, ptr %v12, align 4
   %v14 = icmp ne i32 %v13, 0
@@ -482,7 +482,7 @@ bb9:
 
 define hidden i64 @"main.PureMethodExpr"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
-  %v0 = call i64 @"(*main.asyncWorkerA).DoPure"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v0 = notail call i64 @"(*main.asyncWorkerA).DoPure"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v1 = add i64 %v0, 1
   ret i64 %v1
 }
@@ -492,8 +492,8 @@ bb0:
   %v0 = extractvalue { ptr, ptr } %arg0, 0
   %v1 = extractvalue { ptr, ptr } %arg0, 1
   %v2 = getelementptr i8, ptr %v0, i64 24
-  %v3 = load ptr, ptr %v2, align 8
-  %v4 = call i64 (ptr, ptr, i64, ptr) %v3(ptr %v1, ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v3 = load volatile ptr, ptr %v2, align 8
+  %v4 = notail call i64 (ptr, ptr, i64, ptr) %v3(ptr %v1, ptr %arg1, i64 %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v5 = getelementptr i8, ptr %arg3, i64 60
   %v6 = load i32, ptr %v5, align 4
   %v7 = icmp ne i32 %v6, 0
@@ -539,7 +539,7 @@ bb0:
   %v8 = getelementptr inbounds i8, ptr %v7, i64 8
   %v9 = load i64, ptr %v8, align 8
   %v10 = inttoptr i64 %v9 to ptr
-  %v11 = call i32 (ptr, ptr, ptr, ptr) %v10(ptr %arg0, ptr %v7, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v11 = notail call i32 (ptr, ptr, ptr, ptr) %v10(ptr %arg0, ptr %v7, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v12 = getelementptr i8, ptr %arg3, i64 60
   %v13 = load i32, ptr %v12, align 4
   %v14 = icmp ne i32 %v13, 0
@@ -595,8 +595,8 @@ bb0:
   %v0 = extractvalue { ptr, ptr } %arg0, 0
   %v1 = extractvalue { ptr, ptr } %arg0, 1
   %v2 = getelementptr i8, ptr %v0, i64 24
-  %v3 = load ptr, ptr %v2, align 8
-  %v4 = call i64 (ptr, i64, ptr) %v3(ptr %v1, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v3 = load volatile ptr, ptr %v2, align 8
+  %v4 = notail call i64 (ptr, i64, ptr) %v3(ptr %v1, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v5 = getelementptr i8, ptr %arg2, i64 60
   %v6 = load i32, ptr %v5, align 4
   %v7 = icmp ne i32 %v6, 0
@@ -758,7 +758,7 @@ bb1:
 bb2:
   %v25 = getelementptr i8, ptr %v3, i64 16
   store ptr %arg0, ptr %v25, align 8
-  %v26 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v22, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v26 = notail call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v22, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v27 = getelementptr i8, ptr %arg2, i64 60
   %v28 = load i32, ptr %v27, align 4
   %v29 = icmp ne i32 %v28, 0
@@ -792,7 +792,7 @@ bb5:
   %v48 = extractvalue { ptr, i64, i64 } %v38, 0
   %v49 = getelementptr i8, ptr %v3, i64 32
   store ptr %v48, ptr %v49, align 8
-  %v50 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v41, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v50 = notail call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v41, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v51 = getelementptr i8, ptr %arg2, i64 60
   %v52 = load i32, ptr %v51, align 4
   %v53 = icmp ne i32 %v52, 0
@@ -808,7 +808,7 @@ bb7:
   %v59 = call i1 @"llvm.expect.i1"(i1 %v58, i1 false)
   br i1 %v59, label %bb36, label %bb37
 bb8:
-  %v60 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v61, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v60 = notail call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v61, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v62 = getelementptr i8, ptr %arg2, i64 60
   %v63 = load i32, ptr %v62, align 4
   %v64 = icmp ne i32 %v63, 0
@@ -836,7 +836,7 @@ bb13:
 bb14:
   br label %bb15
 bb15:
-  call void @"(reflect.flag).mustBeExportedSlow"(i64 %v71, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"(reflect.flag).mustBeExportedSlow"(i64 %v71, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v75 = getelementptr i8, ptr %arg2, i64 60
   %v76 = load i32, ptr %v75, align 4
   %v77 = icmp ne i32 %v76, 0
@@ -845,7 +845,7 @@ bb15:
 bb16:
   %v79 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
   %v80 = insertvalue { ptr, i64 } %v79, i64 4, 1
-  %v81 = call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v31, { ptr, i64 } %v14, { ptr, i64, i64 } %v38, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v81 = notail call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v31, { ptr, i64 } %v14, { ptr, i64, i64 } %v38, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v82 = getelementptr i8, ptr %arg2, i64 60
   %v83 = load i32, ptr %v82, align 4
   %v84 = icmp ne i32 %v83, 0
@@ -861,7 +861,7 @@ bb17:
   store ptr null, ptr %v89, align 8
   %v90 = getelementptr i8, ptr %v3, i64 32
   store ptr null, ptr %v90, align 8
-  %v91 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v91 = notail call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   %v92 = getelementptr i8, ptr %arg2, i64 60
   %v93 = load i32, ptr %v92, align 4
   %v94 = icmp ne i32 %v93, 0
@@ -878,7 +878,7 @@ bb18:
   %v100 = getelementptr inbounds i8, ptr %v99, i64 8
   %v101 = load i64, ptr %v100, align 8
   %v102 = inttoptr i64 %v101 to ptr
-  %v103 = call i32 (ptr, ptr, ptr, ptr) %v102(ptr %arg2, ptr %v99, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v103 = notail call i32 (ptr, ptr, ptr, ptr) %v102(ptr %arg2, ptr %v99, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v104 = getelementptr i8, ptr %arg2, i64 60
   %v105 = load i32, ptr %v104, align 4
   %v106 = icmp ne i32 %v105, 0
@@ -955,7 +955,7 @@ bb27:
   %v156 = extractvalue { ptr, ptr } %v155, 1
   %v157 = getelementptr i8, ptr %v3, i64 16
   store ptr %v156, ptr %v157, align 8
-  call void @"runtime.gopanic"({ ptr, ptr } %v155, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.gopanic"({ ptr, ptr } %v155, ptr swiftself nonnull dereferenceable(64) %arg2) cold
   %v158 = getelementptr i8, ptr %arg2, i64 60
   %v159 = load i32, ptr %v158, align 4
   %v160 = icmp ne i32 %v159, 0
@@ -1011,7 +1011,7 @@ bb33:
   %v187 = load i32, ptr %v186, align 4
   %v188 = sub i32 %v187, 1
   store i32 %v188, ptr %v186, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v180, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v180, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb34:
   br label %bb7
@@ -1028,7 +1028,7 @@ bb35:
   %v194 = load i32, ptr %v193, align 4
   %v195 = sub i32 %v194, 1
   store i32 %v195, ptr %v193, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v189, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v189, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb36:
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierRange"(ptr %v56, i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
@@ -1070,7 +1070,7 @@ bb40:
   %v211 = load i32, ptr %v210, align 4
   %v212 = sub i32 %v211, 1
   store i32 %v212, ptr %v210, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v206, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v206, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb41:
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierRange"(ptr %v67, i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
@@ -1101,7 +1101,7 @@ bb45:
   %v222 = load i32, ptr %v221, align 4
   %v223 = sub i32 %v222, 1
   store i32 %v223, ptr %v221, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v217, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v217, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb46:
   %v169 = load ptr, ptr %v10, align 8
@@ -1120,7 +1120,7 @@ bb47:
   %v231 = load i32, ptr %v230, align 4
   %v232 = sub i32 %v231, 1
   store i32 %v232, ptr %v230, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v226, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v226, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb48:
   %v233 = and i64 %v213, 31
@@ -1139,7 +1139,7 @@ bb48:
   %v242 = extractvalue { ptr, ptr } %v241, 1
   %v243 = getelementptr i8, ptr %v3, i64 16
   store ptr %v242, ptr %v243, align 8
-  call void @"runtime.gopanic"({ ptr, ptr } %v241, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.gopanic"({ ptr, ptr } %v241, ptr swiftself nonnull dereferenceable(64) %arg2) cold
   %v244 = getelementptr i8, ptr %arg2, i64 60
   %v245 = load i32, ptr %v244, align 4
   %v246 = icmp ne i32 %v245, 0
@@ -1158,7 +1158,7 @@ bb49:
   %v253 = load i32, ptr %v252, align 4
   %v254 = sub i32 %v253, 1
   store i32 %v254, ptr %v252, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v248, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v248, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb50:
   unreachable
@@ -1177,7 +1177,7 @@ bb51:
   %v261 = load i32, ptr %v260, align 4
   %v262 = sub i32 %v261, 1
   store i32 %v262, ptr %v260, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v255, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v255, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb52:
   %v263 = icmp ne i32 %v103, 0
@@ -1194,10 +1194,10 @@ bb53:
   %v269 = load i32, ptr %v268, align 4
   %v270 = sub i32 %v269, 1
   store i32 %v270, ptr %v268, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v264, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v264, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb54:
-  call void @"runtime.checkBounds"(i64 0, i64 %v113, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.checkBounds"(i64 0, i64 %v113, ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb57
 bb55:
   %v271 = getelementptr inbounds [24 x i8], ptr %v115, i64 0
@@ -1226,10 +1226,10 @@ bb57:
   %v279 = load i32, ptr %v278, align 4
   %v280 = sub i32 %v279, 1
   store i32 %v280, ptr %v278, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v274, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v274, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb58:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb61
 bb59:
   %v129 = load i64, ptr %v118, align 8
@@ -1248,10 +1248,10 @@ bb61:
   %v286 = load i32, ptr %v285, align 4
   %v287 = sub i32 %v286, 1
   store i32 %v287, ptr %v285, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v281, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v281, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb62:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb65
 bb63:
   %v288 = load i32, ptr %v118, align 4
@@ -1271,10 +1271,10 @@ bb65:
   %v294 = load i32, ptr %v293, align 4
   %v295 = sub i32 %v294, 1
   store i32 %v295, ptr %v293, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v289, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v289, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb66:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb69
 bb67:
   %v296 = load i16, ptr %v118, align 2
@@ -1294,10 +1294,10 @@ bb69:
   %v302 = load i32, ptr %v301, align 4
   %v303 = sub i32 %v302, 1
   store i32 %v303, ptr %v301, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v297, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v297, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb70:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb73
 bb71:
   %v304 = load i8, ptr %v118, align 1
@@ -1317,10 +1317,10 @@ bb73:
   %v310 = load i32, ptr %v309, align 4
   %v311 = sub i32 %v310, 1
   store i32 %v311, ptr %v309, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v305, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v305, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb74:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb77
 bb75:
   %v133 = load i64, ptr %v118, align 8
@@ -1339,7 +1339,7 @@ bb77:
   %v317 = load i32, ptr %v316, align 4
   %v318 = sub i32 %v317, 1
   store i32 %v318, ptr %v316, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v312, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v312, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb78:
   unreachable
@@ -1358,7 +1358,7 @@ bb79:
   %v325 = load i32, ptr %v324, align 4
   %v326 = sub i32 %v325, 1
   store i32 %v326, ptr %v324, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v319, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v319, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb80:
   call void @"runtime.gcPop"(ptr %arg2, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
@@ -1406,7 +1406,7 @@ bb0:
   %v4 = call i32 @"runtime.ehEnterWrap"(i32 3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   %v5 = getelementptr inbounds i8, ptr %arg0, i64 8
   store ptr %arg1, ptr %v5, align 8
-  %v6 = call i64 @"main.AsyncReflectCall"(ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+  %v6 = notail call i64 @"main.AsyncReflectCall"(ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
   %v7 = getelementptr i8, ptr %arg3, i64 60
   %v8 = load i32, ptr %v7, align 4
   %v9 = icmp ne i32 %v8, 0
@@ -1488,7 +1488,7 @@ bb1:
   %v21 = icmp eq ptr %v20, null
   br i1 %v21, label %bb3, label %bb2
 bb2:
-  %v22 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v19, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v22 = notail call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v19, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v23 = getelementptr i8, ptr %arg1, i64 60
   %v24 = load i32, ptr %v23, align 4
   %v25 = icmp ne i32 %v24, 0
@@ -1531,7 +1531,7 @@ bb4:
   %v49 = icmp eq ptr %v48, null
   br i1 %v49, label %bb6, label %bb5
 bb5:
-  %v50 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v47, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v50 = notail call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v47, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v51 = getelementptr i8, ptr %arg1, i64 60
   %v52 = load i32, ptr %v51, align 4
   %v53 = icmp ne i32 %v52, 0
@@ -1547,7 +1547,7 @@ bb7:
   %v59 = call i1 @"llvm.expect.i1"(i1 %v58, i1 false)
   br i1 %v59, label %bb36, label %bb37
 bb8:
-  %v60 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v61, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v60 = notail call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v61, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v62 = getelementptr i8, ptr %arg1, i64 60
   %v63 = load i32, ptr %v62, align 4
   %v64 = icmp ne i32 %v63, 0
@@ -1575,7 +1575,7 @@ bb13:
 bb14:
   br label %bb15
 bb15:
-  call void @"(reflect.flag).mustBeExportedSlow"(i64 %v71, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"(reflect.flag).mustBeExportedSlow"(i64 %v71, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v75 = getelementptr i8, ptr %arg1, i64 60
   %v76 = load i32, ptr %v75, align 4
   %v77 = icmp ne i32 %v76, 0
@@ -1584,7 +1584,7 @@ bb15:
 bb16:
   %v79 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
   %v80 = insertvalue { ptr, i64 } %v79, i64 4, 1
-  %v81 = call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v27, { ptr, i64 } %v14, { ptr, i64, i64 } %v37, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v81 = notail call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v27, { ptr, i64 } %v14, { ptr, i64, i64 } %v37, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v82 = getelementptr i8, ptr %arg1, i64 60
   %v83 = load i32, ptr %v82, align 4
   %v84 = icmp ne i32 %v83, 0
@@ -1600,7 +1600,7 @@ bb17:
   store ptr null, ptr %v89, align 8
   %v90 = getelementptr i8, ptr %v3, i64 32
   store ptr null, ptr %v90, align 8
-  %v91 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  %v91 = notail call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
   %v92 = getelementptr i8, ptr %arg1, i64 60
   %v93 = load i32, ptr %v92, align 4
   %v94 = icmp ne i32 %v93, 0
@@ -1617,7 +1617,7 @@ bb18:
   %v100 = getelementptr inbounds i8, ptr %v99, i64 8
   %v101 = load i64, ptr %v100, align 8
   %v102 = inttoptr i64 %v101 to ptr
-  %v103 = call i32 (ptr, ptr, ptr, ptr) %v102(ptr %arg1, ptr %v99, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v103 = notail call i32 (ptr, ptr, ptr, ptr) %v102(ptr %arg1, ptr %v99, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v104 = getelementptr i8, ptr %arg1, i64 60
   %v105 = load i32, ptr %v104, align 4
   %v106 = icmp ne i32 %v105, 0
@@ -1694,7 +1694,7 @@ bb27:
   %v156 = extractvalue { ptr, ptr } %v155, 1
   %v157 = getelementptr i8, ptr %v3, i64 16
   store ptr %v156, ptr %v157, align 8
-  call void @"runtime.gopanic"({ ptr, ptr } %v155, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.gopanic"({ ptr, ptr } %v155, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   %v158 = getelementptr i8, ptr %arg1, i64 60
   %v159 = load i32, ptr %v158, align 4
   %v160 = icmp ne i32 %v159, 0
@@ -1749,7 +1749,7 @@ bb33:
   %v187 = load i32, ptr %v186, align 4
   %v188 = sub i32 %v187, 1
   store i32 %v188, ptr %v186, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v180, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v180, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb34:
   br label %bb7
@@ -1766,7 +1766,7 @@ bb35:
   %v194 = load i32, ptr %v193, align 4
   %v195 = sub i32 %v194, 1
   store i32 %v195, ptr %v193, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v189, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v189, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb36:
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierRange"(ptr %v56, i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
@@ -1797,7 +1797,7 @@ bb40:
   %v204 = load i32, ptr %v203, align 4
   %v205 = sub i32 %v204, 1
   store i32 %v205, ptr %v203, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v199, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v199, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb41:
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierRange"(ptr %v67, i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
@@ -1828,7 +1828,7 @@ bb45:
   %v215 = load i32, ptr %v214, align 4
   %v216 = sub i32 %v215, 1
   store i32 %v216, ptr %v214, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v210, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v210, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb46:
   %v169 = load ptr, ptr %v10, align 8
@@ -1847,7 +1847,7 @@ bb47:
   %v224 = load i32, ptr %v223, align 4
   %v225 = sub i32 %v224, 1
   store i32 %v225, ptr %v223, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v219, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v219, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb48:
   %v226 = and i64 %v206, 31
@@ -1866,7 +1866,7 @@ bb48:
   %v235 = extractvalue { ptr, ptr } %v234, 1
   %v236 = getelementptr i8, ptr %v3, i64 16
   store ptr %v235, ptr %v236, align 8
-  call void @"runtime.gopanic"({ ptr, ptr } %v234, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.gopanic"({ ptr, ptr } %v234, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   %v237 = getelementptr i8, ptr %arg1, i64 60
   %v238 = load i32, ptr %v237, align 4
   %v239 = icmp ne i32 %v238, 0
@@ -1885,7 +1885,7 @@ bb49:
   %v246 = load i32, ptr %v245, align 4
   %v247 = sub i32 %v246, 1
   store i32 %v247, ptr %v245, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v241, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v241, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb50:
   unreachable
@@ -1904,7 +1904,7 @@ bb51:
   %v254 = load i32, ptr %v253, align 4
   %v255 = sub i32 %v254, 1
   store i32 %v255, ptr %v253, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v248, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v248, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb52:
   %v256 = icmp ne i32 %v103, 0
@@ -1921,10 +1921,10 @@ bb53:
   %v262 = load i32, ptr %v261, align 4
   %v263 = sub i32 %v262, 1
   store i32 %v263, ptr %v261, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v257, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v257, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb54:
-  call void @"runtime.checkBounds"(i64 0, i64 %v113, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.checkBounds"(i64 0, i64 %v113, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb57
 bb55:
   %v264 = getelementptr inbounds [24 x i8], ptr %v115, i64 0
@@ -1953,10 +1953,10 @@ bb57:
   %v272 = load i32, ptr %v271, align 4
   %v273 = sub i32 %v272, 1
   store i32 %v273, ptr %v271, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v267, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v267, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb58:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb61
 bb59:
   %v129 = load i64, ptr %v118, align 8
@@ -1975,10 +1975,10 @@ bb61:
   %v279 = load i32, ptr %v278, align 4
   %v280 = sub i32 %v279, 1
   store i32 %v280, ptr %v278, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v274, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v274, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb62:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb65
 bb63:
   %v281 = load i32, ptr %v118, align 4
@@ -1998,10 +1998,10 @@ bb65:
   %v287 = load i32, ptr %v286, align 4
   %v288 = sub i32 %v287, 1
   store i32 %v288, ptr %v286, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v282, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v282, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb66:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb69
 bb67:
   %v289 = load i16, ptr %v118, align 2
@@ -2021,10 +2021,10 @@ bb69:
   %v295 = load i32, ptr %v294, align 4
   %v296 = sub i32 %v295, 1
   store i32 %v296, ptr %v294, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v290, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v290, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb70:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb73
 bb71:
   %v297 = load i8, ptr %v118, align 1
@@ -2044,10 +2044,10 @@ bb73:
   %v303 = load i32, ptr %v302, align 4
   %v304 = sub i32 %v303, 1
   store i32 %v304, ptr %v302, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v298, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v298, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb74:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb77
 bb75:
   %v133 = load i64, ptr %v118, align 8
@@ -2066,7 +2066,7 @@ bb77:
   %v310 = load i32, ptr %v309, align 4
   %v311 = sub i32 %v310, 1
   store i32 %v311, ptr %v309, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v305, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v305, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb78:
   unreachable
@@ -2085,7 +2085,7 @@ bb79:
   %v318 = load i32, ptr %v317, align 4
   %v319 = sub i32 %v318, 1
   store i32 %v319, ptr %v317, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v312, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v312, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb80:
   call void @"runtime.gcPop"(ptr %arg1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
@@ -2165,7 +2165,7 @@ bb1:
 bb2:
   %v28 = getelementptr i8, ptr %v4, i64 16
   store ptr %arg1, ptr %v28, align 8
-  %v29 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v25, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v29 = notail call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v25, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v30 = getelementptr i8, ptr %arg3, i64 60
   %v31 = load i32, ptr %v30, align 4
   %v32 = icmp ne i32 %v31, 0
@@ -2182,7 +2182,7 @@ bb4:
   %v38 = insertvalue { ptr, i64 } %v37, i64 7, 1
   %v39 = getelementptr i8, ptr %v4, i64 16
   store ptr %arg1, ptr %v39, align 8
-  %v40 = call { ptr, ptr, i64 } @"(reflect.Value).MethodByName"({ ptr, ptr, i64 } %v34, { ptr, i64 } %v15, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v40 = notail call { ptr, ptr, i64 } @"(reflect.Value).MethodByName"({ ptr, ptr, i64 } %v34, { ptr, i64 } %v15, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v41 = getelementptr i8, ptr %arg3, i64 60
   %v42 = load i32, ptr %v41, align 4
   %v43 = icmp ne i32 %v42, 0
@@ -2251,7 +2251,7 @@ bb9:
   %v82 = extractvalue { ptr, i64, i64 } %v72, 0
   %v83 = getelementptr i8, ptr %v4, i64 32
   store ptr %v82, ptr %v83, align 8
-  %v84 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v75, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v84 = notail call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v75, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v85 = getelementptr i8, ptr %arg3, i64 60
   %v86 = load i32, ptr %v85, align 4
   %v87 = icmp ne i32 %v86, 0
@@ -2267,7 +2267,7 @@ bb11:
   %v93 = call i1 @"llvm.expect.i1"(i1 %v92, i1 false)
   br i1 %v93, label %bb50, label %bb51
 bb12:
-  %v94 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v95, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v94 = notail call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v95, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v96 = getelementptr i8, ptr %arg3, i64 60
   %v97 = load i32, ptr %v96, align 4
   %v98 = icmp ne i32 %v97, 0
@@ -2295,7 +2295,7 @@ bb17:
 bb18:
   br label %bb19
 bb19:
-  call void @"(reflect.flag).mustBeExportedSlow"(i64 %v105, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"(reflect.flag).mustBeExportedSlow"(i64 %v105, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v109 = getelementptr i8, ptr %arg3, i64 60
   %v110 = load i32, ptr %v109, align 4
   %v111 = icmp ne i32 %v110, 0
@@ -2304,7 +2304,7 @@ bb19:
 bb20:
   %v113 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
   %v114 = insertvalue { ptr, i64 } %v113, i64 4, 1
-  %v115 = call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v64, { ptr, i64 } %v17, { ptr, i64, i64 } %v72, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v115 = notail call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v64, { ptr, i64 } %v17, { ptr, i64, i64 } %v72, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v116 = getelementptr i8, ptr %arg3, i64 60
   %v117 = load i32, ptr %v116, align 4
   %v118 = icmp ne i32 %v117, 0
@@ -2376,7 +2376,7 @@ bb28:
   %v165 = extractvalue { ptr, ptr } %v164, 1
   %v166 = getelementptr i8, ptr %v4, i64 16
   store ptr %v165, ptr %v166, align 8
-  call void @"runtime.gopanic"({ ptr, ptr } %v164, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.gopanic"({ ptr, ptr } %v164, ptr swiftself nonnull dereferenceable(64) %arg3) cold
   %v167 = getelementptr i8, ptr %arg3, i64 60
   %v168 = load i32, ptr %v167, align 4
   %v169 = icmp ne i32 %v168, 0
@@ -2392,7 +2392,7 @@ bb29:
   store ptr null, ptr %v174, align 8
   %v175 = getelementptr i8, ptr %v4, i64 32
   store ptr null, ptr %v175, align 8
-  %v176 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  %v176 = notail call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   %v177 = getelementptr i8, ptr %arg3, i64 60
   %v178 = load i32, ptr %v177, align 4
   %v179 = icmp ne i32 %v178, 0
@@ -2406,7 +2406,7 @@ bb31:
   %v183 = getelementptr inbounds i8, ptr %v182, i64 8
   %v184 = load i64, ptr %v183, align 8
   %v185 = inttoptr i64 %v184 to ptr
-  %v186 = call i32 (ptr, ptr, ptr, ptr) %v185(ptr %arg3, ptr %v182, ptr %v181, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v186 = notail call i32 (ptr, ptr, ptr, ptr) %v185(ptr %arg3, ptr %v182, ptr %v181, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v187 = getelementptr i8, ptr %arg3, i64 60
   %v188 = load i32, ptr %v187, align 4
   %v189 = icmp ne i32 %v188, 0
@@ -2488,7 +2488,7 @@ bb43:
   %v225 = load i32, ptr %v224, align 4
   %v226 = sub i32 %v225, 1
   store i32 %v226, ptr %v224, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v218, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v218, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb44:
   %v197 = load ptr, ptr %v11, align 8
@@ -2508,7 +2508,7 @@ bb45:
   %v234 = load i32, ptr %v233, align 4
   %v235 = sub i32 %v234, 1
   store i32 %v235, ptr %v233, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v229, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v229, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb46:
   %v236 = icmp ne i32 %v186, 0
@@ -2525,7 +2525,7 @@ bb47:
   %v242 = load i32, ptr %v241, align 4
   %v243 = sub i32 %v242, 1
   store i32 %v243, ptr %v241, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v237, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v237, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb48:
   br label %bb11
@@ -2542,7 +2542,7 @@ bb49:
   %v249 = load i32, ptr %v248, align 4
   %v250 = sub i32 %v249, 1
   store i32 %v250, ptr %v248, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v244, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v244, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb50:
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierRange"(ptr %v90, i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
@@ -2584,7 +2584,7 @@ bb54:
   %v266 = load i32, ptr %v265, align 4
   %v267 = sub i32 %v266, 1
   store i32 %v267, ptr %v265, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v261, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v261, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb55:
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierRange"(ptr %v101, i64 24, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
@@ -2615,7 +2615,7 @@ bb59:
   %v277 = load i32, ptr %v276, align 4
   %v278 = sub i32 %v277, 1
   store i32 %v278, ptr %v276, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v272, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v272, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb60:
   %v198 = load ptr, ptr %v11, align 8
@@ -2634,10 +2634,10 @@ bb61:
   %v286 = load i32, ptr %v285, align 4
   %v287 = sub i32 %v286, 1
   store i32 %v287, ptr %v285, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v281, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v281, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb62:
-  call void @"runtime.checkBounds"(i64 0, i64 %v122, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.checkBounds"(i64 0, i64 %v122, ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb65
 bb63:
   %v288 = getelementptr inbounds [24 x i8], ptr %v124, i64 0
@@ -2666,10 +2666,10 @@ bb65:
   %v296 = load i32, ptr %v295, align 4
   %v297 = sub i32 %v296, 1
   store i32 %v297, ptr %v295, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v291, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v291, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb66:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb69
 bb67:
   %v138 = load i64, ptr %v127, align 8
@@ -2688,10 +2688,10 @@ bb69:
   %v303 = load i32, ptr %v302, align 4
   %v304 = sub i32 %v303, 1
   store i32 %v304, ptr %v302, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v298, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v298, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb70:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb73
 bb71:
   %v305 = load i32, ptr %v127, align 4
@@ -2711,10 +2711,10 @@ bb73:
   %v311 = load i32, ptr %v310, align 4
   %v312 = sub i32 %v311, 1
   store i32 %v312, ptr %v310, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v306, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v306, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb74:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb77
 bb75:
   %v313 = load i16, ptr %v127, align 2
@@ -2734,10 +2734,10 @@ bb77:
   %v319 = load i32, ptr %v318, align 4
   %v320 = sub i32 %v319, 1
   store i32 %v320, ptr %v318, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v314, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v314, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb78:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb81
 bb79:
   %v321 = load i8, ptr %v127, align 1
@@ -2757,10 +2757,10 @@ bb81:
   %v327 = load i32, ptr %v326, align 4
   %v328 = sub i32 %v327, 1
   store i32 %v328, ptr %v326, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v322, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v322, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb82:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb85
 bb83:
   %v142 = load i64, ptr %v127, align 8
@@ -2779,7 +2779,7 @@ bb85:
   %v334 = load i32, ptr %v333, align 4
   %v335 = sub i32 %v334, 1
   store i32 %v335, ptr %v333, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v329, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v329, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb86:
   unreachable
@@ -2798,7 +2798,7 @@ bb87:
   %v342 = load i32, ptr %v341, align 4
   %v343 = sub i32 %v342, 1
   store i32 %v343, ptr %v341, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v336, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v336, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb88:
   %v344 = and i64 %v268, 31
@@ -2817,7 +2817,7 @@ bb88:
   %v353 = extractvalue { ptr, ptr } %v352, 1
   %v354 = getelementptr i8, ptr %v4, i64 16
   store ptr %v353, ptr %v354, align 8
-  call void @"runtime.gopanic"({ ptr, ptr } %v352, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.gopanic"({ ptr, ptr } %v352, ptr swiftself nonnull dereferenceable(64) %arg3) cold
   %v355 = getelementptr i8, ptr %arg3, i64 60
   %v356 = load i32, ptr %v355, align 4
   %v357 = icmp ne i32 %v356, 0
@@ -2836,7 +2836,7 @@ bb89:
   %v364 = load i32, ptr %v363, align 4
   %v365 = sub i32 %v364, 1
   store i32 %v365, ptr %v363, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v359, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v359, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb90:
   unreachable
@@ -2855,7 +2855,7 @@ bb91:
   %v372 = load i32, ptr %v371, align 4
   %v373 = sub i32 %v372, 1
   store i32 %v373, ptr %v371, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v366, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v366, ptr swiftself nonnull dereferenceable(64) %arg3)
   ret i64 0
 bb92:
   call void @"runtime.gcPop"(ptr %arg3, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
@@ -2906,7 +2906,7 @@ bb0:
   %v4 = call i32 @"runtime.ehEnterWrap"(i32 3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   %v5 = getelementptr inbounds i8, ptr %arg0, i64 8
   store ptr %arg1, ptr %v5, align 8
-  %v6 = call i64 @"main.AsyncReflectMethodByName"(ptr null, ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+  %v6 = notail call i64 @"main.AsyncReflectMethodByName"(ptr null, ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
   %v7 = getelementptr i8, ptr %arg3, i64 60
   %v8 = load i32, ptr %v7, align 4
   %v9 = icmp ne i32 %v8, 0
@@ -2991,7 +2991,7 @@ bb1:
   %v24 = icmp eq ptr %v23, null
   br i1 %v24, label %bb3, label %bb2
 bb2:
-  %v25 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v22, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v25 = notail call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v22, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v26 = getelementptr i8, ptr %arg2, i64 60
   %v27 = load i32, ptr %v26, align 4
   %v28 = icmp ne i32 %v27, 0
@@ -3006,7 +3006,7 @@ bb4:
   %v32 = ptrtoint ptr %v31 to i64
   %v33 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.3", 0
   %v34 = insertvalue { ptr, i64 } %v33, i64 6, 1
-  %v35 = call { ptr, ptr, i64 } @"(reflect.Value).MethodByName"({ ptr, ptr, i64 } %v30, { ptr, i64 } %v15, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v35 = notail call { ptr, ptr, i64 } @"(reflect.Value).MethodByName"({ ptr, ptr, i64 } %v30, { ptr, i64 } %v15, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v36 = getelementptr i8, ptr %arg2, i64 60
   %v37 = load i32, ptr %v36, align 4
   %v38 = icmp ne i32 %v37, 0
@@ -3072,7 +3072,7 @@ bb8:
   %v75 = icmp eq ptr %v74, null
   br i1 %v75, label %bb10, label %bb9
 bb9:
-  %v76 = call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v73, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v76 = notail call { ptr, ptr, i64 } @"reflect.unpackEface"({ ptr, ptr } %v73, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v77 = getelementptr i8, ptr %arg2, i64 60
   %v78 = load i32, ptr %v77, align 4
   %v79 = icmp ne i32 %v78, 0
@@ -3100,7 +3100,7 @@ bb14:
 bb15:
   br label %bb16
 bb16:
-  call void @"(reflect.flag).mustBeExportedSlow"(i64 %v86, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"(reflect.flag).mustBeExportedSlow"(i64 %v86, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v90 = getelementptr i8, ptr %arg2, i64 60
   %v91 = load i32, ptr %v90, align 4
   %v92 = icmp ne i32 %v91, 0
@@ -3109,7 +3109,7 @@ bb16:
 bb17:
   %v94 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
   %v95 = insertvalue { ptr, i64 } %v94, i64 4, 1
-  %v96 = call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v55, { ptr, i64 } %v17, { ptr, i64, i64 } %v63, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v96 = notail call { ptr, i64, i64 } @"(reflect.Value).call"({ ptr, ptr, i64 } %v55, { ptr, i64 } %v17, { ptr, i64, i64 } %v63, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v97 = getelementptr i8, ptr %arg2, i64 60
   %v98 = load i32, ptr %v97, align 4
   %v99 = icmp ne i32 %v98, 0
@@ -3181,7 +3181,7 @@ bb25:
   %v146 = extractvalue { ptr, ptr } %v145, 1
   %v147 = getelementptr i8, ptr %v4, i64 16
   store ptr %v146, ptr %v147, align 8
-  call void @"runtime.gopanic"({ ptr, ptr } %v145, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.gopanic"({ ptr, ptr } %v145, ptr swiftself nonnull dereferenceable(64) %arg2) cold
   %v148 = getelementptr i8, ptr %arg2, i64 60
   %v149 = load i32, ptr %v148, align 4
   %v150 = icmp ne i32 %v149, 0
@@ -3197,7 +3197,7 @@ bb26:
   store ptr null, ptr %v155, align 8
   %v156 = getelementptr i8, ptr %v4, i64 32
   store ptr null, ptr %v156, align 8
-  %v157 = call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  %v157 = notail call { ptr, i64 } @"reflect.valueMethodName"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   %v158 = getelementptr i8, ptr %arg2, i64 60
   %v159 = load i32, ptr %v158, align 4
   %v160 = icmp ne i32 %v159, 0
@@ -3211,7 +3211,7 @@ bb28:
   %v164 = getelementptr inbounds i8, ptr %v163, i64 8
   %v165 = load i64, ptr %v164, align 8
   %v166 = inttoptr i64 %v165 to ptr
-  %v167 = call i32 (ptr, ptr, ptr, ptr) %v166(ptr %arg2, ptr %v163, ptr %v162, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v167 = notail call i32 (ptr, ptr, ptr, ptr) %v166(ptr %arg2, ptr %v163, ptr %v162, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v168 = getelementptr i8, ptr %arg2, i64 60
   %v169 = load i32, ptr %v168, align 4
   %v170 = icmp ne i32 %v169, 0
@@ -3289,7 +3289,7 @@ bb40:
   %v204 = load i32, ptr %v203, align 4
   %v205 = sub i32 %v204, 1
   store i32 %v205, ptr %v203, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v197, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v197, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb41:
   %v178 = load ptr, ptr %v11, align 8
@@ -3308,7 +3308,7 @@ bb42:
   %v213 = load i32, ptr %v212, align 4
   %v214 = sub i32 %v213, 1
   store i32 %v214, ptr %v212, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v208, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v208, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb43:
   %v215 = icmp ne i32 %v167, 0
@@ -3325,7 +3325,7 @@ bb44:
   %v221 = load i32, ptr %v220, align 4
   %v222 = sub i32 %v221, 1
   store i32 %v222, ptr %v220, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v216, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v216, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb45:
   br label %bb11
@@ -3342,7 +3342,7 @@ bb46:
   %v228 = load i32, ptr %v227, align 4
   %v229 = sub i32 %v228, 1
   store i32 %v229, ptr %v227, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v223, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v223, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb47:
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrierRange"(ptr %v82, i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
@@ -3373,7 +3373,7 @@ bb51:
   %v239 = load i32, ptr %v238, align 4
   %v240 = sub i32 %v239, 1
   store i32 %v240, ptr %v238, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v234, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v234, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb52:
   %v179 = load ptr, ptr %v11, align 8
@@ -3392,10 +3392,10 @@ bb53:
   %v248 = load i32, ptr %v247, align 4
   %v249 = sub i32 %v248, 1
   store i32 %v249, ptr %v247, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v243, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v243, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb54:
-  call void @"runtime.checkBounds"(i64 0, i64 %v103, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.checkBounds"(i64 0, i64 %v103, ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb57
 bb55:
   %v250 = getelementptr inbounds [24 x i8], ptr %v105, i64 0
@@ -3424,10 +3424,10 @@ bb57:
   %v258 = load i32, ptr %v257, align 4
   %v259 = sub i32 %v258, 1
   store i32 %v259, ptr %v257, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v253, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v253, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb58:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb61
 bb59:
   %v119 = load i64, ptr %v108, align 8
@@ -3446,10 +3446,10 @@ bb61:
   %v265 = load i32, ptr %v264, align 4
   %v266 = sub i32 %v265, 1
   store i32 %v266, ptr %v264, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v260, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v260, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb62:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb65
 bb63:
   %v267 = load i32, ptr %v108, align 4
@@ -3469,10 +3469,10 @@ bb65:
   %v273 = load i32, ptr %v272, align 4
   %v274 = sub i32 %v273, 1
   store i32 %v274, ptr %v272, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v268, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v268, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb66:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb69
 bb67:
   %v275 = load i16, ptr %v108, align 2
@@ -3492,10 +3492,10 @@ bb69:
   %v281 = load i32, ptr %v280, align 4
   %v282 = sub i32 %v281, 1
   store i32 %v282, ptr %v280, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v276, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v276, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb70:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb73
 bb71:
   %v283 = load i8, ptr %v108, align 1
@@ -3515,10 +3515,10 @@ bb73:
   %v289 = load i32, ptr %v288, align 4
   %v290 = sub i32 %v289, 1
   store i32 %v290, ptr %v288, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v284, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v284, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb74:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb77
 bb75:
   %v123 = load i64, ptr %v108, align 8
@@ -3537,7 +3537,7 @@ bb77:
   %v296 = load i32, ptr %v295, align 4
   %v297 = sub i32 %v296, 1
   store i32 %v297, ptr %v295, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v291, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v291, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb78:
   unreachable
@@ -3556,7 +3556,7 @@ bb79:
   %v304 = load i32, ptr %v303, align 4
   %v305 = sub i32 %v304, 1
   store i32 %v305, ptr %v303, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v298, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v298, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb80:
   %v306 = and i64 %v230, 31
@@ -3575,7 +3575,7 @@ bb80:
   %v315 = extractvalue { ptr, ptr } %v314, 1
   %v316 = getelementptr i8, ptr %v4, i64 16
   store ptr %v315, ptr %v316, align 8
-  call void @"runtime.gopanic"({ ptr, ptr } %v314, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.gopanic"({ ptr, ptr } %v314, ptr swiftself nonnull dereferenceable(64) %arg2) cold
   %v317 = getelementptr i8, ptr %arg2, i64 60
   %v318 = load i32, ptr %v317, align 4
   %v319 = icmp ne i32 %v318, 0
@@ -3594,7 +3594,7 @@ bb81:
   %v326 = load i32, ptr %v325, align 4
   %v327 = sub i32 %v326, 1
   store i32 %v327, ptr %v325, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v321, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v321, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb82:
   unreachable
@@ -3613,7 +3613,7 @@ bb83:
   %v334 = load i32, ptr %v333, align 4
   %v335 = sub i32 %v334, 1
   store i32 %v335, ptr %v333, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v328, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v328, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb84:
   call void @"runtime.gcPop"(ptr %arg2, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
@@ -3675,7 +3675,7 @@ bb0:
   %v13 = getelementptr i8, ptr %v1, i64 16
   store ptr %arg0, ptr %v13, align 8
   %v14 = call { ptr, ptr } @"reflect.toType"(ptr %v12, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  %v15 = call { ptr, ptr, i64 } @"reflect.MakeFunc"({ ptr, ptr } %v14, ptr @"main.AsyncReflectMakeFunc$func1$fval", ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v15 = notail call { ptr, ptr, i64 } @"reflect.MakeFunc"({ ptr, ptr } %v14, ptr @"main.AsyncReflectMakeFunc$func1$fval", ptr swiftself nonnull dereferenceable(64) %arg2)
   %v16 = getelementptr i8, ptr %arg2, i64 60
   %v17 = load i32, ptr %v16, align 4
   %v18 = icmp ne i32 %v17, 0
@@ -3716,7 +3716,7 @@ bb1:
 bb2:
   br label %bb1
 bb3:
-  %v43 = call { ptr, ptr } @"reflect.valueInterface"({ ptr, ptr, i64 } %v15, i1 true, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v43 = notail call { ptr, ptr } @"reflect.valueInterface"({ ptr, ptr, i64 } %v15, i1 true, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v44 = getelementptr i8, ptr %arg2, i64 60
   %v45 = load i32, ptr %v44, align 4
   %v46 = icmp ne i32 %v45, 0
@@ -3762,14 +3762,14 @@ bb11:
   %v60 = call preserve_mostcc i1 @"__llgo.pm.assertI2TCheck"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v48, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   br label %bb8
 bb12:
-  %v70 = load ptr, ptr %v49, align 8
+  %v70 = load volatile ptr, ptr %v49, align 8
   %v71 = getelementptr i8, ptr %arg2, i64 32
   store ptr %v49, ptr %v71, align 8
   %v72 = getelementptr i8, ptr %v1, i64 16
   store ptr null, ptr %v72, align 8
   %v73 = getelementptr i8, ptr %v1, i64 24
   store ptr null, ptr %v73, align 8
-  %v53 = call i64 (ptr, i64, ptr) %v70(ptr %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v53 = notail call i64 (ptr, i64, ptr) %v70(ptr %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v74 = getelementptr i8, ptr %arg2, i64 60
   %v75 = load i32, ptr %v74, align 4
   %v76 = icmp ne i32 %v75, 0
@@ -3777,7 +3777,7 @@ bb12:
   br i1 %v77, label %bb16, label %bb19
 bb13:
   call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  call void @"runtime.panicAssert"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v48, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicAssert"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v48, ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb18
 bb14:
   call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
@@ -3869,7 +3869,7 @@ bb4:
   call void @"runtime.gcPush2"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   %v28 = getelementptr i8, ptr %v3, i64 16
   store ptr %v22, ptr %v28, align 8
-  %v29 = call { ptr, ptr } @"reflect.valueInterface"({ ptr, ptr, i64 } %v20, i1 true, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v29 = notail call { ptr, ptr } @"reflect.valueInterface"({ ptr, ptr, i64 } %v20, i1 true, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v30 = getelementptr i8, ptr %arg3, i64 60
   %v31 = load i32, ptr %v30, align 4
   %v32 = icmp ne i32 %v31, 0
@@ -3896,7 +3896,7 @@ bb8:
   %v46 = getelementptr inbounds i8, ptr %v45, i64 8
   %v47 = load i64, ptr %v46, align 8
   %v48 = inttoptr i64 %v47 to ptr
-  %v49 = call i32 (ptr, ptr, ptr, ptr) %v48(ptr %arg0, ptr %v45, ptr %v44, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v49 = notail call i32 (ptr, ptr, ptr, ptr) %v48(ptr %arg0, ptr %v45, ptr %v44, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v50 = getelementptr i8, ptr %arg3, i64 60
   %v51 = load i32, ptr %v50, align 4
   %v52 = icmp ne i32 %v51, 0
@@ -3991,17 +3991,17 @@ bb22:
   call void @"runtime.gcPop"(ptr %arg0, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br label %bb19
 bb23:
-  %v92 = load ptr, ptr %v38, align 8
+  %v92 = load volatile ptr, ptr %v38, align 8
   %v93 = getelementptr i8, ptr %arg3, i64 32
   store ptr %v38, ptr %v93, align 8
-  %v42 = call i64 (ptr, i64, ptr) %v92(ptr %v34, i64 %v35, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v42 = notail call i64 (ptr, i64, ptr) %v92(ptr %v34, i64 %v35, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v94 = getelementptr i8, ptr %arg3, i64 60
   %v95 = load i32, ptr %v94, align 4
   %v96 = icmp ne i32 %v95, 0
   %v97 = call i1 @"llvm.expect.i1"(i1 %v96, i1 false)
   br i1 %v97, label %bb26, label %bb29
 bb24:
-  call void @"runtime.panicAssert"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v37, ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicAssert"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v37, ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb26
 bb25:
   %v98 = icmp ne i32 %v49, 0
@@ -4053,7 +4053,7 @@ bb0:
   %v9 = load { ptr, ptr }, ptr %v0, align 8
   %v10 = extractvalue { ptr, ptr } %v9, 0
   %v11 = call { ptr, ptr } @"reflect.toType"(ptr %v10, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  %v12 = call { ptr, ptr, i64 } @"reflect.MakeFunc"({ ptr, ptr } %v11, ptr @"main.PureReflectMakeFunc$func1$fval", ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v12 = notail call { ptr, ptr, i64 } @"reflect.MakeFunc"({ ptr, ptr } %v11, ptr @"main.PureReflectMakeFunc$func1$fval", ptr swiftself nonnull dereferenceable(64) %arg1)
   %v13 = getelementptr i8, ptr %arg1, i64 60
   %v14 = load i32, ptr %v13, align 4
   %v15 = icmp ne i32 %v14, 0
@@ -4092,7 +4092,7 @@ bb1:
 bb2:
   br label %bb1
 bb3:
-  %v38 = call { ptr, ptr } @"reflect.valueInterface"({ ptr, ptr, i64 } %v12, i1 true, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v38 = notail call { ptr, ptr } @"reflect.valueInterface"({ ptr, ptr, i64 } %v12, i1 true, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v39 = getelementptr i8, ptr %arg1, i64 60
   %v40 = load i32, ptr %v39, align 4
   %v41 = icmp ne i32 %v40, 0
@@ -4142,17 +4142,17 @@ bb11:
   call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb8
 bb12:
-  %v66 = load ptr, ptr %v44, align 8
+  %v66 = load volatile ptr, ptr %v44, align 8
   %v67 = getelementptr i8, ptr %arg1, i64 32
   store ptr %v44, ptr %v67, align 8
-  %v48 = call i32 (i32, i32, ptr) %v66(i32 %arg0, i32 2, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v48 = notail call i32 (i32, i32, ptr) %v66(i32 %arg0, i32 2, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v68 = getelementptr i8, ptr %arg1, i64 60
   %v69 = load i32, ptr %v68, align 4
   %v70 = icmp ne i32 %v69, 0
   %v71 = call i1 @"llvm.expect.i1"(i1 %v70, i1 false)
   br i1 %v71, label %bb15, label %bb17
 bb13:
-  call void @"runtime.panicAssert"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v43, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.panicAssert"(ptr @"rtti.type.func.<hash>", i8 1, ptr %v43, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb15
 bb14:
   %v32 = getelementptr inbounds i8, ptr %arg1, i64 8
@@ -4189,14 +4189,14 @@ bb0:
 define hidden i64 @"(*main.refWorker).DoPure"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
   %v0 = getelementptr inbounds i8, ptr %arg0, i64 0
-  %v1 = load i64, ptr %v0, align 8
+  %v1 = load volatile i64, ptr %v0, align 8
   %v2 = call i64 @"main.pureAddRef"(i64 %arg1, i64 %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   ret i64 %v2
 }
 
 define hidden i64 @"main.PureIndirectUnrelatedSig"(ptr captures(none) %arg0, { ptr, i64 } %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
-  %v0 = load ptr, ptr %arg0, align 8
+  %v0 = load volatile ptr, ptr %arg0, align 8
   %v1 = getelementptr i8, ptr %arg2, i64 32
   store ptr %arg0, ptr %v1, align 8
   %v2 = call i64 ({ ptr, i64 }, ptr) %v0({ ptr, i64 } %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
@@ -4209,8 +4209,8 @@ bb0:
   %v0 = extractvalue { ptr, ptr } %arg0, 0
   %v1 = extractvalue { ptr, ptr } %arg0, 1
   %v2 = getelementptr i8, ptr %v0, i64 24
-  %v3 = load ptr, ptr %v2, align 8
-  %v4 = call i64 (ptr, { ptr, i64 }, i64, ptr) %v3(ptr %v1, { ptr, i64 } %arg1, i64 1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v3 = load volatile ptr, ptr %v2, align 8
+  %v4 = notail call i64 (ptr, { ptr, i64 }, i64, ptr) %v3(ptr %v1, { ptr, i64 } %arg1, i64 1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v5 = getelementptr i8, ptr %arg2, i64 60
   %v6 = load i32, ptr %v5, align 4
   %v7 = icmp ne i32 %v6, 0

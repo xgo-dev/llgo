@@ -150,10 +150,19 @@ func Run() {
 	if fn == nil {
 		t.Fatal("missing Run$func1")
 	}
-	// On darwin/arm64, outer's load of *E (offset 0 < 4096) uses implicit HW fault;
-	// embedded *E's promoted value-receiver call still emits explicit runtime.panicNil.
-	if got := countCallSym(fn, "runtime.panicNil"); got < 1 {
-		t.Fatalf("Run$func1 emitted %d runtime.panicNil calls on darwin/arm64, want >= 1 (embedded *E)", got)
+	// On darwin/arm64, both outer's load of *E and the embedded *E dereference
+	// (offset 0 < 4096) use FlagVolatile implicit HW nil-check loads (never DCE'd).
+	volLoads := 0
+	for bi := range fn.NumBlocks() {
+		b := fn.BlockAt(bi)
+		for vi := range b.NumValues() {
+			if v := b.Value(vi); v.Op == lir.OpLoad && v.HasFlag(lir.FlagVolatile) {
+				volLoads++
+			}
+		}
+	}
+	if volLoads < 2 {
+		t.Fatalf("Run$func1 emitted %d volatile nil-guard loads on darwin/arm64, want >= 2 (receiver + embedded *E)", volLoads)
 	}
 	// Under Sanitizer (no implicit HW nil checks), BOTH checks remain explicit.
 	cguSan, err := lower.Run(work, nil, lower.Options{Target: spec, GCCaps: gc.ProfilePrecise.Caps(), InlineRuntimeHooks: true, Sanitizer: true})

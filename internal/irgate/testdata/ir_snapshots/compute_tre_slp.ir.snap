@@ -23,7 +23,7 @@ bb0:
   %v0 = alloca [280 x i8], align 8
   %v1 = alloca [280 x i8], align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 280, i1 false)
-  call void @"main.initBodies"(ptr sret([280 x i8]) %v1)
+  notail call void @"main.initBodies"(ptr sret([280 x i8]) %v1)
   call void @"llvm.memmove.p0.p0.i64"(ptr align 8 %v0, ptr align 8 %v1, i64 280, i1 false)
   br label %bb1
 bb1:
@@ -31,7 +31,7 @@ bb1:
   %v4 = icmp slt i64 %v2, %arg0
   br i1 %v4, label %bb10, label %bb2
 bb2:
-  %v5 = call double @"main.bodyEnergy"(ptr captures(none) readonly %v0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v5 = notail call double @"main.bodyEnergy"(ptr captures(none) readonly %v0, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v6 = getelementptr i8, ptr %arg1, i64 60
   %v7 = load i32, ptr %v6, align 4
   %v8 = icmp ne i32 %v7, 0

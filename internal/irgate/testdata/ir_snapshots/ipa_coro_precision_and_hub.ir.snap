@@ -75,7 +75,7 @@ bb0:
   store ptr null, ptr %v44, align 8
   %v45 = getelementptr i8, ptr %v3, i64 32
   store ptr %v2, ptr %v45, align 8
-  %v46 = call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v30, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v46 = notail call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v30, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v47 = getelementptr i8, ptr %arg2, i64 60
   %v48 = load i32, ptr %v47, align 4
   %v49 = icmp ne i32 %v48, 0
@@ -148,7 +148,7 @@ bb0:
   store ptr %v0, ptr %v27, align 8
   %v28 = getelementptr i8, ptr %v3, i64 16
   store ptr %v23, ptr %v28, align 8
-  call void (ptr, ptr) %v26(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg4)
+  notail call void (ptr, ptr) %v26(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg4)
   %v29 = getelementptr i8, ptr %arg4, i64 60
   %v30 = load i32, ptr %v29, align 4
   %v31 = icmp ne i32 %v30, 0
@@ -163,7 +163,7 @@ bb1:
   %v37 = extractvalue { ptr, i64, i64 } %v33, 0
   %v38 = getelementptr i8, ptr %v3, i64 16
   store ptr %v37, ptr %v38, align 8
-  call void @"slices.pdqsortOrdered[string]"({ ptr, i64, i64 } %v33, i64 0, i64 %v34, i64 %v36, ptr swiftself nonnull dereferenceable(64) %arg4)
+  notail call void @"slices.pdqsortOrdered[string]"({ ptr, i64, i64 } %v33, i64 0, i64 %v34, i64 %v36, ptr swiftself nonnull dereferenceable(64) %arg4)
   %v39 = getelementptr i8, ptr %arg4, i64 60
   %v40 = load i32, ptr %v39, align 4
   %v41 = icmp ne i32 %v40, 0
@@ -180,7 +180,7 @@ bb3:
   store ptr null, ptr %v50, align 8
   %v51 = getelementptr i8, ptr %v3, i64 24
   store ptr null, ptr %v51, align 8
-  %v52 = call { i64, { ptr, ptr } } @"io.WriteString"({ ptr, ptr } %v48, { ptr, i64 } %arg1, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v52 = notail call { i64, { ptr, ptr } } @"io.WriteString"({ ptr, ptr } %v48, { ptr, i64 } %arg1, ptr swiftself nonnull dereferenceable(64) %arg4)
   %v53 = getelementptr i8, ptr %arg4, i64 60
   %v54 = load i32, ptr %v53, align 4
   %v55 = icmp ne i32 %v54, 0
@@ -191,7 +191,7 @@ bb4:
   %v59 = load { ptr, i64 }, ptr %v57, align 8
   %v60 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.itab.io.Writer.<hash>.ptr.<hash>", 0
   %v61 = insertvalue { ptr, ptr } %v60, ptr %v49, 1
-  %v62 = call { i64, { ptr, ptr } } @"io.WriteString"({ ptr, ptr } %v61, { ptr, i64 } %v59, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v62 = notail call { i64, { ptr, ptr } } @"io.WriteString"({ ptr, ptr } %v61, { ptr, i64 } %v59, ptr swiftself nonnull dereferenceable(64) %arg4)
   %v63 = getelementptr i8, ptr %arg4, i64 60
   %v64 = load i32, ptr %v63, align 4
   %v65 = icmp ne i32 %v64, 0
@@ -214,7 +214,7 @@ bb8:
   br label %bb2
 bb9:
   call void @"runtime.gcPop"(ptr %arg4, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  call void @"runtime.rtRangeFuncPanic"(i64 4, ptr swiftself nonnull dereferenceable(64) %arg4) cold
+  notail call void @"runtime.rtRangeFuncPanic"(i64 4, ptr swiftself nonnull dereferenceable(64) %arg4) cold
   br label %bb15
 bb10:
   %v73 = load i64, ptr %v1, align 8
@@ -240,7 +240,7 @@ bb13:
   %v81 = getelementptr inbounds i8, ptr %v49, i64 8
   %v82 = load { ptr, i64, i64 }, ptr %v81, align 8
   %v83 = extractvalue { ptr, i64, i64 } %v82, 1
-  %v84 = call i1 @"main.invokePayloadPred"(ptr captures(none) %arg2, { i64, i64 } %arg3, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v84 = notail call i1 @"main.invokePayloadPred"(ptr captures(none) %arg2, { i64, i64 } %arg3, ptr swiftself nonnull dereferenceable(64) %arg4)
   call void @"runtime.gcPop"(ptr %arg4, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
   %v85 = insertvalue { i64, i1 } poison, i64 %v83, 0
   %v86 = insertvalue { i64, i1 } %v85, i1 %v84, 1
@@ -295,7 +295,7 @@ bb0:
   %v27 = getelementptr i8, ptr %v25, i64 8
   call void @"__llgo.inline.gcWriteBarrierCond"(i1 %v24, ptr %v27, ptr %v26, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store { ptr, ptr } %v13, ptr %v25, align 8
-  %v28 = call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v18, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v28 = notail call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v18, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v29 = getelementptr i8, ptr %arg1, i64 60
   %v30 = load i32, ptr %v29, align 4
   %v31 = icmp ne i32 %v30, 0
@@ -333,7 +333,7 @@ bb4:
   %v48 = load ptr, ptr %v1, align 8
   store ptr null, ptr %v1, align 8
   call void @"runtime.dstackUnwindIncluding"(ptr %v48, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v45, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v45, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret { ptr, i64 } zeroinitializer
 bb5:
   %v49 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
@@ -425,7 +425,7 @@ bb1:
   store { ptr, ptr } %v33, ptr %v43, align 8
   %v46 = getelementptr i8, ptr %v6, i64 32
   store ptr %v1, ptr %v46, align 8
-  %v47 = call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v36, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v47 = notail call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v36, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v48 = getelementptr i8, ptr %arg2, i64 60
   %v49 = load i32, ptr %v48, align 4
   %v50 = icmp ne i32 %v49, 0
@@ -438,7 +438,7 @@ bb2:
   %v54 = getelementptr inbounds i8, ptr %v53, i64 8
   %v55 = load i64, ptr %v54, align 8
   %v56 = inttoptr i64 %v55 to ptr
-  %v57 = call i32 (ptr, ptr, ptr, ptr) %v56(ptr %arg2, ptr %v53, ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v57 = notail call i32 (ptr, ptr, ptr, ptr) %v56(ptr %arg2, ptr %v53, ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v58 = getelementptr i8, ptr %arg2, i64 60
   %v59 = load i32, ptr %v58, align 4
   %v60 = icmp ne i32 %v59, 0
@@ -496,7 +496,7 @@ bb4:
   store ptr null, ptr %v94, align 8
   %v95 = getelementptr i8, ptr %v6, i64 48
   store ptr %v4, ptr %v95, align 8
-  %v96 = call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v84, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v96 = notail call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v84, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v97 = getelementptr i8, ptr %arg2, i64 60
   %v98 = load i32, ptr %v97, align 4
   %v99 = icmp ne i32 %v98, 0
@@ -582,7 +582,7 @@ bb13:
   store ptr null, ptr %v137, align 8
   %v138 = getelementptr i8, ptr %v6, i64 64
   store ptr %v5, ptr %v138, align 8
-  %v139 = call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v126, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v139 = notail call { ptr, i64 } @"main.formatVariadic"({ ptr, i64, i64 } %v126, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v140 = getelementptr i8, ptr %arg2, i64 60
   %v141 = load i32, ptr %v140, align 4
   %v142 = icmp ne i32 %v141, 0

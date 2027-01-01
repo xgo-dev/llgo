@@ -47,11 +47,11 @@ bb1:
   store i32 %v23, ptr %v21, align 4
   ret i64 %v18
 bb2:
-  call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg2) cold
   br label %bb5
 bb3:
   %v24 = load i64, ptr %arg0, align 8
-  %v25 = call i64 @"main.mayPanicNoFault"(i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v25 = notail call i64 @"main.mayPanicNoFault"(i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v26 = getelementptr i8, ptr %arg2, i64 60
   %v27 = load i32, ptr %v26, align 4
   %v28 = icmp ne i32 %v27, 0
@@ -80,7 +80,7 @@ bb8:
   %v37 = load ptr, ptr %v3, align 8
   %v38 = getelementptr i8, ptr %v4, i64 16
   store ptr %v3, ptr %v38, align 8
-  call void @"main.DeferNoFault$func1"(ptr captures(none) %v37, ptr swiftself nonnull dereferenceable(64) %arg2) noinline
+  notail call void @"main.DeferNoFault$func1"(ptr captures(none) %v37, ptr swiftself nonnull dereferenceable(64) %arg2) noinline
   %v39 = getelementptr i8, ptr %arg2, i64 60
   %v40 = load i32, ptr %v39, align 4
   %v41 = icmp ne i32 %v40, 0
@@ -122,7 +122,7 @@ bb12:
 ; attrs(main.LeafReadFault): "frame-pointer"="non-leaf" noinline uwtable(async)
 define hidden i64 @"main.LeafReadFault"(ptr captures(none) readonly %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
 bb0:
-  %v0 = load i64, ptr %arg0, align 8
+  %v0 = load volatile i64, ptr %arg0, align 8
   %v1 = add i64 %v0, 1
   ret i64 %v1
 }
@@ -157,7 +157,7 @@ bb0:
   %v14 = load volatile i64, ptr %v1, align 8
   %v15 = or i64 %v14, 1
   store volatile i64 %v15, ptr %v1, align 8
-  %v16 = call i64 @"main.LeafReadFault"(ptr captures(none) readonly %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v16 = notail call i64 @"main.LeafReadFault"(ptr captures(none) readonly %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v17 = getelementptr i8, ptr %arg2, i64 60
   %v18 = load i32, ptr %v17, align 4
   %v19 = icmp ne i32 %v18, 0
@@ -174,7 +174,7 @@ bb1:
   store i32 %v26, ptr %v24, align 4
   ret i64 %v21
 bb2:
-  %v27 = call i64 @"main.mayPanicFault"(i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v27 = notail call i64 @"main.mayPanicFault"(i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v28 = getelementptr i8, ptr %arg2, i64 60
   %v29 = load i32, ptr %v28, align 4
   %v30 = icmp ne i32 %v29, 0
@@ -201,7 +201,7 @@ bb6:
   %v41 = load volatile ptr, ptr %v3, align 8
   %v42 = getelementptr i8, ptr %v4, i64 16
   store volatile ptr %v3, ptr %v42, align 8
-  call void @"main.DeferWithFault$func1"(ptr captures(none) %v41, ptr swiftself nonnull dereferenceable(64) %arg2) noinline
+  notail call void @"main.DeferWithFault$func1"(ptr captures(none) %v41, ptr swiftself nonnull dereferenceable(64) %arg2) noinline
   %v43 = getelementptr i8, ptr %arg2, i64 60
   %v44 = load i32, ptr %v43, align 4
   %v45 = icmp ne i32 %v44, 0
@@ -234,7 +234,7 @@ bb10:
   %v59 = load i32, ptr %v58, align 4
   %v60 = sub i32 %v59, 1
   store i32 %v60, ptr %v58, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v47, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v47, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret i64 0
 bb11:
   %v61 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4

@@ -302,7 +302,7 @@ bb0:
   %v14 = load volatile i64, ptr %v1, align 8
   %v15 = or i64 %v14, 1
   store volatile i64 %v15, ptr %v1, align 8
-  call void @"main.nonLocalPanicker"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"main.nonLocalPanicker"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v16 = getelementptr i8, ptr %arg1, i64 60
   %v17 = load i32, ptr %v16, align 4
   %v18 = icmp ne i32 %v17, 0
@@ -339,7 +339,7 @@ bb5:
   %v33 = load ptr, ptr %v3, align 8
   %v34 = getelementptr i8, ptr %v4, i64 16
   store ptr %v3, ptr %v34, align 8
-  call void @"main.escapingNonLocalRecover$func1"(ptr captures(none) %v33, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.escapingNonLocalRecover$func1"(ptr captures(none) %v33, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v35 = getelementptr i8, ptr %arg1, i64 60
   %v36 = load i32, ptr %v35, align 4
   %v37 = icmp ne i32 %v36, 0
@@ -506,7 +506,7 @@ bb6:
   %v25 = call i1 @"llvm.expect.i1"(i1 %v24, i1 true)
   br i1 %v25, label %bb10, label %bb11
 bb7:
-  call void @"runtime.gopanic"({ ptr, ptr } %v19, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.gopanic"({ ptr, ptr } %v19, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb17
 bb8:
   %v26 = extractvalue { i64 } %v27, 0

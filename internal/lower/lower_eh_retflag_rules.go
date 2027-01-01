@@ -91,14 +91,10 @@ func ehSlotSizeForTarget(spec *target.Spec, wordSize, addrSize int64) int64 {
 
 // isFatalAbortSym reports whether sym is a fatal runtime abort (osExit(2))
 // that never returns normally and never unwinds via Return-Flag EH.
+// Note: sync.fatal/sync.throw and internal/sync.fatal/internal/sync.throw call
+// gopanic and return via Return-Flag EH, so they MUST NOT carry AttrNoReturn.
 func isFatalAbortSym(sym string) bool {
-	switch sym {
-	case "internal/runtime/maps.fatal",
-		"sync.fatal", "sync.throw",
-		"internal/sync.fatal", "internal/sync.throw":
-		return true
-	}
-	return false
+	return sym == "internal/runtime/maps.fatal"
 }
 
 type retFlagEHTypes struct {

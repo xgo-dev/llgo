@@ -189,6 +189,7 @@ const rtSkipLogicalFuncNames = "runtime.rtRuntimeErrorPanic\x00" +
 	"runtime.panicNil\x00" +
 	"runtime.checkBounds\x00" +
 	"runtime.checkSliceBounds\x00" +
+	"runtime.panicBoundsCode\x00" +
 	"runtime.panicdivide\x00" +
 	"runtime.panicoverflow\x00" +
 	"runtime.panicshift\x00" +
@@ -200,7 +201,10 @@ const rtSkipLogicalFuncNames = "runtime.rtRuntimeErrorPanic\x00" +
 	"runtime.ehBacktrace\x00" +
 	"runtime.ehBacktraceWithFP\x00" +
 	"runtime.ehBacktraceUnwindWithFP\x00" +
+	"runtime.ehWalkFPBacktrace\x00" +
 	"runtime.ehBacktraceCallback\x00" +
+	"runtime.ehCaptureInlineTrace\x00" +
+	"runtime.ehInitPanicChainAndTrace\x00" +
 	"runtime.ehRaisePanicVal\x00" +
 	"runtime.ehRaiseFaultVal\x00" +
 	"runtime.rtPanicFault\x00" +

@@ -34,7 +34,7 @@ bb2:
   %v4 = insertvalue { ptr, i64 } %v3, i64 3, 1
   %v5 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.string.<hash>", 0
   %v6 = insertvalue { ptr, ptr } %v5, ptr @"main.$cbox.0", 1
-  call void @"runtime.gopanic"({ ptr, ptr } %v6, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.gopanic"({ ptr, ptr } %v6, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb3
 bb3:
   ret i64 0
@@ -65,7 +65,7 @@ bb0:
   %v10 = or i64 %v9, 1
   store volatile i64 %v10, ptr %v1, align 8
   %v11 = load i64, ptr %v0, align 8
-  %v12 = call i64 @"main.MayPanicLeaf"(i64 %v11, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v12 = notail call i64 @"main.MayPanicLeaf"(i64 %v11, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v13 = getelementptr i8, ptr %arg1, i64 60
   %v14 = load i32, ptr %v13, align 4
   %v15 = icmp ne i32 %v14, 0
@@ -93,7 +93,7 @@ bb5:
   %v26 = and i64 %v17, -2
   store volatile i64 %v26, ptr %v1, align 8
   %v27 = load ptr, ptr %v3, align 8
-  call void @"main.PureGoDeferNoRecover$func1"(ptr captures(none) %v27, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.PureGoDeferNoRecover$func1"(ptr captures(none) %v27, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v28 = getelementptr i8, ptr %arg1, i64 60
   %v29 = load i32, ptr %v28, align 4
   %v30 = icmp ne i32 %v29, 0
@@ -113,7 +113,7 @@ bb8:
   %v33 = load ptr, ptr %v3, align 8
   %v34 = getelementptr i8, ptr %v4, i64 16
   store ptr %v3, ptr %v34, align 8
-  call void @"main.PureGoDeferNoRecover$func1"(ptr captures(none) %v33, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.PureGoDeferNoRecover$func1"(ptr captures(none) %v33, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v35 = getelementptr i8, ptr %arg1, i64 60
   %v36 = load i32, ptr %v35, align 4
   %v37 = icmp ne i32 %v36, 0
@@ -167,7 +167,7 @@ bb0:
   %v14 = load volatile i64, ptr %v1, align 8
   %v15 = or i64 %v14, 1
   store volatile i64 %v15, ptr %v1, align 8
-  %v16 = call i64 @"main.MayPanicLeaf"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v16 = notail call i64 @"main.MayPanicLeaf"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v17 = getelementptr i8, ptr %arg1, i64 60
   %v18 = load i32, ptr %v17, align 4
   %v19 = icmp ne i32 %v18, 0
@@ -203,7 +203,7 @@ bb5:
   %v33 = load ptr, ptr %v3, align 8
   %v34 = getelementptr i8, ptr %v4, i64 16
   store ptr %v3, ptr %v34, align 8
-  call void @"main.PureGoDeferRecover$func1"(ptr captures(none) %v33, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.PureGoDeferRecover$func1"(ptr captures(none) %v33, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v35 = getelementptr i8, ptr %arg1, i64 60
   %v36 = load i32, ptr %v35, align 4
   %v37 = icmp ne i32 %v36, 0

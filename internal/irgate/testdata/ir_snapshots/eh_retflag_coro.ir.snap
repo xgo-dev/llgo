@@ -35,7 +35,7 @@ bb1:
   store ptr %v10, ptr %v6, align 8
   ret i64 undef
 bb2:
-  %v17 = call i64 @"main.mayPanicStep"(i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v17 = notail call i64 @"main.mayPanicStep"(i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v18 = getelementptr i8, ptr %arg2, i64 60
   %v19 = load i32, ptr %v18, align 4
   %v20 = icmp ne i32 %v19, 0
@@ -63,7 +63,7 @@ bb0:
   %v8 = getelementptr inbounds i8, ptr %v7, i64 8
   %v9 = load i64, ptr %v8, align 8
   %v10 = inttoptr i64 %v9 to ptr
-  %v11 = call i32 (ptr, ptr, ptr, ptr) %v10(ptr %arg0, ptr %v7, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v11 = notail call i32 (ptr, ptr, ptr, ptr) %v10(ptr %arg0, ptr %v7, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v12 = getelementptr i8, ptr %arg3, i64 60
   %v13 = load i32, ptr %v12, align 4
   %v14 = icmp ne i32 %v13, 0
@@ -75,7 +75,7 @@ bb1:
   %v18 = load i1, ptr %v17, align 1
   br label %bb2
 bb2:
-  %v19 = call i64 @"main.mayPanicStep"(i1 %v18, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v19 = notail call i64 @"main.mayPanicStep"(i1 %v18, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v20 = getelementptr i8, ptr %arg3, i64 60
   %v21 = load i32, ptr %v20, align 4
   %v22 = icmp ne i32 %v21, 0
@@ -180,7 +180,7 @@ bb0:
   store i64 %v29, ptr %v27, align 8
   %v30 = getelementptr i8, ptr %v5, i64 24
   store ptr %v25, ptr %v30, align 8
-  %v31 = call i1 @"runtime.chanrecvGo"(ptr %arg0, ptr %v1, i1 false, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v31 = notail call i1 @"runtime.chanrecvGo"(ptr %arg0, ptr %v1, i1 false, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v32 = getelementptr i8, ptr %arg2, i64 60
   %v33 = load i32, ptr %v32, align 4
   %v34 = icmp ne i32 %v33, 0
@@ -243,7 +243,7 @@ bb4:
 bb5:
   %v67 = getelementptr i8, ptr %v5, i64 16
   store ptr null, ptr %v67, align 8
-  %v68 = call i64 @"main.mayPanicStep"(i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v68 = notail call i64 @"main.mayPanicStep"(i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v69 = getelementptr i8, ptr %arg2, i64 60
   %v70 = load i32, ptr %v69, align 4
   %v71 = icmp ne i32 %v70, 0
@@ -293,7 +293,7 @@ bb10:
   store ptr %v91, ptr %v92, align 8
   %v93 = getelementptr i8, ptr %v5, i64 48
   store ptr %v4, ptr %v93, align 8
-  call void @"main.CoroDeferUnwind$deferUnwind"(ptr %v87, ptr swiftself nonnull dereferenceable(64) %arg2) noinline
+  notail call void @"main.CoroDeferUnwind$deferUnwind"(ptr %v87, ptr swiftself nonnull dereferenceable(64) %arg2) noinline
   %v94 = getelementptr i8, ptr %arg2, i64 60
   %v95 = load i32, ptr %v94, align 4
   %v96 = icmp ne i32 %v95, 0
@@ -380,7 +380,7 @@ bb0:
   %v26 = getelementptr inbounds i8, ptr %v25, i64 8
   %v27 = load i64, ptr %v26, align 8
   %v28 = inttoptr i64 %v27 to ptr
-  %v29 = call i32 (ptr, ptr, ptr, ptr) %v28(ptr %arg0, ptr %v25, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+  %v29 = notail call i32 (ptr, ptr, ptr, ptr) %v28(ptr %arg0, ptr %v25, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
   %v30 = getelementptr i8, ptr %arg3, i64 60
   %v31 = load i32, ptr %v30, align 4
   %v32 = icmp ne i32 %v31, 0
@@ -399,7 +399,7 @@ bb1:
 bb2:
   %v41 = getelementptr i8, ptr %v6, i64 16
   store ptr %v39, ptr %v41, align 8
-  %v42 = call i64 @"main.mayPanicStep"(i1 %v36, ptr swiftself nonnull dereferenceable(64) %arg3)
+  %v42 = notail call i64 @"main.mayPanicStep"(i1 %v36, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v43 = getelementptr i8, ptr %arg3, i64 60
   %v44 = load i32, ptr %v43, align 4
   %v45 = icmp ne i32 %v44, 0
@@ -484,7 +484,7 @@ bb15:
   store ptr %v4, ptr %v80, align 8
   %v81 = getelementptr i8, ptr %v6, i64 56
   store ptr %v5, ptr %v81, align 8
-  call void @"main.CoroDeferUnwind$resumeUnwind"(ptr %v75, ptr %v76, ptr %v77, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+  notail call void @"main.CoroDeferUnwind$resumeUnwind"(ptr %v75, ptr %v76, ptr %v77, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
   %v82 = getelementptr i8, ptr %arg3, i64 60
   %v83 = load i32, ptr %v82, align 4
   %v84 = icmp ne i32 %v83, 0

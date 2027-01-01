@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -107,30 +108,32 @@ func (fl *funcLowerer) ifaceCallFunOffset(v goir.Value) (funOff, methodIdx, nMet
 	return fl.tl.itabFunOffset() + methodIdx*fl.tl.wordSize, methodIdx, nMethods
 }
 
-// hasGuaranteedZeroPageAccess reports whether nilCheck(ptrID) at gb.Value(pos)
+// findGuaranteedZeroPageAccess reports whether nilCheck(ptrID) at gb.Value(pos)
 // is immediately followed in the same basic block (with no intervening side
-// effect or trapping op) by a live scalar/small-aggregate OpLoad or OpStore
-// whose accessed byte range [off, off+sz) lies strictly within [0, 4096).
-func (fl *funcLowerer) hasGuaranteedZeroPageAccess(
+// effect or trapping op) by a non-zero-sized OpLoad or OpStore whose accessed
+// byte range [off, off+sz) lies strictly within [0, 4096), returning that
+// paired memory op's ValueID so lowering marks it FlagVolatile (preventing
+// LLVM from DCE'ing, sinking, or folding null dereferences to poison).
+func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 	gb goir.Block,
 	pos int,
 	nilCheck goir.Value,
 	ptrID ssa.ValueID,
 	elided map[ssa.ValueID]bool,
-) bool {
+) (ssa.ValueID, bool) {
 	argV := nilCheck.Arg(0)
 	if !argV.Valid() {
-		return false
+		return ssa.NoValue, false
 	}
 	switch argV.Type().Kind() {
 	case goir.TypePointer, goir.TypeUnsafePtr:
 	default:
-		return false
+		return ssa.NoValue, false
 	}
 	switch argV.Op() {
 	case goir.OpConstNil, goir.OpConstZero, goir.OpIfaceData,
 		goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd:
-		return false
+		return ssa.NoValue, false
 	}
 
 	derivedOff := map[ssa.ValueID]int64{ptrID: 0}
@@ -164,7 +167,7 @@ func (fl *funcLowerer) hasGuaranteedZeroPageAccess(
 			}
 		case goir.OpConvert:
 			if w.NumArgs() == 0 {
-				return false
+				return ssa.NoValue, false
 			}
 			sk, dk := w.Arg(0).Type().Kind(), w.Type().Kind()
 			if (sk == goir.TypePointer || sk == goir.TypeUnsafePtr) &&
@@ -178,7 +181,7 @@ func (fl *funcLowerer) hasGuaranteedZeroPageAccess(
 				(sk == goir.TypeString && dk == goir.TypeSlice) ||
 				(isIntTypeKind(sk) && dk == goir.TypeString) ||
 				(w.Type().IsNativeFunc() && sk == goir.TypeFunc) {
-				return false
+				return ssa.NoValue, false
 			}
 		case goir.OpStore:
 			if w.NumArgs() >= 2 {
@@ -186,11 +189,11 @@ func (fl *funcLowerer) hasGuaranteedZeroPageAccess(
 					valT := w.Arg(1).Type()
 					sz := valT.Size()
 					if sz > 0 && off >= 0 && off+sz <= implicitNilPageBytes {
-						return true
+						return w.ID(), true
 					}
 				}
 			}
-			return false
+			return ssa.NoValue, false
 		case goir.OpLoad:
 			if w.NumArgs() >= 1 {
 				if off, ok := derivedOff[w.ArgID(0)]; ok {
@@ -199,26 +202,25 @@ func (fl *funcLowerer) hasGuaranteedZeroPageAccess(
 						elemT := resTypes[0]
 						sz := elemT.Size()
 						largeOK := !isLargeAggregate(elemT) || fl.preAllocSlot[w.ID()] != 0
-						if sz > 0 && largeOK && off >= 0 && off+sz <= implicitNilPageBytes &&
-							fl.loadResultHasUse(gb, j, w) {
-							return true
+						if sz > 0 && largeOK && off >= 0 && off+sz <= implicitNilPageBytes {
+							return w.ID(), true
 						}
 					}
 				}
 			}
-			return false
+			return ssa.NoValue, false
 		case goir.OpNilCheck:
 			if !w.HasFlag(goir.FlagNonNil) && !elided[w.ID()] {
 				// Another plain pointer nil check produces the identical nil-deref
 				// panic; only interface or OpIfaceData checks (rtPanicWrap) act as
 				// panic-ordering barriers.
 				if w.NumArgs() == 0 || w.Arg(0).Type().Kind() == goir.TypeInterface || w.Arg(0).Op() == goir.OpIfaceData {
-					return false
+					return ssa.NoValue, false
 				}
 			}
 		case goir.OpBoundsCheck, goir.OpSliceBoundsCheck:
 			if !w.HasFlag(goir.FlagInBounds) {
-				return false
+				return ssa.NoValue, false
 			}
 		case goir.OpConstInt, goir.OpConstFloat, goir.OpConstString,
 			goir.OpConstNil, goir.OpConstZero, goir.OpUndef,
@@ -232,21 +234,34 @@ func (fl *funcLowerer) hasGuaranteedZeroPageAccess(
 			goir.OpNeg, goir.OpNot,
 			goir.OpCmpEQ, goir.OpCmpNE, goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE:
 		default:
-			return false
+			return ssa.NoValue, false
 		}
 	}
-	return false
+	return ssa.NoValue, false
 }
 
-func (fl *funcLowerer) loadResultHasUse(gb goir.Block, loadIdx int, loadV goir.Value) bool {
-	if !loadV.Type().IsTuple() {
-		return fl.goirUseCount(loadV.ID()) > 0
-	}
-	for k := loadIdx + 1; k < gb.NumValues(); k++ {
-		sv := gb.Value(k)
-		if sv.Op() == goir.OpSelectN && sv.AuxInt() == 0 && sv.NumArgs() > 0 && sv.ArgID(0) == loadV.ID() {
-			return fl.goirUseCount(sv.ID()) > 0
+// markImplicitNilGuardVolatile marks the single lowered memory operation that
+// absorbs an elided nil check with lir.FlagVolatile so LLVM cannot DCE it,
+// sink it past branches, fold null dereferences to poison, or mark a
+// dereferencing leaf function readonly.
+func (fl *funcLowerer) markImplicitNilGuardVolatile(goOp goir.Op, beforeVals int) {
+	for id, end := ssa.ValueID(beforeVals), fl.lirFn.NumValues(); int(id) < end; id++ {
+		op := fl.lirFn.ValOp(id)
+		switch goOp {
+		case goir.OpLoad:
+			if op == lir.OpLoad || op == lir.OpAtomicLoad || op == lir.OpMemmove {
+				fl.lirFn.AddValueFlags(id, lir.FlagVolatile)
+				return
+			}
+		case goir.OpStore:
+			if op == lir.OpStore || op == lir.OpAtomicStore || op == lir.OpMemmove {
+				fl.lirFn.AddValueFlags(id, lir.FlagVolatile)
+			}
+		case goir.OpCallIndirect, goir.OpIfaceCall:
+			if op == lir.OpLoad {
+				fl.lirFn.AddValueFlags(id, lir.FlagVolatile)
+				return
+			}
 		}
 	}
-	return false
 }

@@ -42,7 +42,7 @@ bb2:
   %v19 = and i64 %v16, -2
   store volatile i64 %v19, ptr %v1, align 8
   %v20 = load ptr, ptr %v3, align 8
-  call void @"main.COnlyWithDefer$func1"(ptr captures(none) %v20, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.COnlyWithDefer$func1"(ptr captures(none) %v20, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v21 = getelementptr i8, ptr %arg1, i64 60
   %v22 = load i32, ptr %v21, align 4
   %v23 = icmp ne i32 %v22, 0
@@ -68,7 +68,7 @@ bb6:
   %v31 = load ptr, ptr %v3, align 8
   %v32 = getelementptr i8, ptr %v4, i64 16
   store ptr %v3, ptr %v32, align 8
-  call void @"main.COnlyWithDefer$func1"(ptr captures(none) %v31, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.COnlyWithDefer$func1"(ptr captures(none) %v31, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v33 = getelementptr i8, ptr %arg1, i64 60
   %v34 = load i32, ptr %v33, align 4
   %v35 = icmp ne i32 %v34, 0
@@ -124,7 +124,7 @@ bb0:
   %v14 = load volatile i64, ptr %v1, align 8
   %v15 = or i64 %v14, 1
   store volatile i64 %v15, ptr %v1, align 8
-  %v16 = call i32 @"main.GoCppBoundaryCaller"(i32 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v16 = notail call i32 @"main.GoCppBoundaryCaller"(i32 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v17 = getelementptr i8, ptr %arg1, i64 60
   %v18 = load i32, ptr %v17, align 4
   %v19 = icmp ne i32 %v18, 0
@@ -160,7 +160,7 @@ bb5:
   %v33 = load ptr, ptr %v3, align 8
   %v34 = getelementptr i8, ptr %v4, i64 16
   store ptr %v3, ptr %v34, align 8
-  call void @"main.GoOuterPureCaller$func1"(ptr captures(none) %v33, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.GoOuterPureCaller$func1"(ptr captures(none) %v33, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v35 = getelementptr i8, ptr %arg1, i64 60
   %v36 = load i32, ptr %v35, align 4
   %v37 = icmp ne i32 %v36, 0
@@ -248,7 +248,7 @@ bb3:
   %v31 = call i1 @"llvm.expect.i1"(i1 %v17, i1 true)
   br i1 %v31, label %bb5, label %bb6
 bb4:
-  %v30 = call i32 @"main.GoCppBoundaryCaller.cpp_may_throw.1$cfence"(ptr @"main.GoMayPanicCB$ctram.cdecl", i32 %v12, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v30 = notail call i32 @"main.GoCppBoundaryCaller.cpp_may_throw.1$cfence"(ptr @"main.GoMayPanicCB$ctram.cdecl", i32 %v12, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v32 = getelementptr i8, ptr %arg1, i64 60
   %v33 = load i32, ptr %v32, align 4
   %v34 = icmp ne i32 %v33, 0
@@ -317,7 +317,7 @@ bb17:
   %v54 = and i64 %v25, -2
   store volatile i64 %v54, ptr %v1, align 8
   %v55 = load ptr, ptr %v3, align 8
-  call void @"main.GoCppBoundaryCaller$func1"(ptr captures(none) %v55, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.GoCppBoundaryCaller$func1"(ptr captures(none) %v55, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v56 = getelementptr i8, ptr %arg1, i64 60
   %v57 = load i32, ptr %v56, align 4
   %v58 = icmp ne i32 %v57, 0
@@ -337,7 +337,7 @@ bb20:
   %v61 = load ptr, ptr %v3, align 8
   %v62 = getelementptr i8, ptr %v5, i64 16
   store ptr %v3, ptr %v62, align 8
-  call void @"main.GoCppBoundaryCaller$func1"(ptr captures(none) %v61, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.GoCppBoundaryCaller$func1"(ptr captures(none) %v61, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v63 = getelementptr i8, ptr %arg1, i64 60
   %v64 = load i32, ptr %v63, align 4
   %v65 = icmp ne i32 %v64, 0
@@ -388,7 +388,7 @@ bb2:
   %v7 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %v0) nounwind
   %v8 = call ptr @"runtime.ehBridgePrepareNative"(ptr %v7, ptr swiftself nonnull dereferenceable(64) %v0) nounwind
   call void @"runtime.cgocallbackUnwind"(i32 %v1, ptr %v8, ptr swiftself nonnull dereferenceable(64) %v0) nounwind
-  call void @"runtime.ehBridgeRaiseNative"(ptr %v8, ptr swiftself nonnull dereferenceable(64) %v0) cold
+  notail call void @"runtime.ehBridgeRaiseNative"(ptr %v8, ptr swiftself nonnull dereferenceable(64) %v0) cold
   unreachable
 }
 

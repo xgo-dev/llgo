@@ -23,12 +23,14 @@ const (
 	ehFlagFallback     uint32 = 1 << 8
 	ehFlagHasTrace     uint32 = 1 << 9
 	ehFlagFaultTrace   uint32 = 1 << 10
+	ehFlagHasPanicRing uint32 = 1 << 11
 
 	ehSlotFlagGoexitActive   uint16 = 1 << 0
 	ehSlotFlagSuperseded     uint16 = 1 << 1
 	ehSlotFlagFromDeferChain uint16 = 1 << 2
 
-	ehFreeExCap uint32 = 4
+	ehFreeExCap     uint32 = 4
+	ehMaxPanicChain        = 64
 )
 
 // llgoException is the single canonical Go panic / Goexit / foreign-C++
@@ -103,14 +105,40 @@ func ehFreeException(ex *llgoException) {
 
 //go:nosplit
 //go:nowritebarrierrec
+func ehInPanicChain(head, target *llgoException) bool {
+	for cur, steps := head, 0; cur != nil && steps < ehMaxPanicChain; cur, steps = cur.prevPanic, steps+1 {
+		if cur == target {
+			return true
+		}
+	}
+	return false
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func ehSlotChainRefs(target *llgoException) bool {
+	for s, steps := (*llgoEHSlot)(ehGetSlot()), 0; s != nil && steps < ehMaxPanicChain; s, steps = s.prevSlot, steps+1 {
+		if s.ex == target || s.prevPanic == target || s.savedGoexit == target {
+			return true
+		}
+	}
+	return false
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func ehReleaseEx(ex *llgoException) {
-	if ex == nil {
-		return
+	for steps := 0; ex != nil && steps < ehMaxPanicChain; steps++ {
+		if ehSlotChainRefs(ex) {
+			return
+		}
+		prev := ex.prevPanic
+		if ex.flags&(ehFlagFault|ehFlagFaultTrace|ehFlagHasPanicRing) != 0 {
+			rtClearPanicTrace(unsafe.Pointer(ex))
+		}
+		ehFreeException(ex)
+		ex = prev
 	}
-	if ex.flags&(ehFlagFault|ehFlagFaultTrace) != 0 {
-		rtClearPanicTrace(unsafe.Pointer(ex))
-	}
-	ehFreeException(ex)
 }
 
 //go:nosplit
@@ -243,11 +271,11 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 	oldEx := s.ex
 	s.flags &^= ehSlotFlagSuperseded | ehSlotFlagFromDeferChain
 	if e.flags&(ehFlagGoexit|ehFlagGoexitCarry) != 0 {
-		if oldEx != nil && oldEx != e && oldEx != s.savedGoexit {
+		if oldEx != nil && oldEx != e && oldEx != s.savedGoexit && !ehInPanicChain(e, oldEx) {
 			ehReleaseEx(oldEx)
 		}
 		if e.flags&ehFlagGoexit != 0 {
-			if s.savedGoexit != nil && s.savedGoexit != e {
+			if s.savedGoexit != nil && s.savedGoexit != e && !ehInPanicChain(e, s.savedGoexit) {
 				ehReleaseEx(s.savedGoexit)
 			}
 			s.flags |= ehSlotFlagGoexitActive
@@ -257,7 +285,7 @@ func ehEnterLpad(slot, ex unsafe.Pointer) {
 			return
 		}
 		s.flags |= ehSlotFlagGoexitActive
-	} else if oldEx != nil && oldEx != e && oldEx != s.savedGoexit {
+	} else if oldEx != nil && oldEx != e && oldEx != s.savedGoexit && !ehInPanicChain(e, oldEx) {
 		ehReleaseEx(oldEx)
 	}
 	s.ex = e

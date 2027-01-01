@@ -9,7 +9,6 @@ import "unsafe"
 
 const (
 	ehMaxTraceFrames = 128
-	ehMaxPanicChain  = 64
 )
 
 type ehPanicTrace struct {
@@ -294,6 +293,7 @@ const (
 		"runtime.panicNil\x00" +
 		"runtime.checkBounds\x00" +
 		"runtime.checkSliceBounds\x00" +
+		"runtime.panicBoundsCode\x00" +
 		"runtime.panicdivide\x00" +
 		"runtime.panicoverflow\x00" +
 		"runtime.panicshift\x00" +

@@ -152,7 +152,7 @@ bb9:
   %v27 = call i1 @"llvm.expect.i1"(i1 %v11, i1 true)
   br i1 %v27, label %bb11, label %bb12
 bb10:
-  %v26 = call i64 @"main.BlockCCallLatchPollLoop.c_block_tick.1$cfence"(i64 %v2, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v26 = notail call i64 @"main.BlockCCallLatchPollLoop.c_block_tick.1$cfence"(i64 %v2, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v28 = getelementptr i8, ptr %arg1, i64 60
   %v29 = load i32, ptr %v28, align 4
   %v30 = icmp ne i32 %v29, 0

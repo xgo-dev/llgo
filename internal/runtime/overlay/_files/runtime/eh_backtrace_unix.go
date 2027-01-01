@@ -19,7 +19,7 @@ func ehWalkFPBacktrace(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntri
 	}
 	mp := gTLS.m
 	if mp == nil {
-		return 0
+		mp = &gMainM
 	}
 	const ptrSz = unsafe.Sizeof(uintptr(0))
 	fp := uintptr(ehLLVMFrameAddress(0))
@@ -85,17 +85,23 @@ func ehCaptureInlineTrace(ex *llgoException) {
 		return
 	}
 	if ex.prevPanic != nil || (GOARCH != "arm64" && GOARCH != "amd64") {
+		ex.flags |= ehFlagHasPanicRing
+		rtCapturePanicStack(unsafe.Pointer(ex))
 		ehInitPanicChainAndTrace(ex)
 		return
 	}
 	mp := gTLS.m
 	if mp != nil && ehWrapMaxFP(mp) != 0 {
+		ex.flags |= ehFlagHasPanicRing
+		rtCapturePanicStack(unsafe.Pointer(ex))
 		ehInitPanicChainAndTrace(ex)
 		return
 	}
 	// Skip ehWalkFPBacktrace (0), ehCaptureInlineTrace (1), ehRaisePanicVal (2).
 	n := ehWalkFPBacktrace(2, &ex.tail.tracePCs[0], nil, nil, ehInlineTraceCap, 0)
 	if n == 0 || n >= ehInlineTraceCap {
+		ex.flags |= ehFlagHasPanicRing
+		rtCapturePanicStack(unsafe.Pointer(ex))
 		ehInitPanicChainAndTrace(ex)
 		return
 	}
@@ -258,11 +264,13 @@ func ehBacktraceWithFP(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntri
 		skip = 0
 	}
 	if (GOARCH == "arm64" || GOARCH == "amd64") && !ehIsFaultException(ehActivePanicPtr()) {
-		if mp := gTLS.m; mp != nil && mp.id >= 0 && (mp.cbStack == nil || (*rtCBStack)(mp.cbStack).depth == 0) {
-			if rtAtomicLoadPtr(&rtPCLNTablePtr) != nil || rtPCLNStart() < rtPCLNEnd() {
-				if n := ehWalkFPBacktrace(skip, pcs, entries, fps, maxFrames, maxEntries); n > 0 {
-					return n
-				}
+		mp := gTLS.m
+		if mp == nil {
+			mp = &gMainM
+		}
+		if mp.id >= 0 && (mp.cbStack == nil || (*rtCBStack)(mp.cbStack).depth == 0) {
+			if n := ehWalkFPBacktrace(skip, pcs, entries, fps, maxFrames, maxEntries); n > 0 {
+				return n
 			}
 		}
 	}

@@ -416,11 +416,15 @@ func ehCaptureInlineTrace(ex *llgoException) {
 		return
 	}
 	if ex.prevPanic != nil {
+		ex.flags |= ehFlagHasPanicRing
+		rtCapturePanicStack(unsafe.Pointer(ex))
 		ehInitPanicChainAndTrace(ex)
 		return
 	}
 	n := ehBacktraceWithFP(3, &ex.tail.tracePCs[0], &ex.tail.traceEnts[0], nil, ehInlineTraceCap, ehInlineTraceCap)
 	if n == 0 || n >= ehInlineTraceCap {
+		ex.flags |= ehFlagHasPanicRing
+		rtCapturePanicStack(unsafe.Pointer(ex))
 		ehInitPanicChainAndTrace(ex)
 		return
 	}

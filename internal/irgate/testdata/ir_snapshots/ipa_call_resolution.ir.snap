@@ -9,7 +9,7 @@ bb0:
 
 define hidden i64 @"main.callPanicCB"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
 bb0:
-  %v0 = call i64 @"main.applyChecked"(ptr captures(none) @"main.panicInc$fval", i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v0 = notail call i64 @"main.applyChecked"(ptr captures(none) @"main.panicInc$fval", i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 %v0
 }
 
@@ -21,7 +21,7 @@ bb0:
   %v3 = load i32, ptr %v2, align 4
   %v4 = add i32 %v3, 1
   store i32 %v4, ptr %v2, align 4
-  %v5 = call i64 @"main.applyChecked"(ptr captures(none) @"main.recoverInc$fval", i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v5 = notail call i64 @"main.applyChecked"(ptr captures(none) @"main.recoverInc$fval", i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v6 = getelementptr i8, ptr %arg1, i64 60
   %v7 = load i32, ptr %v6, align 4
   %v8 = icmp ne i32 %v7, 0
@@ -57,7 +57,7 @@ define hidden i64 @"main.callPanicIface"(i64 %arg0, ptr swiftself nonnull derefe
 bb0:
   %v0 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.itab.main.doer.<hash>.main.panicDoer.<hash>", 0
   %v1 = insertvalue { ptr, ptr } %v0, ptr @"runtime.gcZeroBase", 1
-  %v2 = call i64 @"main.runIfaceChecked"({ ptr, ptr } %v1, i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v2 = notail call i64 @"main.runIfaceChecked"({ ptr, ptr } %v1, i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 %v2
 }
 
@@ -87,7 +87,7 @@ bb2:
   %v2 = load ptr, ptr %v0, align 8
   %v3 = getelementptr i8, ptr %arg1, i64 32
   store ptr %v0, ptr %v3, align 8
-  %v4 = call i64 (i64, ptr) %v2(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v4 = notail call i64 (i64, ptr) %v2(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 %v4
 }
 
@@ -143,7 +143,7 @@ bb2:
   %v10 = and i64 %v7, -2
   store volatile i64 %v10, ptr %v0, align 8
   %v11 = load volatile i64, ptr %v2, align 8
-  call void @"main.cleanDefer"(i64 %v11) noinline
+  notail call void @"main.cleanDefer"(i64 %v11) noinline
   %v12 = getelementptr i8, ptr %arg1, i64 60
   %v13 = load i32, ptr %v12, align 4
   %v14 = icmp ne i32 %v13, 0
@@ -166,7 +166,7 @@ bb6:
   %v23 = and i64 %v20, -2
   store volatile i64 %v23, ptr %v0, align 8
   %v24 = load volatile i64, ptr %v2, align 8
-  call void @"main.cleanDefer"(i64 %v24) noinline
+  notail call void @"main.cleanDefer"(i64 %v24) noinline
   %v25 = getelementptr i8, ptr %arg1, i64 60
   %v26 = load i32, ptr %v25, align 4
   %v27 = icmp ne i32 %v26, 0
@@ -184,7 +184,7 @@ bb8:
 bb9:
   ret i64 0
 bb10:
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v29, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v29, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb11:
   %v32 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
@@ -235,7 +235,7 @@ bb0:
   %v14 = load volatile i64, ptr %v1, align 8
   %v15 = or i64 %v14, 1
   store volatile i64 %v15, ptr %v1, align 8
-  %v16 = call i64 @"main.callPanicCB"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v16 = notail call i64 @"main.callPanicCB"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v17 = getelementptr i8, ptr %arg1, i64 60
   %v18 = load i32, ptr %v17, align 4
   %v19 = icmp ne i32 %v18, 0
@@ -271,7 +271,7 @@ bb5:
   %v35 = load volatile ptr, ptr %v3, align 8
   %v36 = getelementptr i8, ptr %v4, i64 16
   store volatile ptr %v3, ptr %v36, align 8
-  call void @"main.deferAroundPanicCB$func1"(ptr captures(none) %v35, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.deferAroundPanicCB$func1"(ptr captures(none) %v35, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v37 = getelementptr i8, ptr %arg1, i64 60
   %v38 = load i32, ptr %v37, align 4
   %v39 = icmp ne i32 %v38, 0
@@ -304,7 +304,7 @@ bb9:
   %v53 = load i32, ptr %v52, align 4
   %v54 = sub i32 %v53, 1
   store i32 %v54, ptr %v52, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v41, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v41, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb10:
   %v55 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4

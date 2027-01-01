@@ -150,28 +150,28 @@ bb26:
   store volatile ptr null, ptr %v61, align 8
   %v62 = getelementptr i8, ptr %v8, i64 40
   store volatile ptr %v7, ptr %v62, align 8
-  call void @"runtime.rtRangeFuncPanic"(i64 4, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.rtRangeFuncPanic"(i64 4, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb37
 bb27:
   %v63 = getelementptr i8, ptr %v8, i64 16
   store volatile ptr null, ptr %v63, align 8
   %v64 = getelementptr i8, ptr %v8, i64 40
   store volatile ptr %v7, ptr %v64, align 8
-  call void @"runtime.rtRangeFuncPanic"(i64 %v50, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.rtRangeFuncPanic"(i64 %v50, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb37
 bb28:
   %v65 = getelementptr i8, ptr %v8, i64 16
   store volatile ptr null, ptr %v65, align 8
   %v66 = getelementptr i8, ptr %v8, i64 40
   store volatile ptr %v7, ptr %v66, align 8
-  call void @"runtime.rtRangeFuncPanic"(i64 4, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.rtRangeFuncPanic"(i64 4, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb37
 bb29:
   %v67 = getelementptr i8, ptr %v8, i64 16
   store volatile ptr null, ptr %v67, align 8
   %v68 = getelementptr i8, ptr %v8, i64 40
   store volatile ptr %v7, ptr %v68, align 8
-  call void @"runtime.rtRangeFuncPanic"(i64 %v35, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.rtRangeFuncPanic"(i64 %v35, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb37
 bb30:
   %v69 = extractvalue { ptr, i64 } %arg0, 0
@@ -199,7 +199,7 @@ bb32:
   store volatile ptr %v7, ptr %v80, align 8
   %v81 = getelementptr i8, ptr %arg1, i64 32
   store ptr %v78, ptr %v81, align 8
-  call void @"main.ShowcaseRangeIter$func1$func1"(ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.ShowcaseRangeIter$func1$func1"(ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v82 = getelementptr i8, ptr %arg1, i64 60
   %v83 = load i32, ptr %v82, align 4
   %v84 = icmp ne i32 %v83, 0
@@ -247,7 +247,7 @@ bb41:
   store volatile ptr %v101, ptr %v102, align 8
   %v103 = getelementptr i8, ptr %v8, i64 40
   store volatile ptr %v7, ptr %v103, align 8
-  call void @"main.ShowcaseRangeIter$func1$func1"(ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.ShowcaseRangeIter$func1$func1"(ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v104 = getelementptr i8, ptr %arg1, i64 60
   %v105 = load i32, ptr %v104, align 4
   %v106 = icmp ne i32 %v105, 0
@@ -268,7 +268,7 @@ bb44:
   ret i64 %v111
 bb45:
   call void @"runtime.gcPop"(ptr %arg1, ptr %v8, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v108, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v108, ptr swiftself nonnull dereferenceable(64) %arg1)
   ret i64 0
 bb46:
   %v112 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
@@ -377,7 +377,7 @@ bb7:
   %v46 = and i64 %v23, -3
   store volatile i64 %v46, ptr %v1, align 8
   %v47 = load ptr, ptr %v4, align 8
-  call void @"main.ShowcaseDeferRecover$func2"(ptr captures(none) %v47, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.ShowcaseDeferRecover$func2"(ptr captures(none) %v47, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v48 = getelementptr i8, ptr %arg1, i64 60
   %v49 = load i32, ptr %v48, align 4
   %v50 = icmp ne i32 %v49, 0
@@ -403,7 +403,7 @@ bb11:
   %v61 = and i64 %v52, -2
   store volatile i64 %v61, ptr %v1, align 8
   %v62 = load ptr, ptr %v3, align 8
-  call void @"main.ShowcaseDeferRecover$func1"(ptr captures(none) %v62, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.ShowcaseDeferRecover$func1"(ptr captures(none) %v62, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v63 = getelementptr i8, ptr %arg1, i64 60
   %v64 = load i32, ptr %v63, align 4
   %v65 = icmp ne i32 %v64, 0
@@ -432,7 +432,7 @@ bb14:
   store ptr %v3, ptr %v75, align 8
   %v76 = getelementptr i8, ptr %v5, i64 32
   store ptr %v4, ptr %v76, align 8
-  call void @"main.ShowcaseDeferRecover$func2"(ptr captures(none) %v74, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.ShowcaseDeferRecover$func2"(ptr captures(none) %v74, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v77 = getelementptr i8, ptr %arg1, i64 60
   %v78 = load i32, ptr %v77, align 4
   %v79 = icmp ne i32 %v78, 0
@@ -457,7 +457,7 @@ bb17:
   store ptr %v3, ptr %v88, align 8
   %v89 = getelementptr i8, ptr %v5, i64 32
   store ptr %v4, ptr %v89, align 8
-  call void @"main.ShowcaseDeferRecover$func1"(ptr captures(none) %v87, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+  notail call void @"main.ShowcaseDeferRecover$func1"(ptr captures(none) %v87, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
   %v90 = getelementptr i8, ptr %arg1, i64 60
   %v91 = load i32, ptr %v90, align 4
   %v92 = icmp ne i32 %v91, 0
@@ -558,7 +558,7 @@ bb0:
   %v5 = call ptr @"runtime.gcAlloc"(i64 8, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v6 = getelementptr i8, ptr %v1, i64 16
   store ptr %v5, ptr %v6, align 8
-  %v7 = call ptr @"runtime.makechan"(ptr @"rtti.llgo.noscan.8", i64 1, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v7 = notail call ptr @"runtime.makechan"(ptr @"rtti.llgo.noscan.8", i64 1, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v8 = getelementptr i8, ptr %arg1, i64 60
   %v9 = load i32, ptr %v8, align 4
   %v10 = icmp ne i32 %v9, 0
@@ -647,7 +647,7 @@ bb6:
   store i64 3, ptr %v51, align 8
   %v52 = getelementptr i8, ptr %v1, i64 24
   store ptr %v42, ptr %v52, align 8
-  %v53 = call { i64, i1 } @"runtime.selectgo"(ptr %v43, i64 2, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v53 = notail call { i64, i1 } @"runtime.selectgo"(ptr %v43, i64 2, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v54 = getelementptr i8, ptr %arg1, i64 60
   %v55 = load i32, ptr %v54, align 4
   %v56 = icmp ne i32 %v55, 0

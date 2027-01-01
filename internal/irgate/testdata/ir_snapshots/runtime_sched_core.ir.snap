@@ -192,7 +192,7 @@ bb57:
   %v72 = icmp ne i32 %v71, 63
   br i1 %v72, label %bb59, label %bb58
 bb58:
-  call void @"runtime.goschedSoloTick64"(ptr captures(none) %v1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg0)
+  notail call void @"runtime.goschedSoloTick64"(ptr captures(none) %v1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg0)
   ret void
 bb59:
   %v73 = add i32 %v70, 1
@@ -202,7 +202,7 @@ bb59:
 bb60:
   br label %bb61
 bb61:
-  call void @"runtime.goschedSlow"(ptr %v1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg0)
+  notail call void @"runtime.goschedSlow"(ptr %v1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg0)
   ret void
 bb62:
   %v75 = icmp eq ptr %v3, null
@@ -318,7 +318,7 @@ bb92:
 bb93:
   br i1 %v121, label %bb95, label %bb94
 bb94:
-  %v122 = call { ptr, i64 } @"runtime.goschedAllocFallback"(ptr swiftself nonnull dereferenceable(64) %arg0)
+  %v122 = notail call { ptr, i64 } @"runtime.goschedAllocFallback"(ptr swiftself nonnull dereferenceable(64) %arg0)
   %v123 = getelementptr i8, ptr %arg0, i64 60
   %v124 = load i32, ptr %v123, align 4
   %v125 = icmp ne i32 %v124, 0
@@ -365,7 +365,7 @@ bb96:
   %v151 = icmp ne i32 %v150, 63
   br i1 %v151, label %bb98, label %bb97
 bb97:
-  call void @"runtime.goschedSoloTick64"(ptr captures(none) %v1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg0)
+  notail call void @"runtime.goschedSoloTick64"(ptr captures(none) %v1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg0)
   ret void
 bb98:
   %v152 = add i32 %v149, 1
@@ -373,7 +373,7 @@ bb98:
   store i32 %v152, ptr %v153, align 4
   ret void
 bb99:
-  call void @"runtime.goschedSlow"(ptr %v1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg0)
+  notail call void @"runtime.goschedSlow"(ptr %v1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg0)
   ret void
 bb100:
   %v154 = extractvalue { ptr, i64 } %v122, 0
@@ -425,7 +425,7 @@ bb10:
   %v16 = icmp eq i32 %v14, 2
   br i1 %v16, label %bb12, label %bb11
 bb11:
-  call void @"runtime.rtWakeDirectParkedG"(ptr captures(none) %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.rtWakeDirectParkedG"(ptr captures(none) %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret void
 bb12:
   %v17 = getelementptr inbounds i8, ptr %arg0, i64 68
@@ -468,7 +468,7 @@ bb17:
   %v40 = icmp eq ptr %v39, null
   br i1 %v40, label %bb33, label %bb18
 bb18:
-  %v41 = call i1 @"runtime.pRunqPut"(ptr captures(none) %v39, ptr %arg0, i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v41 = notail call i1 @"runtime.pRunqPut"(ptr captures(none) %v39, ptr %arg0, i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v42 = getelementptr i8, ptr %arg2, i64 60
   %v43 = load i32, ptr %v42, align 4
   %v44 = icmp ne i32 %v43, 0
@@ -511,19 +511,19 @@ bb30:
   %v57 = phi i1 [ false, %bb25 ], [ %v56, %bb29 ]
   br i1 %v57, label %bb32, label %bb31
 bb31:
-  call void @"runtime.rtWakeP"(ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.rtWakeP"(ptr swiftself nonnull dereferenceable(64) %arg2)
   ret void
 bb32:
   ret void
 bb33:
-  call void @"runtime.globRunqPush"(ptr %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.globRunqPush"(ptr %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v58 = getelementptr i8, ptr %arg2, i64 60
   %v59 = load i32, ptr %v58, align 4
   %v60 = icmp ne i32 %v59, 0
   %v61 = call i1 @"llvm.expect.i1"(i1 %v60, i1 false)
   br i1 %v61, label %bb53, label %bb54
 bb34:
-  call void @"runtime.rtGoreadyCoro"(ptr captures(none) %arg0, i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.rtGoreadyCoro"(ptr captures(none) %arg0, i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret void
 bb35:
   %v62 = getelementptr inbounds i8, ptr %arg0, i64 68
@@ -572,14 +572,14 @@ bb42:
   store i8 1, ptr %v86, align 1
   %v87 = getelementptr inbounds i8, ptr @"runtime.gMainM", i64 56
   %v88 = load ptr, ptr %v87, align 8
-  %v89 = call i1 @"runtime.pRunqPut"(ptr captures(none) %v88, ptr %arg0, i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v89 = notail call i1 @"runtime.pRunqPut"(ptr captures(none) %v88, ptr %arg0, i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v90 = getelementptr i8, ptr %arg2, i64 60
   %v91 = load i32, ptr %v90, align 4
   %v92 = icmp ne i32 %v91, 0
   %v93 = call i1 @"llvm.expect.i1"(i1 %v92, i1 false)
   br i1 %v93, label %bb53, label %bb55
 bb43:
-  call void @"runtime.rtSysmonWake"(ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.rtSysmonWake"(ptr swiftself nonnull dereferenceable(64) %arg2)
   %v94 = getelementptr i8, ptr %arg2, i64 60
   %v95 = load i32, ptr %v94, align 4
   %v96 = icmp ne i32 %v95, 0
@@ -590,7 +590,7 @@ bb44:
 bb45:
   ret void
 bb46:
-  call void @"runtime.rtGoreadyCoroSingleM"(ptr captures(none) %arg0, i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.rtGoreadyCoroSingleM"(ptr captures(none) %arg0, i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
   ret void
 bb47:
   br label %bb48
@@ -599,7 +599,7 @@ bb48:
   %v99 = icmp ne i32 %v98, 0
   br i1 %v99, label %bb49, label %bb50
 bb49:
-  call void @"runtime.rtWakeDirectParkedG"(ptr captures(none) %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.rtWakeDirectParkedG"(ptr captures(none) %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
   %v100 = getelementptr i8, ptr %arg2, i64 60
   %v101 = load i32, ptr %v100, align 4
   %v102 = icmp ne i32 %v101, 0
@@ -614,7 +614,7 @@ bb52:
 bb53:
   ret void
 bb54:
-  call void @"runtime.rtWakeP"(ptr swiftself nonnull dereferenceable(64) %arg2)
+  notail call void @"runtime.rtWakeP"(ptr swiftself nonnull dereferenceable(64) %arg2)
   ret void
 bb55:
   %v104 = load atomic i32, ptr @"runtime.rtSysmonParked" monotonic, align 4
@@ -708,7 +708,7 @@ bb14:
   store i32 0, ptr %v45, align 4
   %v46 = getelementptr inbounds i8, ptr %v21, i64 8
   %v47 = load i64, ptr %v46, align 8
-  %v48 = call i32 @"runtime.rtCallResume"(i64 %v47, ptr %arg1, ptr %v21, ptr %v43, ptr swiftself nonnull dereferenceable(64) %arg6)
+  %v48 = notail call i32 @"runtime.rtCallResume"(i64 %v47, ptr %arg1, ptr %v21, ptr %v43, ptr swiftself nonnull dereferenceable(64) %arg6)
   %v49 = getelementptr i8, ptr %arg6, i64 60
   %v50 = load i32, ptr %v49, align 4
   %v51 = icmp ne i32 %v50, 0
@@ -808,7 +808,7 @@ bb43:
   %v85 = phi i1 [ false, %bb41 ], [ %v84, %bb42 ]
   br i1 %v85, label %bb44, label %bb45
 bb44:
-  call void @"runtime.rtAdvanceCursor"(ptr captures(none) %v17, ptr %v21, ptr swiftself nonnull dereferenceable(64) %arg6)
+  notail call void @"runtime.rtAdvanceCursor"(ptr captures(none) %v17, ptr %v21, ptr swiftself nonnull dereferenceable(64) %arg6)
   %v86 = getelementptr i8, ptr %arg6, i64 60
   %v87 = load i32, ptr %v86, align 4
   %v88 = icmp ne i32 %v87, 0
@@ -864,7 +864,7 @@ bb58:
   %v109 = icmp ult i32 %v108, 256
   br i1 %v109, label %bb60, label %bb59
 bb59:
-  %v110 = call i1 @"runtime.pRunqPutSlow"(ptr captures(none) %v97, ptr %v17, i32 %v105, i32 %v107, ptr swiftself nonnull dereferenceable(64) %arg6)
+  %v110 = notail call i1 @"runtime.pRunqPutSlow"(ptr captures(none) %v97, ptr %v17, i32 %v105, i32 %v107, ptr swiftself nonnull dereferenceable(64) %arg6)
   %v111 = getelementptr i8, ptr %arg6, i64 60
   %v112 = load i32, ptr %v111, align 4
   %v113 = icmp ne i32 %v112, 0
@@ -1182,7 +1182,7 @@ bb125:
   store i32 3, ptr %v252, align 4
   br label %bb132
 bb126:
-  call void @"runtime.rtCommitParkedG"(ptr captures(none) %arg0, ptr %v17, ptr swiftself nonnull dereferenceable(64) %arg6)
+  notail call void @"runtime.rtCommitParkedG"(ptr captures(none) %arg0, ptr %v17, ptr swiftself nonnull dereferenceable(64) %arg6)
   %v253 = getelementptr i8, ptr %arg6, i64 60
   %v254 = load i32, ptr %v253, align 4
   %v255 = icmp ne i32 %v254, 0
@@ -1206,7 +1206,7 @@ bb132:
   %v260 = icmp ne i64 %v259, 0
   br i1 %v260, label %bb140, label %bb141
 bb133:
-  %v23 = call ptr @"runtime.rtStepGResumePopParent"(ptr captures(none) %arg0, ptr captures(none) %v17, ptr %v21, ptr %v19, ptr swiftself nonnull dereferenceable(64) %arg6)
+  %v23 = notail call ptr @"runtime.rtStepGResumePopParent"(ptr captures(none) %arg0, ptr captures(none) %v17, ptr %v21, ptr %v19, ptr swiftself nonnull dereferenceable(64) %arg6)
   %v261 = getelementptr i8, ptr %arg6, i64 60
   %v262 = load i32, ptr %v261, align 4
   %v263 = icmp ne i32 %v262, 0
@@ -1241,7 +1241,7 @@ bb139:
 bb140:
   %v277 = and i64 %v258, -2
   store volatile i64 %v277, ptr %v0, align 8
-  call void @"runtime.ehCatchStepResume"(ptr swiftself nonnull dereferenceable(64) %arg6) noinline
+  notail call void @"runtime.ehCatchStepResume"(ptr swiftself nonnull dereferenceable(64) %arg6) noinline
   %v278 = getelementptr i8, ptr %arg6, i64 60
   %v279 = load i32, ptr %v278, align 4
   %v280 = icmp ne i32 %v279, 0
@@ -1259,7 +1259,7 @@ bb143:
 bb144:
   %v282 = and i64 %v271, -2
   store volatile i64 %v282, ptr %v0, align 8
-  call void @"runtime.ehCatchStepResume"(ptr swiftself nonnull dereferenceable(64) %arg6) noinline
+  notail call void @"runtime.ehCatchStepResume"(ptr swiftself nonnull dereferenceable(64) %arg6) noinline
   %v283 = getelementptr i8, ptr %arg6, i64 60
   %v284 = load i32, ptr %v283, align 4
   %v285 = icmp ne i32 %v284, 0
@@ -1277,7 +1277,7 @@ bb146:
 bb147:
   ret void
 bb148:
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v287, ptr swiftself nonnull dereferenceable(64) %arg6)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v287, ptr swiftself nonnull dereferenceable(64) %arg6)
   ret void
 bb149:
   %v290 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
@@ -1310,7 +1310,7 @@ bb1:
   %v2 = icmp sgt i64 %v1, 0
   br i1 %v2, label %bb2, label %bb3
 bb2:
-  call void @"runtime.rtWakeP"(ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.rtWakeP"(ptr swiftself nonnull dereferenceable(64) %arg1)
   %v3 = getelementptr i8, ptr %arg1, i64 60
   %v4 = load i32, ptr %v3, align 4
   %v5 = icmp ne i32 %v4, 0
@@ -1344,7 +1344,7 @@ bb10:
   %v17 = phi i1 [ %v16, %bb8 ], [ true, %bb9 ]
   br i1 %v17, label %bb11, label %bb12
 bb11:
-  call void @"runtime.rtWakeExtPoller"(ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.rtWakeExtPoller"(ptr swiftself nonnull dereferenceable(64) %arg1)
   %v18 = getelementptr i8, ptr %arg1, i64 60
   %v19 = load i32, ptr %v18, align 4
   %v20 = icmp ne i32 %v19, 0
@@ -1378,7 +1378,7 @@ bb2:
   %v5 = icmp ne i32 %v4, 0
   br i1 %v5, label %bb3, label %bb4
 bb3:
-  call void @"runtime.rtSysmonWake"(ptr swiftself nonnull dereferenceable(64) %arg0)
+  notail call void @"runtime.rtSysmonWake"(ptr swiftself nonnull dereferenceable(64) %arg0)
   %v6 = getelementptr i8, ptr %arg0, i64 60
   %v7 = load i32, ptr %v6, align 4
   %v8 = icmp ne i32 %v7, 0
@@ -1469,7 +1469,7 @@ bb25:
 bb26:
   ret void
 bb27:
-  call void @"runtime.rtWakeMainM"(ptr swiftself nonnull dereferenceable(64) %arg0)
+  notail call void @"runtime.rtWakeMainM"(ptr swiftself nonnull dereferenceable(64) %arg0)
   ret void
 bb28:
   call void @"runtime.rtInvokeOptionalHook"(ptr captures(none) @"runtime.gcHookNetpollBreak", ptr swiftself nonnull dereferenceable(64) %arg0) nounwind
@@ -1519,14 +1519,14 @@ bb41:
   %v65 = icmp sgt i32 %v32, 511
   br i1 %v65, label %bb14, label %bb15
 bb42:
-  %v66 = call ptr @"runtime.rtAllocWorkerM"(ptr swiftself nonnull dereferenceable(64) %arg0)
+  %v66 = notail call ptr @"runtime.rtAllocWorkerM"(ptr swiftself nonnull dereferenceable(64) %arg0)
   %v67 = getelementptr i8, ptr %arg0, i64 60
   %v68 = load i32, ptr %v67, align 4
   %v69 = icmp ne i32 %v68, 0
   %v70 = call i1 @"llvm.expect.i1"(i1 %v69, i1 false)
   br i1 %v70, label %bb50, label %bb51
 bb43:
-  %v71 = call i1 @"runtime.rtStartWorkerMThread"(ptr %v41, ptr %v66, ptr swiftself nonnull dereferenceable(64) %arg0)
+  %v71 = notail call i1 @"runtime.rtStartWorkerMThread"(ptr %v41, ptr %v66, ptr swiftself nonnull dereferenceable(64) %arg0)
   %v72 = getelementptr i8, ptr %arg0, i64 60
   %v73 = load i32, ptr %v72, align 4
   %v74 = icmp ne i32 %v73, 0
@@ -1535,7 +1535,7 @@ bb43:
 bb44:
   br label %bb48
 bb45:
-  call void @"runtime.rtFreeUnstartedWorkerM"(ptr %v66, ptr swiftself nonnull dereferenceable(64) %arg0)
+  notail call void @"runtime.rtFreeUnstartedWorkerM"(ptr %v66, ptr swiftself nonnull dereferenceable(64) %arg0)
   %v76 = getelementptr i8, ptr %arg0, i64 60
   %v77 = load i32, ptr %v76, align 4
   %v78 = icmp ne i32 %v77, 0
@@ -1581,7 +1581,7 @@ bb1:
   %v11 = icmp eq ptr %v10, null
   br i1 %v11, label %bb2, label %bb3
 bb2:
-  %v12 = call ptr @"runtime.cbStackEnsureForM"(ptr captures(none) %v7, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v12 = notail call ptr @"runtime.cbStackEnsureForM"(ptr captures(none) %v7, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v13 = getelementptr i8, ptr %arg1, i64 60
   %v14 = load i32, ptr %v13, align 4
   %v15 = icmp ne i32 %v14, 0
@@ -1689,7 +1689,7 @@ bb31:
   call void @"runtime.exitsyscall"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb33
 bb32:
-  call void @"runtime.rtExitIdleM"(ptr captures(none) %v7, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.rtExitIdleM"(ptr captures(none) %v7, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v58 = getelementptr i8, ptr %arg1, i64 60
   %v59 = load i32, ptr %v58, align 4
   %v60 = icmp ne i32 %v59, 0
@@ -1776,7 +1776,7 @@ bb51:
   %v96 = call i1 @"runtime.ehInUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br i1 %v96, label %bb52, label %bb53
 bb52:
-  %v97 = call { ptr, ptr } @"runtime.ehSaveAndClear"(ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v97 = notail call { ptr, ptr } @"runtime.ehSaveAndClear"(ptr swiftself nonnull dereferenceable(64) %arg1)
   %v98 = getelementptr i8, ptr %arg1, i64 60
   %v99 = load i32, ptr %v98, align 4
   %v100 = icmp ne i32 %v99, 0
@@ -1804,7 +1804,7 @@ bb56:
   %v115 = icmp uge i64 %v112, %v114
   br i1 %v115, label %bb57, label %bb58
 bb57:
-  call void @"runtime.cbStackGrow"(ptr captures(none) %v17, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.cbStackGrow"(ptr captures(none) %v17, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v116 = getelementptr i8, ptr %arg1, i64 60
   %v117 = load i32, ptr %v116, align 4
   %v118 = icmp ne i32 %v117, 0
@@ -1954,14 +1954,14 @@ bb80:
   %v196 = or i32 %v65, %v48
   ret i32 %v196
 bb81:
-  %v197 = call ptr @"runtime.rtAttachForeignM"(ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v197 = notail call ptr @"runtime.rtAttachForeignM"(ptr swiftself nonnull dereferenceable(64) %arg1)
   %v198 = getelementptr i8, ptr %arg1, i64 60
   %v199 = load i32, ptr %v198, align 4
   %v200 = icmp ne i32 %v199, 0
   %v201 = call i1 @"llvm.expect.i1"(i1 %v200, i1 false)
   br i1 %v201, label %bb100, label %bb104
 bb82:
-  %v202 = call ptr @"runtime.cbStackEnsureForM"(ptr captures(none) %v197, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v202 = notail call ptr @"runtime.cbStackEnsureForM"(ptr captures(none) %v197, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v203 = getelementptr i8, ptr %arg1, i64 60
   %v204 = load i32, ptr %v203, align 4
   %v205 = icmp ne i32 %v204, 0
@@ -1988,7 +1988,7 @@ bb86:
   %v218 = icmp uge i64 %v215, %v217
   br i1 %v218, label %bb87, label %bb88
 bb87:
-  call void @"runtime.cbStackGrow"(ptr captures(none) %v207, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.cbStackGrow"(ptr captures(none) %v207, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v219 = getelementptr i8, ptr %arg1, i64 60
   %v220 = load i32, ptr %v219, align 4
   %v221 = icmp ne i32 %v220, 0
@@ -2083,7 +2083,7 @@ bb103:
 bb104:
   %v260 = getelementptr inbounds i8, ptr %v197, i64 1832
   store ptr null, ptr %v260, align 8
-  %v261 = call { ptr, ptr } @"runtime.ehSaveAndClear"(ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v261 = notail call { ptr, ptr } @"runtime.ehSaveAndClear"(ptr swiftself nonnull dereferenceable(64) %arg1)
   %v262 = getelementptr i8, ptr %arg1, i64 60
   %v263 = load i32, ptr %v262, align 4
   %v264 = icmp ne i32 %v263, 0
@@ -2281,7 +2281,7 @@ bb36:
   %v91 = icmp eq i32 %v75, 3
   br i1 %v91, label %bb37, label %bb38
 bb37:
-  call void @"runtime.rtExtCallbackCleanupBeforeIdle"(ptr captures(none) %v1, ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.rtExtCallbackCleanupBeforeIdle"(ptr captures(none) %v1, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v92 = getelementptr i8, ptr %arg1, i64 60
   %v93 = load i32, ptr %v92, align 4
   %v94 = icmp ne i32 %v93, 0
@@ -2327,7 +2327,7 @@ bb46:
   %v113 = phi i1 [ false, %bb44 ], [ %v112, %bb45 ]
   br i1 %v113, label %bb47, label %bb48
 bb47:
-  call void @"runtime.rtSysmonWake"(ptr swiftself nonnull dereferenceable(64) %arg1)
+  notail call void @"runtime.rtSysmonWake"(ptr swiftself nonnull dereferenceable(64) %arg1)
   %v114 = getelementptr i8, ptr %arg1, i64 60
   %v115 = load i32, ptr %v114, align 4
   %v116 = icmp ne i32 %v115, 0
@@ -2434,7 +2434,7 @@ bb23:
   store ptr %v32, ptr %v33, align 8
   br label %bb24
 bb24:
-  call void @"runtime.rtSaveSTWFrame"(ptr captures(none) %v1, ptr swiftself nonnull dereferenceable(64) %arg0)
+  notail call void @"runtime.rtSaveSTWFrame"(ptr captures(none) %v1, ptr swiftself nonnull dereferenceable(64) %arg0)
   %v34 = getelementptr i8, ptr %arg0, i64 60
   %v35 = load i32, ptr %v34, align 4
   %v36 = icmp ne i32 %v35, 0
@@ -2484,7 +2484,7 @@ bb36:
   %v55 = phi i1 [ false, %bb34 ], [ %v54, %bb35 ]
   br i1 %v55, label %bb37, label %bb38
 bb37:
-  call void @"runtime.rtEnsurePForGo"(ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg0)
+  notail call void @"runtime.rtEnsurePForGo"(ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg0)
   %v56 = getelementptr i8, ptr %arg0, i64 60
   %v57 = load i32, ptr %v56, align 4
   %v58 = icmp ne i32 %v57, 0
@@ -2499,7 +2499,7 @@ bb39:
   %v63 = icmp ne i32 %v62, 0
   br i1 %v63, label %bb40, label %bb41
 bb40:
-  call void @"runtime.osFutexWait"(ptr captures(none) @"runtime.gcSTWSeq", i32 %v38, i64 1000000, ptr swiftself nonnull dereferenceable(64) %arg0)
+  notail call void @"runtime.osFutexWait"(ptr captures(none) @"runtime.gcSTWSeq", i32 %v38, i64 1000000, ptr swiftself nonnull dereferenceable(64) %arg0)
   %v64 = getelementptr i8, ptr %arg0, i64 60
   %v65 = load i32, ptr %v64, align 4
   %v66 = icmp ne i32 %v65, 0

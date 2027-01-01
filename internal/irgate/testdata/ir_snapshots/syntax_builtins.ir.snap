@@ -102,7 +102,7 @@ bb13:
   %v64 = extractvalue { ptr, i64, i64 } %v7, 0
   %v65 = getelementptr i8, ptr %v4, i64 16
   store ptr %v64, ptr %v65, align 8
-  %v66 = call preserve_mostcc ptr @"__llgo.pm.growsliceNoScan"(ptr %v22, i64 %v23, i64 %v24, i64 2, i64 8, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg4) cold
+  %v66 = notail call preserve_mostcc ptr @"__llgo.pm.growsliceNoScan"(ptr %v22, i64 %v23, i64 %v24, i64 2, i64 8, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg4) cold
   %v67 = getelementptr i8, ptr %arg4, i64 60
   %v68 = load i32, ptr %v67, align 4
   %v69 = icmp ne i32 %v68, 0
@@ -131,7 +131,7 @@ bb15:
   %v86 = select i1 %v81, i64 %v80, i64 3
   %v87 = select i1 %v81, i8 8, i8 12
   call void @"runtime.gcPop"(ptr %arg4, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  call void @"runtime.panicBoundsCode"(i64 %v85, i64 %v86, i8 %v87, ptr swiftself nonnull dereferenceable(64) %arg4) cold
+  notail call void @"runtime.panicBoundsCode"(i64 %v85, i64 %v86, i8 %v87, ptr swiftself nonnull dereferenceable(64) %arg4) cold
   br label %bb29
 bb16:
   %v88 = extractvalue { ptr, i64, i64 } %v55, 0
@@ -147,7 +147,7 @@ bb16:
   %v97 = extractvalue { ptr, i64, i64 } %v55, 0
   %v98 = getelementptr i8, ptr %v4, i64 16
   store ptr %v97, ptr %v98, align 8
-  %v99 = call ptr @"runtime.makeslice"(ptr @"rtti.type.int.<hash>", i64 %v96, i64 %v96, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v99 = notail call ptr @"runtime.makeslice"(ptr @"rtti.type.int.<hash>", i64 %v96, i64 %v96, ptr swiftself nonnull dereferenceable(64) %arg4)
   %v100 = getelementptr i8, ptr %arg4, i64 60
   %v101 = load i32, ptr %v100, align 4
   %v102 = icmp ne i32 %v101, 0
@@ -174,7 +174,7 @@ bb20:
   store ptr %v113, ptr %v114, align 8
   %v115 = getelementptr i8, ptr %v4, i64 24
   store ptr %v2, ptr %v115, align 8
-  %v61 = call ptr @"runtime.makemap"(ptr @"rtti.type.map.<hash>", i64 2, ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v61 = notail call ptr @"runtime.makemap"(ptr @"rtti.type.map.<hash>", i64 2, ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg4)
   %v116 = getelementptr i8, ptr %arg4, i64 60
   %v117 = load i32, ptr %v116, align 4
   %v118 = icmp ne i32 %v117, 0
@@ -201,7 +201,7 @@ bb23:
   %v127 = and i1 %v125, %v126
   br i1 %v127, label %bb17, label %bb18
 bb24:
-  %v128 = call ptr @"runtime.mapassign_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 1, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v128 = notail call ptr @"runtime.mapassign_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 1, ptr swiftself nonnull dereferenceable(64) %arg4)
   %v129 = getelementptr i8, ptr %arg4, i64 60
   %v130 = load i32, ptr %v129, align 4
   %v131 = icmp ne i32 %v130, 0
@@ -209,7 +209,7 @@ bb24:
   br i1 %v132, label %bb22, label %bb25
 bb25:
   store i64 %arg0, ptr %v128, align 8
-  %v133 = call ptr @"runtime.mapassign_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 2, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v133 = notail call ptr @"runtime.mapassign_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 2, ptr swiftself nonnull dereferenceable(64) %arg4)
   %v134 = getelementptr i8, ptr %arg4, i64 60
   %v135 = load i32, ptr %v134, align 4
   %v136 = icmp ne i32 %v135, 0
@@ -217,14 +217,14 @@ bb25:
   br i1 %v137, label %bb22, label %bb26
 bb26:
   store i64 %arg1, ptr %v133, align 8
-  call void @"runtime.mapdelete_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 1, ptr swiftself nonnull dereferenceable(64) %arg4)
+  notail call void @"runtime.mapdelete_fast64"(ptr @"rtti.type.map.<hash>", ptr %v61, i64 1, ptr swiftself nonnull dereferenceable(64) %arg4)
   %v138 = getelementptr i8, ptr %arg4, i64 60
   %v139 = load i32, ptr %v138, align 4
   %v140 = icmp ne i32 %v139, 0
   %v141 = call i1 @"llvm.expect.i1"(i1 %v140, i1 false)
   br i1 %v141, label %bb22, label %bb27
 bb27:
-  call void @"runtime.mapclear"(ptr @"rtti.type.map.<hash>", ptr %v61, ptr swiftself nonnull dereferenceable(64) %arg4)
+  notail call void @"runtime.mapclear"(ptr @"rtti.type.map.<hash>", ptr %v61, ptr swiftself nonnull dereferenceable(64) %arg4)
   %v142 = getelementptr i8, ptr %arg4, i64 60
   %v143 = load i32, ptr %v142, align 4
   %v144 = icmp ne i32 %v143, 0
@@ -274,7 +274,7 @@ bb5:
   %v17 = extractvalue { ptr, ptr } %v18, 0
   %v19 = extractvalue { ptr, ptr } %v18, 1
   %v20 = getelementptr i8, ptr %v17, i64 24
-  %v21 = load ptr, ptr %v20, align 8
+  %v21 = load volatile ptr, ptr %v20, align 8
   %v22 = call i64 (ptr, ptr) %v21(ptr %v19, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v23 = add i64 32, %v22
   ret i64 %v23
@@ -339,7 +339,7 @@ bb18:
   %v52 = extractvalue { ptr, ptr } %arg0, 1
   %v53 = getelementptr i8, ptr %v0, i64 16
   store ptr %v52, ptr %v53, align 8
-  %v43 = call ptr @"runtime.assertI2ITab"(ptr @"rtti.type.main.genGetter_int_.<hash>", i8 1, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v43 = notail call ptr @"runtime.assertI2ITab"(ptr @"rtti.type.main.genGetter_int_.<hash>", i8 1, ptr %v5, ptr swiftself nonnull dereferenceable(64) %arg1)
   %v54 = getelementptr i8, ptr %arg1, i64 60
   %v55 = load i32, ptr %v54, align 4
   %v56 = icmp ne i32 %v55, 0
@@ -461,7 +461,7 @@ bb3:
   %v8 = add i64 %v7, 1
   br label %bb1
 bb4:
-  call void @"runtime.rtPanicWrap"(ptr @"rtti.type.main.genBox_int64_.<hash>", ptr @"main.$str.0", i64 3, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  notail call void @"runtime.rtPanicWrap"(ptr @"rtti.type.main.genBox_int64_.<hash>", ptr @"main.$str.0", i64 3, ptr swiftself nonnull dereferenceable(64) %arg1) cold
   br label %bb6
 bb5:
   %v25 = load { i64 }, ptr %v20, align 8

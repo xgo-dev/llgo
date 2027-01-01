@@ -7,14 +7,14 @@ bb0:
   %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
   br i1 %v1, label %bb1, label %bb2
 bb1:
-  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb5
 bb2:
   %v2 = icmp uge i64 %arg0, %arg2
   %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
   br i1 %v3, label %bb3, label %bb4
 bb3:
-  call void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb5
 bb4:
   %v4 = call { i64, i64 } asm "divq $4", "={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}"(i64 %arg1, i64 %arg0, i64 %arg2) nounwind memory(none)
@@ -35,7 +35,7 @@ bb0:
   %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
   br i1 %v1, label %bb1, label %bb2
 bb1:
-  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb5
 bb2:
   %v2 = icmp uge i64 %arg0, %arg2
@@ -58,14 +58,14 @@ bb0:
   %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
   br i1 %v1, label %bb1, label %bb2
 bb1:
-  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb5
 bb2:
   %v2 = icmp uge i64 %arg0, %arg2
   %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
   br i1 %v3, label %bb3, label %bb4
 bb3:
-  call void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb5
 bb4:
   %v4 = call { i64, i64 } asm "divq $4", "={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}"(i64 %arg1, i64 %arg0, i64 %arg2) nounwind memory(none)
@@ -86,7 +86,7 @@ bb0:
   %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
   br i1 %v1, label %bb1, label %bb2
 bb1:
-  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb5
 bb2:
   %v2 = icmp uge i64 %arg0, %arg2
@@ -109,14 +109,14 @@ bb0:
   %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
   br i1 %v1, label %bb1, label %bb2
 bb1:
-  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb5
 bb2:
   %v2 = icmp uge i32 %arg0, %arg2
   %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
   br i1 %v3, label %bb3, label %bb4
 bb3:
-  call void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb5
 bb4:
   %v4 = zext i32 %arg0 to i64
@@ -143,7 +143,7 @@ bb0:
   %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
   br i1 %v1, label %bb1, label %bb2
 bb1:
-  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb3
 bb2:
   %v2 = zext i32 %arg0 to i64
@@ -208,7 +208,7 @@ bb1:
   %v26 = icmp ne i64 %v25, 0
   br i1 %v26, label %bb10, label %bb11
 bb2:
-  call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicdivide"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb18
 bb3:
   %v27 = icmp uge i64 %arg0, %arg2
@@ -228,7 +228,7 @@ bb6:
   %v36 = icmp ne i64 %v35, 0
   br i1 %v36, label %bb13, label %bb14
 bb7:
-  call void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
+  notail call void @"runtime.panicoverflow"(ptr swiftself nonnull dereferenceable(64) %arg3) cold
   br label %bb18
 bb8:
   %v37 = call { i64, i64 } asm "divq $4", "={ax},={dx},{ax},{dx},r,~{cc},~{dirflag},~{fpsr},~{flags}"(i64 %arg1, i64 %arg0, i64 %arg2) nounwind memory(none)
@@ -250,7 +250,7 @@ bb10:
   %v44 = and i64 %v24, -2
   store volatile i64 %v44, ptr %v3, align 8
   %v45 = load volatile ptr, ptr %v5, align 8
-  call void @"main.BitsDiv64Recover$func1"(ptr captures(none) %v45, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+  notail call void @"main.BitsDiv64Recover$func1"(ptr captures(none) %v45, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
   %v46 = getelementptr i8, ptr %arg3, i64 60
   %v47 = load i32, ptr %v46, align 4
   %v48 = icmp ne i32 %v47, 0
@@ -284,7 +284,7 @@ bb13:
   store volatile ptr %v2, ptr %v63, align 8
   %v64 = getelementptr i8, ptr %v6, i64 32
   store volatile ptr %v5, ptr %v64, align 8
-  call void @"main.BitsDiv64Recover$func1"(ptr captures(none) %v62, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+  notail call void @"main.BitsDiv64Recover$func1"(ptr captures(none) %v62, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
   %v65 = getelementptr i8, ptr %arg3, i64 60
   %v66 = load i32, ptr %v65, align 4
   %v67 = icmp ne i32 %v66, 0
@@ -322,7 +322,7 @@ bb17:
   %v86 = load i32, ptr %v85, align 4
   %v87 = sub i32 %v86, 1
   store i32 %v87, ptr %v85, align 4
-  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v69, ptr swiftself nonnull dereferenceable(64) %arg3)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v69, ptr swiftself nonnull dereferenceable(64) %arg3)
   %v88 = insertvalue { i64, i64, { ptr, i64 } } poison, i64 0, 0
   %v89 = insertvalue { i64, i64, { ptr, i64 } } %v88, i64 0, 1
   %v90 = insertvalue { i64, i64, { ptr, i64 } } %v89, { ptr, i64 } zeroinitializer, 2
