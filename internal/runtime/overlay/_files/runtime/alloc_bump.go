@@ -189,6 +189,12 @@ func gcScanShadowStack(top *shadowFrame) { _ = top }
 func gcScanCoroFrameChain(frame unsafe.Pointer) { _ = frame }
 
 //go:nosplit
+func gcRegisterCoroDescNode(nodeRaw unsafe.Pointer) { _ = nodeRaw }
+
+//go:nosplit
+func gcSweepAllRemaining() {}
+
+//go:nosplit
 //go:nowritebarrierrec
 func coroAllocFrame(size uintptr) unsafe.Pointer {
 	raw := rtAllocZeroed(cframeHdrSize + size)

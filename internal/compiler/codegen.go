@@ -334,7 +334,12 @@ func BuildWasmMakeFuncCGU(spec *target.Spec, sigs []string) (*lir.CGU, error) {
 }
 
 func GCRootRegisterSym(path string) string   { return lower.GCRootRegisterSym(path) }
+func CoroDescRegisterSym(path string) string { return lower.CoroDescRegisterSym(path) }
 func TypelinkRegisterSym(path string) string { return lower.TypelinkRegisterSym(path) }
+
+func PkgMayHaveCoroDescs(rawSum *goir.RawSummary, facts *ipa.ProgramFacts) bool {
+	return lower.PkgMayHaveCoroDescs(rawSum, facts)
+}
 
 func ParseCoroMode(explicit string, spec *target.Spec) (coro.Mode, error) {
 	mode, err := rtcontract.ResolveSchedMode(spec, explicit)

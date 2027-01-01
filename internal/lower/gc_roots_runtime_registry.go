@@ -274,8 +274,11 @@ var runtimeGCRootRegistry = map[string]RuntimeGCRootEntry{
 
 	// --- Unmanaged GC heap, mark-stack, WB, weak, pinner-hash, mprof, dstack-pool metadata ---
 	"runtime.gcCollectorM":        rtUnmanaged("unmanaged *mState pointer identifying the active STW collector M"),
+	"runtime.gcCoroDescNodes":     rtUnmanaged("intrusive list of compiler-emitted static coroutine descriptor nodes"),
 	"runtime.gcCoroDescsBoot":     rtUnmanaged("unmanaged static coroutine frame bitmap descriptor table (code PCs + rodata bitmaps)"),
 	"runtime.gcCoroDescsPtr":      rtUnmanaged("unmanaged pointer to static/osAllocPages coroutine frame descriptor table"),
+	"runtime.gcCoroHashBoot":      rtUnmanaged("unmanaged static bootstrap open-addressing hash table for coroutine frame descriptors"),
+	"runtime.gcCoroHashPtr":       rtUnmanaged("unmanaged pointer to static/osAllocPages coroutine frame descriptor hash table"),
 	"runtime.gcDStackPool":        rtUnmanaged("unmanaged OS-page pool of idle dstackChunk slabs"),
 	"runtime.gcFinG":              rtUnmanaged("borrowed *g alias for finalizer goroutine already owned and scanned via rtAllG in gcScanSchedRoots"),
 	"runtime.gcFinGPtr":           rtUnmanaged("atomic borrowed *g alias for finalizer goroutine already owned and scanned via rtAllG in gcScanSchedRoots"),
@@ -285,7 +288,8 @@ var runtimeGCRootRegistry = map[string]RuntimeGCRootEntry{
 	"runtime.gcMProfObjPtr":       rtUnmanaged("unmanaged static/osAllocPages weak object-base profiling table (must not strong-root)"),
 	"runtime.gcMarkBoot":          rtUnmanaged("unmanaged bootstrap GC mark-stack chunk storing (*gcSpan, slot) pairs"),
 	"runtime.gcMarkCur":           rtUnmanaged("unmanaged cursor into GC mark-stack chunks"),
-	"runtime.gcMarkNewSpans":      rtUnmanaged("unmanaged atomic list of GC spans allocated during concurrent mark"),
+	"runtime.gcNewSpanBuckets":    rtUnmanaged("unmanaged lock-free bucketed array of GC spans mapped during concurrent mark"),
+	"runtime.gcNewSpanCross":      rtUnmanaged("unmanaged atomic list of 1MiB-crossing GC spans mapped during concurrent mark"),
 	"runtime.gcPageCache":         rtUnmanaged("unmanaged GC page-to-span lookup cache"),
 	"runtime.gcPinBoot":           rtUnmanaged("unmanaged static pinner hash table (live pinned objects are rooted by gcPinLivePtr)"),
 	"runtime.gcPinPtr":            rtUnmanaged("unmanaged pointer to static/osAllocPages pinner hash table"),
@@ -300,10 +304,10 @@ var runtimeGCRootRegistry = map[string]RuntimeGCRootEntry{
 	"runtime.gcSynctestChanPtr":   rtUnmanaged("unmanaged pointer to static/osAllocPages weak-keyed synctest channel table"),
 	"runtime.gcSynctestTimerBoot": rtUnmanaged("unmanaged static weak-keyed synctest timer table (swept by gcSynctestSweepImpl)"),
 	"runtime.gcSynctestTimerPtr":  rtUnmanaged("unmanaged pointer to static/osAllocPages weak-keyed synctest timer table"),
-	"runtime.gcWBSlabs":           rtUnmanaged("unmanaged osAllocPages write-barrier buffer slabs"),
+	"runtime.gcWBFreeHead":        rtUnmanaged("unmanaged intrusive free list of osAllocPages write-barrier buffers"),
 	"runtime.gcWeakBoot":          rtUnmanaged("unmanaged static weak-pointer registry (must not strong-root; swept by weakSweepClearImpl)"),
 	"runtime.gcWeakPtr":           rtUnmanaged("unmanaged pointer to static/osAllocPages weak-pointer registry"),
-	"runtime.gcWorkSlabs":         rtUnmanaged("unmanaged osAllocPages concurrent-mark workbuf slabs"),
+	"runtime.gcWorkSlabDir":       rtUnmanaged("unmanaged 2-level osAllocPages concurrent-mark workbuf slab directory"),
 
 	// --- Optional demand-loaded static *funcval hook slots (all immutable static funcvals) ---
 	"runtime.gcHookChainCommitMultiM":    rtUnmanaged("optional runtime hook storing immutable static *funcval"),

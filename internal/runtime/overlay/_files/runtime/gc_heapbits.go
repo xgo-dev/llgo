@@ -300,10 +300,10 @@ func gcAllocLargeWithTrigger(mp *mState, size uintptr, noscan bool, mode uintptr
 
 //go:nosplit
 //go:nowritebarrierrec
-func gcScanPtrWord(mp *mState, addr unsafe.Pointer, concurrent bool) {
+func gcScanPtrWord(mp *mState, addr unsafe.Pointer, concurrent bool, markedOut *uint64) {
 	if concurrent {
 		if p := rtAtomicLoadPtr((*unsafe.Pointer)(addr)); p != nil {
-			gcMarkShadeOne(mp, p)
+			gcMarkShadeOne(mp, p, markedOut)
 		}
 		return
 	}
@@ -314,7 +314,7 @@ func gcScanPtrWord(mp *mState, addr unsafe.Pointer, concurrent bool) {
 
 //go:nosplit
 //go:nowritebarrierrec
-func gcScanRangeWords(mp *mState, base unsafe.Pointer, size uintptr, concurrent bool) {
+func gcScanRangeWords(mp *mState, base unsafe.Pointer, size uintptr, concurrent bool, markedOut *uint64) {
 	if base == nil || size < gcPtrSize {
 		return
 	}
@@ -324,18 +324,25 @@ func gcScanRangeWords(mp *mState, base unsafe.Pointer, size uintptr, concurrent 
 		off = gcPtrSize - rem
 	}
 	for off <= size && size-off >= gcPtrSize {
-		gcScanPtrWord(mp, unsafe.Add(base, off), concurrent)
+		gcScanPtrWord(mp, unsafe.Add(base, off), concurrent, markedOut)
 		off += gcPtrSize
 	}
 }
 
+// gcScanTypedTiledRange scans pointer words within [start, end) of a typed
+// large object or array/slice backing store using rt.gcData, preserving exact
+// pointer precision across 32 KiB oblet boundaries with zero duplicate scans.
+//
 //go:nosplit
 //go:nowritebarrierrec
-func gcScanTypedTiled(mp *mState, base unsafe.Pointer, totalSize uintptr, rt *rtABIType, concurrent bool) {
+func gcScanTypedTiledRange(mp *mState, base unsafe.Pointer, start, end, totalSize uintptr, rt *rtABIType, concurrent bool, markedOut *uint64) {
 	elemSize := rt.size
+	if elemSize == 0 || end <= start || end < gcPtrSize {
+		return
+	}
 	single := totalSize == elemSize
 	if !single && (elemSize&(gcPtrSize-1)) != 0 {
-		gcScanRangeWords(mp, base, totalSize, concurrent)
+		gcScanRangeWords(mp, unsafe.Add(base, start), end-start, concurrent, markedOut)
 		return
 	}
 	ptrWords := gcTypePtrWords(rt)
@@ -347,40 +354,64 @@ func gcScanTypedTiled(mp *mState, base unsafe.Pointer, totalSize uintptr, rt *rt
 	}
 	nBytes := (ptrWords + 7) >> 3
 	gcData := unsafe.Pointer(rt.gcData)
-	var elemOff uintptr
-	for ; elemOff <= totalSize && elemSize <= totalSize-elemOff; elemOff += elemSize {
-		elemBase := unsafe.Add(base, elemOff)
-		for bi := uintptr(0); bi < nBytes; bi++ {
+	elemOff := (start / elemSize) * elemSize
+	maxOff := end - gcPtrSize
+	for elemOff < end && elemOff <= totalSize && elemSize <= totalSize-elemOff {
+		var wStart uintptr
+		if start > elemOff {
+			wStart = (start - elemOff) >> uint(gcPtrShift)
+		}
+		for bi := wStart >> 3; bi < nBytes; bi++ {
+			baseWord := bi << 3
+			byteOff := elemOff + (baseWord << uint(gcPtrShift))
+			if byteOff > maxOff {
+				break
+			}
 			bm := *(*byte)(unsafe.Add(gcData, bi))
 			if bm == 0 {
 				continue
 			}
-			baseWord := bi << 3
-			remBits := ptrWords - baseWord
-			if remBits < 8 {
+			if baseWord < wStart {
+				bm &^= (byte(1) << uint(wStart-baseWord)) - 1
+			}
+			if remBits := ptrWords - baseWord; remBits < 8 {
 				bm &= (byte(1) << uint(remBits)) - 1
 			}
 			for bm != 0 {
 				bit := uintptr(gcTrailingZeros64(uint64(bm)))
 				bm &^= byte(1) << uint(bit)
-				gcScanPtrWord(mp, unsafe.Add(elemBase, (baseWord+bit)<<uint(gcPtrShift)), concurrent)
+				off := elemOff + ((baseWord + bit) << uint(gcPtrShift))
+				if off > maxOff {
+					break
+				}
+				if off >= start {
+					gcScanPtrWord(mp, unsafe.Add(base, off), concurrent, markedOut)
+				}
 			}
 		}
 		if single {
 			return
 		}
+		elemOff += elemSize
 	}
-	if elemOff < totalSize {
-		gcScanRangeWords(mp, unsafe.Add(base, elemOff), totalSize-elemOff, concurrent)
+	if elemOff < end {
+		tailStart := elemOff
+		if start > tailStart {
+			tailStart = start
+		}
+		if tailStart < end {
+			gcScanRangeWords(mp, unsafe.Add(base, tailStart), end-tailStart, concurrent, markedOut)
+		}
 	}
 }
 
 // gcScanSpanObject is the single unified object scanner shared by STW mark
-// (gcScanObjectSlot) and concurrent mark (gcMarkScanOne).
+// (gcScanObjectSlot) and concurrent mark (gcMarkScanOne), supporting inline
+// small-span heapBits and 32 KiB oblet-chunked typed/untyped large scans.
 //
 //go:nosplit
 //go:nowritebarrierrec
-func gcScanSpanObject(mp *mState, sp *gcSpan, slot uint16, concurrent bool) uintptr {
+func gcScanSpanObject(mp *mState, sp *gcSpan, slot uint32, concurrent bool, markedOut *uint64) uintptr {
 	if sp.noscan != 0 {
 		return 0
 	}
@@ -388,7 +419,7 @@ func gcScanSpanObject(mp *mState, sp *gcSpan, slot uint16, concurrent bool) uint
 		elemSize := sp.elemSize
 		base := unsafe.Add(sp.base, uintptr(slot)*elemSize)
 		if sp.heapBits == nil {
-			gcScanRangeWords(mp, base, elemSize, concurrent)
+			gcScanRangeWords(mp, base, elemSize, concurrent, markedOut)
 			return elemSize
 		}
 		startWord := (uintptr(slot) * elemSize) >> uint(gcPtrShift)
@@ -409,7 +440,7 @@ func gcScanSpanObject(mp *mState, sp *gcSpan, slot uint16, concurrent bool) uint
 			for bits != 0 {
 				b := uintptr(gcTrailingZeros64(bits))
 				bits &^= uint64(1) << uint(b)
-				gcScanPtrWord(mp, unsafe.Add(base, (objWord+b)<<uint(gcPtrShift)), concurrent)
+				gcScanPtrWord(mp, unsafe.Add(base, (objWord+b)<<uint(gcPtrShift)), concurrent, markedOut)
 			}
 			objWord += take
 			rem -= take
@@ -423,18 +454,36 @@ func gcScanSpanObject(mp *mState, sp *gcSpan, slot uint16, concurrent bool) uint
 	if sp.reqSize > 0 && sp.reqSize < scanSize {
 		scanSize = sp.reqSize
 	}
+	start := uintptr(slot) << uint(gcObletShift)
+	if start >= scanSize {
+		return 0
+	}
+	if slot == 0 && scanSize > gcObletBytes {
+		lastOblet := uint32((scanSize - 1) >> uint(gcObletShift))
+		for idx := uint32(1); idx <= lastOblet; idx++ {
+			if concurrent {
+				gcWorkPushLocal(mp, sp, idx)
+			} else {
+				gcMarkPush(sp, idx)
+			}
+		}
+	}
+	end := start + gcObletBytes
+	if end > scanSize {
+		end = scanSize
+	}
 	if sp.elemType != nil {
 		rt := (*rtABIType)(sp.elemType)
 		if rt.ptrBytes == 0 {
 			return 0
 		}
 		if rtTypeHasFlatGCData(rt) && rt.size > 0 && scanSize >= rt.size {
-			gcScanTypedTiled(mp, sp.base, scanSize, rt, concurrent)
-			return scanSize
+			gcScanTypedTiledRange(mp, sp.base, start, end, scanSize, rt, concurrent, markedOut)
+			return end - start
 		}
 	}
-	gcScanRangeWords(mp, sp.base, scanSize, concurrent)
-	return scanSize
+	gcScanRangeWords(mp, unsafe.Add(sp.base, start), end-start, concurrent, markedOut)
+	return end - start
 }
 
 // --- STW2 Pause-Breakdown Telemetry ---
@@ -452,6 +501,37 @@ func gcRecordSTW2Breakdown(rescanStart, drainStart, sweepStart, sweepEnd int64) 
 		rtAtomicXadd64(&gcSTW2SweepNs, sweepEnd-sweepStart)
 	}
 	rtAtomicXadd64(&gcSTW2Cycles, 1)
+}
+
+// gcRecordSTW2Timing records STW2 wall duration, mark wall duration, and
+// CPU-equivalent GC cycle accounting for the GC CPU limiter.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func gcRecordSTW2Timing(stw2Start int64, forced bool) {
+	stw2End := osNanotime()
+	var stw2Dur uint64
+	if stw2End > stw2Start {
+		stw2Dur = uint64(stw2End - stw2Start)
+		rtAtomicStore64(&gcConcLastSTW2Ns, stw2Dur)
+		rtAtomicXadd64(&gcConcTotalSTW2Ns, int64(stw2Dur))
+	}
+	var markWall uint64
+	if gcConcCycleStartNs > 0 && stw2End > gcConcCycleStartNs {
+		markWall = uint64(stw2End - gcConcCycleStartNs)
+		rtAtomicStore64(&gcConcLastMarkNs, markWall)
+	}
+	stw1Dur := rtAtomicLoad64(&gcConcLastSTW1Ns)
+	bgCPU := markWall >> 2
+	if rtNumProcs() <= 2 {
+		bgCPU = markWall >> 1
+	}
+	gcCPUNs := stw1Dur + stw2Dur + bgCPU
+	if markWall > 0 && gcCPUNs > markWall {
+		gcCPUNs = markWall
+	}
+	effStart := max(stw2End-int64(gcCPUNs), gcConcCycleStartNs)
+	gcLimiterRecordCycle(effStart, stw2End, rtAtomicLoad64(&gcNumCycles), forced)
 }
 
 // rtReadGCSTW2Stats exports cumulative STW2 pause-breakdown counters (cycles,

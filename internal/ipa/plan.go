@@ -74,8 +74,8 @@ func PlanKey(deps map[string][32]byte, entry [32]byte, opts PlanOptions) [32]byt
 // PkgFacts records the decisions actually consumed when emitting a package.
 // PrunedInitStmts are ascending indices into its canonical init statement list.
 type PkgFacts struct {
-	Reachable, ReachableInit, InitPure, KeepAllSafeStd bool
-	PrunedInitStmts                                    []uint32
+	Reachable, ReachableInit, InitPure, KeepAllSafeStd, MaySuspend bool
+	PrunedInitStmts                                                []uint32
 	// InitCalls lists foreign initializers called by this package, in emission order.
 	InitCalls []string
 }

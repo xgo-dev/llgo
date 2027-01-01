@@ -34,7 +34,7 @@ func isPkgOwnSym(sym, pkgPath string) bool {
 
 func isDiscardableRTTIFunc(fn *lir.Func, cguID string) bool {
 	sym := fn.Spec.Sym
-	if strings.HasSuffix(sym, ".$registerTypelinks") || strings.HasSuffix(sym, ".$registerGCRoots") {
+	if strings.HasSuffix(sym, ".$registerTypelinks") || strings.HasSuffix(sym, ".$registerGCRoots") || strings.HasSuffix(sym, ".$registerCoroDescs") || strings.HasSuffix(sym, "$gcCoroReg") {
 		return true
 	}
 	if fn.Spec.Linkage != lir.LinkOnceODR || isPkgOwnSym(sym, cguID) {
@@ -45,7 +45,7 @@ func isDiscardableRTTIFunc(fn *lir.Func, cguID string) bool {
 
 func isDiscardableRTTIGlobal(g *lir.Global, cguID string) bool {
 	sym := g.Sym
-	if strings.HasSuffix(sym, ".$typelinks") {
+	if strings.HasSuffix(sym, ".$typelinks") || strings.HasSuffix(sym, "$gcCoroNode") || strings.HasSuffix(sym, ".$gcCoroBitmaps") {
 		return true
 	}
 	if g.Linkage != lir.LinkOnceODR || isPkgOwnSym(sym, cguID) {

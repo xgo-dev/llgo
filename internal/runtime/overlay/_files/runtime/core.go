@@ -392,6 +392,7 @@ type rtMemSnapshot struct {
 }
 
 func rtCollectMemSnapshot() rtMemSnapshot {
+	gcSweepAllRemaining()
 	var live, totalAlloc, totalAllocs, cycles, forced, freed, osHeap, nextT, cframeOS uint64
 	rtReadGCAllStats(&live, &totalAlloc, &totalAllocs, &cycles, &forced, &freed)
 	lastGC := rtReadGCLastGC()

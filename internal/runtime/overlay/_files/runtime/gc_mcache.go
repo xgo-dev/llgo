@@ -101,11 +101,11 @@ func gcAccountBatch(mp *mState, bytes uintptr, objs uint64) {
 
 //go:nosplit
 func gcSubClamp(p *uint64, rem uint64) {
-	if *p >= rem {
-		*p -= rem
+	if cur := rtAtomicLoad64(p); cur >= rem {
+		rtAtomicStore64(p, cur-rem)
 		return
 	}
-	*p = 0
+	rtAtomicStore64(p, 0)
 }
 
 // gcRollbackOne rolls back rem from a per-M local counter, spilling any
@@ -204,65 +204,42 @@ func gcSpanFindFreeRun(sp *gcSpan, maxRun uint16) (uint16, uint16, bool) {
 	return 0, 0, false
 }
 
-// gcInitSmallSpanLocked initializes a newly allocated or recycled empty small
-// span and links it into gcSmallSpans. Caller holds gcHeapLock.
-// Zeroing is deferred outside gcHeapLock via sp.dirty.
-//
-//go:nosplit
-//go:nowritebarrierrec
-func gcInitSmallSpanLocked(sp *gcSpan, cls int, ns uint8, dirty uint8) {
-	elemSize := gcClassSize(cls)
-	usable := sp.spanBytes
-	if ns == 0 {
-		usable -= gcSmallHeapBitsBytes(sp.spanBytes)
-		sp.heapBits = (*uint64)(unsafe.Add(sp.base, usable))
-	} else {
-		sp.heapBits = nil
-	}
-	sp.elemType = nil
-	nelems := uint16(usable / elemSize)
-	bw := uint8((nelems + 63) >> 6)
-	sp.elemSize, sp.reqSize, sp.nelems, sp.nalloc, sp.freeCur = elemSize, elemSize, nelems, 0, 0
-	sp.bumpCur, sp.bumpEnd = sp.base, unsafe.Add(sp.base, uintptr(nelems)*elemSize)
-	sp.bitmapW, sp.kind, sp.class, sp.noscan = bw, gcSpanSmall, uint8(cls), ns
-	sp.inPartial, sp.dead, sp.dirty, sp.idleCycles, sp.scavenged = 0, 0, dirty, 0, 0
-	for w := uint8(0); w < bw; w++ {
-		sp.allocBits[w], sp.markBits[w] = 0, 0
-	}
-	rtAtomicStore32(&sp.active, 1)
-	gcLinkSpan(&gcSmallSpans, sp)
-	gcLiveSpans++
-}
-
 // gcAcquireSmallSpan obtains a small span with free slots for (cls, ns).
-// All OS page allocations (osAllocPages), span-index frees (osFreePages), and
-// span memory zeroing execute strictly OUTSIDE gcHeapLock.
+// All OS page allocations (osAllocPages), span-index frees (osFreePages),
+// on-demand span sweeps, and zeroing execute strictly OUTSIDE gcHeapLock.
 //
 //go:noinline
 //go:nosplit
 //go:nowritebarrierrec
 func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 	spanBytes := gcSmallSpanBytes(cls)
+	binBit := uint64(1) << uint((cls<<1)|int(ns))
 	gcHeapLock.lock()
 	if sp := gcPopPartialSpan(cls, ns); sp != nil {
 		gcHeapLock.unlock()
 		return sp
 	}
-	var sp *gcSpan
-	if spanBytes == gcSmallSpan16K && gcIdleSmall16K != nil {
-		sp = gcIdleSmall16K
-		gcIdleSmall16K = sp.poolNext
-		sp.poolNext = nil
-		if gcIdleSmall16KCount > 0 {
-			gcIdleSmall16KCount--
+	if (rtAtomicLoadRelaxed64(&gcUnsweptSmallMask) & binBit) != 0 {
+		gcHeapLock.unlock()
+		if sp := gcAssistSweepForSmallBin(cls, ns); sp != nil {
+			return sp
 		}
-	} else if spanBytes == gcSmallSpan64K && gcIdleSmall64K != nil {
-		sp = gcIdleSmall64K
-		gcIdleSmall64K = sp.poolNext
-		sp.poolNext = nil
-		if gcIdleSmall64KCount > 0 {
-			gcIdleSmall64KCount--
+		gcHeapLock.lock()
+		if sp := gcPopPartialSpan(cls, ns); sp != nil {
+			gcHeapLock.unlock()
+			return sp
 		}
+	}
+	sp := gcPopIdleSmallLocked(spanBytes)
+	for tries := 0; sp == nil && tries < 4 && gcHasPendingSweepWork(); tries++ {
+		gcHeapLock.unlock()
+		gcAssistSweepOtherSpans(4)
+		gcHeapLock.lock()
+		if psp := gcPopPartialSpan(cls, ns); psp != nil {
+			gcHeapLock.unlock()
+			return psp
+		}
+		sp = gcPopIdleSmallLocked(spanBytes)
 	}
 	if sp != nil {
 		gcInitSmallSpanLocked(sp, cls, ns, 1)
@@ -393,7 +370,9 @@ func gcRefillTLABFromSpan(mp *mState, sp *gcSpan, bin int, maxRun uint16, needZe
 			sp.dirty = 0
 		}
 		if inMark {
-			gcSetSingleBitAtomic(&sp.markBits, startSlot)
+			if gcTryMarkBit(sp, startSlot) {
+				rtAtomicXadd64(&gcCycleMarkedBytes, int64(elemSize))
+			}
 			gcSetSingleBitAtomic(&sp.allocBits, startSlot)
 		} else {
 			gcSetBitRange(&sp.allocBits, startSlot, run)
@@ -416,7 +395,9 @@ func gcRefillTLABFromSpan(mp *mState, sp *gcSpan, bin int, maxRun uint16, needZe
 		dirty = false
 	}
 	if inMark {
-		gcSetSingleBitAtomic(&sp.markBits, slot0)
+		if gcTryMarkBit(sp, slot0) {
+			rtAtomicXadd64(&gcCycleMarkedBytes, int64(elemSize))
+		}
 		gcSetSingleBitAtomic(&sp.allocBits, slot0)
 	} else {
 		gcSetBitRange(&sp.allocBits, slot0, run)

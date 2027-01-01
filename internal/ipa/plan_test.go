@@ -54,7 +54,7 @@ func TestPlanAndArtifactInvalidation(t *testing.T) {
 	p.packages["p"] = PkgFacts{}
 	base := hash()
 	for _, f := range []PkgFacts{
-		{Reachable: true}, {ReachableInit: true}, {InitPure: true}, {KeepAllSafeStd: true},
+		{Reachable: true}, {ReachableInit: true}, {InitPure: true}, {KeepAllSafeStd: true}, {MaySuspend: true},
 		{InitCalls: []string{"q.init"}}, {PrunedInitStmts: []uint32{1}},
 	} {
 		p.packages["p"] = f

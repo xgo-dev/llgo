@@ -25,7 +25,7 @@ import (
 	"github.com/xgo-dev/llgo/toolchain"
 )
 
-const runtimeUnitRevision = "llgo-purego-runtime-unit-v12"
+const runtimeUnitRevision = "llgo-purego-runtime-unit-v13"
 
 type cachedOverlay struct {
 	files map[string][]byte
@@ -44,19 +44,19 @@ func cguDefinesExternalFunc(cgu *lir.CGU, sym string) bool {
 	return false
 }
 
-func loadRuntimeInitMeta(dc *DiskCache, metaKey [32]byte) (bool, bool) {
+func loadRuntimeInitMeta(dc *DiskCache, metaKey [32]byte) (hasInit, hasCoroDescs, ok bool) {
 	if dc == nil {
-		return false, false
+		return false, false, false
 	}
 	ref, hit, err := dc.Get(metaKey)
 	if err != nil || !hit {
-		return false, false
+		return false, false, false
 	}
 	raw, err := os.ReadFile(ref.Path)
 	if err != nil || len(raw) != 1 {
-		return false, false
+		return false, false, false
 	}
-	return raw[0] != 0, true
+	return (raw[0] & 1) != 0, (raw[0] & 2) != 0, true
 }
 
 func (d *Driver) buildRuntimeUnitCGU(
@@ -133,9 +133,10 @@ func (d *Driver) buildRuntimeUnitCGU(
 }
 
 type synthRuntimeResult struct {
-	refs    []ArtifactRef
-	hasInit bool
-	err     error
+	refs         []ArtifactRef
+	hasInit      bool
+	hasCoroDescs bool
+	err          error
 }
 
 // startRuntimeUnitAsync launches pure-Go runtime unit compilation concurrently
@@ -161,13 +162,13 @@ func (d *Driver) startRuntimeUnitAsync(
 	rtCh := make(chan synthRuntimeResult, 1)
 	go func() {
 		rtStart := time.Now()
-		refs, hasInit, rerr := d.getOrBuildRuntimeUnitWithTrace(
+		refs, hasInit, hasCoroDescs, rerr := d.getOrBuildRuntimeUnitWithTrace(
 			ctx, diskCache, prepared.spec, prepared.goTC, prepared.pgoProfile, cfg, gcProf, coroMode,
 			baseCodegenCfg, backendOpts, maxWorkers, codegenSem, trace,
 		)
 		rtRef := trace.recordSpan("runtime_unit", "stage7", 0, rtStart, time.Now(), map[string]any{"shards": len(refs)})
 		prepared.traceState.recordRuntimeUnit(rtRef)
-		rtCh <- synthRuntimeResult{refs: refs, hasInit: hasInit, err: rerr}
+		rtCh <- synthRuntimeResult{refs: refs, hasInit: hasInit, hasCoroDescs: hasCoroDescs, err: rerr}
 	}()
 	return rtCh
 }
@@ -191,7 +192,8 @@ func (d *Driver) getOrBuildRuntimeUnit(
 	maxWorkers int,
 	codegenSem *prioritySem,
 ) ([]ArtifactRef, bool, error) {
-	return d.getOrBuildRuntimeUnitWithTrace(ctx, diskCache, spec, goTC, prof, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, maxWorkers, codegenSem, nil)
+	refs, hasInit, _, err := d.getOrBuildRuntimeUnitWithTrace(ctx, diskCache, spec, goTC, prof, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, maxWorkers, codegenSem, nil)
+	return refs, hasInit, err
 }
 
 func (d *Driver) getOrBuildRuntimeUnitWithTrace(
@@ -208,21 +210,21 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 	maxWorkers int,
 	codegenSem *prioritySem,
 	trace *traceRecorder,
-) ([]ArtifactRef, bool, error) {
+) ([]ArtifactRef, bool, bool, error) {
 	rtGC, err := resolveRuntimeUnitGCFlags(cfg, goTC)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	ovCfg, err := buildOverlayConfig(
 		spec, goTC, gcProfileOverlayTag(gcProf), coroMode.String(),
 		cfg.SanitizerEnabled(), true, cfg.BuildTags,
 	)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	ps, err := overlay.Resolve("runtime", ovCfg)
 	if err != nil {
-		return nil, false, fmt.Errorf("dag: resolve pure-Go runtime overlay: %w", err)
+		return nil, false, false, fmt.Errorf("dag: resolve pure-Go runtime overlay: %w", err)
 	}
 
 	h := sha256.New()
@@ -244,14 +246,14 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 	}
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
 	manifestKey := deriveDiskKey("llgo-rt-shards-v1", key)
-	metaKey := deriveDiskKey("llgo-rt-meta-v1", key)
+	metaKey := deriveDiskKey("llgo-rt-meta-v2", key)
 	if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, manifestKey, false, needPCLN); hit {
-		if hasInit, ok := loadRuntimeInitMeta(diskCache, metaKey); ok {
-			return refs, hasInit, nil
+		if hasInit, hasCoroDescs, ok := loadRuntimeInitMeta(diskCache, metaKey); ok {
+			return refs, hasInit, hasCoroDescs, nil
 		}
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 
 	// Coordinate concurrent drivers/processes sharing diskCache so only one
@@ -259,12 +261,12 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 	if diskCache != nil {
 		unlock, lerr := diskCache.LockKey(manifestKey)
 		if lerr != nil {
-			return nil, false, fmt.Errorf("dag: lock runtime manifest %x: %w", manifestKey[:8], lerr)
+			return nil, false, false, fmt.Errorf("dag: lock runtime manifest %x: %w", manifestKey[:8], lerr)
 		}
 		defer func() { _ = unlock() }()
 		if refs, hit := loadKeyManifestRefsWithPCLN(diskCache, manifestKey, false, needPCLN); hit {
-			if hasInit, ok := loadRuntimeInitMeta(diskCache, metaKey); ok {
-				return refs, hasInit, nil
+			if hasInit, hasCoroDescs, ok := loadRuntimeInitMeta(diskCache, metaKey); ok {
+				return refs, hasInit, hasCoroDescs, nil
 			}
 		}
 	}
@@ -277,9 +279,10 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 	}
 	cgu, cerr := d.buildRuntimeUnitCGU(ctx, ps, spec, goTC, prof, cfg, gcProf, coroMode, rtOpts)
 	if cerr != nil {
-		return nil, false, cerr
+		return nil, false, false, cerr
 	}
 	hasInit := cguDefinesExternalFunc(cgu, "runtime.init")
+	hasCoroDescs := cguDefinesExternalFunc(cgu, compiler.CoroDescRegisterSym("runtime"))
 
 	shards, serr := lir.ShardCGU(cgu, lir.ShardOptions{
 		TargetShardWeight: 4096,
@@ -289,7 +292,7 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 		FixedBuckets:      8,
 	})
 	if serr != nil {
-		return nil, false, fmt.Errorf("dag: shard pure-Go runtime CGU: %w", serr)
+		return nil, false, false, fmt.Errorf("dag: shard pure-Go runtime CGU: %w", serr)
 	}
 
 	shardKeys := make([][32]byte, len(shards))
@@ -341,13 +344,14 @@ func (d *Driver) getOrBuildRuntimeUnitWithTrace(
 		}
 	}
 	if err := runBoundedTasks(ctx, max(maxWorkers, 1), sortWeightedTasks(weighted)); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 	// Publish metaKey before manifestKey so any lock-free reader observing the
 	// manifest is guaranteed to find the matching init metadata immediately.
-	_, _ = diskCache.PutBytes(metaKey, []byte{boolByte(hasInit)})
+	metaByte := boolByte(hasInit) | (boolByte(hasCoroDescs) << 1)
+	_, _ = diskCache.PutBytes(metaKey, []byte{metaByte})
 	storeKeyManifest(diskCache, manifestKey, shardKeys)
-	return shardRefs, hasInit, nil
+	return shardRefs, hasInit, hasCoroDescs, nil
 }
 
 func computeOverlayDigest(overlay map[string][]byte) [32]byte {

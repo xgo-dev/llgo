@@ -508,6 +508,35 @@ func reachableSummariesHaveZeroRuntimeInit(prepared *preparedBuild, diskCache *D
 	return true
 }
 
+func pkgHasCoroDescs(prepared *preparedBuild, pkgPath string, l2 *l2Entry) bool {
+	if prepared.facts == nil {
+		return false
+	}
+	if pf, ok := prepared.facts.PkgFacts(pkgPath); ok {
+		return pf.MaySuspend
+	}
+	if l2 != nil && l2.rawSummary != nil {
+		return compiler.PkgMayHaveCoroDescs(l2.rawSummary, prepared.facts)
+	}
+	return false
+}
+
+func needsSynthRuntimeCoroDescs(prepared *preparedBuild, pclnBg bool, hasUserCoroDescs bool) bool {
+	if !prepared.synthRuntimeHasCoroDescs {
+		return false
+	}
+	if hasUserCoroDescs || pclnBg || prepared.facts == nil || !prepared.facts.ClosedTypeDomain() {
+		return true
+	}
+	caps := prepared.facts.ProgramCaps()
+	if caps.RuntimeInitFlags&(goir.UsesConcurrency|goir.UsesGoSpawn) != 0 ||
+		prepared.facts.LoopPreemptActive() ||
+		prepared.facts.HasCCallback() {
+		return true
+	}
+	return prepared.entryPkgPath != "" && prepared.facts.EntryMainMaySuspend(prepared.entryPkgPath+".main")
+}
+
 func planExeEntryMain(
 	prepared *preparedBuild,
 	diskCache *DiskCache,
@@ -517,11 +546,26 @@ func planExeEntryMain(
 	hasNativeOrCgo bool,
 ) ([]string, entryMainOpts) {
 	var gcRootInits []string
+	var coroDescInits []string
 	if gcProf.Caps().NeedsShadowRoots {
+		coroMode, _ := parseCoroMode(cfg.CoroMode, prepared.spec)
+		if prepared.coroMode != 0 {
+			coroMode = prepared.coroMode
+		}
 		for _, pkgPath := range prepared.reachableOrder {
-			if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && l2.hasGCRoots {
+			l2 := prepared.l2ByPkg[pkgPath]
+			if l2 == nil {
+				continue
+			}
+			if l2.hasGCRoots {
 				gcRootInits = append(gcRootInits, compiler.GCRootRegisterSym(pkgPath))
 			}
+			if coroMode.NeedsSplitting() && pkgHasCoroDescs(prepared, pkgPath, l2) {
+				coroDescInits = append(coroDescInits, compiler.CoroDescRegisterSym(pkgPath))
+			}
+		}
+		if coroMode.NeedsSplitting() && needsSynthRuntimeCoroDescs(prepared, cfg.PCLNLoad == build.PCLNLoadBackground, len(coroDescInits) > 0) {
+			coroDescInits = append([]string{compiler.CoroDescRegisterSym("runtime")}, coroDescInits...)
 		}
 	}
 	var typelinkInits []string
@@ -554,6 +598,7 @@ func planExeEntryMain(
 		initSyms = append(initSyms, "runtime.init")
 	}
 	initSyms = append(initSyms, gcRootInits...)
+	initSyms = append(initSyms, coroDescInits...)
 	initSyms = append(initSyms, typelinkInits...)
 
 	// Always run runtime.init before all other package initializers (matching Go

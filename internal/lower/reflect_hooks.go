@@ -73,6 +73,17 @@ func (fl *funcLowerer) emitReflectRetHook(gb goir.Block) {
 	if gb.NumControls() < 1 {
 		return
 	}
+	// Never fire on coroutine suspend exits (OpCoroSuspend + OpUndef return):
+	// the function is suspending, not returning a frametype, and passing an
+	// undef/coroFrame register to rtRecordReflectFuncLayout dereferences garbage.
+	for vi := range gb.NumValues() {
+		if gb.Value(vi).Op() == goir.OpCoroSuspend {
+			return
+		}
+	}
+	if ctrl := gb.Control(0); ctrl == ssa.NoValue || fl.goFn.Value(ctrl).Op() == goir.OpUndef {
+		return
+	}
 	ftParam, ok := fl.findGoParamLIR(fl.goFn.BlockAt(0), 0)
 	if !ok {
 		return

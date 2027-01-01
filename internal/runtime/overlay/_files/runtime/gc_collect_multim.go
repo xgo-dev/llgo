@@ -69,12 +69,18 @@ func gcCollectMultiM(fromExplicit bool) {
 		if !gcCanRunConcurrentMark() {
 			break
 		}
+		if gcHasPendingSweepWork() {
+			gcSweepAllRemainingSTW()
+		}
 		if !rtAtomicCas32(&gcConcState, gcConcIdle, gcConcSetup) {
 			if !fromExplicit {
 				gcConcWaitSTWWindow()
 				return
 			}
 			continue
+		}
+		if gcHasPendingSweepWork() {
+			gcSweepAllRemainingSTW()
 		}
 		cycleSeq := rtAtomicLoadSeq32(&gcConcCycleSeq)
 		gcConcPrepareBeforeSTW1()
@@ -152,6 +158,11 @@ func gcCollectMultiM(fromExplicit bool) {
 		return
 	}
 
+	if gcHasPendingSweepWork() {
+		gcSweepAllRemaining()
+	}
+	gcCoroDescEnsureHash()
+
 	startNs := osNanotime()
 	self.activePanic = ehActivePanicPtr()
 	gcStopTheWorld(self)
@@ -166,8 +177,11 @@ func gcCollectMultiM(fromExplicit bool) {
 		gcPoolCleanup()
 		gTLS.closureCtx = prevCtx
 	}
+	rtAtomicStore64(&gcCycleMarkedBytes, 0)
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseMark)
-	gcClearAllMarks()
+	if rtAtomicXchg32(&gcMarksClean, 0) == 0 {
+		gcClearAllMarks()
+	}
 	gcMarkReset()
 	gcScanAllRoots()
 	gcDrainMarkStack()
@@ -177,12 +191,12 @@ func gcCollectMultiM(fromExplicit bool) {
 	gcStackObjReset()
 	gcMProfSweep()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
-	deadList, scavList := gcSweepAll()
+	gcStartSweepSTW()
 	extraMarks := gcMarkDetachExtraChunks()
 	allGPtr, allGOSB := rtAllGDetachOS()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
 	gcRecordCycleEnd(fromExplicit)
-	gcLimiterRecordCycle(startNs, osNanotime(), gcNumCycles, fromExplicit)
+	gcLimiterRecordCycle(startNs, osNanotime(), rtAtomicLoad64(&gcNumCycles), fromExplicit)
 	gcUpdateTrigger()
 	rtAtomicXadd32(&gcScavengeInFlight, 1)
 	if rtDSimOn {
@@ -193,8 +207,11 @@ func gcCollectMultiM(fromExplicit bool) {
 	rtAtomicStore32(&gcInProgress, 0)
 	gcMarkFreeDetachedChunks(extraMarks)
 	rtAllGFreeDetachedOS(allGPtr, allGOSB)
-	gcFreeDetachedSpansUnlocked(deadList)
-	gcScavengeDetachedSpansUnlocked(scavList)
 	rtAtomicXadd32(&gcScavengeInFlight, -1)
+	if fromExplicit {
+		gcSweepAllRemainingSTW()
+	} else if gcHasPendingBgSweep() {
+		rtWakeP()
+	}
 	gcScheduleFinalizers()
 }

@@ -4,34 +4,31 @@ package runtime
 
 import "unsafe"
 
-// Per-M unmanaged write-barrier pointer buffers (gcWBBuf) for lock-free,
-// zero-span-lookup hybrid Yuasa + Dijkstra pointer buffering during concurrent
-// marking, plus STW2 full-M buffer drain and STW mark-chunk reclamation.
+// Per-M unmanaged write-barrier pointer buffers (gcWBBuf) backed by an
+// unbounded osAllocPages slab carver for lock-free, zero-span-lookup hybrid
+// Yuasa + Dijkstra pointer buffering during concurrent marking, plus STW2
+// full-M buffer drain and STW mark-chunk reclamation.
 //
-// All package globals carry the `gc` prefix so lower's isGCTrackedGlobal
-// excludes unmanaged OS-page metadata from strong root scanning.
+// All package globals carry the `gc` prefix and are classified unmanaged in
+// runtimeGCRootRegistry.
 
 const (
 	// gcWBBuf holds 254 raw pointers per M (2048 B on 64-bit, 8 per 16 KiB slab).
 	gcWBBufCap    = 254
 	gcWBSlabShift = 3
-	gcWBSlabMask  = (1 << gcWBSlabShift) - 1
 	gcWBSlabBufs  = 1 << gcWBSlabShift
-	gcWBMaxSlabs  = 128 // Up to 1024 per-M WB buffers
 )
 
 type gcWBBuf struct {
 	count uintptr
-	_pad  uintptr
+	next  *gcWBBuf
 	ptrs  [gcWBBufCap]unsafe.Pointer
 }
 
 var (
-	// Unmanaged slab directory for per-M gcWBBuf (1 KiB static BSS on 64-bit).
-	gcWBSlabLock  rtMutex
-	gcWBSlabs     [gcWBMaxSlabs]unsafe.Pointer
-	gcWBSlabCount uint32
-	gcWBNextSlot  uint32
+	// Unbounded intrusive free list of unmanaged gcWBBuf records carved from 16 KiB OS pages.
+	gcWBSlabLock rtMutex
+	gcWBFreeHead *gcWBBuf
 )
 
 //go:nosplit
@@ -43,38 +40,41 @@ func gcWBPtrAt(buf *gcWBBuf, i uintptr) *unsafe.Pointer {
 //go:nosplit
 //go:nowritebarrierrec
 func gcWBAllocBuf() *gcWBBuf {
-	for {
-		gcWBSlabLock.lock()
-		slot := gcWBNextSlot
-		slabIdx := slot >> gcWBSlabShift
-		if slabIdx >= gcWBMaxSlabs {
-			gcWBSlabLock.unlock()
-			return nil
-		}
-		if slabIdx < gcWBSlabCount {
-			inSlab := uintptr(slot & gcWBSlabMask)
-			slab := gcWBSlabs[slabIdx]
-			gcWBNextSlot = slot + 1
-			gcWBSlabLock.unlock()
-			b := (*gcWBBuf)(unsafe.Add(slab, inSlab*unsafe.Sizeof(gcWBBuf{})))
-			b.count = 0
-			return b
-		}
+	gcWBSlabLock.lock()
+	if b := gcWBFreeHead; b != nil {
+		gcWBFreeHead = b.next
 		gcWBSlabLock.unlock()
-		raw := osAllocPages(gcSmallSpan16K)
-		if raw == nil {
-			return nil
+		b.count = 0
+		b.next = nil
+		return b
+	}
+	gcWBSlabLock.unlock()
+
+	raw := osAllocPages(gcSmallSpan16K)
+	if raw == nil {
+		return nil
+	}
+	stride := unsafe.Sizeof(gcWBBuf{})
+	var head, tail *gcWBBuf
+	for j := uintptr(1); j < gcWBSlabBufs; j++ {
+		node := (*gcWBBuf)(unsafe.Add(raw, j*stride))
+		node.count = 0
+		node.next = head
+		if tail == nil {
+			tail = node
 		}
+		head = node
+	}
+	if head != nil {
 		gcWBSlabLock.lock()
-		if gcWBSlabCount >= gcWBMaxSlabs {
-			gcWBSlabLock.unlock()
-			osFreePages(raw, gcSmallSpan16K)
-			return nil
-		}
-		gcWBSlabs[gcWBSlabCount] = raw
-		gcWBSlabCount++
+		tail.next = gcWBFreeHead
+		gcWBFreeHead = head
 		gcWBSlabLock.unlock()
 	}
+	b := (*gcWBBuf)(raw)
+	b.count = 0
+	b.next = nil
+	return b
 }
 
 // gcWBEnsureAllMsPrealloc assigns unmanaged per-M write-barrier buffers to
@@ -92,11 +92,12 @@ func gcWBEnsureAllMsPrealloc() {
 	}
 }
 
-// gcMarkShadeOne shades one raw pointer atomically and pushes grey work to mp's
-// local gcWorkBuf (lock-free, zero rtMutex acquisition).
+// gcMarkShadeOne shades one raw pointer atomically, records exact marked live
+// bytes into markedOut (or gcCycleMarkedBytes when markedOut == nil), and
+// pushes grey work to mp's local gcWorkBuf (lock-free, zero rtMutex).
 //
 //go:nosplit
-func gcMarkShadeOne(mp *mState, ptr unsafe.Pointer) {
+func gcMarkShadeOne(mp *mState, ptr unsafe.Pointer, markedOut *uint64) {
 	if ptr == nil {
 		return
 	}
@@ -107,8 +108,13 @@ func gcMarkShadeOne(mp *mState, ptr unsafe.Pointer) {
 	if !gcTryMarkBit(sp, slot) {
 		return
 	}
+	if markedOut != nil {
+		*markedOut += uint64(sp.elemSize)
+	} else {
+		rtAtomicXadd64(&gcCycleMarkedBytes, int64(sp.elemSize))
+	}
 	if sp.noscan == 0 {
-		gcWorkPushLocal(mp, sp, slot)
+		gcWorkPushLocal(mp, sp, uint32(slot))
 	}
 }
 
@@ -128,10 +134,14 @@ func gcWBFlushM(mp *mState) {
 		return
 	}
 	buf.count = 0
+	var localMarked uint64
 	for i := uintptr(0); i < n; i++ {
 		if p := *gcWBPtrAt(buf, i); p != nil {
-			gcMarkShadeOne(mp, p)
+			gcMarkShadeOne(mp, p, &localMarked)
 		}
+	}
+	if localMarked > 0 {
+		rtAtomicXadd64(&gcCycleMarkedBytes, int64(localMarked))
 	}
 	if mp.gcWorkBuf != nil && rtAtomicLoadRelaxed32(&gcWorkFullCnt) == 0 {
 		gcWorkFlushLocal(mp)
@@ -148,7 +158,7 @@ func gcWBBufferPtr(ptr unsafe.Pointer) {
 	}
 	mp := gTLS.m
 	if mp == nil {
-		gcMarkShadeOne(nil, ptr)
+		gcMarkShadeOne(nil, ptr, nil)
 		return
 	}
 	buf := (*gcWBBuf)(mp.wbBuf)
@@ -172,10 +182,10 @@ func gcWBBufferPair(oldVal, newVal unsafe.Pointer) {
 	mp := gTLS.m
 	if mp == nil {
 		if oldVal != nil {
-			gcMarkShadeOne(nil, oldVal)
+			gcMarkShadeOne(nil, oldVal, nil)
 		}
 		if newVal != nil {
-			gcMarkShadeOne(nil, newVal)
+			gcMarkShadeOne(nil, newVal, nil)
 		}
 		return
 	}
@@ -210,10 +220,10 @@ func gcWBBufferSlow(mp *mState, ptrA, ptrB unsafe.Pointer) {
 		}
 		if buf == nil {
 			if ptrA != nil {
-				gcMarkShadeOne(mp, ptrA)
+				gcMarkShadeOne(mp, ptrA, nil)
 			}
 			if ptrB != nil {
-				gcMarkShadeOne(mp, ptrB)
+				gcMarkShadeOne(mp, ptrB, nil)
 			}
 			return
 		}
@@ -262,7 +272,7 @@ func gcWBBufferRange(base unsafe.Pointer, size uintptr) {
 				gcWBBufferSlow(mp, p, nil)
 				buf = (*gcWBBuf)(mp.wbBuf)
 			} else {
-				gcMarkShadeOne(nil, p)
+				gcMarkShadeOne(nil, p, nil)
 			}
 		}
 		off += ptrSz
@@ -350,8 +360,8 @@ func rtReadGCConcStats(cycles, markedBytes, bgBytes, assistBytes, lastSTW1Ns, la
 	}
 }
 
-// gcConcResetAfterCOWFork clears concurrent mark state in a copy-on-write fork
-// child process (invoked from gcAfterCOWForkInChild).
+// gcConcResetAfterCOWFork clears concurrent mark and sweep state in a
+// copy-on-write fork child process (invoked from gcAfterCOWForkInChild).
 //
 //go:nosplit
 //go:norace
@@ -366,9 +376,11 @@ func gcConcResetAfterCOWFork() {
 	rtAtomicStoreSeq32(&gcConcCycleForced, 0)
 	rtAtomicStore32(&gcWorkFullCnt, 0)
 	rtAtomicStore32(&gcMarkOverflowFlag, 0)
-	rtAtomicStore32(&gcMarkNewSpanCount, 0)
-	rtAtomicStore64(&gcNewSpanMinAddr, 0)
-	rtAtomicStore64(&gcNewSpanMaxAddr, 0)
+	rtAtomicStore32(&gcSweepInFlight, 0)
+	rtAtomicStore32(&gcSweepBgActive, 0)
+	rtAtomicStore32(&gcSweepIdleTrimNeeded, 0)
+	rtAtomicStore32(&gcMarksClean, 0)
+	gcNewSpanResetAfterCOWFork()
 	rtAtomicStore32(&gcWorkSlabLock.state, 0)
 	rtAtomicStore32(&gcWBSlabLock.state, 0)
 }

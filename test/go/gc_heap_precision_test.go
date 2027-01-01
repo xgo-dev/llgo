@@ -287,10 +287,12 @@ func checkMixedSlicePrecision(t *testing.T, label string, s []sliceElemMixed, id
 
 func runSlicePrecision(t *testing.T, label string) {
 	smallIdxs := []int{0, 1, 7, 15, 31}
-	largeIdxs := []int{0, 1, 128, 512, 1023, 1199}
+	// 2500 x 40 B = 100,000 B spans 4 x 32 KiB oblets; indices 819, 1638, 2457
+	// straddle the exact 32 KiB, 64 KiB, and 96 KiB oblet boundaries.
+	largeIdxs := []int{0, 1, 818, 819, 820, 1638, 1639, 2457, 2499}
 
 	checkMixedSlicePrecision(t, label+"/make_small_slice", make([]sliceElemMixed, 32), smallIdxs, 5000, 90000)
-	checkMixedSlicePrecision(t, label+"/make_large_slice", make([]sliceElemMixed, 1200), largeIdxs, 5200, 91000)
+	checkMixedSlicePrecision(t, label+"/make_large_slice", make([]sliceElemMixed, 2500), largeIdxs, 5200, 91000)
 
 	var smallGrow []sliceElemMixed
 	for range 48 {
@@ -299,7 +301,7 @@ func runSlicePrecision(t *testing.T, label string) {
 	checkMixedSlicePrecision(t, label+"/grow_small_slice", smallGrow, smallIdxs, 5400, 92000)
 
 	var largeGrow []sliceElemMixed
-	for range 1200 {
+	for range 2500 {
 		largeGrow = append(largeGrow, sliceElemMixed{})
 	}
 	checkMixedSlicePrecision(t, label+"/grow_large_slice", largeGrow, largeIdxs, 5600, 93000)

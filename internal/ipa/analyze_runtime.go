@@ -383,6 +383,7 @@ var rtGCSyms = []string{
 	"runtime.gcWriteBarrier",
 	"runtime.gcWriteBarrierRange",
 	"runtime.gcRegisterRootTable",
+	"runtime.gcRegisterCoroDescNode",
 	"runtime.dstackPush",
 	"runtime.dstackPushOff",
 	"runtime.dstackPushSlow",

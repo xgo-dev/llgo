@@ -172,6 +172,7 @@ var symTable = map[string]SymAttr{
 	"runtime.gcWriteBarrier":                  AttrNoPanic,
 	"runtime.gcWriteBarrierRange":             AttrNoPanic,
 	"runtime.gcRegisterRootTable":             AttrNoPanic,
+	"runtime.gcRegisterCoroDescNode":          AttrNoPanic,
 	"runtime.GC":                              AttrLocalSafepoint,
 	"runtime.rtRunGC":                         AttrLocalSafepoint,
 	"runtime.gcCollect":                       AttrLocalSafepoint | AttrNonSuspendingIndirect,

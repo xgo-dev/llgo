@@ -27,15 +27,6 @@ type gcGPrefix struct {
 	rootFrame unsafe.Pointer
 }
 
-// gcCoroFrameDesc associates a coroutine resume PC with its exact pointer
-// prefix size and pointer bitmap (1 bit per Go pointer word; bit 0 = Child).
-type gcCoroFrameDesc struct {
-	resumePC  uintptr
-	ptrData   uintptr
-	ptrBitmap *byte
-	bitmapLen uintptr
-}
-
 // gcRootEntry describes one registered static/global GC root range.
 type gcRootEntry struct {
 	addr    unsafe.Pointer
@@ -78,13 +69,6 @@ var (
 	gcRootsCap   uintptr
 	gcRootsOSB   uintptr
 	gcRootTables *gcRootTableNode
-
-	// Unmanaged registered coroutine frame PtrData/PtrBitmap descriptors.
-	gcCoroDescsBoot [128]gcCoroFrameDesc
-	gcCoroDescsPtr  *gcCoroFrameDesc
-	gcCoroDescsLen  uintptr
-	gcCoroDescsCap  uintptr
-	gcCoroDescsOSB  uintptr
 )
 
 // --- Unmanaged mark worklist ---
@@ -104,7 +88,7 @@ func gcMarkReset() {
 
 //go:nosplit
 //go:nowritebarrierrec
-func gcMarkPush(sp *gcSpan, slot uint16) {
+func gcMarkPush(sp *gcSpan, slot uint32) {
 	if gcMarkCur == nil {
 		gcMarkCur = &gcMarkBoot
 	}
@@ -131,13 +115,13 @@ func gcMarkPush(sp *gcSpan, slot uint16) {
 			gcMarkCur = ch
 		}
 	}
-	gcMarkCur.entries[gcMarkCur.count] = gcMarkEntry{sp: sp, slot: uint32(slot)}
+	gcMarkCur.entries[gcMarkCur.count] = gcMarkEntry{sp: sp, slot: slot}
 	gcMarkCur.count++
 }
 
 //go:nosplit
 //go:nowritebarrierrec
-func gcMarkPop() (sp *gcSpan, slot uint16, ok bool) {
+func gcMarkPop() (sp *gcSpan, slot uint32, ok bool) {
 	for gcMarkCur != nil && gcMarkCur.count == 0 {
 		gcMarkCur = gcMarkCur.prev
 	}
@@ -146,7 +130,7 @@ func gcMarkPop() (sp *gcSpan, slot uint16, ok bool) {
 	}
 	gcMarkCur.count--
 	e := gcMarkCur.entries[gcMarkCur.count]
-	return e.sp, uint16(e.slot), true
+	return e.sp, e.slot, true
 }
 
 // gcMarkDetachExtraChunks detaches overflow mark chunks during STW so their
@@ -183,8 +167,9 @@ func gcShade(ptr unsafe.Pointer) {
 		return
 	}
 	sp.markBits[w] |= bit
+	rtAtomicXadd64(&gcCycleMarkedBytes, int64(sp.elemSize))
 	if sp.noscan == 0 {
-		gcMarkPush(sp, slot)
+		gcMarkPush(sp, uint32(slot))
 	}
 }
 
@@ -204,7 +189,12 @@ func gcMarkOnly(ptr unsafe.Pointer) {
 		}
 		return
 	}
-	sp.markBits[slot>>6] |= uint64(1) << uint64(slot&63)
+	w := slot >> 6
+	bit := uint64(1) << uint64(slot&63)
+	if (sp.markBits[w] & bit) == 0 {
+		sp.markBits[w] |= bit
+		rtAtomicXadd64(&gcCycleMarkedBytes, int64(sp.elemSize))
+	}
 }
 
 //go:nosplit
@@ -373,65 +363,6 @@ func gcUnregisterRoot(addr unsafe.Pointer) {
 	gcRootRegLock.unlock()
 }
 
-//go:nosplit
-func gcCoroDescAt(i uintptr) *gcCoroFrameDesc {
-	return (*gcCoroFrameDesc)(unsafe.Add(unsafe.Pointer(gcCoroDescsPtr), i*unsafe.Sizeof(gcCoroFrameDesc{})))
-}
-
-//go:nosplit
-func gcRegisterCoroFrameDesc(resumePC uintptr, ptrData uintptr, ptrBitmap *byte, bitmapLen uintptr) {
-	if resumePC == 0 {
-		return
-	}
-	gcRootRegLock.lock()
-	if gcCoroDescsPtr == nil {
-		gcCoroDescsPtr = &gcCoroDescsBoot[0]
-		gcCoroDescsCap = uintptr(len(gcCoroDescsBoot))
-	}
-	for i := uintptr(0); i < gcCoroDescsLen; i++ {
-		d := gcCoroDescAt(i)
-		if d.resumePC == resumePC {
-			d.ptrData = ptrData
-			d.ptrBitmap = ptrBitmap
-			d.bitmapLen = bitmapLen
-			gcRootRegLock.unlock()
-			return
-		}
-	}
-	var oldBuf unsafe.Pointer
-	var oldBytes uintptr
-	if gcCoroDescsLen >= gcCoroDescsCap {
-		var nb unsafe.Pointer
-		nb, gcCoroDescsCap, gcCoroDescsOSB, oldBuf, oldBytes = gcGrowUnmanagedTable(
-			unsafe.Pointer(gcCoroDescsPtr), gcCoroDescsLen, gcCoroDescsCap, gcCoroDescsOSB, unsafe.Sizeof(gcCoroFrameDesc{}))
-		gcCoroDescsPtr = (*gcCoroFrameDesc)(nb)
-	}
-	d := gcCoroDescAt(gcCoroDescsLen)
-	d.resumePC = resumePC
-	d.ptrData = ptrData
-	d.ptrBitmap = ptrBitmap
-	d.bitmapLen = bitmapLen
-	gcCoroDescsLen++
-	gcRootRegLock.unlock()
-	if oldBuf != nil {
-		osFreePages(oldBuf, oldBytes)
-	}
-}
-
-//go:nosplit
-func gcLookupCoroFrameDesc(resumePC uintptr) *gcCoroFrameDesc {
-	if resumePC == 0 || gcCoroDescsPtr == nil {
-		return nil
-	}
-	for i := uintptr(0); i < gcCoroDescsLen; i++ {
-		d := gcCoroDescAt(i)
-		if d.resumePC == resumePC {
-			return d
-		}
-	}
-	return nil
-}
-
 // --- Exact root scanners ---
 
 //go:nosplit
@@ -526,20 +457,20 @@ func gcFrameAllocSize(frame unsafe.Pointer) uintptr {
 func gcScanCoroFrameChain(root unsafe.Pointer) {
 	const ptrSz = unsafe.Sizeof(unsafe.Pointer(nil))
 	hdrSz := unsafe.Sizeof(coroFrameHeader{})
+	minAddr, rangeLen, soMin, soLen := gcSTWRangeBounds()
 	cur := root
 	for steps := 0; cur != nil && steps < 65536; steps++ {
 		hdr := (*coroFrameHeader)(cur)
 		desc := gcLookupCoroFrameDesc(hdr.resume)
 		var nextChild unsafe.Pointer
 		if desc != nil {
-			gcMarkOnly(cur)
-			ptrData := desc.ptrData
-			if maxSz := gcFrameAllocSize(cur); maxSz > 0 && ptrData > maxSz {
-				ptrData = maxSz
+			if (hdr.flags & cframeFlagCFrame) == 0 {
+				gcMarkOnly(cur)
 			}
-			nWords := ptrData / ptrSz
+			rtAtomicXadd64(&gcCoroPreciseScans, 1)
+			nWords := desc.ptrData >> uint(gcCoroPtrShift)
 			if desc.bitmapLen > 0 {
-				maxWords := desc.bitmapLen * 8
+				maxWords := desc.bitmapLen << 3
 				if nWords > maxWords {
 					nWords = maxWords
 				}
@@ -548,18 +479,28 @@ func gcScanCoroFrameChain(root unsafe.Pointer) {
 				if nWords > 0 && (*desc.ptrBitmap&1) != 0 {
 					nextChild = hdr.child
 				}
-				for w := uintptr(1); w < nWords; w++ {
-					b := *(*byte)(unsafe.Add(unsafe.Pointer(desc.ptrBitmap), w>>3))
-					if (b & (byte(1) << byte(w&7))) != 0 {
-						p := *(*unsafe.Pointer)(unsafe.Add(cur, w*ptrSz))
-						if p != nil {
-							gcShade(p)
+				if rangeLen != 0 || soLen != 0 {
+					for w := uintptr(1); w < nWords; {
+						b := *(*byte)(unsafe.Add(unsafe.Pointer(desc.ptrBitmap), w>>3))
+						if b == 0 {
+							w += 8 - (w & 7)
+							continue
 						}
+						if (b & (byte(1) << byte(w&7))) != 0 {
+							p := *(*unsafe.Pointer)(unsafe.Add(cur, w*ptrSz))
+							if p != nil && (uint64(uintptr(p))-minAddr < rangeLen || uintptr(p)-soMin < soLen) {
+								gcShade(p)
+							}
+						}
+						w++
 					}
 				}
 			}
 		} else {
-			gcMarkOnly(cur)
+			if (hdr.flags & cframeFlagCFrame) == 0 {
+				gcMarkOnly(cur)
+			}
+			rtAtomicXadd64(&gcCoroFallbackScans, 1)
 			nextChild = hdr.child
 			if frameSz := gcFrameAllocSize(cur); frameSz > hdrSz {
 				gcShadeRangeWords(unsafe.Add(cur, hdrSz), frameSz-hdrSz)
@@ -571,6 +512,10 @@ func gcScanCoroFrameChain(root unsafe.Pointer) {
 
 //go:nosplit
 func gcScanAllRoots() {
+	// Ensure the O(1) coroutine frame descriptor hash table is materialized
+	// before scanning coroutine chains (no-op on steady-state GC cycles).
+	gcCoroDescEnsureHash()
+
 	// 0. Pre-register and sort all demand-tagged stack objects across every M,
 	//    goroutine, external thread, and nested callback stack before shading
 	//    any roots so cross-chain pointers always resolve via O(log n) lookup.
@@ -681,37 +626,43 @@ func gcScanAllRoots() {
 
 //go:nosplit
 func gcClearAllMarks() {
-	for sp := gcSmallSpans; sp != nil; sp = sp.allNext {
-		for w := uint8(0); w < sp.bitmapW; w++ {
-			sp.markBits[w] = 0
+	curIdx := gcSweepCurIdx(rtAtomicLoad32(&gcSweepGen))
+	for b := 0; b < gcNumBins; b++ {
+		for sp := gcSmallAll[curIdx][b]; sp != nil; sp = sp.allNext {
+			for w := uint8(0); w < sp.bitmapW; w++ {
+				sp.markBits[w] = 0
+			}
 		}
 	}
-	for sp := gcLargeSpans; sp != nil; sp = sp.allNext {
+	for sp := gcLargeAll[curIdx]; sp != nil; sp = sp.allNext {
 		sp.markBits[0] = 0
 	}
 }
 
 //go:nosplit
-func gcScanObjectSlot(sp *gcSpan, slot uint16) {
-	gcScanSpanObject(nil, sp, slot, false)
+func gcScanObjectSlot(sp *gcSpan, slot uint32) {
+	gcScanSpanObject(nil, sp, slot, false, nil)
 }
 
 //go:nosplit
 func gcRescanOverflow() {
-	for sp := gcSmallSpans; sp != nil; sp = sp.allNext {
-		if sp.noscan != 0 {
-			continue
-		}
-		for w := uint8(0); w < sp.bitmapW; w++ {
-			bits := sp.markBits[w]
-			for bits != 0 {
-				bit := gcTrailingZeros64(bits)
-				bits &^= uint64(1) << uint64(bit)
-				gcScanObjectSlot(sp, (uint16(w)<<6)+bit)
+	curIdx := gcSweepCurIdx(rtAtomicLoad32(&gcSweepGen))
+	for b := 0; b < gcNumBins; b++ {
+		for sp := gcSmallAll[curIdx][b]; sp != nil; sp = sp.allNext {
+			if sp.noscan != 0 {
+				continue
+			}
+			for w := uint8(0); w < sp.bitmapW; w++ {
+				bits := sp.markBits[w]
+				for bits != 0 {
+					bit := gcTrailingZeros64(bits)
+					bits &^= uint64(1) << uint64(bit)
+					gcScanObjectSlot(sp, uint32((uint16(w)<<6)+bit))
+				}
 			}
 		}
 	}
-	for sp := gcLargeSpans; sp != nil; sp = sp.allNext {
+	for sp := gcLargeAll[curIdx]; sp != nil; sp = sp.allNext {
 		if sp.noscan == 0 && (sp.markBits[0]&1) != 0 {
 			gcScanObjectSlot(sp, 0)
 		}

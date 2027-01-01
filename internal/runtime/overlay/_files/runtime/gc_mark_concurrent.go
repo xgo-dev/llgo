@@ -62,7 +62,7 @@ func gcHasPendingMarkWork() bool {
 	return rtAtomicLoadRelaxed32(&gcWorkFullCnt) != 0 || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0
 }
 
-// gcConcPrepareBeforeSTW1 pre-allocates workbuf and WB slabs outside STW.
+// gcConcPrepareBeforeSTW1 pre-allocates workbuf, WB slabs, and coro desc hash outside STW.
 //
 //go:noinline
 //go:nosplit
@@ -70,6 +70,7 @@ func gcHasPendingMarkWork() bool {
 func gcConcPrepareBeforeSTW1() {
 	gcWorkEnsurePrealloc()
 	gcWBEnsureAllMsPrealloc()
+	gcCoroDescEnsureHash()
 }
 
 // gcConcComputeAssistRatio computes fixed-point (scale 256) mutator assist ratio.
@@ -103,7 +104,10 @@ func gcConcComputeAssistRatio() uint64 {
 //go:nowritebarrierrec
 func gcConcSetupMarkSTW(self *mState, stw1Start int64, forced bool) *gcMarkChunk {
 	_ = self
-	gcClearAllMarks()
+	rtAtomicStore64(&gcCycleMarkedBytes, 0)
+	if rtAtomicXchg32(&gcMarksClean, 0) == 0 {
+		gcClearAllMarks()
+	}
 	gcMarkReset()
 	rtAtomicStore32(&gcMarkOverflowFlag, 0)
 	rtAtomicStore32(&gcConcWorkersActive, 0)
@@ -198,7 +202,7 @@ func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32,
 				gcWorkFlushLocal(mp)
 				return 0, false, true
 			}
-			if (rtAtomicLoadSeq32(&gcConcWorkersActive) == 0 || rtAtomicLoadRelaxed32(&gcMarkNewSpanCount) >= 256) &&
+			if rtAtomicLoadSeq32(&gcConcWorkersActive) == 0 &&
 				rtAtomicLoadSeq32(&gcWorkFullCnt) == 0 &&
 				rtAtomicLoadSeq32(&gcConcState) == gcConcMarking {
 				rtAtomicStoreSeq32(&gcConcTermWanted, 1)
@@ -218,6 +222,7 @@ func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32,
 	}
 
 	var scannedBytes uintptr
+	var localMarked uint64
 	var scannedObjs uint32
 	var curBuf *gcWorkBuf
 	drained := false
@@ -282,8 +287,12 @@ func gcConcScanSlice(mp *mState, curP *pState, maxBytes uintptr, maxObjs uint32,
 
 		curBuf.count--
 		e := *gcWorkEntryAt(curBuf, curBuf.count)
-		scannedBytes += gcMarkScanOne(mp, e.sp, uint16(e.slot))
+		scannedBytes += gcMarkScanOne(mp, e.sp, e.slot, &localMarked)
 		scannedObjs++
+	}
+
+	if localMarked > 0 {
+		rtAtomicXadd64(&gcCycleMarkedBytes, int64(localMarked))
 	}
 
 	// Unified cleanup exit: release curBuf and mp.gcWorkBuf and decrement
@@ -627,41 +636,16 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	gcMProfSweep()
 	sweepStart := osNanotime()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
-	deadList, scavList := gcSweepAll()
+	gcStartSweepSTW()
 	extraMarks := gcMarkDetachExtraChunks()
 	extraWorkSlabs := gcWorkTrimSlabsSTW()
 	allGPtr, allGOSB := rtAllGDetachOS()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseOff)
 	gcRecordSTW2Breakdown(rescanStart, drainStart, sweepStart, osNanotime())
-
 	forced := rtAtomicLoadRelaxed32(&gcConcCycleForced) != 0
 	gcRecordCycleEnd(forced)
 	rtAtomicXadd64(&gcConcCycles, 1)
-
-	stw2End := osNanotime()
-	var stw2Dur uint64
-	if stw2End > stw2Start {
-		stw2Dur = uint64(stw2End - stw2Start)
-		rtAtomicStore64(&gcConcLastSTW2Ns, stw2Dur)
-		rtAtomicXadd64(&gcConcTotalSTW2Ns, int64(stw2Dur))
-	}
-	var markWall uint64
-	if gcConcCycleStartNs > 0 && stw2End > gcConcCycleStartNs {
-		markWall = uint64(stw2End - gcConcCycleStartNs)
-		rtAtomicStore64(&gcConcLastMarkNs, markWall)
-	}
-	// Record CPU-equivalent GC time (STW1 + STW2 + background CPU fraction).
-	stw1Dur := rtAtomicLoad64(&gcConcLastSTW1Ns)
-	bgCPU := markWall >> 2
-	if rtNumProcs() <= 2 {
-		bgCPU = markWall >> 1
-	}
-	gcCPUNs := stw1Dur + stw2Dur + bgCPU
-	if markWall > 0 && gcCPUNs > markWall {
-		gcCPUNs = markWall
-	}
-	effStart := max(stw2End-int64(gcCPUNs), gcConcCycleStartNs)
-	gcLimiterRecordCycle(effStart, stw2End, gcNumCycles, forced)
+	gcRecordSTW2Timing(stw2Start, forced)
 	gcUpdateTrigger()
 
 	rtAtomicStore32(&gcConcTermWanted, 0)
@@ -678,16 +662,18 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	self.activePanic = prevPanic
 	rtAtomicStoreSeq32(&gcInProgress, 0)
 
-	// Return detached OS pages outside STW so automatic GCs proceed immediately.
+	// Return detached mark/index OS pages outside STW and wake a background
+	// sweep worker so concurrent sweeping proceeds smoothly after STW2.
 	if oldIdxBuf != nil && oldIdxBytes > 0 {
 		osFreePages(oldIdxBuf, oldIdxBytes)
 	}
 	gcMarkFreeDetachedChunks(extraMarks)
 	gcWorkFreeDetachedSlabs(extraWorkSlabs)
 	rtAllGFreeDetachedOS(allGPtr, allGOSB)
-	gcFreeDetachedSpansUnlocked(deadList)
-	gcScavengeDetachedSpansUnlocked(scavList)
 	rtAtomicXadd32(&gcScavengeInFlight, -1)
+	if gcHasPendingBgSweep() {
+		rtWakeP()
+	}
 	gcScheduleFinalizers()
 }
 

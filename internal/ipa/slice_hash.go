@@ -85,6 +85,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	writeBool(facts.ReachableInit)
 	writeBool(facts.InitPure)
 	writeBool(facts.KeepAllSafeStd)
+	writeBool(facts.MaySuspend)
 	var n [4]byte
 	binary.LittleEndian.PutUint32(n[:], uint32(len(facts.PrunedInitStmts)))
 	h.Write(n[:])
@@ -728,19 +729,19 @@ func NewFactsFromSummariesWithOptions(summaries []*goir.RawSummary, opts PlanOpt
 		if s == nil {
 			continue
 		}
+		pk := pf.packages[s.PkgPath]
+		pk.MaySuspend = pf.computePkgMaySuspend(s)
+		pf.packages[s.PkgPath] = pk
 		pf.pkgSliceHash[s.PkgPath] = pf.ComputeSliceHash(s, opts.BuildConfigSalt)
 	}
 	return pf
 }
 
-// Analyze runs the Stage 3 pure-metadata whole-program fixed-point over frozen
-// L2 RawSummary slices (zero IR mutation), solving reachability, closed-world
-// RTA and factory-return devirtualization, transitive MaySuspend/MaySafepoint
-// and IsPureLeaf closures, closed-world interface-slot EscapeSummary lattice
-// meets (publishing Stage 2 local summaries for reachable functions), inline
-// candidate publication, initializer pruning, runtime capability aggregation,
-// and per-package SliceHash assumption digests.
-// Functions with HasIndirectCall == true (unknown function-value targets) conservatively
+// Analyze runs the whole-program fixed-point over frozen RawSummary slices
+// (zero IR mutation), solving reachability, RTA/factory devirtualization,
+// transitive MaySuspend/MaySafepoint and IsPureLeaf closures, interface-slot
+// EscapeSummary meets, inline candidates, init pruning, runtime capabilities,
+// and per-package SliceHash digests. Unknown indirect calls conservatively
 // propagate MaySafepoint = true and MaySuspend = true.
 func Analyze(summaries []*goir.RawSummary, opts PlanOptions) *ProgramFacts {
 	return runAnalyze(summaries, opts)

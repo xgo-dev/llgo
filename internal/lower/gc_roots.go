@@ -1,18 +1,66 @@
 package lower
 
 import (
+	"cmp"
 	"encoding/binary"
+	"slices"
 	"strconv"
 
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 )
 
 // GCRootRegisterSym returns the canonical symbol name of the package global GC
-// root registration helper emitted by Stage 6 when HasGlobalGCRoots(pkg) holds.
+// root registration helper emitted by lowering when HasGlobalGCRoots(pkg) holds.
 func GCRootRegisterSym(pkgPath string) string {
 	return pkgPath + ".$registerGCRoots"
+}
+
+// CoroDescRegisterSym returns the canonical symbol name of the package coroutine
+// frame pointer-bitmap descriptor registration helper.
+func CoroDescRegisterSym(pkgPath string) string {
+	return pkgPath + ".$registerCoroDescs"
+}
+
+// PkgMayHaveCoroDescs reports whether rawSum contains at least one reachable
+// defined function that may suspend and therefore may emit lowered coroutine
+// frame pointer-bitmap descriptors.
+func PkgMayHaveCoroDescs(rawSum *goir.RawSummary, facts *ipa.ProgramFacts) bool {
+	if rawSum == nil || facts == nil {
+		return false
+	}
+	isRuntime := rawSum.PkgPath == "runtime"
+	for i := range rawSum.Funcs {
+		fs := &rawSum.Funcs[i]
+		if fs.IsDecl || fs.Sym == "" || (isRuntime && fs.IsNoSplit) {
+			continue
+		}
+		ff := facts.Func(fs.Sym)
+		if ff.Reachable() && ff.MaySuspend() {
+			return true
+		}
+	}
+	return false
+}
+
+func pkgMayHaveCoroDescsFromPkg(pkg *goir.Package, facts *ipa.ProgramFacts) bool {
+	if pkg == nil || facts == nil {
+		return false
+	}
+	isRuntime := pkg.PkgPath() == "runtime"
+	for i := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(i)
+		if !fn.Valid() || !fn.IsDefined() || (isRuntime && fn.IsNoSplit()) {
+			continue
+		}
+		ff := facts.Func(fn.Sym())
+		if ff.Reachable() && ff.MaySuspend() {
+			return true
+		}
+	}
+	return false
 }
 
 func isGCTrackedGlobal(pkg *goir.Package, g goir.Global) bool {
@@ -325,6 +373,199 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 		nodePtr := fn.AddValue(b0, lir.OpSymAddr, tl.ptrT, 0, nodeSym)
 		callID := fn.AddValue(b0, lir.OpCall, tl.voidT, int64(lir.CCGo), regRtSym, nodePtr)
 		fn.Value(callID).AddFlags(lir.FlagNoUnwind)
+		fn.SetBlock(b0, lir.BlockRet, nil, nil)
+	}
+	return nil
+}
+
+// emitCoroFrameDescs emits a shared packed bitmap blob (`<pkg>.$gcCoroBitmaps`),
+// a package-qualified shard-co-located 6-word intrusive descriptor node
+// (`<pkg>.$<idx>$gcCoroNode`) and companion helper (`<pkg>.$<idx>$gcCoroReg`
+// with OwnerSym=<resumeSym>) for each lowered coroutine resume function, and a
+// package startup helper `<pkg>.$registerCoroDescs()` calling each helper.
+// Package-qualifying the helper and node symbols prevents cross-package linker
+// collisions when LinkOnceODR generics or promoted wrappers emit identical
+// `$resume` names in multiple packages, while OwnerSym co-location keeps every
+// `$resume` symbol LinkInternal across CGU sharding.
+func emitCoroFrameDescs(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typeLowerer, caps gc.GCModeCaps, facts *ipa.ProgramFacts) error {
+	if !caps.NeedsShadowRoots || pkg == nil {
+		return nil
+	}
+
+	type descItem struct {
+		resumeSym string
+		ptrData   int64
+		bitmapOff int64
+		bitmapLen int64
+	}
+	var items []descItem
+	var bitmapBlob []byte
+	seenResume := make(map[string]bool)
+
+	for _, origSym := range pkg.CoroFrameSyms() {
+		meta, ok := pkg.CoroFrameMeta(origSym)
+		if !ok || meta.ResumeSym == "" || meta.PtrData <= 0 || len(meta.PtrBitmap) == 0 {
+			continue
+		}
+		if seenResume[meta.ResumeSym] {
+			continue
+		}
+		rf := cgu.Func(meta.ResumeSym)
+		if rf == nil || rf.NumBlocks() == 0 {
+			continue
+		}
+		seenResume[meta.ResumeSym] = true
+		off := int64(len(bitmapBlob))
+		bitmapBlob = append(bitmapBlob, meta.PtrBitmap...)
+		items = append(items, descItem{
+			resumeSym: meta.ResumeSym,
+			ptrData:   meta.PtrData,
+			bitmapOff: off,
+			bitmapLen: int64(len(meta.PtrBitmap)),
+		})
+	}
+
+	regFnSym := CoroDescRegisterSym(pkg.PkgPath())
+	if len(items) == 0 {
+		if pkgMayHaveCoroDescsFromPkg(pkg, facts) && !pl.seenFuncs[regFnSym] {
+			pl.seenFuncs[regFnSym] = true
+			vis := lir.VisDefault
+			if pl.opts.HideInternalSymbols {
+				vis = lir.VisHidden
+			}
+			fn := cgu.AddFunc(lir.FuncSpec{
+				Sym:     regFnSym,
+				Sig:     lir.FuncSig{CallConv: lir.CCGo},
+				Linkage: lir.LinkExternal,
+				Vis:     vis,
+				Attr:    lir.AttrNoUnwind | lir.AttrCold,
+				Section: lir.SectionAttr{Kind: 1},
+			})
+			b0 := fn.AddBlock()
+			fn.SetBlock(b0, lir.BlockRet, nil, nil)
+		}
+		return nil
+	}
+
+	ws := pkg.WordSize()
+	putWord := func(dst []byte, v uint64) {
+		if ws == 8 {
+			binary.LittleEndian.PutUint64(dst, v)
+		} else {
+			binary.LittleEndian.PutUint32(dst, uint32(v))
+		}
+	}
+
+	goPtrMemT := tl.goPtrMemT
+	goPtrAlign := tl.tm.GoPtrAlign
+
+	bitmapsSym := pkg.PkgPath() + ".$gcCoroBitmaps"
+	pl.seenGlobals[bitmapsSym] = true
+	bitmapsT := cgu.AddArrayType(tl.i8T, int64(len(bitmapBlob)))
+	cgu.Globals = append(cgu.Globals, lir.Global{
+		Sym:     bitmapsSym,
+		TypeID:  bitmapsT,
+		Linkage: lir.LinkInternal,
+		Vis:     lir.VisHidden,
+		Const:   true,
+		Align:   1,
+		Data:    bitmapBlob,
+	})
+
+	const regRtSym = "runtime.gcRegisterCoroDescNode"
+	if !pl.seenFuncs[regRtSym] {
+		pl.seenFuncs[regRtSym] = true
+		cgu.AddFunc(lir.FuncSpec{
+			Sym: regRtSym,
+			Sig: lir.FuncSig{
+				CallConv: lir.CCGo,
+				Params:   []lir.ParamSpec{{TypeID: tl.ptrT}},
+			},
+			Linkage: lir.LinkExternal,
+		})
+	}
+
+	slices.SortFunc(items, func(a, b descItem) int {
+		return cmp.Compare(a.resumeSym, b.resumeSym)
+	})
+	// runtime.gcCoroDescNode = struct {
+	//   next *gcCoroDescNode; registered uintptr;
+	//   resumePC uintptr; ptrData uintptr; ptrBitmap *byte; bitmapLen uintptr
+	// }
+	nodeSize := 6 * ws
+	nodeT := cgu.AddStructType(nodeSize, goPtrAlign, false, goPtrMemT, tl.wordT, goPtrMemT, tl.wordT, goPtrMemT, tl.wordT)
+	helperSyms := make([]string, 0, len(items))
+	pkgPrefix := pkg.PkgPath() + ".$"
+	for idx, it := range items {
+		idStr := strconv.Itoa(idx)
+		nodeSym := pkgPrefix + idStr + "$gcCoroNode"
+		pl.seenGlobals[nodeSym] = true
+		nodeData := make([]byte, nodeSize)
+		putWord(nodeData[3*ws:4*ws], uint64(it.ptrData))
+		putWord(nodeData[5*ws:6*ws], uint64(it.bitmapLen))
+		cgu.Globals = append(cgu.Globals, lir.Global{
+			Sym:     nodeSym,
+			TypeID:  nodeT,
+			Linkage: lir.LinkInternal,
+			Vis:     lir.VisHidden,
+			Const:   false,
+			Align:   int32(goPtrAlign),
+			Data:    nodeData,
+			Relocs: []lir.Reloc{
+				{
+					Offset: 2 * ws,
+					Sym:    it.resumeSym,
+					Kind:   lir.RelocAbsFuncPtr,
+				},
+				{
+					Offset: 4 * ws,
+					Sym:    bitmapsSym,
+					Addend: it.bitmapOff,
+					Kind:   lir.RelocAbsPtr,
+				},
+			},
+		})
+
+		helperSym := pkgPrefix + idStr + "$gcCoroReg"
+		if !pl.seenFuncs[helperSym] {
+			pl.seenFuncs[helperSym] = true
+			hfn := cgu.AddFunc(lir.FuncSpec{
+				Sym:      helperSym,
+				OwnerSym: it.resumeSym,
+				Sig:      lir.FuncSig{CallConv: lir.CCGo},
+				Linkage:  lir.LinkInternal,
+				Vis:      lir.VisHidden,
+				Attr:     lir.AttrNoUnwind | lir.AttrCold,
+				Section:  lir.SectionAttr{Kind: 1},
+			})
+			hb := hfn.AddBlock()
+			nodePtr := hfn.AddValue(hb, lir.OpSymAddr, tl.ptrT, 0, nodeSym)
+			callID := hfn.AddValue(hb, lir.OpCall, tl.voidT, int64(lir.CCGo), regRtSym, nodePtr)
+			hfn.Value(callID).AddFlags(lir.FlagNoUnwind)
+			hfn.SetBlock(hb, lir.BlockRet, nil, nil)
+		}
+		helperSyms = append(helperSyms, helperSym)
+	}
+
+	if !pl.seenFuncs[regFnSym] {
+		pl.seenFuncs[regFnSym] = true
+		vis := lir.VisDefault
+		if pl.opts.HideInternalSymbols {
+			vis = lir.VisHidden
+		}
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     regFnSym,
+			Sig:     lir.FuncSig{CallConv: lir.CCGo},
+			Linkage: lir.LinkExternal,
+			Vis:     vis,
+			Attr:    lir.AttrNoUnwind | lir.AttrCold,
+			Section: lir.SectionAttr{Kind: 1},
+		})
+		b0 := fn.AddBlock()
+		for _, helperSym := range helperSyms {
+			callID := fn.AddValue(b0, lir.OpCall, tl.voidT, int64(lir.CCGo), helperSym)
+			fn.Value(callID).AddFlags(lir.FlagNoUnwind)
+		}
 		fn.SetBlock(b0, lir.BlockRet, nil, nil)
 	}
 	return nil
