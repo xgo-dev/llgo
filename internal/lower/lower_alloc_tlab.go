@@ -106,7 +106,8 @@ func (fl *funcLowerer) emitInlineTLABBump(v goir.Value, allocT goir.Type, noscan
 	curOff := gc.TLABCurOffset(bin, fl.tl.addrSize)
 	endOff := gc.TLABEndOffset(bin, fl.tl.addrSize)
 
-	if !fl.pl.seenGlobals["runtime.MemProfileRate"] {
+	needMProfGuard := !fl.pl.opts.DisableMemProfile
+	if needMProfGuard && !fl.pl.seenGlobals["runtime.MemProfileRate"] {
 		vis := lir.VisDefault
 		if fl.pl.opts.HideInternalSymbols && !fl.pl.opts.Target.IsWindows() {
 			vis = lir.VisHidden
@@ -127,23 +128,24 @@ func (fl *funcLowerer) emitInlineTLABBump(v goir.Value, allocT goir.Type, noscan
 	bSlow := fl.lirFn.AddBlock()
 	bMerge := fl.lirFn.AddBlock()
 
-	// Entry guard: load gTLS.mcache and runtime.MemProfileRate in parallel;
-	// bypass inline TLAB if mcache == nil or direct MemProfile sampling is active.
+	// Entry guard: load gTLS.mcache (and runtime.MemProfileRate when MemProfile
+	// is not pruned); bypass inline TLAB if mcache == nil or direct sampling is active.
 	tlsVal := fl.emitTLSLoad(bEntry)
 	mcacheSlot := fl.lirFn.AddValue(bEntry, lir.OpFieldPtr, fl.tl.ptrT, tlsLayout.MCacheOffset, "tls.mcache", tlsVal)
 	fl.lirFn.Value(mcacheSlot).AddFlags(lir.FlagInBounds)
 	tlab := fl.lirFn.AddValue(bEntry, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", mcacheSlot)
 	nullP := fl.lirFn.AddValue(bEntry, lir.OpConstNull, fl.tl.ptrT, 0, "")
-	tlabNull := fl.lirFn.AddValue(bEntry, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", tlab, nullP)
+	skipFast := fl.lirFn.AddValue(bEntry, lir.OpICmp, fl.tl.i1T, lir.ICmpEQ, "", tlab, nullP)
 
-	mprofAddr := fl.lirFn.AddValue(bEntry, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.MemProfileRate")
-	mprofRate := fl.lirFn.AddValue(bEntry, lir.OpLoad, fl.tl.wordT, fl.tl.wordAlign, "", mprofAddr)
-	c1 := fl.lirFn.AddValue(bEntry, lir.OpConstInt, fl.tl.wordT, 1, "")
-	rateSub1 := fl.lirFn.AddValue(bEntry, lir.OpISub, fl.tl.wordT, 0, "", mprofRate, c1)
-	cDirectMax := fl.lirFn.AddValue(bEntry, lir.OpConstInt, fl.tl.wordT, gc.TLABMemProfileDirectMaxRate, "")
-	mprofDirect := fl.lirFn.AddValue(bEntry, lir.OpICmp, fl.tl.i1T, lir.ICmpULT, "", rateSub1, cDirectMax)
-
-	skipFast := fl.lirFn.AddValue(bEntry, lir.OpOr, fl.tl.i1T, 0, "", tlabNull, mprofDirect)
+	if needMProfGuard {
+		mprofAddr := fl.lirFn.AddValue(bEntry, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.MemProfileRate")
+		mprofRate := fl.lirFn.AddValue(bEntry, lir.OpLoad, fl.tl.wordT, fl.tl.wordAlign, "", mprofAddr)
+		c1 := fl.lirFn.AddValue(bEntry, lir.OpConstInt, fl.tl.wordT, 1, "")
+		rateSub1 := fl.lirFn.AddValue(bEntry, lir.OpISub, fl.tl.wordT, 0, "", mprofRate, c1)
+		cDirectMax := fl.lirFn.AddValue(bEntry, lir.OpConstInt, fl.tl.wordT, gc.TLABMemProfileDirectMaxRate, "")
+		mprofDirect := fl.lirFn.AddValue(bEntry, lir.OpICmp, fl.tl.i1T, lir.ICmpULT, "", rateSub1, cDirectMax)
+		skipFast = fl.lirFn.AddValue(bEntry, lir.OpOr, fl.tl.i1T, 0, "", skipFast, mprofDirect)
+	}
 	cFalse := fl.lirFn.AddValue(bEntry, lir.OpConstInt, fl.tl.i1T, 0, "")
 	unlikelySkip := fl.lirFn.AddValue(bEntry, lir.OpLLVMIntrinsic, fl.tl.i1T, 0, "llvm.expect.i1", skipFast, cFalse)
 	fl.lirFn.SetBlock(bEntry, lir.BlockIf, []ssa.ValueID{unlikelySkip}, []ssa.BlockID{bSlow, bCheck})

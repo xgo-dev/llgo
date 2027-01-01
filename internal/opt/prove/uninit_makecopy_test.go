@@ -110,6 +110,20 @@ func TestProveUninitMakeCopy(t *testing.T) {
 		p.AddFunc(fb)
 	}
 
+	// Guard 4: duplicate OpSelectN[0] projection of mk must block FlagNoZero.
+	{
+		sig := p.AddFuncType([]goir.TypeID{byteSliceT}, []goir.TypeID{byteSliceT}, directive.CallConvGo, false)
+		fb := p.NewFuncBuilder("example.com/uninitmc.GuardDupSelectN", sig)
+		b0 := fb.NewBlock()
+		src := fb.Param(0)
+		n := b0.AddOp(goir.OpSliceLen, intT, ssa.NoValue, 0, 0, 0, src)
+		mk, m1 := b0.AddMemOp(goir.OpSliceMake, fb.InitMem(), 0, 0, byteSliceT, []goir.TypeID{byteSliceT}, n.ID(), n.ID())
+		_ = b0.AddOp(goir.OpSelectN, byteSliceT, ssa.NoValue, 0, 0, 0, mk[0].ArgID(0))
+		_, _ = b0.AddMemOp(goir.OpSliceCopy, m1.ID(), 0, 0, 0, []goir.TypeID{intT}, mk[0].ID(), src)
+		b0.Set(goir.Ret(mk[0].ID()))
+		p.AddFunc(fb)
+	}
+
 	if err := p.Verify(); err != nil {
 		t.Fatalf("Verify: %v", err)
 	}
@@ -129,6 +143,7 @@ func TestProveUninitMakeCopy(t *testing.T) {
 		{"example.com/uninitmc.GuardExtraCap", false},
 		{"example.com/uninitmc.GuardInterveningStore", false},
 		{"example.com/uninitmc.GuardPointerElem", false},
+		{"example.com/uninitmc.GuardDupSelectN", false},
 	} {
 		fn := p.Func(tc.sym)
 		if !fn.Valid() {

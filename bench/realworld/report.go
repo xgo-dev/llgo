@@ -196,7 +196,7 @@ func writeWebSection(b *strings.Builder, w *WebResult) {
 }
 
 func writeComputeSection(b *strings.Builder, cases []ComputeCaseResult) {
-	b.WriteString("## Dimension 2: Compute and C/C++ FFI Interop\n\n")
+	b.WriteString("## Dimension 2: Compute and C FFI Interop\n\n")
 	b.WriteString("Lower is better (`<1.00x` means LLGo is faster; `1.00x` means parity). All three toolchains produce identical verified checksums.\n\n")
 	b.WriteString("| Benchmark | Unit | Go (Median; IQR; min..max) | LLGo -O3 (Median; IQR; min..max) | Clang -O3 (Median; IQR; min..max) | LLGo / Go | LLGo / Clang |\n")
 	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: |\n")

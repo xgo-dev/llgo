@@ -11,9 +11,9 @@ isolated temporary caches, and deterministic output verification.
      render + 8 concurrent workers (2,000 measured requests after 200 warmup).
    - Reports throughput (`req/s`), average latency (`us/req`), P99 latency
      (`us`), process `MaxRSS`, and stripped `-O2` binary size.
-2. **Dim 2 (`compute`) -- Compute and C/C++ FFI Interop (Go vs LLGo `-O3` vs Clang `-O3`)**
+2. **Dim 2 (`compute`) -- Compute and C FFI Interop (Go vs LLGo `-O3` vs Clang `-O3`)**
    - Pure compute: `nbody`, `bsearch_1m`, `fib`.
-   - C/C++ interop: `ffi_call_nonblocking` (`#cgo nocallback`) and
+   - C interop: `ffi_call_nonblocking` (`#cgo nocallback`) and
      `export_callback` (pure-leaf `//export` C->Go callback).
    - Verifies identical checksums across all three toolchains; compiles Clang
      FFI/callback helper translation units separately without LTO to preserve
@@ -59,5 +59,7 @@ go test -count=1 ./bench/realworld/...
   `[A, B, C, C, B, A]` schedules repeated for `--rounds` rounds (`2 * rounds`
   samples per target), canceling linear thermal and load drift.
 - **Robust statistics**: Reports median, IQR (`Q3 - Q1`), and `min..max`.
-- **Isolated temp caches**: Every run uses dedicated temporary `GOCACHE` and
-  `LLGO_CACHE` directories and leaves zero files in the repository tree.
+- **Isolated temp caches**: Every measured benchmark build uses dedicated
+  temporary `GOCACHE` and `LLGO_CACHE` directories and leaves zero files in the
+  repository tree (auto-building `./cmd/llgo` when `--llgo` is omitted reuses
+  the caller's Go build cache into a temp output binary).

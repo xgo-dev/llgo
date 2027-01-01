@@ -123,12 +123,16 @@ func tryMarkUninitMakeCopy(
 		return
 	}
 
-	// Verify zero intervening uses of dst/mk (other than mk's own tuple
-	// projections) and zero intervening stores, calls, allocations, or safepoints.
+	// Verify zero intervening uses of dst/mk (other than dstVal itself and mk's
+	// trailing memory projection) and zero intervening stores, calls,
+	// allocations, or safepoints.
 	for k := mkIdx + 1; k < cpIdx; k++ {
 		iv := b.Value(k)
 		if iv.Op() == goir.OpSelectN && iv.NumArgs() == 1 && iv.ArgID(0) == mk.ID() {
-			continue
+			if iv.ID() == dstID || (iv.IsMemory() && iv.AuxInt() == 1) {
+				continue
+			}
+			return
 		}
 		for ai := range iv.NumArgs() {
 			aid := iv.ArgID(ai)

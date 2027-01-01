@@ -114,10 +114,11 @@ type Driver struct {
 	clangPath        string
 	shardOpts        lir.ShardOptions
 
-	tcMu       sync.Mutex
-	goTC       *toolchain.GoToolchain
-	nativeByID map[string]*toolchain.NativeToolchain
-	defaultTgt *target.Spec
+	tcMu           sync.Mutex
+	goTC           *toolchain.GoToolchain
+	nativeByID     map[string]*toolchain.NativeToolchain
+	nativeInFlight map[string]*nativeTCFlight
+	defaultTgt     *target.Spec
 
 	overlayMu   sync.Mutex
 	overlayMaps map[string]cachedOverlay

@@ -126,6 +126,7 @@ func (d *Driver) lowerPackageToCGU(
 	lowerOpts.OptimizeSize = pkgOptSize
 	lowerOpts.MinSize = cfg.OptLevel == build.OptOz && !pkgGC.DisableOpt && pkgPath != "runtime"
 	lowerOpts.Sanitizer = cfg.SanitizerEnabled()
+	lowerOpts.DisableMemProfile = prep.memProfilePruned
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	lowerOpts.InlineRuntimeHooks = !pkgOptO0 && !pkgGC.DisableInline && !rtHooksDisabled
 	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||

@@ -114,6 +114,7 @@ type preparedBuild struct {
 	diags              []diag.Diagnostic
 	cguRequiresRuntime bool
 	cguRuntimeReq      uint8
+	memProfilePruned   bool
 	earlyRT            *deferredRuntimeCoordinator
 	diskWriter         *asyncDiskWriter
 	gcDepIdxOnce       sync.Once

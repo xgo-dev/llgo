@@ -282,14 +282,39 @@ func (d *Driver) syncRuntimeMemProfileVariantAndIPA(
 	trace *traceRecorder,
 ) error {
 	wantDisableMProf := shouldPruneRuntimeMemProfile(cfg, spec, prep.facts)
+	runtimeIsPruned := func() bool {
+		if !wantDisableMProf {
+			return false
+		}
+		origRTNode := prep.nodeByPkg["runtime"]
+		if origRTNode == nil {
+			// Freestanding synthetic runtime units (pprof_mprof_stub.go) always
+			// disable MemProfile sampling.
+			return true
+		}
+		if prep.goTC == nil || prep.goTC.GOROOT == "" {
+			return false
+		}
+		rtOverlayDir := filepath.Clean(filepath.Join(prep.goTC.GOROOT, "src", "runtime"))
+		userOv := prep.userOverlay
+		if userOv == nil {
+			userOv = cfg.Overlay
+		}
+		return !userOverlayTouchesDir(userOv, rtOverlayDir, origRTNode.Dir)
+	}
 	if wantDisableMProf == currentDisableMProf {
+		prep.memProfilePruned = runtimeIsPruned()
 		return nil
 	}
 	changed, err := d.switchRuntimeMemProfileVariant(
 		ctx, cfg, spec, prep, diskCache, effectiveTags, wantDisableMProf, trace,
 	)
-	if err != nil || !changed || wantDisableMProf {
+	if err != nil {
 		return err
+	}
+	prep.memProfilePruned = runtimeIsPruned()
+	if !changed || wantDisableMProf {
+		return nil
 	}
 	// Switched pruned -> full MemProfile runtime: rerun Stage 3 IPA against
 	// the full runtime RawSummary so ProgramFacts reflects gcMProf* reachability.

@@ -173,8 +173,44 @@ func TestInlineTLABBumpEmissionAndCoreGates(t *testing.T) {
 		})
 	}
 
-	// Core safety gates: sanitizer, -Oz, package runtime, and freestanding wasm.
+	// MemProfile-pruned closed-world executable mode elides the runtime.MemProfileRate guard.
 	linSpec, _ := target.Resolve("linux", "amd64", "")
+	t.Run("MemProfilePrunedElidesRateGuard", func(t *testing.T) {
+		cgu, err := lower.Run(pkg, nil, lower.Options{
+			Target:              linSpec,
+			GCCaps:              gc.ProfilePrecise.Caps(),
+			InlineRuntimeHooks:  true,
+			HideInternalSymbols: true,
+			DisableMemProfile:   true,
+		})
+		if err != nil {
+			t.Fatalf("lower.Run(DisableMemProfile): %v", err)
+		}
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("cgu.Verify: %v", err)
+		}
+		ir, err := llvm.EmitIR(cgu, backend.Options{Target: linSpec, OptLevel: backend.OptO2, EmitIR: true})
+		if err != nil {
+			t.Fatalf("llvm.EmitIR: %v", err)
+		}
+		fn32IR := llvm.ExtractFuncIR(ir, "example.com/tlabtest.Alloc32Scan")
+		for _, want := range []string{
+			"swiftself",
+			fmt.Sprintf("i64 %d", tlsOff),
+			fmt.Sprintf("i64 %d", gc.TLABCurOffset(bin32, 8)),
+			fmt.Sprintf("i64 %d", gc.TLABEndOffset(bin32, 8)),
+			"__llgo.pm.gcAlloc",
+		} {
+			if !strings.Contains(fn32IR, want) {
+				t.Errorf("pruned Alloc32Scan LLVM IR missing %q", want)
+			}
+		}
+		if strings.Contains(fn32IR, "runtime.MemProfileRate") || strings.Contains(ir, "runtime.MemProfileRate") {
+			t.Fatalf("DisableMemProfile=true unexpectedly emitted runtime.MemProfileRate guard:\n%s", fn32IR)
+		}
+	})
+
+	// Core safety gates: sanitizer, -Oz, package runtime, and freestanding wasm.
 	wasmSpec, _ := target.Resolve("wasip1", "wasm", "")
 	for _, g := range []struct {
 		name string

@@ -292,7 +292,7 @@ func TestReportJSONAndMarkdownFormatting(t *testing.T) {
 		"go version go1.27.4 darwin/arm64",
 		"Homebrew clang version 23.1.7",
 		"Dimension 1: Real Web / JSON / Template Service",
-		"Dimension 2: Compute and C/C++ FFI Interop",
+		"Dimension 2: Compute and C FFI Interop",
 		"Dimension 3: Binary Size Spectrum (Stripped)",
 		"Section Breakdown (Mach-O / ELF)",
 		"Dimension 4: Build Speed (Isolated Caches)",
@@ -316,6 +316,9 @@ func TestReportJSONAndMarkdownFormatting(t *testing.T) {
 }
 
 func TestBenchmarkFixturesCompileAndSmoke(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping realworld fixture smoke in -short mode")
+	}
 	if runtime.GOOS == "js" || runtime.GOOS == "wasip1" {
 		t.Skip("skipping host fixture compilation on wasm")
 	}

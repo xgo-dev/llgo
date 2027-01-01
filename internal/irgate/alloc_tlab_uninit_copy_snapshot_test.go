@@ -205,9 +205,10 @@ func TestAllocTLABAndUninitMakeCopySnapshotGate(t *testing.T) {
 			strings.Contains(fn.raw, "icmp ult") &&
 			strings.Contains(fn.raw, "store ptr") &&
 			strings.Contains(fn.raw, "preserve_mostcc") &&
+			!strings.Contains(fn.raw, "runtime.MemProfileRate") &&
 			slices.Contains(fn.calls, pmSym) &&
 			!slices.Contains(fn.calls, directSym)
-		add(id, ok, fnName+" must emit inline %tls->mcache TLAB bump + cold "+pmSym)
+		add(id, ok, fnName+" must emit pruned inline %tls->mcache TLAB bump (no MemProfileRate load) + cold "+pmSym)
 	}
 	checkInlineTLAB("alloc_tlab:inline_32B_scan", "main.ShowcaseTLABAlloc32Scan", bin32, "__llgo.pm.gcAlloc", "runtime.gcAlloc")
 	checkInlineTLAB("alloc_tlab:inline_64B_noscan", "main.ShowcaseTLABAlloc64NoScan", bin64, "__llgo.pm.gcAllocNoScan", "runtime.gcAllocNoScan")

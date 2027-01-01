@@ -63,6 +63,12 @@ func (d *Driver) resolveGoToolchain(cfg build.Config) (*toolchain.GoToolchain, e
 	return goTC, nil
 }
 
+type nativeTCFlight struct {
+	done chan struct{}
+	nt   *toolchain.NativeToolchain
+	err  error
+}
+
 func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cacheDir string) (*toolchain.NativeToolchain, error) {
 	var partialOverlay *toolchain.NativeToolchain
 	if cfg.Toolchain != nil && cfg.Toolchain.Native != nil {
@@ -101,7 +107,37 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 		d.tcMu.Unlock()
 		return mergeOverlay(nt), nil
 	}
+	if fl, ok := d.nativeInFlight[key]; ok {
+		d.tcMu.Unlock()
+		<-fl.done
+		return mergeOverlay(fl.nt), fl.err
+	}
+	fl := &nativeTCFlight{done: make(chan struct{})}
+	if d.nativeInFlight == nil {
+		d.nativeInFlight = make(map[string]*nativeTCFlight)
+	}
+	d.nativeInFlight[key] = fl
 	d.tcMu.Unlock()
+
+	var (
+		nt        *toolchain.NativeToolchain
+		err       error
+		cacheable bool
+	)
+	defer func() {
+		d.tcMu.Lock()
+		if err == nil && cacheable {
+			if d.nativeByID == nil {
+				d.nativeByID = make(map[string]*toolchain.NativeToolchain)
+			}
+			d.nativeByID[key] = nt
+		}
+		delete(d.nativeInFlight, key)
+		fl.nt = nt
+		fl.err = err
+		close(fl.done)
+		d.tcMu.Unlock()
+	}()
 
 	clangAnchor := d.clangPath
 	if clangAnchor == "" {
@@ -109,7 +145,7 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 			clangAnchor = strings.TrimSpace(cl.ClangPath())
 		}
 	}
-	nt, err := toolchain.ResolveNative(toolchain.NativeOptions{
+	nt, err = toolchain.ResolveNative(toolchain.NativeOptions{
 		Target:   spec,
 		Clang:    clangAnchor,
 		CacheDir: cleanCacheDir,
@@ -144,15 +180,14 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 						fallback.Linker = lld
 					}
 				}
-				return mergeOverlay(fallback), nil
+				nt, err = fallback, nil
+				return mergeOverlay(nt), nil
 			}
 		}
 		return nil, err
 	}
 
-	d.tcMu.Lock()
-	d.nativeByID[key] = nt
-	d.tcMu.Unlock()
+	cacheable = true
 	return mergeOverlay(nt), nil
 }
 
