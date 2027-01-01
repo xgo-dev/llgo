@@ -54,23 +54,39 @@ func isDiscardableRTTIGlobal(g *lir.Global, cguID string) bool {
 	return strings.HasPrefix(sym, "rtti.") || strings.HasPrefix(sym, "go:itab.")
 }
 
+const (
+	cguRTReqStartup    uint8 = 1 << 0
+	cguRTReqMinimalIO  uint8 = 1 << 1
+	cguRTReqPrintFloat uint8 = 1 << 2
+	cguRTReqAll        uint8 = cguRTReqStartup | cguRTReqMinimalIO | cguRTReqPrintFloat
+)
+
+func isMinimalPrintFloatSym(sym string) bool {
+	return strings.HasPrefix(sym, "runtime.printfloat") ||
+		strings.HasPrefix(sym, "runtime.printcomplex")
+}
+
 func requiresRuntimeSym(sym string) bool {
-	if sym == "runtime.gTLS" {
+	if sym == "runtime.gTLS" || sym == "__llgo_cfence_safe_token" {
 		return true
 	}
 	return strings.HasPrefix(sym, "runtime.") && !isMinimalFreestandingRuntimeSym(sym)
 }
 
-// cguRequiresRuntimeStartup reports whether any executable/reachable function
-// or live global in a non-runtime CGU references runtime.gTLS (including
-// non-passthrough reads/writes of the rewritten swiftself TLS parameter) or
-// invokes a runtime symbol outside the minimal freestanding print/exit hooks.
+// analyzeCGURuntimeReq classifies the runtime symbols required by any
+// executable/reachable function or live global in a non-runtime CGU:
+//   - cguRTReqStartup: non-passthrough swiftself TLS, runtime.gTLS, any
+//     non-minimal runtime.* symbol, __llgo_cfence_safe_token, or a bodyless
+//     own-package CCGo linkname declaration satisfied by runtime.
+//   - cguRTReqMinimalIO: minimal freestanding print/stdout/exit hooks.
+//   - cguRTReqPrintFloat: float/complex builtin print helpers (print_float.go).
+//
 // Unreferenced compiler-synthesized LinkOnceODR RTTI helpers are ignored unless
 // transitively reachable from an executable root or live global, while real
 // user packages (even modules named rtti.*) are always preserved as roots.
-func cguRequiresRuntimeStartup(cgu *lir.CGU) bool {
+func analyzeCGURuntimeReq(cgu *lir.CGU) uint8 {
 	if cgu == nil {
-		return false
+		return 0
 	}
 	allFuncs := make(map[string]*lir.Func, len(cgu.Funcs))
 	funcBySym := make(map[string]*lir.Func, len(cgu.Funcs))
@@ -127,21 +143,46 @@ func cguRequiresRuntimeStartup(cgu *lir.CGU) bool {
 		}
 	}
 
+	var req uint8
+	noteSym := func(sym string) {
+		if sym == "" {
+			return
+		}
+		if isMinimalFreestandingRuntimeSym(sym) {
+			req |= cguRTReqMinimalIO
+			if isMinimalPrintFloatSym(sym) {
+				req |= cguRTReqPrintFloat
+			}
+			return
+		}
+		if requiresRuntimeSym(sym) {
+			req |= cguRTReqStartup
+			return
+		}
+		// A bodyless CCGo declaration owned by this package (e.g.
+		// internal/cpu.doinit pushed via //go:linkname from runtime) requires
+		// the full runtime unit when not satisfied by package assembly.
+		if fn := allFuncs[sym]; fn != nil && fn.NumBlocks() == 0 && fn.Spec.Sig.CallConv == lir.CCGo && isPkgOwnSym(sym, cgu.ID) {
+			req |= cguRTReqStartup
+		}
+	}
+
 	for len(funcQueue) > 0 || len(globalQueue) > 0 {
 		for len(funcQueue) > 0 {
 			fn := funcQueue[0]
 			funcQueue = funcQueue[1:]
-			if fn.UsesSwiftSelfNonPassthrough(allFuncs) {
-				return true
+			if req&cguRTReqStartup == 0 && fn.UsesSwiftSelfNonPassthrough(allFuncs) {
+				req |= cguRTReqStartup
 			}
 			for bi := range fn.NumBlocks() {
 				b := fn.BlockAt(bi)
 				for vi := range b.NumValues() {
 					v := b.Value(vi)
 					switch v.Op {
-					case lir.OpSymAddr, lir.OpCall:
-						if requiresRuntimeSym(v.AuxSym) {
-							return true
+					case lir.OpSymAddr, lir.OpCall, lir.OpLandingPad:
+						noteSym(v.AuxSym)
+						if req == cguRTReqAll {
+							return req
 						}
 						enqueueSym(v.AuxSym)
 					}
@@ -152,51 +193,56 @@ func cguRequiresRuntimeStartup(cgu *lir.CGU) bool {
 			g := globalQueue[0]
 			globalQueue = globalQueue[1:]
 			for _, rel := range g.Relocs {
-				if requiresRuntimeSym(rel.Sym) {
-					return true
+				noteSym(rel.Sym)
+				if req == cguRTReqAll {
+					return req
 				}
 				enqueueSym(rel.Sym)
 			}
 		}
 	}
-	return false
+	return req
+}
+
+// cguRequiresRuntimeStartup reports whether any executable/reachable function
+// or live global in a non-runtime CGU references runtime.gTLS (including
+// non-passthrough reads/writes of the rewritten swiftself TLS parameter) or
+// invokes a runtime symbol outside the minimal freestanding print/exit hooks.
+func cguRequiresRuntimeStartup(cgu *lir.CGU) bool {
+	return analyzeCGURuntimeReq(cgu)&cguRTReqStartup != 0
 }
 
 func cguRuntimeReqDiskKey(preObjKey [32]byte) [32]byte {
-	return deriveDiskKey("llgo-cgu-rtreq-v3", preObjKey)
+	return deriveDiskKey("llgo-cgu-rtreq-v4", preObjKey)
 }
 
-func loadCGURuntimeReq(dc *DiskCache, preObjKey [32]byte) (needsRT bool, ok bool) {
+func loadCGURuntimeReqMask(dc *DiskCache, preObjKey [32]byte) (uint8, bool) {
 	if dc == nil {
-		return false, false
+		return 0, false
 	}
 	ref, hit, err := dc.Get(cguRuntimeReqDiskKey(preObjKey))
 	if err != nil || !hit {
-		return false, false
+		return 0, false
 	}
 	raw, err := os.ReadFile(ref.Path)
 	if err != nil || len(raw) != 1 {
-		return false, false
+		return 0, false
 	}
-	return raw[0] != 0, true
+	return raw[0], true
 }
 
-func saveCGURuntimeReq(dc *DiskCache, preObjKey [32]byte, needsRT bool) {
+func saveCGURuntimeReqMask(dc *DiskCache, preObjKey [32]byte, mask uint8) {
 	if dc == nil {
 		return
 	}
-	var b byte
-	if needsRT {
-		b = 1
-	}
-	_, _ = dc.PutBytes(cguRuntimeReqDiskKey(preObjKey), []byte{b})
+	_, _ = dc.PutBytes(cguRuntimeReqDiskKey(preObjKey), []byte{mask})
 }
 
-func cachedCGURequiresRuntime(dc *DiskCache, preObjKey [32]byte) bool {
-	if req, ok := loadCGURuntimeReq(dc, preObjKey); ok {
-		return req
+func cachedCGURuntimeReqMask(dc *DiskCache, preObjKey [32]byte) uint8 {
+	if mask, ok := loadCGURuntimeReqMask(dc, preObjKey); ok {
+		return mask
 	}
-	return true
+	return cguRTReqAll
 }
 
 func cleanTestMainDir(dir string) string {

@@ -113,6 +113,8 @@ type preparedBuild struct {
 	optLevel           build.OptLevel
 	diags              []diag.Diagnostic
 	cguRequiresRuntime bool
+	cguRuntimeReq      uint8
+	earlyRT            *deferredRuntimeCoordinator
 	diskWriter         *asyncDiskWriter
 	gcDepIdxOnce       sync.Once
 	gcDepIdx           *gcFlagsDepIndex
@@ -189,7 +191,8 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err != nil {
 		return nil, err
 	}
-	effectiveOverlay, ovIndex, err := d.effectiveOverlayWithIndex(spec, goTC, rtCap.GCName, rtCap.SchedName, cfg.SanitizerEnabled(), cfg.BuildTags, false, userOverlay)
+	currentDisableMProf := canSpeculativelyPruneRuntimeMemProfile(ctx, cfg, spec, goTC, preloaded, userOverlay)
+	effectiveOverlay, ovIndex, err := d.effectiveOverlayWithIndex(spec, goTC, rtCap.GCName, rtCap.SchedName, cfg.SanitizerEnabled(), cfg.BuildTags, currentDisableMProf, userOverlay)
 	if err != nil {
 		return nil, err
 	}
@@ -290,6 +293,10 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		idxByPkg[p] = i
 	}
 	entryPkgPath := pkgPathByID[entryNode.ID]
+	effectiveOverlay, ovIndex, currentDisableMProf, err = d.maybeDisableSpeculativeMProfPreStage12(cfg, spec, rtCap, goTC, graph, entryNode, topo, nodeByPkg, idxByPkg, userOverlay, effectiveOverlay, ovIndex, currentDisableMProf)
+	if err != nil {
+		return nil, err
+	}
 	transDepsByPkg := computeTransitiveDeps(topo, pkgPathByID, nodeByPkg)
 
 	frontRes, err := d.runFrontendDAG(
@@ -453,7 +460,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		prep.factsEncoding = compiler.NewFactsEncoding(facts)
 	}
 	prep.reachableOrder = reachableOrder
-	if err := d.maybePruneRuntimeMemProfile(ctx, cfg, spec, prep, diskCache, effectiveTags, trace); err != nil {
+	if err := d.syncRuntimeMemProfileVariantAndIPA(ctx, cfg, spec, prep, diskCache, sched, effectiveTags, currentDisableMProf, trace); err != nil {
 		return nil, err
 	}
 	releaseUnreachableL2Pkgs(prep)

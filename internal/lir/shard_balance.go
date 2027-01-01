@@ -1,8 +1,16 @@
 package lir
 
 import (
+	"cmp"
+	"fmt"
 	"slices"
+	"strings"
 )
+
+// DefaultMinSpecShardWeight is the minimum combined weight of compiler-synthesized
+// specializer helpers (.__llgo_spec_*) required to isolate them into a dedicated
+// <id>#spec shard so incremental edits to user code reuse the cached helper object.
+const DefaultMinSpecShardWeight = 1024
 
 // FuncWeight returns the deterministic compilation-cost weight of f combining
 // SSA values, basic blocks, exception-handling invokes, and loop back-edges
@@ -212,6 +220,111 @@ func assignSharedDataGlobals(
 		kind:     ShardData,
 		globIdxs: dataGlobals,
 	})
+}
+
+func isSpecializeUnitSym(sym string) bool {
+	return strings.Contains(sym, ".__llgo_spec_")
+}
+
+func partitionSpecializeUnits(ordinaryUnits []plannedUnit, minSpecWeight int) (userUnits, specUnits []plannedUnit) {
+	specWeight := 0
+	nSpec := 0
+	for _, u := range ordinaryUnits {
+		if isSpecializeUnitSym(u.baseSym) {
+			specWeight += u.weight
+			nSpec++
+		}
+	}
+	if nSpec == 0 || nSpec == len(ordinaryUnits) || specWeight < minSpecWeight {
+		return ordinaryUnits, nil
+	}
+	userUnits = make([]plannedUnit, 0, len(ordinaryUnits)-nSpec)
+	specUnits = make([]plannedUnit, 0, nSpec)
+	for _, u := range ordinaryUnits {
+		if isSpecializeUnitSym(u.baseSym) {
+			specUnits = append(specUnits, u)
+		} else {
+			userUnits = append(userUnits, u)
+		}
+	}
+	return userUnits, specUnits
+}
+
+func assignRawShards(
+	fc FrozenCGU,
+	opts ShardOptions,
+	nRealUnits int,
+	heavyDefaultPkg bool,
+	soloUnits []plannedUnit,
+	ordinaryUnits []plannedUnit,
+	specUnits []plannedUnit,
+	shards *[]plannedRawShard,
+	funcToShard map[string]int,
+) {
+	slices.SortFunc(soloUnits, func(a, b plannedUnit) int {
+		if c := cmp.Compare(b.weight, a.weight); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.baseSym, b.baseSym)
+	})
+	for _, u := range soloUnits {
+		sIdx := len(*shards)
+		*shards = append(*shards, plannedRawShard{
+			id:       fc.ID() + "#solo." + u.baseSym,
+			kind:     ShardSolo,
+			funcIdxs: slices.Clone(u.funcIdxs),
+		})
+		for _, fi := range u.funcIdxs {
+			funcToShard[fc.FuncAt(fi).Sym()] = sIdx
+		}
+	}
+
+	if len(ordinaryUnits) > 0 {
+		ordinaryWeight := 0
+		for _, u := range ordinaryUnits {
+			ordinaryWeight += u.weight
+		}
+		k := chooseBucketCount(nRealUnits, ordinaryWeight, opts)
+		if len(specUnits) > 0 && opts.FixedBuckets <= 0 && nRealUnits < opts.MinFuncsToShard && !heavyDefaultPkg {
+			k = 1
+		}
+		bucketIdxs := make([][]int, k)
+		for _, u := range ordinaryUnits {
+			b := shardBucketForUnit(fc.ID(), u.baseSym, k)
+			bucketIdxs[b] = append(bucketIdxs[b], u.funcIdxs...)
+		}
+		for b := range k {
+			if len(bucketIdxs[b]) == 0 {
+				continue
+			}
+			sIdx := len(*shards)
+			*shards = append(*shards, plannedRawShard{
+				id:       fmt.Sprintf("%s#s%d", fc.ID(), b),
+				kind:     ShardBucket,
+				bucket:   b,
+				funcIdxs: bucketIdxs[b],
+			})
+			for _, fi := range bucketIdxs[b] {
+				funcToShard[fc.FuncAt(fi).Sym()] = sIdx
+			}
+		}
+	}
+
+	if len(specUnits) > 0 {
+		specIdxs := make([]int, 0, len(specUnits)*2)
+		for _, u := range specUnits {
+			specIdxs = append(specIdxs, u.funcIdxs...)
+		}
+		sIdx := len(*shards)
+		*shards = append(*shards, plannedRawShard{
+			id:       fc.ID() + "#spec",
+			kind:     ShardSpec,
+			funcIdxs: specIdxs,
+		})
+		for _, fi := range specIdxs {
+			funcToShard[fc.FuncAt(fi).Sym()] = sIdx
+		}
+	}
 }
 
 // materializeShards builds, verifies, and hashes each shard CGU in deterministic

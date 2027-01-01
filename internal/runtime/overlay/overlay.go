@@ -661,6 +661,10 @@ func stripLeadingBuildTag(src []byte) []byte {
 }
 
 func computePackageHash(ps *PackageSet) [32]byte {
+	return computePackageHashWithTag(ps, "llgo-runtime-overlay-v2\x00")
+}
+
+func computePackageHashWithTag(ps *PackageSet, tag string) [32]byte {
 	h := sha256.New()
 	var buf [8]byte
 	writeStr := func(s string) {
@@ -668,7 +672,7 @@ func computePackageHash(ps *PackageSet) [32]byte {
 		h.Write(buf[:])
 		h.Write([]byte(s))
 	}
-	h.Write([]byte("llgo-runtime-overlay-v2\x00"))
+	h.Write([]byte(tag))
 	writeStr(ps.ImportPath)
 	writeStr(ps.GoVersion)
 	binary.LittleEndian.PutUint64(buf[:], uint64(ps.GoMinor))

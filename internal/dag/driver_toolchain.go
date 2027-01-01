@@ -601,3 +601,40 @@ func (h *testRunHost) CacheDir(cfg build.Config) string {
 	}
 	return ""
 }
+
+type nativeTCProbeResult struct {
+	tc  *toolchain.NativeToolchain
+	err error
+}
+
+type nativeTCProbe struct {
+	spec *target.Spec
+	ch   chan nativeTCProbeResult
+}
+
+// startNativeToolchainProbe begins resolving the native linker/SDK toolchain
+// concurrently with Stage 0-6 frontend and codegen so cold-cache probes do not
+// sit on the serial link critical path.
+func (d *Driver) startNativeToolchainProbe(cfg build.Config, cacheDir string) *nativeTCProbe {
+	earlySpec, _ := d.resolveTarget(cfg.Target)
+	if earlySpec == nil {
+		return nil
+	}
+	p := &nativeTCProbe{
+		spec: earlySpec,
+		ch:   make(chan nativeTCProbeResult, 1),
+	}
+	go func() {
+		tc, err := d.resolveNativeToolchain(cfg, earlySpec, cacheDir)
+		p.ch <- nativeTCProbeResult{tc: tc, err: err}
+	}()
+	return p
+}
+
+func (p *nativeTCProbe) resolve(d *Driver, cfg build.Config, spec *target.Spec, cacheDir string) (*toolchain.NativeToolchain, error) {
+	if p != nil && p.spec.GOOS == spec.GOOS && p.spec.GOARCH == spec.GOARCH && p.spec.Triple == spec.Triple {
+		res := <-p.ch
+		return res.tc, res.err
+	}
+	return d.resolveNativeToolchain(cfg, spec, cacheDir)
+}

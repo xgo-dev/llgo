@@ -392,6 +392,7 @@ func (d *Driver) buildWithGraphAndDiag(
 	pool := d.resolveWorkerPool(ctx, cfg.Jobs)
 	ctx = withBuildWorkerPool(ctx, pool)
 	sched := d.newSessionScheduler(pool.maxWorkers)
+	nativeProbe := d.startNativeToolchainProbe(cfg, diskCache.Dir())
 	sharedTrace, testPkg := traceFromContext(ctx)
 	trace := sharedTrace
 	if trace == nil {
@@ -458,12 +459,13 @@ func (d *Driver) buildWithGraphAndDiag(
 	applyPreparedFaultBackendOpts(&backendOpts, prepared)
 
 	// Share the unified CPU concurrency pool across package codegen, runtime unit, and link.
-	rtCh := d.startRuntimeUnitAsync(ctx, diskCache, prepared, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, sched.maxWorkers, pool.cpuSem, trace)
+	rtCh, deferredRuntimeUnit := d.startBuildRuntimeCoordination(ctx, diskCache, prepared, cfg, gcProf, coroMode, baseCodegenCfg, backendOpts, sched.maxWorkers, pool.cpuSem, trace)
 	pkgRefs, err := d.compileReachableCGUs(ctx, cfg, prepared, diskCache, sched, pool.cpuSem, gcProf, coroMode, baseCodegenCfg, backendOpts, metrics, trace)
 	var rtRes synthRuntimeResult
 	if rtCh != nil {
 		rtRes = <-rtCh
 	}
+	earlyRTRes, earlyRTOK := prepared.earlyRT.await()
 	if err != nil {
 		return nil, metrics, err
 	}
@@ -479,7 +481,7 @@ func (d *Driver) buildWithGraphAndDiag(
 	if err != nil {
 		return nil, metrics, err
 	}
-	nativeTC, err := d.resolveNativeToolchain(cfg, prepared.spec, diskCache.Dir())
+	nativeTC, err := nativeProbe.resolve(d, cfg, prepared.spec, diskCache.Dir())
 	if err != nil {
 		return nil, metrics, err
 	}
@@ -591,6 +593,16 @@ func (d *Driver) buildWithGraphAndDiag(
 		return nil, metrics, err
 	}
 
+	prebuiltEntryRef, prebuiltEntryOK, derr := d.appendDeferredRuntimeInputs(
+		ctx, diskCache, diskWriter, prepared, cfg, gcProf, coroMode, deferredRuntimeUnit, emitMain,
+		hasNativeOrCgo || len(cgoFrameworks) > 0 || len(cgoLibs) > 0, earlyRTRes, earlyRTOK,
+		baseCodegenCfg, backendOpts, sched.maxWorkers, pool.cpuSem, artifactKind, &synthRuntimeHasInit,
+		&inputs, &inputDigests, &pclnRefs, trace,
+	)
+	if derr != nil {
+		return nil, metrics, derr
+	}
+
 	if !emitMain {
 		initSyms := collectInitSyms(prepared, gcProf, synthRuntimeHasInit)
 		libInitRef, err := d.getOrBuildLibraryInit(ctx,
@@ -603,23 +615,10 @@ func (d *Driver) buildWithGraphAndDiag(
 		inputDigests = append(inputDigests, libInitRef.Digest)
 	} else {
 		hasNativeOrCgo = hasNativeOrCgo || len(cgoFrameworks) > 0 || len(cgoLibs) > 0
-		diskWriter.Flush()
-		initSyms, entryOpts := planExeEntryMain(prepared, diskCache, cfg, gcProf, synthRuntimeHasInit, hasNativeOrCgo)
-		// Skip synthesizing C `main` if the entry package already exports its own C `main`.
-		if entryL2 := prepared.l2ByPkg[prepared.entryPkgPath]; entryL2 == nil || !entryL2.definesMain {
-			entryRef, err := d.getOrBuildEntryMain(ctx,
-				diskCache, prepared.spec, initSyms, prepared.entryPkgPath+".main", entryOpts, baseCodegenCfg, backendOpts,
-			)
-			if err != nil {
-				return nil, metrics, err
-			}
-			inputs = append(inputs, linker.Input{Path: entryRef.Path, Kind: artifactKind})
-			inputDigests = append(inputDigests, entryRef.Digest)
-			if entryRef.PCLNPath != "" {
-				pclnRefs = append(pclnRefs, entryRef)
-			}
+		if !deferredRuntimeUnit {
+			diskWriter.Flush()
 		}
-		if err := d.appendTargetExtraObjects(ctx, diskCache, prepared.spec, nativeTC, cfg, effDbg, &inputs, &inputDigests); err != nil {
+		if err := d.appendExeEntryAndTargetObjects(ctx, diskCache, prepared, nativeTC, cfg, gcProf, effDbg, synthRuntimeHasInit, hasNativeOrCgo, prebuiltEntryRef, prebuiltEntryOK, baseCodegenCfg, backendOpts, artifactKind, &inputs, &inputDigests, &pclnRefs); err != nil {
 			return nil, metrics, err
 		}
 	}

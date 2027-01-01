@@ -29,7 +29,8 @@ func tryLoadCachedPkgObjs(
 		counters.cacheHitCnt.Add(1)
 		pl.goReady, pl.wasmCallSigs = []ArtifactRef{ref}, cachedSigs
 		if pPath != "runtime" {
-			pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
+			pl.runtimeReq = cachedCGURuntimeReqMask(diskCache, pl.preObjKey)
+			pl.needsRuntimeStartup = pl.runtimeReq&cguRTReqStartup != 0
 		}
 		return true
 	}
@@ -37,7 +38,8 @@ func tryLoadCachedPkgObjs(
 		counters.cacheHitCnt.Add(int64(len(refs)))
 		pl.goReady, pl.wasmCallSigs = refs, cachedSigs
 		if pPath != "runtime" {
-			pl.needsRuntimeStartup = cachedCGURequiresRuntime(diskCache, pl.preObjKey)
+			pl.runtimeReq = cachedCGURuntimeReqMask(diskCache, pl.preObjKey)
+			pl.needsRuntimeStartup = pl.runtimeReq&cguRTReqStartup != 0
 		}
 		return true
 	}

@@ -125,29 +125,6 @@ type linuxTimespec struct {
 //go:linkname linuxNoEscape internal/abi.NoEscape
 func linuxNoEscape(p unsafe.Pointer) unsafe.Pointer
 
-//go:noescape
-//go:linkname rawSyscall5 llgointernal.syscall
-func rawSyscall5(num, a1, a2, a3, a4, a5 uintptr) uintptr
-
-//go:nosplit
-//go:norace
-func linuxSyscallErr(ret uintptr) bool {
-	return ret >= ^uintptr(4095)
-}
-
-//go:nosplit
-//go:norace
-func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
-	if n <= 0 || p == nil {
-		return 0
-	}
-	r := rawSyscall5(sysNrWrite, fd, uintptr(p), uintptr(n), 0, 0)
-	if linuxSyscallErr(r) {
-		return -1
-	}
-	return int32(r)
-}
-
 //go:nosplit
 func osAllocChunkSize() uintptr { return 1 << 20 }
 
@@ -257,7 +234,7 @@ func osExit(code int32) {
 			dsimFail("runtime exited with non-zero status", uint64(uint32(code)), 0)
 		}
 	}
-	rawSyscall5(sysNrExitGroup, uintptr(code), 0, 0, 0, 0)
+	osRawExit(code)
 }
 
 //go:nosplit
