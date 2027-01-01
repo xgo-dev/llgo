@@ -294,6 +294,26 @@ func planX86(cgu *lir.CGU, spec *target.Spec) (bool, error) {
 	return changed, nil
 }
 
+// layoutResultTuple builds the physical multi-result struct whose Go ABI
+// offsets/size are preserved under LLVM's target layout: an unpacked struct
+// when LLVM's natural layout agrees, otherwise an explicit-padding packed
+// struct (e.g. RV32/Xtensa result tuples containing i64/f64).
+func layoutResultTuple(cgu *lir.CGU, results []lir.TypeID) (lir.TypeID, []int) {
+	plan := cgu.PlanGoResultTuple(results)
+	i8 := findOrAddType(cgu, lir.PhysI8, 1, 1)
+	out := make([]lir.TypeID, len(plan.Fields))
+	pads := make([]bool, len(plan.Fields))
+	for i, f := range plan.Fields {
+		if f.IsPadding {
+			out[i] = cgu.AddArrayType(i8, f.PadBytes)
+			pads[i] = true
+		} else {
+			out[i] = f.TypeID
+		}
+	}
+	return cgu.AddStructTypeWithPadding(plan.Size, plan.Align, plan.Packed, out, pads), plan.PhysIdx
+}
+
 // buildDispatcher creates a branch dispatcher keeping orig's exact symbol,
 // linkage, visibility, signature, and section (retaining only orig's baseline
 // or signature/Midway floor features). Each choice checks its runtime CPU
@@ -323,19 +343,11 @@ func buildDispatcher(cgu *lir.CGU, targetSpec *target.Spec, orig *lir.Func, base
 	}
 
 	retT := findOrAddType(cgu, lir.PhysVoid, 0, 1)
+	var retPhysIdx []int
 	if len(spec.Sig.Results) == 1 {
 		retT = spec.Sig.Results[0]
 	} else if len(spec.Sig.Results) > 1 {
-		var off int64
-		var maxAlign int64 = 1
-		for _, rt := range spec.Sig.Results {
-			pt := cgu.Type(rt)
-			fa := max(pt.Align(), 1)
-			maxAlign = max(maxAlign, fa)
-			off = ((off + fa - 1) &^ (fa - 1)) + pt.Size()
-		}
-		sz := (off + maxAlign - 1) &^ (maxAlign - 1)
-		retT = cgu.AddStructType(sz, maxAlign, false, spec.Sig.Results...)
+		retT, retPhysIdx = layoutResultTuple(cgu, spec.Sig.Results)
 	}
 
 	i1T := findOrAddType(cgu, lir.PhysI1, 1, 1)
@@ -392,7 +404,11 @@ func buildDispatcher(cgu *lir.CGU, targetSpec *target.Spec, orig *lir.Func, base
 		default:
 			rets := make([]ssa.ValueID, len(spec.Sig.Results))
 			for ri, rt := range spec.Sig.Results {
-				rets[ri] = disp.AddValue(blk, lir.OpSelectN, rt, int64(ri), "", call)
+				idx := ri
+				if ri < len(retPhysIdx) {
+					idx = retPhysIdx[ri]
+				}
+				rets[ri] = disp.AddValue(blk, lir.OpSelectN, rt, int64(idx), "", call)
 			}
 			disp.SetBlock(blk, lir.BlockRet, rets, nil)
 		}

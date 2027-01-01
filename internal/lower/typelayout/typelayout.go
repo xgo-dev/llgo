@@ -117,12 +117,18 @@ func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
 	ptrAlign := min(as, i64Align)
 
 	llvmWideAlign := int64(0)
-	if spec != nil && spec.Caps().Has(target.CapRISCV32) && i64Align < 8 {
-		// LLVM's RV32 DataLayout uses i64:64 (and f64:64) even though Go
-		// types align 64-bit values to 4. Keeping both values lets the
-		// mapper choose an explicit-padding LIR layout without changing
-		// either ABI.
+	if spec != nil && (spec.Caps().Has(target.CapRISCV32) || spec.Caps().Has(target.CapXtensa)) && i64Align < 8 {
+		// The RV32 and Xtensa LLVM DataLayouts use i64:64 (and f64:64) even
+		// though Go aligns 64-bit values to 4 on those targets. Keeping both
+		// values lets the mapper choose an explicit-padding LIR layout without
+		// changing either ABI. wasm32 already has Go I64Align 8, and arm/thumb
+		// targets are intentionally left on the legacy path for now.
 		llvmWideAlign = 8
+	}
+	if llvmWideAlign > 0 {
+		cgu.SetLLVMWideAlign(llvmWideAlign)
+	} else if existing := cgu.LLVMWideAlign(); existing > 0 {
+		llvmWideAlign = existing
 	}
 	m := &Mapper{
 		Pkg:                pkg,
@@ -191,7 +197,11 @@ func NewMapper(pkg *goir.Package, cgu *lir.CGU, spec *target.Spec) *Mapper {
 		m.SliceCapFieldIdx = 2
 	}
 	m.Complex64T = cgu.AddStructType(8, min(4, i64Align), false, m.F32T, m.F32T)
-	m.Complex128T = cgu.AddStructType(16, i64Align, false, m.F64T, m.F64T)
+	// On RV32/Xtensa LLVM aligns { f64, f64 } to 8 while Go/LLVM-packed
+	// layout keeps it 16 bytes with fields at 0 and 8. Register it as packed
+	// so both layouts agree (the same shape lowerStructMemType produces for
+	// a Go struct of two float64 fields on those targets).
+	m.Complex128T = cgu.AddStructType(16, i64Align, llvmWideAlign > 0, m.F64T, m.F64T)
 	m.MapAccess2RetT = cgu.AddStructType(AlignUp(as+1, ptrAlign), ptrAlign, false, m.PtrT, m.I1T)
 	return m
 }
@@ -225,69 +235,17 @@ func (m *Mapper) InternVecType(elem lir.TypeID, n int64) lir.TypeID {
 	return id
 }
 
-// llvmNaturalAlign returns the alignment LLVM assigns to a physical type
-// under this mapper's target DataLayout. Go and LLVM disagree on RV32 for
-// 64-bit scalars; the LIR scalar alignment stays at the Go value so emitted
-// loads/allocas remain no stricter than the Go ABI allows.
+// llvmNaturalAlign returns the alignment LLVM assigns to '*pt* under this
+// mapper's target DataLayout; PhysType implements the CGU-wide rule.
 func (m *Mapper) llvmNaturalAlign(pt lir.PhysType) int64 {
-	if m.llvmWideAlign <= 0 {
-		return pt.LLVMNaturalAlign()
-	}
-	if !pt.Valid() {
-		return 1
-	}
-	switch pt.Kind() {
-	case lir.PhysStruct:
-		if pt.IsPacked() {
-			return 1
-		}
-		var maxAl int64 = 1
-		for i := range pt.NumFields() {
-			if fa := m.llvmNaturalAlign(pt.FieldType(i)); fa > maxAl {
-				maxAl = fa
-			}
-		}
-		return maxAl
-	case lir.PhysArray:
-		return m.llvmNaturalAlign(pt.Elem())
-	case lir.PhysI64, lir.PhysF64:
-		return max(pt.Align(), m.llvmWideAlign)
-	default:
-		return pt.LLVMNaturalAlign()
-	}
+	return pt.LLVMNaturalAlign()
 }
 
 // llvmAllocSize returns the allocation size LLVM assigns to pt, including
 // padding from its own ABI layout (e.g. an unpacked RV32 { i64, i64 } is 16
 // bytes and 8-aligned).
 func (m *Mapper) llvmAllocSize(pt lir.PhysType) int64 {
-	if m.llvmWideAlign <= 0 {
-		return pt.Size()
-	}
-	switch pt.Kind() {
-	case lir.PhysArray:
-		return pt.ArrayLen() * m.llvmAllocSize(pt.Elem())
-	case lir.PhysStruct:
-		if pt.IsPacked() {
-			var off int64
-			for i := range pt.NumFields() {
-				off += m.llvmAllocSize(pt.FieldType(i))
-			}
-			return off
-		}
-		var off, maxAl int64 = 0, 1
-		for i := range pt.NumFields() {
-			ft := pt.FieldType(i)
-			fa := m.llvmNaturalAlign(ft)
-			if fa > maxAl {
-				maxAl = fa
-			}
-			off = AlignUp(off, fa) + m.llvmAllocSize(ft)
-		}
-		return AlignUp(off, maxAl)
-	default:
-		return pt.Size()
-	}
+	return pt.LLVMAllocSize()
 }
 
 // InternStructType returns a deduplicated physical LIR struct type.
@@ -518,6 +476,36 @@ func (m *Mapper) LowerSSAType(tid goir.TypeID) (lir.TypeID, error) {
 	return phys, nil
 }
 
+// InternGoLayoutStruct interns a physical struct whose Go ABI layout is given
+// by size, align and the byte offset of each field. It chooses an unpacked
+// struct when LLVM's natural layout under this target agrees, and an
+// explicit-padding packed struct otherwise. forcePacked selects the packed
+// representation (used for HostLayout structs). The returned slice maps each
+// input field index to its index in the physical struct.
+func (m *Mapper) internGoLayoutPlan(plan lir.GoLayoutPlan) lir.TypeID {
+	out := make([]lir.TypeID, len(plan.Fields))
+	padFlags := make([]bool, len(plan.Fields))
+	for i, f := range plan.Fields {
+		if f.IsPadding {
+			out[i] = m.InternArrayType(m.I8T, f.PadBytes)
+			padFlags[i] = true
+		} else {
+			out[i] = f.TypeID
+		}
+	}
+	return m.InternStructTypeWithPadding(plan.Size, plan.Align, plan.Packed, out, padFlags)
+}
+
+// InternGoLayoutPlan interns the physical struct described by plan.
+func (m *Mapper) InternGoLayoutPlan(plan lir.GoLayoutPlan) lir.TypeID {
+	return m.internGoLayoutPlan(plan)
+}
+
+func (m *Mapper) InternGoLayoutStruct(fields []lir.TypeID, offsets []int64, size, align int64, forcePacked bool) (lir.TypeID, []int) {
+	plan := m.CGU.PlanGoLayoutStruct(size, align, offsets, fields, forcePacked)
+	return m.internGoLayoutPlan(plan), plan.PhysIdx
+}
+
 func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 	align := max(t.Align(), 1)
 	if t.NumFields() == 0 {
@@ -528,9 +516,7 @@ func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 		return m.InternStructType(t.Size(), align, false), nil
 	}
 	fields := make([]lir.TypeID, t.NumFields())
-	physIdx := make([]int, t.NumFields())
-	naturalOK := !t.HasHostLayout()
-	var natOff, maxFA int64 = 0, 1
+	offsets := make([]int64, t.NumFields())
 	for i := range t.NumFields() {
 		f := t.Field(i)
 		var ftID lir.TypeID
@@ -548,60 +534,11 @@ func (m *Mapper) lowerStructMemType(t goir.Type) (lir.TypeID, error) {
 			}
 		}
 		fields[i] = ftID
-		physIdx[i] = i
-		ft := m.CGU.Type(ftID)
-		fa := m.llvmNaturalAlign(ft)
-		maxFA = max(maxFA, fa)
-		aligned := AlignUp(natOff, fa)
-		if aligned != f.Offset {
-			naturalOK = false
-		}
-		natOff = aligned + m.llvmAllocSize(ft)
+		offsets[i] = f.Offset
 	}
-	if naturalOK && align >= maxFA && t.Size()%align == 0 {
-		natSize := AlignUp(natOff, maxFA)
-		if natSize == t.Size() {
-			m.structPhysFieldIdx[t.ID()] = physIdx
-			return m.InternStructType(t.Size(), align, false, fields...), nil
-		}
-		if natSize < t.Size() {
-			// Trailing zero-sized fields or Go over-alignment (t.Align() > LLVM's
-			// natural struct alignment maxFA) increase Go's ABI size beyond LLVM's
-			// natural unpacked struct size. Append an explicit [N x i8] padding
-			// field so LLVM allocates exact t.Size() bytes (and arrays of this
-			// struct have stride t.Size()) while keeping natural field alignment.
-			padBytes := t.Size() - natOff
-			unpacked := make([]lir.TypeID, len(fields)+1)
-			copy(unpacked, fields)
-			unpacked[len(fields)] = m.InternArrayType(m.I8T, padBytes)
-			padFlags := make([]bool, len(unpacked))
-			padFlags[len(fields)] = true
-			m.structPhysFieldIdx[t.ID()] = physIdx
-			return m.InternStructTypeWithPadding(t.Size(), align, false, unpacked, padFlags), nil
-		}
-	}
-
-	packed := make([]lir.TypeID, 0, len(fields)*2)
-	padFlags := make([]bool, 0, len(fields)*2)
-	var curOff int64
-	for i := range t.NumFields() {
-		f := t.Field(i)
-		if f.Offset > curOff {
-			packed = append(packed, m.InternArrayType(m.I8T, f.Offset-curOff))
-			padFlags = append(padFlags, true)
-			curOff = f.Offset
-		}
-		physIdx[i] = len(packed)
-		packed = append(packed, fields[i])
-		padFlags = append(padFlags, false)
-		curOff += m.CGU.Type(fields[i]).Size()
-	}
-	if t.Size() > curOff {
-		packed = append(packed, m.InternArrayType(m.I8T, t.Size()-curOff))
-		padFlags = append(padFlags, true)
-	}
+	tid, physIdx := m.InternGoLayoutStruct(fields, offsets, t.Size(), align, t.HasHostLayout())
 	m.structPhysFieldIdx[t.ID()] = physIdx
-	return m.InternStructTypeWithPadding(t.Size(), align, true, packed, padFlags), nil
+	return tid, nil
 }
 
 // ResultLayout describes how a function's Go return tuple lowers to either
@@ -616,6 +553,18 @@ type ResultLayout struct {
 	Results          []lir.TypeID
 	ResultSpecs      []lir.ResultSpec
 	MultiRetStruct   lir.TypeID
+	// MultiRetPhysIdx maps each logical result index to its field index in
+	// MultiRetStruct, skipping explicit padding fields inserted when Go's
+	// offsets differ from LLVM's natural layout (RV32/Xtensa).
+	MultiRetPhysIdx []int
+}
+
+// ResultFieldIndex returns the physical tuple field index for logical result i.
+func (rl ResultLayout) ResultFieldIndex(i int) int {
+	if i >= 0 && i < len(rl.MultiRetPhysIdx) {
+		return rl.MultiRetPhysIdx[i]
+	}
+	return i
 }
 
 // PlanResultLayout computes the canonical Stage 6 return ABI layout shared by
@@ -687,8 +636,9 @@ func (m *Mapper) PlanResultLayout(resTypes []goir.Type) (ResultLayout, error) {
 	rl.Results = physRes
 	rl.ResultSpecs = resSpecs
 	if len(physRes) >= 2 {
-		tupleSize := AlignUp(retTupleOff, retTupleMaxAlign)
-		rl.MultiRetStruct = m.InternStructType(tupleSize, retTupleMaxAlign, false, physRes...)
+		plan := m.CGU.PlanGoResultTuple(physRes)
+		rl.MultiRetStruct = m.internGoLayoutPlan(plan)
+		rl.MultiRetPhysIdx = plan.PhysIdx
 	}
 	return rl, nil
 }

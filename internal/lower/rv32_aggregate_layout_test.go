@@ -341,3 +341,84 @@ struct HL c_in(struct HL x) { return x; }
 		}
 	}
 }
+
+const wideTupleSrc = `package main
+
+//go:noinline
+func tuple(a int32, b int64) (int32, int64) { return a + 1, b + 2 }
+
+//go:noinline
+func pair64(a int64) (int64, bool) { return a + 1, a != 0 }
+
+//go:noinline
+func boolPair(a bool) (bool, int64) { return a, 0x12345678 }
+
+func use() int64 {
+	a, b := tuple(1, 2)
+	c, ok := pair64(int64(a))
+	flag, wide := boolPair(ok)
+	if flag {
+		return b + c + wide
+	}
+	return b
+}
+`
+
+func TestWide64MultiResultIR(t *testing.T) {
+	for _, name := range []string{"riscv32-none", "esp32s3"} {
+		t.Run(name, func(t *testing.T) {
+			spec, err := target.Resolve("", "", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			pkg := buildGoIRFromSource(t, "main", wideTupleSrc, spec, directive.ScopeUser)
+			cgu, err := lower.Run(pkg, nil, lower.Options{Target: spec})
+			if err != nil {
+				t.Fatalf("lower.Run: %v", err)
+			}
+			if err := cgu.Verify(); err != nil {
+				t.Fatalf("Verify: %v", err)
+			}
+			fn := cgu.Func("main.tuple")
+			if fn == nil {
+				t.Fatal("missing main.tuple")
+			}
+			// Inspect the LIR signature first: the multi-result physical value
+			// must be the packed 12-byte Go layout, not LLVM's natural 16-byte
+			// { i32, i64 }.
+			ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, EmitIR: true})
+			if err != nil {
+				t.Fatalf("EmitIR: %v", err)
+			}
+			if !strings.Contains(ir, `target datalayout = "e-m:e-p:32:32-i64:64-n32-S128"`) {
+				t.Fatalf("unexpected data layout:\n%s", ir)
+			}
+			for _, want := range []string{
+				`define <{ i32, i64 }> @"main.tuple"`,
+				`call <{ i32, i64 }> @"main.tuple"`,
+				`define <{ i64, i1, [3 x i8] }> @"main.pair64"`,
+				`call <{ i64, i1, [3 x i8] }> @"main.pair64"`,
+				`define <{ i1, [3 x i8], i64 }> @"main.boolPair"`,
+				`call <{ i1, [3 x i8], i64 }> @"main.boolPair"`,
+				`insertvalue <{ i1, [3 x i8], i64 }> %ret.1, i64 305419896, 2`,
+			} {
+				if !strings.Contains(ir, want) {
+					t.Fatalf("multi-result IR missing %q:\n%s", want, ir)
+				}
+			}
+			// The caller must extract the second logical result from physical
+			// field 2, skipping the internal padding field.
+			foundExtract := false
+			for _, line := range strings.Split(ir, "\n") {
+				line = strings.TrimSpace(line)
+				if strings.Contains(line, "extractvalue <{ i1, [3 x i8], i64 }>") && strings.HasSuffix(line, ", 2") {
+					foundExtract = true
+					break
+				}
+			}
+			if !foundExtract {
+				t.Fatalf("multi-result IR missing boolPair result-1 extractvalue at physical index 2:\n%s", ir)
+			}
+		})
+	}
+}

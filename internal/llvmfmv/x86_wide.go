@@ -384,9 +384,14 @@ func (ac *wideAdapterCache) adaptWideCall(
 			case 1:
 				adapter.SetBlock(ab, lir.BlockRet, []ssa.ValueID{innerCall}, nil)
 			default:
+				plan := cgu.PlanGoResultTuple(adapterResults)
 				rets := make([]ssa.ValueID, len(adapterResults))
 				for ri, rt := range adapterResults {
-					rets[ri] = adapter.AddValue(ab, lir.OpSelectN, rt, int64(ri), "", innerCall)
+					idx := ri
+					if ri < len(plan.PhysIdx) {
+						idx = plan.PhysIdx[ri]
+					}
+					rets[ri] = adapter.AddValue(ab, lir.OpSelectN, rt, int64(idx), "", innerCall)
 				}
 				adapter.SetBlock(ab, lir.BlockRet, rets, nil)
 			}

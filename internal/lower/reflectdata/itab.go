@@ -297,7 +297,7 @@ func (e *emitter) ensureValueRecvThunk(methodSym, methName string, recvT, sig go
 		}
 		rets := make([]lir.ValueID, len(results))
 		for ri, rt := range results {
-			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(ri), "", tup.ID).ID
+			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(rl.ResultFieldIndex(ri)), "", tup.ID).ID
 		}
 		e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
 		bOK.Set(lir.BlockRet, rets, nil)

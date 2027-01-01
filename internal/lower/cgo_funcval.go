@@ -280,7 +280,7 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		}
 		retVals := make([]ssa.ValueID, len(goLS.sig.Results))
 		for i, rt := range goLS.sig.Results {
-			retVals[i] = wrapFn.AddValue(blk, lir.OpSelectN, rt, int64(i), "", callVal)
+			retVals[i] = wrapFn.AddValue(blk, lir.OpSelectN, rt, int64(goLS.resultFieldIndex(i)), "", callVal)
 		}
 		return retVals
 	}

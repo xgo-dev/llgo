@@ -49,9 +49,17 @@ func FromLIRType(cgu *lir.CGU, tid lir.TypeID, sign lir.IntSign) Type {
 	switch pt.Kind() {
 	case lir.PhysVoid:
 		return Type{Kind: KindVoid, Size: 0, Align: 1, PhysKind: lir.PhysVoid}
-	case lir.PhysI1, lir.PhysI8, lir.PhysI16, lir.PhysI32, lir.PhysI64:
+	case lir.PhysI1, lir.PhysI8, lir.PhysI16, lir.PhysI32:
 		return Type{Kind: KindInt, Size: pt.Size(), Align: al, PhysKind: pt.Kind(), Sign: sign}
-	case lir.PhysF32, lir.PhysF64:
+	case lir.PhysI64:
+		// C ABI (and LLVM DataLayout) align i64 to 8 on RV32/Xtensa even
+		// though the Go/LIR scalar alignment is 4.
+		al = max(pt.LLVMNaturalAlign(), al)
+		return Type{Kind: KindInt, Size: pt.Size(), Align: al, PhysKind: pt.Kind(), Sign: sign}
+	case lir.PhysF32:
+		return Type{Kind: KindFloat, Size: pt.Size(), Align: al, PhysKind: pt.Kind()}
+	case lir.PhysF64:
+		al = max(pt.LLVMNaturalAlign(), al)
 		return Type{Kind: KindFloat, Size: pt.Size(), Align: al, PhysKind: pt.Kind()}
 	case lir.PhysPtr:
 		return Type{Kind: KindPtr, Size: pt.Size(), Align: al, PhysKind: lir.PhysPtr}
@@ -67,6 +75,7 @@ func FromLIRType(cgu *lir.CGU, tid lir.TypeID, sign lir.IntSign) Type {
 		}
 	case lir.PhysArray:
 		elem := FromLIRType(cgu, pt.Elem().ID(), lir.SignUnknown)
+		al = max(al, max(elem.Align, 1))
 		return Type{
 			Kind:     KindArray,
 			Size:     pt.Size(),
@@ -76,6 +85,9 @@ func FromLIRType(cgu *lir.CGU, tid lir.TypeID, sign lir.IntSign) Type {
 			Length:   pt.ArrayLen(),
 		}
 	case lir.PhysStruct:
+		if !pt.IsPacked() {
+			al = max(pt.LLVMNaturalAlign(), al)
+		}
 		fields := make([]Field, 0, pt.NumFields())
 		for i := range pt.NumFields() {
 			// Skip artificial alignment padding materialized by typelayout;

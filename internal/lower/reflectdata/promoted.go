@@ -639,7 +639,7 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 			}
 			rets := make([]lir.ValueID, len(rl.Results))
 			for ri, rt := range rl.Results {
-				rets[ri] = cur.AddValue(lir.OpSelectN, rt, int64(ri), "", tup.ID).ID
+				rets[ri] = cur.AddValue(lir.OpSelectN, rt, int64(rl.ResultFieldIndex(ri)), "", tup.ID).ID
 			}
 			e.emitEHWrapLeave(cur, needEHWrap, wrapTok)
 			cur.Set(lir.BlockRet, rets, nil)

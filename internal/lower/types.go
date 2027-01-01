@@ -123,7 +123,7 @@ func (tl *typeLowerer) v2i64() lir.TypeID {
 
 func (tl *typeLowerer) u64Pair() lir.TypeID {
 	if tl.u64PairT == 0 {
-		tl.u64PairT = tl.cgu.AddStructType(16, tl.i64Align, false, tl.i64T, tl.i64T)
+		tl.u64PairT = tl.cgu.AddStructType(16, tl.i64Align, tl.cgu.LLVMWideAlign() > 0, tl.i64T, tl.i64T)
 	}
 	return tl.u64PairT
 }
@@ -184,6 +184,14 @@ type loweredSig struct {
 	sretAlign        int64
 	sretResultOffset []int64 // Go result idx -> byte offset inside sret buffer
 	multiRetStruct   lir.TypeID
+	multiRetPhysIdx  []int // Go result idx -> field idx in multiRetStruct
+}
+
+func (ls loweredSig) resultFieldIndex(i int) int {
+	if i >= 0 && i < len(ls.multiRetPhysIdx) {
+		return ls.multiRetPhysIdx[i]
+	}
+	return i
 }
 
 func (ls loweredSig) hasByVal() bool {
@@ -311,6 +319,7 @@ func (tl *typeLowerer) lowerCallSig(paramTypes, resTypes []goir.Type, cc directi
 			ls.sig.ResultSpecs = rl.ResultSpecs
 		}
 		ls.multiRetStruct = rl.MultiRetStruct
+		ls.multiRetPhysIdx = rl.MultiRetPhysIdx
 	}
 
 	for i, pt := range paramTypes {

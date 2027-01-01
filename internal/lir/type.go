@@ -124,9 +124,18 @@ func (t PhysType) IsPaddingField(i int) bool {
 }
 func (t PhysType) HasPaddingFields() bool { return len(t.rec().padFields) > 0 }
 
+func alignUpTypeOffset(v, align int64) int64 {
+	if align <= 1 {
+		return v
+	}
+	return (v + align - 1) &^ (align - 1)
+}
+
 // LLVMNaturalAlign returns the ABI alignment that LLVM's DataLayout assigns to
 // this physical type syntax (which ignores any Go-level over-alignment carried
-// only on globals/allocas and sets packed struct alignment to 1).
+// only on globals/allocas and sets packed struct alignment to 1). For targets
+// whose LLVM DataLayout aligns 64-bit scalars wider than the recorded LIR
+// alignment (RV32/Xtensa i64:64), the CGU's LLVMWideAlign is applied.
 func (t PhysType) LLVMNaturalAlign() int64 {
 	if !t.Valid() {
 		return 1
@@ -148,12 +157,61 @@ func (t PhysType) LLVMNaturalAlign() int64 {
 			}
 		}
 		return maxAl
+	case PhysI64, PhysF64:
+		al := max(r.align, 1)
+		if wide := t.cgu.LLVMWideAlign(); wide > al {
+			return wide
+		}
+		return al
 	default:
 		return max(r.align, 1)
 	}
 }
 
-// FieldOffset returns the physical byte offset of field i inside a PhysStruct.
+// LLVMAllocSize returns the allocation size LLVM gives this type under the
+// CGU's target layout: structs are padded to their natural alignment, arrays
+// repeat the element allocation size, and packed structs concatenate field
+// allocation sizes. For scalar and other leaf types it is Size().
+func (t PhysType) LLVMAllocSize() int64 {
+	if !t.Valid() {
+		return 0
+	}
+	if t.cgu.LLVMWideAlign() <= 0 {
+		return t.Size()
+	}
+	r := t.rec()
+	switch r.kind {
+	case PhysArray:
+		if r.arrayLen <= 0 {
+			return 0
+		}
+		return r.arrayLen * t.Elem().LLVMAllocSize()
+	case PhysStruct:
+		if r.packed {
+			var off int64
+			for _, fid := range r.fields {
+				off += t.cgu.Type(fid).LLVMAllocSize()
+			}
+			return off
+		}
+		var off, maxAl int64 = 0, 1
+		for _, fid := range r.fields {
+			ft := t.cgu.Type(fid)
+			fa := ft.LLVMNaturalAlign()
+			if fa > maxAl {
+				maxAl = fa
+			}
+			off = alignUpTypeOffset(off, fa) + ft.LLVMAllocSize()
+		}
+		return alignUpTypeOffset(off, maxAl)
+	default:
+		return t.Size()
+	}
+}
+
+// FieldOffset returns the physical byte offset of field i inside a PhysStruct
+// under LLVM's layout rules (including explicit padding allocation sizes for
+// packed fields).
 func (t PhysType) FieldOffset(i int) int64 {
 	r := t.rec()
 	if r.kind != PhysStruct || i < 0 || i >= len(r.fields) {
@@ -163,18 +221,124 @@ func (t PhysType) FieldOffset(i int) int64 {
 	for k := 0; k < i; k++ {
 		ft := t.cgu.Type(r.fields[k])
 		if !r.packed {
-			al := ft.LLVMNaturalAlign()
-			off = (off + al - 1) &^ (al - 1)
+			off = alignUpTypeOffset(off, ft.LLVMNaturalAlign())
 		}
-		off += ft.Size()
+		off += ft.LLVMAllocSize()
 	}
 	if !r.packed {
 		ft := t.cgu.Type(r.fields[i])
-		al := ft.LLVMNaturalAlign()
-		off = (off + al - 1) &^ (al - 1)
+		off = alignUpTypeOffset(off, ft.LLVMNaturalAlign())
 	}
 	return off
 }
+
+// GoLayoutField is one field of a planned Go-ABI struct layout: either a real
+// physical type (IsPadding false) or a synthetic padding run of PadBytes bytes.
+// TypeID may legitimately be 0, so IsPadding is the authority.
+type GoLayoutField struct {
+	TypeID    TypeID
+	PadBytes  int64
+	IsPadding bool
+}
+
+// GoLayoutPlan describes how to express a struct whose Go ABI layout is given
+// by Size, Align and Offsets using LIR/LLVM physical types whose own natural
+// layout may differ (e.g. RV32/Xtensa i64:64 vs Go's 4-byte int64 alignment).
+// Fields includes any synthetic padding runs; PhysIdx maps each input field
+// index to its index in Fields.
+type GoLayoutPlan struct {
+	Size    int64
+	Align   int64
+	Packed  bool
+	Fields  []GoLayoutField
+	PhysIdx []int
+}
+
+// PlanGoLayoutStruct computes the physical representation of a Go-ABI struct
+// under this CGU's LLVM layout rules. When forcePacked is true the explicit
+// padding (packed) representation is always selected (HostLayout structs).
+func (c *CGU) PlanGoLayoutStruct(size, align int64, offsets []int64, fields []TypeID, forcePacked bool) GoLayoutPlan {
+	n := len(fields)
+	plan := GoLayoutPlan{Size: size, Align: align, PhysIdx: make([]int, n)}
+	if n == 0 || len(offsets) != n {
+		return plan
+	}
+	naturalOK := !forcePacked
+	maxFA := int64(1)
+	natOff := int64(0)
+	for i, fid := range fields {
+		ft := c.Type(fid)
+		fa := ft.LLVMNaturalAlign()
+		if fa > maxFA {
+			maxFA = fa
+		}
+		aligned := alignUpTypeOffset(natOff, fa)
+		if aligned != offsets[i] {
+			naturalOK = false
+		}
+		natOff = aligned + ft.LLVMAllocSize()
+	}
+	if naturalOK && align >= 1 && align >= maxFA && size%align == 0 {
+		natSize := alignUpTypeOffset(natOff, maxFA)
+		if natSize == size {
+			plan.Fields = make([]GoLayoutField, n)
+			for i, fid := range fields {
+				plan.Fields[i] = GoLayoutField{TypeID: fid}
+				plan.PhysIdx[i] = i
+			}
+			return plan
+		}
+		if natSize < size {
+			plan.Fields = make([]GoLayoutField, n+1)
+			for i, fid := range fields {
+				plan.Fields[i] = GoLayoutField{TypeID: fid}
+				plan.PhysIdx[i] = i
+			}
+			plan.Fields[n] = GoLayoutField{PadBytes: size - natOff, IsPadding: true}
+			return plan
+		}
+	}
+	plan.Packed = true
+	out := make([]GoLayoutField, 0, n*2)
+	var curOff int64
+	for i, fid := range fields {
+		if offsets[i] > curOff {
+			out = append(out, GoLayoutField{PadBytes: offsets[i] - curOff, IsPadding: true})
+			curOff = offsets[i]
+		}
+		plan.PhysIdx[i] = len(out)
+		out = append(out, GoLayoutField{TypeID: fid})
+		curOff = offsets[i] + c.Type(fid).Size()
+	}
+	if size > curOff {
+		out = append(out, GoLayoutField{PadBytes: size - curOff, IsPadding: true})
+	}
+	plan.Fields = out
+	return plan
+}
+
+// PlanGoResultTuple computes the physical layout of a Go multi-result return
+// tuple whose logical result types are results, using their Go ABI alignment
+// and size (the same rules Stage 6 applies with PlanResultLayout). The
+// returned PhysIdx maps each logical result index to its field index in the
+// physical struct, skipping synthetic padding fields.
+func (c *CGU) PlanGoResultTuple(results []TypeID) GoLayoutPlan {
+	n := len(results)
+	offsets := make([]int64, n)
+	var off, maxAlign int64 = 0, 1
+	for i, rt := range results {
+		pt := c.Type(rt)
+		fa := max(pt.Align(), 1)
+		if fa > maxAlign {
+			maxAlign = fa
+		}
+		off = alignUpTypeOffset(off, fa)
+		offsets[i] = off
+		off += pt.Size()
+	}
+	return c.PlanGoLayoutStruct(alignUpTypeOffset(off, maxAlign), maxAlign, offsets, results, false)
+}
+
 func (t PhysType) String() string {
 	if !t.Valid() {
 		return "<invalid>"

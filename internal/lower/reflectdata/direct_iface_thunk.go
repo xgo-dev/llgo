@@ -216,7 +216,7 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 		}
 		rets := make([]lir.ValueID, len(results))
 		for ri, rt := range results {
-			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(ri), "", tup.ID).ID
+			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(rl.ResultFieldIndex(ri)), "", tup.ID).ID
 		}
 		e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)
 		bOK.Set(lir.BlockRet, rets, nil)
@@ -365,7 +365,7 @@ func (e *emitter) ensureDirectIfaceValueRecvThunk(methodSym string, recvT, sig g
 		}
 		rets := make([]lir.ValueID, len(results))
 		for ri, rt := range results {
-			rets[ri] = b0.AddValue(lir.OpSelectN, rt, int64(ri), "", tup.ID).ID
+			rets[ri] = b0.AddValue(lir.OpSelectN, rt, int64(rl.ResultFieldIndex(ri)), "", tup.ID).ID
 		}
 		e.emitEHWrapLeave(b0, needEHWrap, wrapTok)
 		b0.Set(lir.BlockRet, rets, nil)

@@ -60,6 +60,7 @@ func (c *CGU) isFrozenIntact() bool {
 	}
 	return c.ID == c.frozenID &&
 		c.AddrSize == c.frozenAddrSize &&
+		c.llvmWideAlign == c.frozenLLVMWideAlign &&
 		c.Hash == c.frozenHash &&
 		len(c.types) == c.frozenNumTypes &&
 		len(c.Globals) == c.frozenNumGlobals &&
@@ -74,6 +75,7 @@ func (c *CGU) freezeVerified(hash [32]byte) {
 	c.Hash = hash
 	c.frozenID = c.ID
 	c.frozenAddrSize = c.AddrSize
+	c.frozenLLVMWideAlign = c.llvmWideAlign
 	c.frozenHash = hash
 	c.frozenNumTypes = len(c.types)
 	c.frozenNumGlobals = len(c.Globals)

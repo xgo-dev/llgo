@@ -223,9 +223,76 @@ func TestCGUCodecRejectsCorruptInput(t *testing.T) {
 	bad = bytes.Clone(payload)
 	bad[len(cguHeader)+2] = 2 // AddrSize = 1 (signed varint)
 	reject(seal(bad))
-	typeCount := len(cguHeader) + 3 + len(c.Hash)
+	typeCount := len(cguHeader) + 4 + len(c.Hash) // ID("p")+AddrSize(1)+LLVMWideAlign(1)+Hash
 	bad = bytes.Clone(payload)
 	clear(bad[typeCount-len(c.Hash) : typeCount])
 	reject(seal(bad))
 	reject(seal(binary.AppendVarint(bytes.Clone(payload[:typeCount]), 1<<32)))
+}
+
+func TestCGUCodecPreservesLLVMWideAlign(t *testing.T) {
+	c := NewCGU("wide", 4)
+	c.SetLLVMWideAlign(8)
+	i64 := c.AddType(PhysI64, 8, 4)
+	f := c.AddFunc(FuncSpec{Sym: "wide.f", Sig: FuncSig{Results: []TypeID{i64}}})
+	b := f.AddBlock()
+	v := f.AddValue(b, OpConstInt, i64, 7, "")
+	f.SetBlock(b, BlockRet, []ValueID{v}, nil)
+	raw, err := EncodeCGU(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeCGU(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.LLVMWideAlign() != 8 {
+		t.Fatalf("decoded LLVMWideAlign = %d, want 8", got.LLVMWideAlign())
+	}
+	if got.Hash != c.ComputeHash() {
+		t.Fatal("LLVMWideAlign did not participate in the canonical hash")
+	}
+
+	plain := NewCGU("wide", 4)
+	plain.AddType(PhysI64, 8, 4)
+	if plain.ComputeHash() == c.ComputeHash() {
+		t.Fatal("hash ignored LLVMWideAlign")
+	}
+
+	for _, bad := range []int64{-1, 3} {
+		c.llvmWideAlign = bad
+		if err := c.Verify(); err == nil {
+			t.Fatalf("Verify accepted LLVMWideAlign %d", bad)
+		}
+		if _, err := EncodeCGU(c); err == nil {
+			t.Fatalf("EncodeCGU accepted LLVMWideAlign %d", bad)
+		}
+	}
+}
+
+func TestShardCGUPreservesLLVMWideAlign(t *testing.T) {
+	c := NewCGU("wide.shards", 4)
+	c.SetLLVMWideAlign(8)
+	i32 := c.AddType(PhysI32, 4, 4)
+	for _, sym := range []string{"wide.a", "wide.b"} {
+		f := c.AddFunc(FuncSpec{Sym: sym, Sig: FuncSig{Results: []TypeID{i32}}})
+		b := f.AddBlock()
+		v := f.AddValue(b, OpConstInt, i32, 1, "")
+		f.SetBlock(b, BlockRet, []ValueID{v}, nil)
+	}
+	shards, err := ShardCGU(c, ShardOptions{SoloFuncWeight: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shards) < 2 {
+		t.Fatalf("got %d shards, want at least 2", len(shards))
+	}
+	for _, sc := range shards {
+		if sc.LLVMWideAlign() != 8 {
+			t.Fatalf("shard %s LLVMWideAlign = %d, want 8", sc.ID, sc.LLVMWideAlign())
+		}
+	}
+	if shards[0].Hash == shards[1].Hash {
+		t.Fatal("shard hashes unexpectedly match")
+	}
 }

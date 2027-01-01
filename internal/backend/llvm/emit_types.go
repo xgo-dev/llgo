@@ -151,19 +151,32 @@ func (e *emitter) funcReturnType(sig lir.FuncSig) (string, error) {
 	case 1:
 		return e.llvmType(sig.Results[0])
 	default:
+		plan := e.cgu.PlanGoResultTuple(sig.Results)
 		var sb strings.Builder
-		sb.WriteString("{ ")
-		for i, rt := range sig.Results {
+		if plan.Packed {
+			sb.WriteString("<{ ")
+		} else {
+			sb.WriteString("{ ")
+		}
+		for i, f := range plan.Fields {
 			if i > 0 {
 				sb.WriteString(", ")
 			}
-			ts, err := e.llvmType(rt)
-			if err != nil {
-				return "", err
+			if f.IsPadding {
+				sb.WriteString(fmt.Sprintf("[%d x i8]", f.PadBytes))
+			} else {
+				ts, err := e.llvmType(f.TypeID)
+				if err != nil {
+					return "", err
+				}
+				sb.WriteString(ts)
 			}
-			sb.WriteString(ts)
 		}
-		sb.WriteString(" }")
+		if plan.Packed {
+			sb.WriteString(" }>")
+		} else {
+			sb.WriteString(" }")
+		}
 		return sb.String(), nil
 	}
 }

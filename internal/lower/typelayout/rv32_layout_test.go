@@ -202,3 +202,190 @@ func TestRV32ArrayStrideUsesPhysicalElementLayout(t *testing.T) {
 		t.Fatalf("LLVM complex128 alloc size = %d, want 16", got)
 	}
 }
+
+func TestWide64TargetsAggregateLayout(t *testing.T) {
+	for _, name := range []string{"riscv32-none", "xtensa", "esp32", "esp32s3"} {
+		t.Run(name, func(t *testing.T) {
+			spec, err := target.Resolve("", "", name)
+			if err != nil {
+				t.Fatalf("target.Resolve(%s): %v", name, err)
+			}
+			if spec.Info().I64Align != 4 {
+				t.Fatalf("%s I64Align = %d, want 4", name, spec.Info().I64Align)
+			}
+			if !spec.Caps().Has(target.CapRISCV32) && !spec.Caps().Has(target.CapXtensa) {
+				t.Fatalf("%s caps = %v, want RV32 or Xtensa", name, spec.Caps())
+			}
+			m, cgu := rv32Mapper(t, spec)
+			if m.llvmWideAlign != 8 || cgu.LLVMWideAlign() != 8 {
+				t.Fatalf("%s wide align = mapper %d cgu %d, want 8", name, m.llvmWideAlign, cgu.LLVMWideAlign())
+			}
+			i64 := cgu.Type(m.I64T)
+			f64 := cgu.Type(m.F64T)
+			if i64.Align() != 4 || f64.Align() != 4 {
+				t.Fatalf("%s LIR scalar align changed: i64=%d f64=%d", name, i64.Align(), f64.Align())
+			}
+			if i64.LLVMNaturalAlign() != 8 || f64.LLVMNaturalAlign() != 8 ||
+				i64.LLVMAllocSize() != 8 || f64.LLVMAllocSize() != 8 {
+				t.Fatalf("%s LLVM scalar facts: i64 align/alloc=%d/%d f64=%d/%d",
+					name, i64.LLVMNaturalAlign(), i64.LLVMAllocSize(), f64.LLVMNaturalAlign(), f64.LLVMAllocSize())
+			}
+			pkg := m.Pkg
+			ptr := pkg.AddPointerType(pkg.AddBasicType(goir.TypeUint8))
+			ki64 := pkg.AddBasicType(goir.TypeInt64)
+			pair := pkg.AddStructType("Pair", []goir.FieldDesc{{Name: "P", TypeID: ptr}, {Name: "N", TypeID: ki64}})
+			checkPhysStruct(t, name+" Pair", m, cgu, pair, 12, 4, []int64{0, 4}, true)
+			c128 := cgu.Type(m.Complex128T)
+			if c128.Size() != 16 || c128.Align() != 4 || !c128.IsPacked() ||
+				c128.LLVMAllocSize() != 16 || c128.FieldOffset(0) != 0 || c128.FieldOffset(1) != 8 {
+				t.Fatalf("%s Complex128T = size %d align %d packed %v alloc %d offs %d/%d, want 16/4/true/16/0/8",
+					name, c128.Size(), c128.Align(), c128.IsPacked(), c128.LLVMAllocSize(),
+					c128.FieldOffset(0), c128.FieldOffset(1))
+			}
+		})
+	}
+}
+
+func TestWide64PlanResultLayoutTuples(t *testing.T) {
+	for _, name := range []string{"riscv32-none", "esp32s3"} {
+		t.Run(name, func(t *testing.T) {
+			spec, err := target.Resolve("", "", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, cgu := rv32Mapper(t, spec)
+			pkg := m.Pkg
+			i32 := pkg.Type(pkg.AddBasicType(goir.TypeInt32))
+			i64 := pkg.Type(pkg.AddBasicType(goir.TypeInt64))
+			bl := pkg.Type(pkg.AddBasicType(goir.TypeBool))
+			for _, tc := range []struct {
+				name    string
+				res     []goir.Type
+				size    int64
+				offsets []int64
+				alloc   int64
+			}{
+				{"i32_i64", []goir.Type{i32, i64}, 12, []int64{0, 4}, 12},
+				{"i64_i64", []goir.Type{i64, i64}, 16, []int64{0, 8}, 16},
+				{"i64_bool", []goir.Type{i64, bl}, 12, []int64{0, 8}, 12},
+				// bool before int64 forces an internal padding field, so the
+				// logical result index 1 maps to physical field index 2.
+				{"bool_i64", []goir.Type{bl, i64}, 12, []int64{0, 4}, 12},
+			} {
+				rl, err := m.PlanResultLayout(tc.res)
+				if err != nil {
+					t.Fatalf("%s %s: %v", name, tc.name, err)
+				}
+				if rl.HasSRet {
+					t.Fatalf("%s %s: unexpected sret", name, tc.name)
+				}
+				pt := cgu.Type(rl.MultiRetStruct)
+				if !pt.IsPacked() || pt.Size() != tc.size || pt.Align() != 4 {
+					t.Fatalf("%s %s tuple = packed %v size %d align %d, want true/%d/4",
+						name, tc.name, pt.IsPacked(), pt.Size(), pt.Align(), tc.size)
+				}
+				if pt.LLVMAllocSize() != tc.alloc {
+					t.Fatalf("%s %s LLVMAllocSize = %d, want %d", name, tc.name, pt.LLVMAllocSize(), tc.alloc)
+				}
+				for i, want := range tc.offsets {
+					phys := rl.ResultFieldIndex(i)
+					if phys < 0 || phys >= int(pt.NumFields()) || pt.IsPaddingField(phys) {
+						t.Fatalf("%s %s result %d maps to invalid physical field %d", name, tc.name, i, phys)
+					}
+					if !pt.IsPacked() {
+						t.Fatalf("%s %s result field %d is expected in packed tuple", name, tc.name, i)
+					}
+					if got := pt.FieldOffset(phys); got != want {
+						t.Fatalf("%s %s real field %d offset = %d (phys %d), want %d",
+							name, tc.name, i, got, phys, want)
+					}
+				}
+				if tc.name == "bool_i64" && rl.ResultFieldIndex(1) != 2 {
+					t.Fatalf("%s bool_i64 result 1 physical index = %d, want 2", name, rl.ResultFieldIndex(1))
+				}
+			}
+		})
+	}
+}
+
+func TestWide64ArraysAndLargeAggregates(t *testing.T) {
+	for _, name := range []string{"riscv32-none", "esp32s3"} {
+		t.Run(name, func(t *testing.T) {
+			spec, err := target.Resolve("", "", name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m, cgu := rv32Mapper(t, spec)
+			pkg := m.Pkg
+			u8 := pkg.AddBasicType(goir.TypeUint8)
+			f64 := pkg.AddBasicType(goir.TypeFloat64)
+			i64 := pkg.AddBasicType(goir.TypeInt64)
+			c128 := pkg.AddBasicType(goir.TypeComplex128)
+			ptr := pkg.AddPointerType(u8)
+			pair := pkg.AddStructType("Pair", []goir.FieldDesc{{Name: "P", TypeID: ptr}, {Name: "N", TypeID: i64}})
+
+			// [N]f64 and [N]complex128 inside a struct at Go offset 4.
+			sF := pkg.AddStructType("ByteF64s", []goir.FieldDesc{
+				{Name: "B", TypeID: u8},
+				{Name: "A", TypeID: pkg.AddArrayType(f64, 2)},
+			})
+			if gt := pkg.Type(sF); gt.Size() != 20 || gt.Field(1).Offset != 4 {
+				t.Fatalf("%s ByteF64s Go layout = %d/%d, want 20/4", name, gt.Size(), gt.Field(1).Offset)
+			}
+			checkPhysStruct(t, name+" ByteF64s", m, cgu, sF, 20, 4, []int64{0, 4}, true)
+
+			sZ := pkg.AddStructType("ByteC128s", []goir.FieldDesc{
+				{Name: "B", TypeID: u8},
+				{Name: "A", TypeID: pkg.AddArrayType(c128, 2)},
+			})
+			if gt := pkg.Type(sZ); gt.Size() != 36 || gt.Field(1).Offset != 4 {
+				t.Fatalf("%s ByteC128s Go layout = %d/%d, want 36/4", name, gt.Size(), gt.Field(1).Offset)
+			}
+			checkPhysStruct(t, name+" ByteC128s", m, cgu, sZ, 36, 4, []int64{0, 4}, true)
+
+			// [N]struct (the inner struct itself is packed on wide64 targets).
+			sP := pkg.AddStructType("BytePairs", []goir.FieldDesc{
+				{Name: "B", TypeID: u8},
+				{Name: "A", TypeID: pkg.AddArrayType(pair, 2)},
+			})
+			if gt := pkg.Type(sP); gt.Size() != 28 || gt.Field(1).Offset != 4 {
+				t.Fatalf("%s BytePairs Go layout = %d/%d, want 28/4", name, gt.Size(), gt.Field(1).Offset)
+			}
+			checkPhysStruct(t, name+" BytePairs", m, cgu, sP, 28, 4, []int64{0, 4}, true)
+
+			// Large aggregate (>64 B) through ParamByVal and SRet.
+			big := pkg.AddStructType("Big", []goir.FieldDesc{
+				{Name: "B", TypeID: u8},
+				{Name: "A", TypeID: pkg.AddArrayType(i64, 8)},
+			})
+			if gt := pkg.Type(big); gt.Size() != 68 || gt.Field(1).Offset != 4 {
+				t.Fatalf("%s Big Go layout = %d/%d, want 68/4", name, gt.Size(), gt.Field(1).Offset)
+			}
+			bigPTID, err := m.LowerMemType(big)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bigPT := cgu.Type(bigPTID)
+			if !bigPT.IsPacked() || bigPT.Size() != 68 || bigPT.Align() != 4 || bigPT.LLVMAllocSize() != 68 {
+				t.Fatalf("%s Big phys = packed %v size %d align %d alloc %d, want true/68/4/68",
+					name, bigPT.IsPacked(), bigPT.Size(), bigPT.Align(), bigPT.LLVMAllocSize())
+			}
+			ps, byVal, err := m.ParamSpecFor(pkg.Type(big))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !byVal || ps.Attr != lir.ParamByVal || ps.ByValSize != 68 || ps.LogicalType != bigPTID {
+				t.Fatalf("%s Big ParamSpec = byVal %v attr %v size %d logical %d, want true/ByVal/68/%d",
+					name, byVal, ps.Attr, ps.ByValSize, ps.LogicalType, bigPTID)
+			}
+			rl, err := m.PlanResultLayout([]goir.Type{pkg.Type(big)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !rl.HasSRet || rl.SRetSize != 68 || rl.SRetAlign != 4 || rl.SRetSpec.ByValSize != 68 {
+				t.Fatalf("%s Big sret = has %v size %d align %d spec %d, want true/68/4/68",
+					name, rl.HasSRet, rl.SRetSize, rl.SRetAlign, rl.SRetSpec.ByValSize)
+			}
+		})
+	}
+}
