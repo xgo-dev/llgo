@@ -519,6 +519,7 @@ func (e *emitter) emitItables() {
 			boxedMethodsByRecv[recv][mname] = impl.ConcreteMethod
 		}
 	}
+	seenBoxedPair := make(map[[2]goir.TypeID]bool)
 	addBoxedItab := func(dstT, srcT goir.Type) {
 		if !dstT.Valid() || dstT.Kind() != goir.TypeInterface || dstT.NumMethods() == 0 {
 			return
@@ -526,6 +527,11 @@ func (e *emitter) emitItables() {
 		if !srcT.Valid() || srcT.Kind() == goir.TypeInterface {
 			return
 		}
+		pair := [2]goir.TypeID{dstT.ID(), srcT.ID()}
+		if seenBoxedPair[pair] {
+			return
+		}
+		seenBoxedPair[pair] = true
 		recvKey := typeMethodSetKey(srcT)
 		var matched []string
 		if recvKey != "" {

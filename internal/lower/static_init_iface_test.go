@@ -1,6 +1,8 @@
 package lower_test
 
 import (
+	"bytes"
+	"encoding/binary"
 	"go/ast"
 	"go/token"
 	gotypes "go/types"
@@ -191,3 +193,121 @@ func main() {
 type importerFunc func(path string) (*gotypes.Package, error)
 
 func (f importerFunc) Import(path string) (*gotypes.Package, error) { return f(path) }
+
+func TestStaticBoxedErrorStringAndUnnamedStructTypeChildren(t *testing.T) {
+	const src = `package iboxreg
+
+type errorString string
+
+func (e errorString) Error() string { return string(e) }
+
+type Payload struct {
+	Msg  string
+	Nums []int
+	Ptr  *int
+}
+
+type NamedInner struct {
+	B byte
+	P *byte
+}
+
+var Anchor = 7
+var ErrClosed error = errorString("send on closed channel")
+var ErrEmpty error = errorString("")
+var BoxedPayload any = Payload{
+	Msg:  "ok",
+	Nums: []int{1, 2},
+	Ptr:  &Anchor,
+}
+
+func Inspect() []any {
+	return []any{
+		1,
+		2,
+		3,
+		struct {
+			Inner NamedInner
+			Tail  byte
+		}{},
+	}
+}
+`
+	pkg, cgu := buildLowerFromGoSrc(t, "example.com/iboxreg", src, gc.ProfilePrecise)
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+	findLIRGlobal := func(sym string) *lir.Global {
+		for i := range cgu.Globals {
+			if cgu.Globals[i].Sym == sym {
+				return &cgu.Globals[i]
+			}
+		}
+		return nil
+	}
+
+	// 1. ErrClosed must point to a LinkPrivate Const StrHdrT box relocating to
+	//    the exact UTF-8 byte array "send on closed channel" (len=22), never a
+	//    re-wrapped $strdata global.
+	errClosed := findLIRGlobal("example.com/iboxreg.ErrClosed")
+	if errClosed == nil || len(errClosed.Relocs) != 2 {
+		t.Fatalf("ErrClosed expected 2 relocs (itab + box), got %+v", errClosed)
+	}
+	boxSym := errClosed.Relocs[1].Sym
+	boxG := findLIRGlobal(boxSym)
+	if boxG == nil || boxG.Linkage != lir.LinkPrivate || !boxG.Const || len(boxG.Data) != 16 || len(boxG.Relocs) != 1 {
+		t.Fatalf("ErrClosed box global mismatch: %+v", boxG)
+	}
+	if gotLen := binary.LittleEndian.Uint64(boxG.Data[8:16]); gotLen != uint64(len("send on closed channel")) {
+		t.Fatalf("ErrClosed box string len = %d, want %d", gotLen, len("send on closed channel"))
+	}
+	strDataG := findLIRGlobal(boxG.Relocs[0].Sym)
+	if strDataG == nil || string(strDataG.Data) != "send on closed channel" {
+		t.Fatalf("ErrClosed backing bytes = %+v, want %q", strDataG, "send on closed channel")
+	}
+	if findLIRGlobal(boxSym+"$strdata") != nil {
+		t.Fatalf("ErrClosed box %q must not emit $strdata wrapper", boxSym)
+	}
+
+	// 2. ErrEmpty must point to a 16-byte all-zero box with 0 relocs.
+	errEmpty := findLIRGlobal("example.com/iboxreg.ErrEmpty")
+	if errEmpty == nil || len(errEmpty.Relocs) != 2 {
+		t.Fatalf("ErrEmpty expected 2 relocs (itab + box), got %+v", errEmpty)
+	}
+	emptyBox := findLIRGlobal(errEmpty.Relocs[1].Sym)
+	if emptyBox == nil || len(emptyBox.Data) != 16 || len(emptyBox.Relocs) != 0 || !bytes.Equal(emptyBox.Data, make([]byte, 16)) {
+		t.Fatalf("ErrEmpty box mismatch: %+v", emptyBox)
+	}
+
+	// 3. BoxedPayload must keep its nested string, slice, and pointer relocations.
+	boxedPayload := findLIRGlobal("example.com/iboxreg.BoxedPayload")
+	if boxedPayload == nil || len(boxedPayload.Relocs) != 2 {
+		t.Fatalf("BoxedPayload expected 2 relocs (typeDesc + box), got %+v", boxedPayload)
+	}
+	payloadBox := findLIRGlobal(boxedPayload.Relocs[1].Sym)
+	if payloadBox == nil || len(payloadBox.Relocs) != 3 {
+		t.Fatalf("BoxedPayload backing struct expected 3 relocs (Msg, Nums, Ptr), got %+v", payloadBox)
+	}
+
+	// 4. RawSummary.TypeChildren must include unnamed struct -> NamedInner so
+	//    closed-world IPA keeps NamedInner's struct fields for reflect.StructOf.
+	sum := pkg.Summary()
+	if sum == nil {
+		t.Fatal("missing RawSummary")
+	}
+	const wantInnerKey = `N("example.com/iboxreg.NamedInner")`
+	foundEdge := false
+	for parent, children := range sum.TypeChildren {
+		if strings.HasPrefix(parent, "struct{") && strings.Contains(parent, wantInnerKey) {
+			for _, ch := range children {
+				if ch == wantInnerKey {
+					foundEdge = true
+					break
+				}
+			}
+		}
+	}
+	if !foundEdge {
+		t.Fatalf("RawSummary.TypeChildren missing unnamed-struct -> %s edge: %+v", wantInnerKey, sum.TypeChildren)
+	}
+}

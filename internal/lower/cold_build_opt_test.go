@@ -141,7 +141,7 @@ func TestHugeLoopFreeInitMarksOptSize(t *testing.T) {
 		t.Fatalf("init with loops must not set OptNone, got fn=%v", fnLooped)
 	}
 
-	// Extreme (> 262144 values) loop-free init still falls back to AttrOptNone for compile-time safety.
+	// Extreme (> 32768 values) loop-free init still falls back to AttrOptNone for compile-time safety.
 	pkgExt := goir.NewPackage("example.com/extinit", 8, 8)
 	i64T := pkgExt.AddBasicType(goir.TypeInt64)
 	sig := pkgExt.AddFuncType(nil, nil, directive.CallConvGo, false)
@@ -149,7 +149,7 @@ func TestHugeLoopFreeInitMarksOptSize(t *testing.T) {
 	b0 := fb.NewBlock()
 	acc := b0.AddConstInt(i64T, 0).ID()
 	one := b0.AddConstInt(i64T, 1).ID()
-	for range 262200 {
+	for range 32800 {
 		acc = b0.AddOp(goir.OpAdd, i64T, 0, 0, 0, 0, acc, one).ID()
 	}
 	b0.Set(goir.Ret())
@@ -161,7 +161,7 @@ func TestHugeLoopFreeInitMarksOptSize(t *testing.T) {
 	}
 	fnExt := extCGU.Func("example.com/extinit.init#1")
 	if fnExt == nil || (fnExt.Spec.Attr&lir.AttrOptNone) == 0 || (fnExt.Spec.Attr&lir.AttrNoInline) == 0 {
-		t.Fatalf("extreme (>262144 values) loop-free init expected AttrOptNone|AttrNoInline, got fn=%v", fnExt)
+		t.Fatalf("extreme (>32768 values) loop-free init expected AttrOptNone|AttrNoInline, got fn=%v", fnExt)
 	}
 }
 

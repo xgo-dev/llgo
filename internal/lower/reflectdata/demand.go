@@ -122,6 +122,32 @@ func (e *emitter) enqueueType(t goir.Type) {
 	e.demandQueue = append(e.demandQueue, t)
 }
 
+func (e *emitter) forEachStaticIfaceRelocType(skipPruned bool, fn func(goir.Type)) {
+	nTypes := uint64(e.pkg.NumTypes())
+	for gi := range e.pkg.NumGlobals() {
+		g := e.pkg.Global(gi)
+		if skipPruned && e.opts.PrunedGlobals[g.Sym] {
+			continue
+		}
+		for ri := range g.RelocsLen() {
+			rel := g.Reloc(ri)
+			switch rel.Kind {
+			case goir.GlobalRelocTypeDesc:
+				if rel.TypeID != 0 && uint64(rel.TypeID) < nTypes {
+					fn(e.pkg.Type(rel.TypeID))
+				}
+			case goir.GlobalRelocITab:
+				if rel.IfaceTypeID != 0 && uint64(rel.IfaceTypeID) < nTypes {
+					fn(e.pkg.Type(rel.IfaceTypeID))
+				}
+				if rel.TypeID != 0 && uint64(rel.TypeID) < nTypes {
+					fn(e.pkg.Type(rel.TypeID))
+				}
+			}
+		}
+	}
+}
+
 func unwrapTupleElem0(t goir.Type) goir.Type {
 	if t.Valid() && t.IsTuple() && t.NumTupleElems() > 0 {
 		return t.TupleElem(0)
@@ -268,29 +294,7 @@ func (e *emitter) emitDemandTypes() error {
 	}
 
 	// 1b. Seed RTTI types referenced by non-pruned static interface globals.
-	nTypes := uint64(e.pkg.NumTypes())
-	for gi := range e.pkg.NumGlobals() {
-		g := e.pkg.Global(gi)
-		if e.opts.PrunedGlobals[g.Sym] {
-			continue
-		}
-		for ri := range g.RelocsLen() {
-			rel := g.Reloc(ri)
-			switch rel.Kind {
-			case goir.GlobalRelocTypeDesc:
-				if rel.TypeID != 0 && uint64(rel.TypeID) < nTypes {
-					e.enqueueType(e.pkg.Type(rel.TypeID))
-				}
-			case goir.GlobalRelocITab:
-				if rel.IfaceTypeID != 0 && uint64(rel.IfaceTypeID) < nTypes {
-					e.enqueueType(e.pkg.Type(rel.IfaceTypeID))
-				}
-				if rel.TypeID != 0 && uint64(rel.TypeID) < nTypes {
-					e.enqueueType(e.pkg.Type(rel.TypeID))
-				}
-			}
-		}
-	}
+	e.forEachStaticIfaceRelocType(true, e.enqueueType)
 
 	// 2. Seed package-owned types (and closed-world reflect-visible / eligible
 	//    $typelinks entries). Under OpenWorldTypelinks we seed only declared

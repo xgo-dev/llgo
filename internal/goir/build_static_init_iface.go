@@ -25,10 +25,40 @@ func (b *pkgBuilder) recordGlobalBoxed(ownerSym string, items []pendingStaticBox
 	if b.staticIface.globalBoxed == nil {
 		b.staticIface.globalBoxed = make(map[string][]pendingStaticBoxed)
 	}
-	for _, item := range items {
-		b.recordBoxedImpl(item.concreteTID, item.ifaceTID, item.concreteGoT)
+	existing := b.staticIface.globalBoxed[ownerSym]
+	var seenConcrete map[TypeID]bool
+	if len(existing) > 0 || len(items) > 1 {
+		seenConcrete = make(map[TypeID]bool, len(existing)+len(items))
+		for _, prev := range existing {
+			seenConcrete[prev.concreteTID] = true
+		}
 	}
-	b.staticIface.globalBoxed[ownerSym] = append(b.staticIface.globalBoxed[ownerSym], items...)
+	type pairKey struct {
+		concrete, iface TypeID
+	}
+	var seenPair map[pairKey]bool
+	if len(items) > 1 {
+		seenPair = make(map[pairKey]bool, len(items))
+	}
+	for _, item := range items {
+		if seenPair != nil {
+			pk := pairKey{concrete: item.concreteTID, iface: item.ifaceTID}
+			if !seenPair[pk] {
+				seenPair[pk] = true
+				b.recordBoxedImpl(item.concreteTID, item.ifaceTID, item.concreteGoT)
+			}
+		} else {
+			b.recordBoxedImpl(item.concreteTID, item.ifaceTID, item.concreteGoT)
+		}
+		if seenConcrete != nil {
+			if seenConcrete[item.concreteTID] {
+				continue
+			}
+			seenConcrete[item.concreteTID] = true
+		}
+		existing = append(existing, item)
+	}
+	b.staticIface.globalBoxed[ownerSym] = existing
 }
 
 func staticIfaceBoxDedupKey(tid TypeID, data []byte) string {

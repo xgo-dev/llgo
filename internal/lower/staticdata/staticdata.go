@@ -292,10 +292,12 @@ func (b *builder) lowerGlobal(g goir.Global, overrides map[string]string, varEmb
 		}
 		return b.emitStringGlobal(g.Sym, []byte(overrideVal), g.Const, g.Weak, g.Align, tlsModel, section)
 	}
-	if g.ElemCount == 0 {
+	if g.ElemCount == 0 && !g.Internal {
 		switch goType.Kind() {
 		case goir.TypeString:
-			return b.emitStringGlobal(g.Sym, g.DataCopy(), g.Const, g.Weak, g.Align, tlsModel, section)
+			if g.RelocsLen() == 0 {
+				return b.emitStringGlobal(g.Sym, g.DataCopy(), g.Const, g.Weak, g.Align, tlsModel, section)
+			}
 		case goir.TypeSlice:
 			return b.emitSliceGlobal(g, goType, tlsModel, section)
 		case goir.TypeStruct:

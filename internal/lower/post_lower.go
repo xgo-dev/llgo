@@ -102,8 +102,44 @@ func (fl *funcLowerer) postLowerValue(gb goir.Block, vi int, v goir.Value, befor
 
 const (
 	hugeLoopFreeInitOptSizeThreshold = 1000
-	hugeLoopFreeInitOptNoneThreshold = 262144
+	hugeLoopFreeInitOptNoneThreshold = 32768
 )
+
+// newStaticIfaceSymResolvers returns memoized RTTI type-descriptor and itab
+// symbol resolvers for Stage 6.1a staticdata lowering so large homogeneous
+// interface tables (e.g. []color.Color) compute each canonical SHA-256 symbol
+// name at most once per package.
+func newStaticIfaceSymResolvers(pkgPath string) (func(goir.Type) string, func(goir.Type, goir.Type) string) {
+	type itabKey struct {
+		iface, concrete goir.TypeID
+	}
+	var typeCache map[goir.TypeID]string
+	var itabCache map[itabKey]string
+	resolveType := func(t goir.Type) string {
+		if sym, ok := typeCache[t.ID()]; ok {
+			return sym
+		}
+		sym := reflectdata.TypeSymbol(pkgPath, t)
+		if typeCache == nil {
+			typeCache = make(map[goir.TypeID]string, 16)
+		}
+		typeCache[t.ID()] = sym
+		return sym
+	}
+	resolveITab := func(iface, concrete goir.Type) string {
+		k := itabKey{iface: iface.ID(), concrete: concrete.ID()}
+		if sym, ok := itabCache[k]; ok {
+			return sym
+		}
+		sym := reflectdata.ITabSymbol(iface, concrete)
+		if itabCache == nil {
+			itabCache = make(map[itabKey]string, 16)
+		}
+		itabCache[k] = sym
+		return sym
+	}
+	return resolveType, resolveITab
+}
 
 // faultUWTableAttr returns the unwind-table attribute required under
 // runtime/debug.SetPanicOnFault for spec. On Darwin ARM64, the driver already

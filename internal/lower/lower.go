@@ -120,14 +120,15 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	// Stage 6.1a: Lower globals, //go:embed payloads, -ldflags -X string overrides,
 	// and package init tasks without mutating the frozen Stage 2/5 goir.Package.
 	prunedGlobals := computePrunedStaticGlobals(pkg, facts, opts)
+	resolveTypeSym, resolveITabSym := newStaticIfaceSymResolvers(pkg.PkgPath())
 	staticOpts := staticdata.Options{
 		PrunedGlobals:       prunedGlobals,
 		StringOverrides:     opts.StringOverrides,
 		HideInternalSymbols: opts.HideInternalSymbols,
 		Types:               tm,
 		DisableTLS:          opts.Target != nil && !targetSupportsNativeTLS(opts.Target),
-		ResolveTypeSym:      func(t goir.Type) string { return reflectdata.TypeSymbol(pkg.PkgPath(), t) },
-		ResolveITabSym:      reflectdata.ITabSymbol,
+		ResolveTypeSym:      resolveTypeSym,
+		ResolveITabSym:      resolveITabSym,
 	}
 	if facts != nil {
 		if pf, ok := facts.PkgFacts(pkg.PkgPath()); ok {
