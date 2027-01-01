@@ -44,6 +44,10 @@ var (
 	// Scalar globals only, so the precise GC root audit needs no entries.
 	bmWallBase int64
 	bmWallSet  bool
+	// Monotonic-clock offset accumulated across light sleep (ns). Added to
+	// the board clock reading so timers/time.Since advance while the CPU was
+	// stalled; scalar so precise GC needs no root registry entry.
+	bmClockOffsetNs int64
 )
 
 //go:linkname bmWriteHook C.llgo_baremetal_write
@@ -88,6 +92,27 @@ func bmNanotimeHook() int64 {
 //go:nosplit
 func bmSleepNsHook(ns int64) {
 	_ = ns
+}
+
+//go:linkname bmTicksPerUsHook C.llgoTimeTicksPerUs
+//llgointernal:weak
+//go:noinline
+//go:nosplit
+func bmTicksPerUsHook() uint32 { return 0 }
+
+// llgo_baremetal_idle_wait_ns is the optional board idle wait. Boards that
+// can light-sleep (S3/S31) provide a strong C implementation that calls the
+// weak llgo_baremetal_idle_light_sleep hook exported by pkg/esp/pm and falls
+// back to busy-waiting otherwise. Keeping the call in C lets the scheduler's
+// nosplit idle path stay opaque to the Go suspendability checker. The weak
+// default remains the plain busy-wait sleep.
+//
+//go:linkname bmIdleWaitNsHook C.llgo_baremetal_idle_wait_ns
+//llgointernal:weak
+//go:noinline
+//go:nosplit
+func bmIdleWaitNsHook(ns int64) {
+	bmSleepNsHook(ns)
 }
 
 //go:nosplit
@@ -238,8 +263,26 @@ func SetWallTime(unixNs int64) {
 	bmWallSet = true
 }
 
+// AddBaremetalClockTicks advances the software monotonic-clock offset by
+// ticks in the board clock's tick domain (llgoTimeTicksPerUs()). It is used
+// after a light sleep, where the hardware counter was frozen. The offset is
+// added to every osNanotime reading, so wall time, timers and time.Since all
+// advance together.
+//
 //go:nosplit
-func osNanotime() int64 { return bmNanotimeHook() }
+func AddBaremetalClockTicks(ticks uint32) {
+	if ticks == 0 {
+		return
+	}
+	rate := bmTicksPerUsHook()
+	if rate == 0 {
+		return
+	}
+	bmClockOffsetNs += int64(uint64(ticks) * 1000 / uint64(rate))
+}
+
+//go:nosplit
+func osNanotime() int64 { return bmNanotimeHook() + bmClockOffsetNs }
 
 //go:nosplit
 //go:nowritebarrierrec
@@ -271,6 +314,18 @@ func osGetRandom(dst *byte, n uintptr) {
 
 //go:nosplit
 func osSleepNs(ns int64) { bmSleepNsHook(ns) }
+
+// osIdleWaitNs waits for the scheduler's idle park. On bare metal it first
+// lets a light-sleep hook park the CPU (and compensate the clock) when the
+// wait is long enough; otherwise it keeps the existing busy-wait path.
+//
+//go:nosplit
+func osIdleWaitNs(ns int64) {
+	if ns <= 0 {
+		return
+	}
+	bmIdleWaitNsHook(ns)
+}
 
 //go:nosplit
 func osYield() {}

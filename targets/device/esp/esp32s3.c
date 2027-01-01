@@ -306,28 +306,87 @@ static uint32_t esp_s3_board_ccount(void) {
     return v;
 }
 
+/* The CCOUNT clock rate follows the CPU frequency selector. Keep the
+ * monotonic nanosecond accumulator in this C substrate so pm/sleep clock
+ * changes flush the elapsed segment at the old rate before switching; the
+ * Go runtime adds its post-light-sleep offset on top of this reading. */
+unsigned int llgoS3TicksPerUs = 240u;
+static uint32_t s3_clock_last;
+static uint32_t s3_clock_rem;
+static uint64_t s3_clock_ns;
+static int s3_clock_started;
+
+static void s3_clock_advance(void) {
+    uint32_t now = esp_s3_board_ccount();
+    uint32_t rate = llgoS3TicksPerUs ? llgoS3TicksPerUs : 240u;
+    if (!s3_clock_started) {
+        s3_clock_started = 1;
+        s3_clock_last = now;
+        s3_clock_ns = (uint64_t)now * 1000u / rate;
+        return;
+    }
+    uint32_t delta = now - s3_clock_last;
+    s3_clock_last = now;
+    uint64_t num = (uint64_t)s3_clock_rem + (uint64_t)delta * 1000u;
+    s3_clock_ns += num / rate;
+    s3_clock_rem = (uint32_t)(num % rate);
+}
+
+void llgoS3SetTicksPerUs(unsigned int mhz) {
+    if (mhz == 0) {
+        return;
+    }
+    if (s3_clock_started) {
+        s3_clock_advance();
+    }
+    llgoS3TicksPerUs = mhz;
+}
+
 int64_t llgo_baremetal_nanotime(void) {
-    /* esp_s3_clk_init switches the core to 240 MHz before Go starts. */
-    return (int64_t)esp_s3_board_ccount() * 1000 / 240;
+    s3_clock_advance();
+    return (int64_t)s3_clock_ns;
 }
 
 void llgo_baremetal_sleep_ns(int64_t ns) {
     if (ns <= 0) {
         return;
     }
+    uint32_t rate = llgoS3TicksPerUs ? llgoS3TicksPerUs : 240u;
     uint32_t start = esp_s3_board_ccount();
-    uint32_t ticks = (uint32_t)((ns * 240 + 999999) / 1000000);
-    if (ticks == 0) {
+    /* rate is ticks per microsecond; ns is nanoseconds. */
+    uint64_t ticks = ((uint64_t)ns * rate + 999u) / 1000u;
+    if (ticks == 0 || ticks > 0xffffffffu) {
         return;
     }
     for (uint32_t guard = 0; guard < (1u << 22); guard++) {
-        if ((uint32_t)(esp_s3_board_ccount() - start) >= ticks) {
+        if ((uint32_t)(esp_s3_board_ccount() - start) >= (uint32_t)ticks) {
             return;
         }
     }
 }
 
-/* mmio.Cycles uses CCOUNT at the 240 MHz boot clock. */
+/* Scheduler idle wait: try the optional light-sleep hook (exported by
+ * pkg/esp/pm when linked), otherwise busy-wait for the same interval. The
+ * weak reference is null for images without pm, so normal sleep_ns timing is
+ * unchanged. */
+extern int32_t llgo_baremetal_idle_light_sleep(uint32_t delta_us) __attribute__((weak));
+
+void llgo_baremetal_idle_wait_ns(int64_t ns)
+{
+    if (ns > 0 && ns >= 2000000) {
+        uint64_t us = (uint64_t)ns / 1000u;
+        if (us > 0xffffffffu) {
+            us = 0xffffffffu;
+        }
+        if (llgo_baremetal_idle_light_sleep != 0 &&
+            llgo_baremetal_idle_light_sleep((uint32_t)us) != 0) {
+            return;
+        }
+    }
+    llgo_baremetal_sleep_ns(ns);
+}
+
+/* mmio.Cycles uses CCOUNT at the current CPU clock rate. */
 unsigned int llgoTimeTicksPerUs(void) {
-    return 240u;
+    return llgoS3TicksPerUs;
 }

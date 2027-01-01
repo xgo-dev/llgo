@@ -723,28 +723,87 @@ static uint32_t esp_s31_board_cycle(void) {
     return v;
 }
 
+/* The S31 runtime clock is the CPU cycle CSR; pm frequency switches change
+ * its rate. Accumulate elapsed nanoseconds in C, flushing the previous
+ * segment before a rate change so the monotonic clock stays continuous. The
+ * Go runtime adds the post-light-sleep offset on top of this reading. */
+static uint32_t s31_ticks_per_us = 320u;
+static uint32_t s31_clock_last;
+static uint32_t s31_clock_rem;
+static uint64_t s31_clock_ns;
+static int s31_clock_started;
+
+static void s31_clock_advance(void) {
+    uint32_t now = esp_s31_board_cycle();
+    uint32_t rate = s31_ticks_per_us ? s31_ticks_per_us : 320u;
+    if (!s31_clock_started) {
+        s31_clock_started = 1;
+        s31_clock_last = now;
+        s31_clock_ns = (uint64_t)now * 1000u / rate;
+        return;
+    }
+    uint32_t delta = now - s31_clock_last;
+    s31_clock_last = now;
+    uint64_t num = (uint64_t)s31_clock_rem + (uint64_t)delta * 1000u;
+    s31_clock_ns += num / rate;
+    s31_clock_rem = (uint32_t)(num % rate);
+}
+
+void llgoS31SetTicksPerUs(unsigned int mhz) {
+    if (mhz == 0) {
+        return;
+    }
+    if (s31_clock_started) {
+        s31_clock_advance();
+    }
+    s31_ticks_per_us = mhz;
+}
+
 int64_t llgo_baremetal_nanotime(void) {
-    /* The boot constructor switches the S31 core to 320 MHz. */
-    return (int64_t)esp_s31_board_cycle() * 1000 / 320;
+    s31_clock_advance();
+    return (int64_t)s31_clock_ns;
 }
 
 void llgo_baremetal_sleep_ns(int64_t ns) {
     if (ns <= 0) {
         return;
     }
+    uint32_t rate = s31_ticks_per_us ? s31_ticks_per_us : 320u;
     uint32_t start = esp_s31_board_cycle();
-    uint32_t ticks = (uint32_t)((ns * 320 + 999999) / 1000000);
-    if (ticks == 0) {
+    /* rate is ticks per microsecond; ns is nanoseconds. */
+    uint64_t ticks = ((uint64_t)ns * rate + 999u) / 1000u;
+    if (ticks == 0 || ticks > 0xffffffffu) {
         return;
     }
     for (uint32_t guard = 0; guard < (1u << 22); guard++) {
-        if ((uint32_t)(esp_s31_board_cycle() - start) >= ticks) {
+        if ((uint32_t)(esp_s31_board_cycle() - start) >= (uint32_t)ticks) {
             return;
         }
     }
 }
 
-/* mmio.Cycles uses the S31 cycle CSR at the 320 MHz boot clock. */
+/* Scheduler idle wait: try the optional light-sleep hook (exported by
+ * pkg/esp/pm when linked), otherwise busy-wait for the same interval. The
+ * weak reference is null for images without pm, so normal sleep_ns timing is
+ * unchanged. */
+extern int32_t llgo_baremetal_idle_light_sleep(uint32_t delta_us) __attribute__((weak));
+
+void llgo_baremetal_idle_wait_ns(int64_t ns)
+{
+    if (ns > 0 && ns >= 2000000) {
+        uint64_t us = (uint64_t)ns / 1000u;
+        if (us > 0xffffffffu) {
+            us = 0xffffffffu;
+        }
+        if (llgo_baremetal_idle_light_sleep != 0 &&
+            llgo_baremetal_idle_light_sleep((uint32_t)us) != 0) {
+            return;
+        }
+    }
+    llgo_baremetal_sleep_ns(ns);
+}
+
+/* mmio.Cycles uses the S31 cycle CSR at the current CPU clock rate. */
 unsigned int llgoTimeTicksPerUs(void) {
-    return 320u;
+    return s31_ticks_per_us;
 }

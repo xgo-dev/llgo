@@ -12,14 +12,12 @@
  */
 #include <stdint.h>
 
+extern void llgoS31SetTicksPerUs(unsigned int mhz);
+
 void llgo_pm_s31_update_cpu_frequency(uint32_t mhz)
 {
     ((void (*)(uint32_t))0x2f800044u)(mhz);
+    llgoS31SetTicksPerUs(mhz);
 }
-
-/* The idle light-sleep hook (llgo_s31_set_idle_light_sleep_hook and
- * llgo_s31_clock_add_ticks in the old runtime) has no counterpart in the dev
- * runtime yet; see pm_baremetal_esp32s31.go for the policy side that stays
- * host-testable. */
 
 #endif /* defined(__riscv) */

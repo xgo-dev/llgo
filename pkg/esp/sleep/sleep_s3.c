@@ -19,11 +19,12 @@
  */
 #include <stdint.h>
 
-/* The board C (targets/device/esp/esp32s3.c) provides the fixed boot clock
- * rate; the dev runtime's time base is CCOUNT at that rate. A runtime
- * tick-rate hook for the XTAL/BBPLL switch during light sleep is not part of
- * the dev runtime yet, so only the ROM tick variable is updated here. */
+/* The board C (targets/device/esp/esp32s3.c) owns the running CCOUNT tick
+ * rate and runtime monotonic accumulator. llgoS3SetTicksPerUs flushes the
+ * elapsed segment at the old rate and switches the rate for the XTAL/BBPLL
+ * light-sleep path, so the runtime clock stays consistent with the CPU. */
 extern unsigned int llgoTimeTicksPerUs(void);
+extern void llgoS3SetTicksPerUs(unsigned int mhz);
 
 #define S3_REG32(addr) (*(volatile uint32_t *)(uintptr_t)(addr))
 
@@ -44,6 +45,7 @@ static uint32_t s_saved_mhz;
 static void s3_update_ticks(uint32_t mhz)
 {
     ((void (*)(uint32_t))S3_ROM_ETS_UPDATE_CPU_FREQ)(mhz);
+    llgoS3SetTicksPerUs(mhz);
 }
 
 void llgo_sleep_s3_regi2c_write_mask(uint8_t block, uint8_t host_id, uint8_t reg_addr,

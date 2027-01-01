@@ -647,7 +647,7 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 		if done != nil && rtAtomicLoadSeq32(done) != 0 {
 			return true
 		}
-		osSleepNs(delayNs)
+		osIdleWaitNs(delayNs)
 	}
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
 		rtInvokeTimersPollHook(osNanotime())

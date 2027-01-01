@@ -11,15 +11,18 @@
  * same entry.
  *
  * The runtime clock is the Xtensa CCOUNT cycle counter, which ticks at the
- * CPU frequency. The dev runtime reads a fixed boot rate (llgoTimeTicksPerUs
- * in targets/device/esp/esp32s3.c); a tick-rate hook for the clock switch is
- * still a runtime integration item, so only the ROM variable is updated.
+ * CPU frequency. llgoS3SetTicksPerUs (targets/device/esp/esp32s3.c) flushes
+ * the elapsed segment at the old rate and updates llgoTimeTicksPerUs, so the
+ * runtime monotonic clock stays continuous across the switch.
  */
 #include <stdint.h>
+
+extern void llgoS3SetTicksPerUs(unsigned int mhz);
 
 void llgo_pm_s3_update_cpu_frequency(uint32_t mhz)
 {
     ((void (*)(uint32_t))0x40001a4cu)(mhz);
+    llgoS3SetTicksPerUs(mhz);
 }
 
 #endif /* defined(__XTENSA__) */
