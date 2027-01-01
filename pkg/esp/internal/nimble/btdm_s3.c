@@ -1,5 +1,7 @@
 //go:build llgo && baremetal && esp32s3
 
+#if defined(__XTENSA__)
+
 /* Bare-metal ESP32-S3 BLE controller driver (ESP-IDF v6.1.1 libbtdm_app_flash.a).
  *
  * Implements the BTDM OSI v1.0.11 function table, ISR-safe C primitives, BT
@@ -805,3 +807,5 @@ void esp_vhci_host_send_packet(uint8_t *data, uint16_t len) {
 esp_err_t esp_vhci_host_register_callback(const esp_vhci_host_callback_t *callback) {
     return API_vhci_host_register_callback((const vhci_host_callback_t *)callback) == 0 ? ESP_OK : ESP_FAIL;
 }
+
+#endif /* __XTENSA__ */
