@@ -137,11 +137,21 @@ func TestSourceDigestEnvSingleModFileReadAndNoAsmDoubleHash(t *testing.T) {
 	nowVal = nowVal.Add(10 * time.Second)
 	runPass("settle")
 
-	// Pass 3: warm settled (1 stat per file, 0 reads).
-	// 32 pkgs * (2 go + 1 asm + 1 hdr) + 1 modfile = 129 total stats, 32 asm stats, 1 modfile stat.
+	// Pass 3: warm settled (1 stat per file on ctime-bearing OSes; 2 stats per
+	// file on ctime-less OSes such as Windows where StatIndex conservatively
+	// keeps entries smudged and re-hashes each Digest call once).
+	// 32 pkgs * (2 go + 1 active asm + 1 hdr) + 1 modfile = 129 Digest calls.
+	warmStatsPerDigest := int64(1)
+	if !statHasCtime {
+		warmStatsPerDigest = 2
+	}
+	wantWarmTotal := 129 * warmStatsPerDigest
+	wantWarmAsm := 32 * warmStatsPerDigest
+	wantWarmMod := 1 * warmStatsPerDigest
 	dWarm, scWarm, acWarm, mcWarm := runPass("warm_settled")
-	if scWarm != 129 || acWarm != 32 || mcWarm != 1 {
-		t.Fatalf("warm stats = (total=%d asm=%d mod=%d), want (129, 32, 1)", scWarm, acWarm, mcWarm)
+	if scWarm != wantWarmTotal || acWarm != wantWarmAsm || mcWarm != wantWarmMod {
+		t.Fatalf("warm stats = (total=%d asm=%d mod=%d), want (%d, %d, %d)",
+			scWarm, acWarm, mcWarm, wantWarmTotal, wantWarmAsm, wantWarmMod)
 	}
 	for i := range numPkgs {
 		if dCold[i] != dWarm[i] {
@@ -271,6 +281,7 @@ func main() {
 		t.Fatal(err)
 	}
 	pkgCount := 0
+	var activeAsmCount int64
 	for _, n := range topo {
 		if n.PkgPath == "unsafe" {
 			continue
@@ -281,6 +292,7 @@ func main() {
 			t.Fatal(err)
 		}
 		_ = srcEnv.mixBuildOptions(d)
+		activeAsmCount += int64(len(n.AsmFiles))
 		for _, p := range n.AsmFiles {
 			if info, serr := os.Stat(p); serr == nil {
 				rAsmBytes.Add(info.Size())
@@ -289,6 +301,12 @@ func main() {
 	}
 	t.Logf("[AFTER real graph (%d pkgs) cold] statCalls=%d asmStatCalls=%d asmHashedBytes=%d modStatCalls=%d modfileReads=1 modfileBytes=%d dur=%v",
 		pkgCount, rStats.Load(), rAsmStats.Load(), rAsmBytes.Load(), rModStats.Load(), len(realModBody), time.Since(t0))
+	if rModStats.Load() != 2 {
+		t.Fatalf("cold real build expected 2 modfile stats (1 Digest call), got %d", rModStats.Load())
+	}
+	if rAsmStats.Load() != 2*activeAsmCount {
+		t.Fatalf("cold real build expected %d active .s stats (2 per active .s, zero non-target/double hashes), got %d", 2*activeAsmCount, rAsmStats.Load())
+	}
 
 	rStats.Store(0)
 	rAsmStats.Store(0)
@@ -308,9 +326,20 @@ func main() {
 		}
 		_ = srcEnv2.mixBuildOptions(d)
 	}
-	t.Logf("[AFTER real graph (%d pkgs) warm] statCalls=%d asmStatCalls=%d modStatCalls=%d modfileReads=0 modfileBytes=0 dur=%v",
-		pkgCount, rStats.Load(), rAsmStats.Load(), rModStats.Load(), time.Since(t1))
-	if rModStats.Load() != 1 {
-		t.Fatalf("warm real build expected 1 modfile stat, got %d", rModStats.Load())
+	warmStatsPerDigest := int64(1)
+	warmModReads := 0
+	warmModBytes := 0
+	if !statHasCtime {
+		warmStatsPerDigest = 2
+		warmModReads = 1
+		warmModBytes = len(realModBody)
+	}
+	t.Logf("[AFTER real graph (%d pkgs) warm] statCalls=%d asmStatCalls=%d modStatCalls=%d modfileReads=%d modfileBytes=%d dur=%v",
+		pkgCount, rStats.Load(), rAsmStats.Load(), rModStats.Load(), warmModReads, warmModBytes, time.Since(t1))
+	if rModStats.Load() != warmStatsPerDigest {
+		t.Fatalf("warm real build expected %d modfile stat(s) (1 Digest call across %d pkgs), got %d", warmStatsPerDigest, pkgCount, rModStats.Load())
+	}
+	if rAsmStats.Load() != warmStatsPerDigest*activeAsmCount {
+		t.Fatalf("warm real build expected %d active .s stats, got %d", warmStatsPerDigest*activeAsmCount, rAsmStats.Load())
 	}
 }
