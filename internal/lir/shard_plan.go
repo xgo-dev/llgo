@@ -22,6 +22,7 @@ const (
 	ShardSolo                    // Dedicated shard for an oversized function/coroutine unit
 	ShardBucket                  // Hash-bucketed shard for ordinary functions
 	ShardData                    // Shared/exported/reloc-referenced globals shard (#data)
+	ShardSpec                    // Dedicated shard for compiler-synthesized specializer helpers (#spec)
 )
 
 // ShardPlanEntry is a lightweight, read-only summary of one shard in a ShardPlan.
@@ -312,66 +313,24 @@ func PlanShards(cgu *CGU, opts ShardOptions) (*ShardPlan, error) {
 	}
 
 	// Bypass small/medium packages while sharding heavy mid-size packages
-	// whose total weight or multiple heavy functions create long compile tails.
+	// whose total weight or multiple heavy functions create long compile tails,
+	// or packages carrying heavy specializer helpers isolated into #spec.
+	ordinaryUnits, specUnits := partitionSpecializeUnits(ordinaryUnits, DefaultMinSpecShardWeight)
+	hasSpecShard := len(specUnits) > 0
 	heavyDefaultPkg := opts.MinFuncsToShard == DefaultMinFuncsToShard &&
 		nRealUnits >= 16 &&
 		(totalCodeWeight >= opts.TargetShardWeight*2 || (veryHeavyUnits >= 2 && heavyUnits >= 4 && totalCodeWeight >= opts.TargetShardWeight/2))
-	if len(soloUnits) == 0 && !heavyDefaultPkg && (totalCodeWeight <= opts.TargetShardWeight || nRealUnits < opts.MinFuncsToShard) {
+	if len(soloUnits) == 0 && !hasSpecShard && !heavyDefaultPkg && (totalCodeWeight <= opts.TargetShardWeight || nRealUnits < opts.MinFuncsToShard) {
 		return makeBypassPlan(cgu, fc)
 	}
-	if len(soloUnits) == 1 && len(ordinaryUnits) == 0 && fc.NumGlobals() == 0 {
+	if len(soloUnits) == 1 && len(ordinaryUnits) == 0 && !hasSpecShard && fc.NumGlobals() == 0 {
 		return makeBypassPlan(cgu, fc)
 	}
 
-	// 3. Assign units to raw shards (solo shards + stable hash-bucket shards).
+	// 3. Assign units to raw shards (solo + user bucket + optional #spec shards).
 	var shards []plannedRawShard
 	funcToShard := make(map[string]int, len(defFuncIdxs))
-
-	slices.SortFunc(soloUnits, func(a, b plannedUnit) int {
-		if c := cmp.Compare(b.weight, a.weight); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.baseSym, b.baseSym)
-	})
-	for _, u := range soloUnits {
-		sIdx := len(shards)
-		shards = append(shards, plannedRawShard{
-			id:       fc.ID() + "#solo." + u.baseSym,
-			kind:     ShardSolo,
-			funcIdxs: slices.Clone(u.funcIdxs),
-		})
-		for _, fi := range u.funcIdxs {
-			funcToShard[fc.FuncAt(fi).Sym()] = sIdx
-		}
-	}
-
-	if len(ordinaryUnits) > 0 {
-		ordinaryWeight := 0
-		for _, u := range ordinaryUnits {
-			ordinaryWeight += u.weight
-		}
-		k := chooseBucketCount(nRealUnits, ordinaryWeight, opts)
-		bucketIdxs := make([][]int, k)
-		for _, u := range ordinaryUnits {
-			b := shardBucketForUnit(fc.ID(), u.baseSym, k)
-			bucketIdxs[b] = append(bucketIdxs[b], u.funcIdxs...)
-		}
-		for b := range k {
-			if len(bucketIdxs[b]) == 0 {
-				continue
-			}
-			sIdx := len(shards)
-			shards = append(shards, plannedRawShard{
-				id:       fmt.Sprintf("%s#s%d", fc.ID(), b),
-				kind:     ShardBucket,
-				bucket:   b,
-				funcIdxs: bucketIdxs[b],
-			})
-			for _, fi := range bucketIdxs[b] {
-				funcToShard[fc.FuncAt(fi).Sym()] = sIdx
-			}
-		}
-	}
+	assignRawShards(fc, opts, nRealUnits, heavyDefaultPkg, soloUnits, ordinaryUnits, specUnits, &shards, funcToShard)
 
 	// 4. Classify and assign globals.
 	globalIdxBySym := make(map[string]int, fc.NumGlobals())

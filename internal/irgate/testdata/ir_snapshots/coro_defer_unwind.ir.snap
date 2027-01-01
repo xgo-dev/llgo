@@ -1639,12 +1639,12 @@ bb0:
   store ptr %v0, ptr %v15, align 8
   %v16 = getelementptr i8, ptr %v4, i64 32
   store ptr @"rtti.llgo.gc.<hash>", ptr %v16, align 8
-  %v17 = call ptr @"runtime.gcAlloc"(i64 8, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v17 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 8, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrier"(ptr %v17, ptr %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   store ptr %arg0, ptr %v17, align 8
   %v18 = getelementptr i8, ptr %v4, i64 16
   store ptr %v17, ptr %v18, align 8
-  %v19 = call ptr @"runtime.gcAllocNoScan"(i64 8, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v19 = call preserve_mostcc ptr @"__llgo.pm.gcAllocNoScan"(i64 8, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   store i64 0, ptr %v19, align 8
   %v20 = getelementptr inbounds i8, ptr %v0, i64 8
   store ptr %v17, ptr %v20, align 8
@@ -2210,16 +2210,11 @@ bb4:
   store i32 1, ptr %v29, align 4
   %v30 = getelementptr inbounds i8, ptr %v24, i64 20
   store i32 4099, ptr %v30, align 4
-  %v31 = getelementptr i8, ptr %v3, i64 24
-  store ptr %v24, ptr %v31, align 8
-  %v32 = call ptr @"runtime.gcAlloc"(i64 8, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  call void @"llvm.memmove.p0.p0.i64"(ptr align 1 %v32, ptr align 1 %arg0, i64 8, i1 false)
-  %v33 = getelementptr inbounds i8, ptr %v24, i64 24
-  store ptr %v32, ptr %v33, align 8
-  store ptr %v24, ptr %v34, align 8
-  call void @"runtime.ehLeaveWrap"(i32 %v10, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  ret void
+  %v31 = getelementptr inbounds i8, ptr %arg1, i64 48
+  %v32 = load ptr, ptr %v31, align 8
+  %v33 = icmp eq ptr %v32, null
+  %v34 = call i1 @"llvm.expect.i1"(i1 %v33, i1 false)
+  br i1 %v34, label %bb14, label %bb12
 bb5:
   br label %bb1
 bb6:
@@ -2249,46 +2244,74 @@ bb10:
   %v41 = load volatile i64, ptr %v0, align 8
   %v42 = and i64 %v41, 1
   %v43 = icmp ne i64 %v42, 0
-  br i1 %v43, label %bb12, label %bb13
+  br i1 %v43, label %bb16, label %bb17
 bb11:
-  %v34 = getelementptr inbounds i8, ptr %arg1, i64 8
-  %v26 = load ptr, ptr %v34, align 8
-  %v44 = icmp ne ptr %v26, null
-  %v45 = call i1 @"llvm.expect.i1"(i1 %v44, i1 false)
-  br i1 %v45, label %bb4, label %bb5
+  %v44 = getelementptr inbounds i8, ptr %arg1, i64 8
+  %v26 = load ptr, ptr %v44, align 8
+  %v45 = icmp ne ptr %v26, null
+  %v46 = call i1 @"llvm.expect.i1"(i1 %v45, i1 false)
+  br i1 %v46, label %bb4, label %bb5
 bb12:
-  %v46 = and i64 %v41, -2
-  store volatile i64 %v46, ptr %v0, align 8
-  %v47 = load ptr, ptr %v2, align 8
-  %v48 = getelementptr i8, ptr %v3, i64 16
-  store ptr null, ptr %v48, align 8
-  %v49 = getelementptr i8, ptr %v3, i64 24
-  store ptr null, ptr %v49, align 8
-  %v50 = getelementptr i8, ptr %v3, i64 32
-  store ptr %v2, ptr %v50, align 8
-  invoke void @"main.$deferChain"(ptr %v47, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
-          to label %bb13 unwind label %bb14
+  %v47 = getelementptr inbounds i8, ptr %v32, i64 0
+  %v48 = getelementptr inbounds i8, ptr %v32, i64 384
+  %v49 = load ptr, ptr %v47, align 8
+  %v50 = load ptr, ptr %v48, align 8
+  %v51 = ptrtoint ptr %v49 to i64
+  %v52 = ptrtoint ptr %v50 to i64
+  %v53 = icmp ult i64 %v51, %v52
+  %v54 = call i1 @"llvm.expect.i1"(i1 %v53, i1 true)
+  br i1 %v54, label %bb13, label %bb14
 bb13:
-  %v51 = phi ptr [ %v40, %bb10 ], [ %v40, %bb12 ], [ %v52, %bb14 ]
-  %v53 = call i1 @__llgo_eh_end_catch(ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br i1 %v53, label %bb15, label %bb16
+  %v55 = getelementptr inbounds i8, ptr %v49, i64 8
+  store ptr %v55, ptr %v47, align 8
+  br label %bb15
 bb14:
-  %v54 = landingpad { ptr, i32 }
-          cleanup
-          catch ptr null
-  %v52 = extractvalue { ptr, i32 } %v54, 0
-  store ptr %v3, ptr %arg1, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v1, ptr %v52, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br label %bb13
+  %v56 = getelementptr i8, ptr %v3, i64 24
+  store ptr %v24, ptr %v56, align 8
+  %v57 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 8, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  br label %bb15
 bb15:
+  %v58 = phi ptr [ %v49, %bb13 ], [ %v57, %bb14 ]
+  call void @"llvm.memmove.p0.p0.i64"(ptr align 1 %v58, ptr align 1 %arg0, i64 8, i1 false)
+  %v59 = getelementptr inbounds i8, ptr %v24, i64 24
+  store ptr %v58, ptr %v59, align 8
+  store ptr %v24, ptr %v44, align 8
   call void @"runtime.ehLeaveWrap"(i32 %v10, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   call void @"runtime.gcPop"(ptr %arg1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   ret void
 bb16:
+  %v60 = and i64 %v41, -2
+  store volatile i64 %v60, ptr %v0, align 8
+  %v61 = load ptr, ptr %v2, align 8
+  %v62 = getelementptr i8, ptr %v3, i64 16
+  store ptr null, ptr %v62, align 8
+  %v63 = getelementptr i8, ptr %v3, i64 24
+  store ptr null, ptr %v63, align 8
+  %v64 = getelementptr i8, ptr %v3, i64 32
+  store ptr %v2, ptr %v64, align 8
+  invoke void @"main.$deferChain"(ptr %v61, ptr swiftself nonnull dereferenceable(64) %arg1) noinline
+          to label %bb17 unwind label %bb18
+bb17:
+  %v65 = phi ptr [ %v40, %bb10 ], [ %v40, %bb16 ], [ %v66, %bb18 ]
+  %v67 = call i1 @__llgo_eh_end_catch(ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br i1 %v67, label %bb19, label %bb20
+bb18:
+  %v68 = landingpad { ptr, i32 }
+          cleanup
+          catch ptr null
+  %v66 = extractvalue { ptr, i32 } %v68, 0
+  store ptr %v3, ptr %arg1, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v1, ptr %v66, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb17
+bb19:
+  call void @"runtime.ehLeaveWrap"(i32 %v10, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   call void @"runtime.gcPop"(ptr %arg1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  %v55 = insertvalue { ptr, i32 } poison, ptr %v51, 0
-  %v56 = insertvalue { ptr, i32 } %v55, i32 0, 1
-  resume { ptr, i32 } %v56
+  ret void
+bb20:
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v3, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  %v69 = insertvalue { ptr, i32 } poison, ptr %v65, 0
+  %v70 = insertvalue { ptr, i32 } %v69, i32 0, 1
+  resume { ptr, i32 } %v70
 }
 
 define weak_odr hidden i32 @"main.$deferChain$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) personality ptr @__llgo_eh_personality {

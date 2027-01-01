@@ -30,6 +30,7 @@ type asmCodegenFlightKey struct {
 type pkgCodegenFlightResult struct {
 	refs                []ArtifactRef
 	needsRuntimeStartup bool
+	runtimeReq          uint8
 	wasmCallSigs        []string
 	codegenSpans        []traceSpanRef
 }
@@ -192,9 +193,11 @@ func (d *Driver) startGoPkgWithFlight(
 			disableOpt:  disableOpt,
 		}
 		if !cfg.ForceRebuild && tryLoadCachedPkgObjs(prep, diskCache, pPath, needPCLN, localPl, counters) {
+			prep.earlyRT.notePkg(pPath, localPl.runtimeReq)
 			return pkgCodegenFlightResult{
 				refs:                localPl.goReady,
 				needsRuntimeStartup: localPl.needsRuntimeStartup,
+				runtimeReq:          localPl.runtimeReq,
 				wasmCallSigs:        localPl.wasmCallSigs,
 			}, nil
 		}
@@ -273,8 +276,10 @@ func (d *Driver) startGoPkgWithFlight(
 			onMidEndDone()
 		}
 		if pPath != "runtime" {
-			localPl.needsRuntimeStartup = cguRequiresRuntimeStartup(cgu)
-			saveCGURuntimeReq(diskCache, localPl.preObjKey, localPl.needsRuntimeStartup)
+			localPl.runtimeReq = analyzeCGURuntimeReq(cgu)
+			localPl.needsRuntimeStartup = localPl.runtimeReq&cguRTReqStartup != 0
+			saveCGURuntimeReqMask(diskCache, localPl.preObjKey, localPl.runtimeReq)
+			prep.earlyRT.notePkg(pPath, localPl.runtimeReq)
 		}
 		recordWasmSigsIfNeeded(prep, diskCache, cgu, localPl)
 		err = d.planPackageShards(cgu, pkgShardOpts, localPl, diskCache, needPCLN, counters)
@@ -344,6 +349,7 @@ func (d *Driver) startGoPkgWithFlight(
 		return pkgCodegenFlightResult{
 			refs:                refs,
 			needsRuntimeStartup: localPl.needsRuntimeStartup,
+			runtimeReq:          localPl.runtimeReq,
 			wasmCallSigs:        localPl.wasmCallSigs,
 			codegenSpans:        shardSpans,
 		}, nil
@@ -352,9 +358,11 @@ func (d *Driver) startGoPkgWithFlight(
 	applyResult := func(res pkgCodegenFlightResult, shared bool) {
 		pl.goReady = res.refs
 		pl.needsRuntimeStartup = res.needsRuntimeStartup
+		pl.runtimeReq = res.runtimeReq
 		pl.wasmCallSigs = res.wasmCallSigs
 		pl.goShardPlan = nil
 		if shared {
+			prep.earlyRT.notePkg(pPath, pl.runtimeReq)
 			counters.cacheHitCnt.Add(int64(len(res.refs)))
 			for _, sp := range res.codegenSpans {
 				prep.traceState.addSharedCodegenSpan(sp)

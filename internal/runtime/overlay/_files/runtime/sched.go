@@ -59,8 +59,8 @@ type mState struct {
 	goidCache         uint64
 	goidCacheEnd      uint64
 
-	// Per-M lock-free GC TLAB bins, mcache spans, batched counters, and MemProfile cursor.
-	tlab            [48][2]unsafe.Pointer
+	// Per-M lock-free GC TLAB bins (SoA: [0]=cur, [1]=end), mcache spans, batched counters, and MemProfile cursor.
+	tlab            [2][48]unsafe.Pointer
 	mcache          [48]unsafe.Pointer
 	tlabCharged     uint64
 	localLiveBytes  uint64

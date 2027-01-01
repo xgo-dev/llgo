@@ -398,11 +398,11 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 	if nonSuspIndir != 82 {
 		t.Errorf("expected 82 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
 	}
-	if allocRoots != 8 {
-		t.Errorf("expected 8 AllocRoot contracts, got %d", allocRoots)
+	if allocRoots != 12 {
+		t.Errorf("expected 12 AllocRoot contracts, got %d", allocRoots)
 	}
-	if localSafepoints != 25 {
-		t.Errorf("expected 25 SafepointLocal contracts, got %d", localSafepoints)
+	if localSafepoints != 28 {
+		t.Errorf("expected 28 SafepointLocal contracts, got %d", localSafepoints)
 	}
 	if pureLeafCount != 5 {
 		t.Errorf("expected 5 pinned Color-0 PureLeaf contracts, got %d", pureLeafCount)

@@ -106,6 +106,7 @@ func TestRuntimeSourceAttributesAndIRAudit(t *testing.T) {
 			if tc.goarch == "arm64" {
 				auditGate6DekkerRCscLIR(t, tc.goos+"/"+tc.goarch, cgu)
 			}
+			auditGate6NetpollCollectAcquireLIR(t, tc.goos+"/"+tc.goarch, cgu)
 			auditGate7SourceInvariantsAST(t, tc.goos+"/"+tc.goarch, fullAST)
 		})
 	}
@@ -147,6 +148,7 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 	t.Helper()
 	allocatorEntrypoints := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
+		"runtime.gcAllocFromPM": true, "runtime.gcAllocNoScanFromPM": true,
 		"runtime.gcAllocNoScanUninit": true,
 		"runtime.gcAllocNoScanRaw":    true,
 		"runtime.gcAllocObject":       true,
@@ -155,6 +157,7 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 	}
 	forbiddenNoSplit := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
+		"runtime.gcAllocFromPM": true, "runtime.gcAllocNoScanFromPM": true,
 		"runtime.gcAllocNoScanUninit": true,
 		"runtime.gcAllocNoScanRaw":    true,
 		"runtime.gcAllocObject":       true,
@@ -444,6 +447,31 @@ func auditGate5NativeFinalizerSyscallLIR(t *testing.T, label string, cgu *lir.CG
 	}
 }
 
+func auditGate6NetpollCollectAcquireLIR(t *testing.T, label string, cgu *lir.CGU) {
+	t.Helper()
+	if strings.HasPrefix(label, "wasip1/") || strings.HasPrefix(label, "js/") {
+		return
+	}
+	fn := cgu.Func("runtime.rtPollCollectOne")
+	if fn == nil || fn.NumBlocks() == 0 {
+		return
+	}
+	sawAcquire := false
+	for bi := 0; bi < fn.NumBlocks() && !sawAcquire; bi++ {
+		blk := fn.Block(ssa.BlockID(bi))
+		for vi := 0; vi < blk.NumValues(); vi++ {
+			v := blk.Value(vi)
+			if v.Op == lir.OpAtomicLoad && (lir.AtomicOrdering(v.AuxInt) == lir.OrderAcquire || lir.AtomicOrdering(v.AuxInt) == lir.OrderSeqCst) {
+				sawAcquire = true
+				break
+			}
+		}
+	}
+	if !sawAcquire {
+		t.Errorf("[Gate 6] %s: runtime.rtPollCollectOne missing Acquire/SeqCst atomic load for raw-syscall TSan happens-before", label)
+	}
+}
+
 func auditGate7SourceInvariantsAST(t *testing.T, label string, idx *rtASTIndex) {
 	t.Helper()
 	// 7a. Every function switching both t.curG and t.gcFrame must anchor prevGC onto (*g)(prevG).gcFrame first.
@@ -649,5 +677,36 @@ func auditGate7SourceInvariantsAST(t *testing.T, label string, idx *rtASTIndex) 
 		if !sawNumProcs {
 			t.Errorf("[Gate 7e] %s: rtEnsurePForGo (%s) must check retired P via rtNumProcs", label, info.file)
 		}
+	}
+
+	// 7f. rtPopRecycledWorkerM must never write GC/STW-scanned non-atomic mState
+	// fields (they are cleared in rtExitWorkerMPrepare before publishing
+	// mCStateIdle) and must not unconditionally clobber mp.cSlow.
+	if info, ok := idx.byName["rtPopRecycledWorkerM"]; ok && info.decl.Body != nil {
+		forbidden := map[string]bool{
+			"tlabCharged": true, "completedRetSize": true,
+			"stackLo": true, "stackHi": true,
+			"poolPinP": true, "poolPinDepth": true, "locks": true,
+		}
+		ast.Inspect(info.decl.Body, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for _, lhs := range x.Lhs {
+					if sel, ok := lhs.(*ast.SelectorExpr); ok && forbidden[sel.Sel.Name] {
+						t.Errorf("[Gate 7f] %s: rtPopRecycledWorkerM writes STW-scanned field %s (must be zeroed in rtExitWorkerMPrepare)",
+							label, sel.Sel.Name)
+					}
+				}
+			case *ast.CallExpr:
+				if id, ok := x.Fun.(*ast.Ident); ok && (id.Name == "rtAtomicStoreSeq32" || id.Name == "rtAtomicStore32") && len(x.Args) > 0 {
+					if ue, ok := x.Args[0].(*ast.UnaryExpr); ok {
+						if sel, ok := ue.X.(*ast.SelectorExpr); ok && sel.Sel.Name == "cSlow" {
+							t.Errorf("[Gate 7f] %s: rtPopRecycledWorkerM clobbers mp.cSlow instead of preserving mCSlowSTW", label)
+						}
+					}
+				}
+			}
+			return true
+		})
 	}
 }

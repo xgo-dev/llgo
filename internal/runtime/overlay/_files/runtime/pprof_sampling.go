@@ -270,7 +270,7 @@ func gcMProfTextBounds() (lo, hi uintptr) {
 //
 //go:noinline
 //go:nosplit
-func gcMProfBacktrace(mp *mState, stk *uintptr, maxFrames int) int {
+func gcMProfBacktrace(mp *mState, stk *uintptr, maxFrames, extraSkip int) int {
 	if (GOOS != "darwin" && GOOS != "linux") || (GOARCH != "arm64" && GOARCH != "amd64") {
 		return 0
 	}
@@ -304,6 +304,7 @@ func gcMProfBacktrace(mp *mState, stk *uintptr, maxFrames int) int {
 	stkBase := unsafe.Pointer(stk)
 	n := 0
 	skipped := 0
+	skipFrames := 2 + extraSkip
 	broken := false
 	for fp != 0 && n < maxFrames {
 		if (fp&(ptrSz-1)) != 0 || fp < stackLo || fp+2*ptrSz > stackHi {
@@ -313,25 +314,30 @@ func gcMProfBacktrace(mp *mState, stk *uintptr, maxFrames int) int {
 		nextFP := *(*uintptr)(unsafe.Pointer(fp))
 		savedLR := *(*uintptr)(unsafe.Pointer(fp + ptrSz))
 		if savedLR == 0 {
-			if skipped < 2 {
+			if skipped < skipFrames {
 				broken = true
 			}
 			break
 		}
-		// Validate savedLR lies in linked Go text before recording or
-		// following nextFP past the frame. Reaching the OS thread root
-		// (dyld/libc/pthread) terminates cleanly once Go caller frames exist.
-		if savedLR <= textLo || savedLR > textHi {
-			if skipped < 2 || n == 0 {
+		// Skip gcMProfBacktrace's caller (gcMProfSample), gcMProfSample's
+		// caller (gcAllocObjectSlow), and any compiler-emitted preserve_mostcc
+		// allocation thunk (which may lie outside .llgo_pcln text bounds).
+		if skipped < skipFrames {
+			if skipped < 2 && (savedLR <= textLo || savedLR > textHi) {
 				broken = true
+				break
 			}
-			break
-		}
-		// Skip gcMProfBacktrace's caller (gcMProfSample) and gcMProfSample's
-		// caller (gcAllocObjectSlow). Neither call is in tail position.
-		if skipped < 2 {
 			skipped++
 		} else {
+			// Validate savedLR lies in linked Go text before recording or
+			// following nextFP past the frame. Reaching the OS thread root
+			// (dyld/libc/pthread) terminates cleanly once Go caller frames exist.
+			if savedLR <= textLo || savedLR > textHi {
+				if n == 0 {
+					broken = true
+				}
+				break
+			}
 			*(*uintptr)(unsafe.Add(stkBase, uintptr(n)*ptrSz)) = savedLR
 			n++
 		}
@@ -457,7 +463,7 @@ func gcMProfEnsureObjCapLocked() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 //go:noinline
 //go:nosplit
 //go:nowritebarrierrec
-func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate int) {
+func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate, extraSkip int) {
 	if mp != nil {
 		mp.mprofRate = rate
 		if rate > 1 {
@@ -486,10 +492,10 @@ func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate int) {
 
 	profSize := int64(size)
 	var stk [gcMProfMaxStack]uintptr
-	n := gcMProfBacktrace(mp, &stk[0], gcMProfMaxStack)
+	n := gcMProfBacktrace(mp, &stk[0], gcMProfMaxStack, extraSkip)
 	if n == 0 {
-		// Skip ehBacktrace (0), gcMProfSample (1), gcAllocObjectSlow (2).
-		n = ehBacktrace(3, &stk[0], nil, gcMProfMaxStack, 0)
+		// Skip ehBacktrace (0), gcMProfSample (1), gcAllocObjectSlow (2), plus any PM thunk.
+		n = ehBacktrace(3+extraSkip, &stk[0], nil, gcMProfMaxStack, 0)
 	}
 	if n > gcMProfMaxStack {
 		n = gcMProfMaxStack

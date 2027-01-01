@@ -562,7 +562,7 @@ func gcFlushAndReleaseMCache(mp *mState) {
 	}
 	hasAny := false
 	for bin := 0; bin < gcNumBins; bin++ {
-		if mp.tlab[bin][0] != nil || mp.mcache[bin] != nil {
+		if mp.tlab[0][bin] != nil || mp.mcache[bin] != nil {
 			gcFlushTLABBin(mp, bin, false)
 			if mp.mcache[bin] != nil {
 				hasAny = true

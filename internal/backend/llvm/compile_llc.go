@@ -12,9 +12,15 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
-func discoverSiblingLLC(clangPath, realClangPath string, clangMajor int, isApple bool) (string, clangStatIdentity, bool) {
-	if isApple || clangMajor < 16 || clangPath == "" {
-		return "", clangStatIdentity{}, false
+type probedLLCCandidate struct {
+	path string
+	id   clangStatIdentity
+	out  []byte
+}
+
+func probeSiblingLLCCandidates(clangPath, realClangPath string) []probedLLCCandidate {
+	if clangPath == "" {
+		return nil
 	}
 	exeName := "llc"
 	if runtime.GOOS == "windows" {
@@ -27,23 +33,40 @@ func discoverSiblingLLC(clangPath, realClangPath string, clangMajor int, isApple
 	if d := filepath.Dir(clangPath); d != "" && (len(dirs) == 0 || dirs[0] != d) {
 		dirs = append(dirs, d)
 	}
-	wantVer := "LLVM version " + strconv.Itoa(clangMajor) + "."
+	var out []probedLLCCandidate
 	for _, dir := range dirs {
 		cand := filepath.Join(dir, exeName)
 		id, ok := statClangIdentity(cand)
 		if !ok {
 			continue
 		}
-		cmd := exec.Command(cand, "--version")
-		out, err := cmd.Output()
+		raw, err := exec.Command(cand, "--version").Output()
 		if err != nil {
 			continue
 		}
-		if bytes.Contains(out, []byte(wantVer)) {
-			return cand, id, true
+		out = append(out, probedLLCCandidate{path: cand, id: id, out: raw})
+	}
+	return out
+}
+
+func selectSiblingLLCFromCandidates(cands []probedLLCCandidate, clangMajor int, isApple bool) (string, clangStatIdentity, bool) {
+	if isApple || clangMajor < 16 {
+		return "", clangStatIdentity{}, false
+	}
+	wantVer := []byte("LLVM version " + strconv.Itoa(clangMajor) + ".")
+	for _, c := range cands {
+		if bytes.Contains(c.out, wantVer) {
+			return c.path, c.id, true
 		}
 	}
 	return "", clangStatIdentity{}, false
+}
+
+func discoverSiblingLLC(clangPath, realClangPath string, clangMajor int, isApple bool) (string, clangStatIdentity, bool) {
+	if isApple || clangMajor < 16 || clangPath == "" {
+		return "", clangStatIdentity{}, false
+	}
+	return selectSiblingLLCFromCandidates(probeSiblingLLCCandidates(clangPath, realClangPath), clangMajor, isApple)
 }
 
 func validateCachedLLC(rec clangProbeRecord) string {

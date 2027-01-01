@@ -2,6 +2,7 @@ package rtcontract
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/target"
 )
@@ -335,6 +336,9 @@ func IsNoPanicDecl(sym string, wordSize int64) bool {
 	}
 	if IntrinsicMayPanic(sym) {
 		return false
+	}
+	if c, ok := LookupRuntimeContract(sym); ok && c.ExternDecl && strings.HasPrefix(sym, "wasi_snapshot_preview1.") {
+		return true
 	}
 	kind, ok := intrinsicTable[sym]
 	if !ok {
