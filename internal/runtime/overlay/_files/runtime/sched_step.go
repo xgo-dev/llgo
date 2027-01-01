@@ -671,6 +671,9 @@ func rtStepSingleM(mp *mState, allowBlock bool, done *uint32) bool {
 				rtInvokeTimersPollHook(osNanotime())
 			}
 			if done != nil && rtAtomicLoad32(done) != 0 {
+				// rtFindRunnableFast already dequeued gp; losing it here
+				// strands a runnable goroutine and can deadlock the waiter.
+				pRunqPut((*pState)(mp.p), gp, true)
 				return true
 			}
 			if rtPollWaiterCount() > 0 {
