@@ -612,10 +612,13 @@ __attribute__((weak)) int bt_prf_task_post(uintptr_t fn, uintptr_t arg) { (void)
  * _sbrk customer can never march into GC blocks. (The Bluedroid allocations
  * that once exhausted the GC window are routed to the OSAL arena above.)
  * ========================================================================== */
-/* With llgo's --wrap=malloc routing malloc/calloc/free to the Go allocator,
- * newlib _sbrk is only touched by tiny stdio metadata. Keep a small 4 KiB
- * guard pool so _sbrk never collides with _heapStart without starving GC heap. */
-#define C_HEAP_SIZE (4u * 1024u)
+/* S31 does not wrap malloc/calloc/free into the radio arena (that is the
+ * C3 path), so newlib allocations come from this guard pool. Besides stdio
+ * metadata, mbedTLS allocates its TLS context and 8 KiB + 4 KiB handshake
+ * buffers through calloc; 4 KiB was too small and surfaced as
+ * PSA_ERROR_INSUFFICIENT_MEMORY (-141). 32 KiB covers TLS and keeps the
+ * pool bounded away from _heapStart. */
+#define C_HEAP_SIZE (32u * 1024u)
 static uint8_t s_c_heap[C_HEAP_SIZE] __attribute__((aligned(16)));
 static uint8_t *s_c_heap_ptr;
 

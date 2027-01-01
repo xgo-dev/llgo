@@ -91,7 +91,11 @@
 
 package net
 
-import "github.com/xgo-dev/llgo/pkg/esp/esperr"
+import (
+	"sync"
+
+	"github.com/xgo-dev/llgo/pkg/esp/esperr"
+)
 
 // The transport error sentinels, re-exported from the shared pkg/esp/esperr
 // base so callers can stay inside this package's namespace. See the
@@ -193,6 +197,13 @@ type TCPConn struct {
 // the flag, not a 0 sentinel, says whether a deadline is set, so a deadline
 // that lands exactly on the 32-bit counter wrap (0) is still honored.
 type socketDeadline struct {
+	// mu serializes lwIP socket calls made on one socket. lwIP's
+	// netconn/socket API keeps one op_completed semaphore per netconn and
+	// is not safe for concurrent calls without LWIP_NETCONN_FULLDUPLEX;
+	// Go's Conn contract allows concurrent Read/Write, so each C call
+	// (including select) holds this lock, released between retry-loop
+	// iterations so Close and the other direction make progress.
+	mu          sync.Mutex
 	deadlineMs  uint32 // absolute uptime-ms deadline, meaningful when hasDeadline
 	hasDeadline bool
 }
@@ -204,6 +215,8 @@ type socketDeadline struct {
 // as its errno - the caller's next syscall would report the same dead
 // socket anyway. Shared by TCPConn and UDPConn.
 func (d *socketDeadline) pace(fd int32, wantWrite bool) int32 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	w := int32(0)
 	if wantWrite {
 		w = 1
@@ -352,7 +365,10 @@ func (l *Listener) Accept() (*TCPConn, error) {
 	if l == nil || l.fd < 0 {
 		return nil, ErrClosed
 	}
-	c, e := l.accept(l.deadlineMs, l.hasDeadline)
+	l.mu.Lock()
+	deadlineMs, hasDeadline := l.deadlineMs, l.hasDeadline
+	l.mu.Unlock()
+	c, e := l.accept(deadlineMs, hasDeadline)
 	return c, errOf(e)
 }
 
@@ -380,7 +396,13 @@ func (l *Listener) AcceptTimeout(timeoutMs int32) (*TCPConn, error) {
 func (l *Listener) accept(deadline uint32, hasDeadline bool) (*TCPConn, int32) {
 	for {
 		var fd int32
+		l.mu.Lock()
+		if l.fd < 0 {
+			l.mu.Unlock()
+			return nil, ebadf
+		}
 		e := netAccept(l.fd, &fd)
+		l.mu.Unlock()
 		if e == 0 {
 			return &TCPConn{fd: fd}, 0
 		}
@@ -388,7 +410,14 @@ func (l *Listener) accept(deadline uint32, hasDeadline bool) (*TCPConn, int32) {
 			return nil, e
 		}
 		var ready int32
-		if pe := netPoll(l.fd, 0, quantumMs, &ready); pe != 0 {
+		l.mu.Lock()
+		if l.fd < 0 {
+			l.mu.Unlock()
+			return nil, ebadf
+		}
+		pe := netPoll(l.fd, 0, quantumMs, &ready)
+		l.mu.Unlock()
+		if pe != 0 {
 			return nil, pe
 		}
 		if ready == 0 && !hasDeadline {
@@ -403,7 +432,12 @@ func (l *Listener) accept(deadline uint32, hasDeadline bool) (*TCPConn, int32) {
 // SetDeadline sets the listener's Accept deadline to ms milliseconds from
 // now, or clears it with 0. ms < 0 is EINVAL.
 func (l *Listener) SetDeadline(ms int32) error {
-	if l == nil || l.fd < 0 {
+	if l == nil {
+		return ErrClosed
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.fd < 0 {
 		return ErrClosed
 	}
 	if ms < 0 {
@@ -422,7 +456,12 @@ func (l *Listener) SetDeadline(ms int32) error {
 // unaffected; close them individually. Idempotent: a second Close reports
 // ErrClosed.
 func (l *Listener) Close() error {
-	if l == nil || l.fd < 0 {
+	if l == nil {
+		return ErrClosed
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.fd < 0 {
 		return ErrClosed
 	}
 	fd := l.fd
@@ -452,7 +491,13 @@ func (c *TCPConn) Read(p []byte) (int, error) {
 	}
 	for {
 		var n int32
+		c.mu.Lock()
+		if c.fd < 0 {
+			c.mu.Unlock()
+			return 0, ErrClosed
+		}
 		e := netRecv(c.fd, &p[0], int32(len(p)), &n)
+		c.mu.Unlock()
 		if e == 0 {
 			if n == 0 {
 				return 0, ErrEOF // orderly peer close
@@ -496,7 +541,13 @@ func (c *TCPConn) Write(p []byte) (int, error) {
 	total := int32(0)
 	for {
 		var n int32
+		c.mu.Lock()
+		if c.fd < 0 {
+			c.mu.Unlock()
+			return int(total), ErrClosed
+		}
 		e := netSend(c.fd, &p[total], int32(len(p))-total, &n)
+		c.mu.Unlock()
 		if e == 0 && n > 0 {
 			total += n
 			if total == int32(len(p)) {
@@ -525,7 +576,12 @@ func (c *TCPConn) Write(p []byte) (int, error) {
 // signals its end by EOF and still waits for the response. Idempotent like
 // Close; ErrClosed after the connection is gone.
 func (c *TCPConn) CloseWrite() error {
-	if c == nil || c.fd < 0 {
+	if c == nil {
+		return ErrClosed
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fd < 0 {
 		return ErrClosed
 	}
 	return errOf(netShutdown(c.fd, shutWr))
@@ -537,7 +593,12 @@ func (c *TCPConn) CloseWrite() error {
 // second Close on the same conn (or any call on a closed or nil conn)
 // reports ErrClosed.
 func (c *TCPConn) Close() error {
-	if c == nil || c.fd < 0 {
+	if c == nil {
+		return ErrClosed
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fd < 0 {
 		return ErrClosed
 	}
 	fd := c.fd
@@ -555,7 +616,12 @@ func (c *TCPConn) Close() error {
 // recognize it without importing this package. The package-level
 // SetDeadline below is the same operation kept for existing callers.
 func (c *TCPConn) SetDeadline(ms int32) error {
-	if c == nil || c.fd < 0 {
+	if c == nil {
+		return ErrClosed
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fd < 0 {
 		return ErrClosed
 	}
 	if ms < 0 {

@@ -192,7 +192,13 @@ func (c *UDPConn) ReadFrom(p []byte) (int, Addr, error) {
 		var n int32
 		var ip uint32
 		var port int32
+		c.mu.Lock()
+		if c.fd < 0 {
+			c.mu.Unlock()
+			return 0, Addr{}, ErrClosed
+		}
 		e := netRecvFrom(c.fd, &p[0], int32(len(p)), &ip, &port, &n)
+		c.mu.Unlock()
 		if e == 0 {
 			return int(n), Addr{IP: ip, Port: uint16(port)}, nil
 		}
@@ -222,7 +228,13 @@ func (c *UDPConn) WriteTo(p []byte, addr Addr) (int, error) {
 	}
 	for {
 		var n int32
+		c.mu.Lock()
+		if c.fd < 0 {
+			c.mu.Unlock()
+			return 0, ErrClosed
+		}
 		e := netSendTo(c.fd, &p[0], int32(len(p)), addr.IP, int32(addr.Port), &n)
+		c.mu.Unlock()
 		if e == 0 {
 			return int(n), nil
 		}
@@ -251,13 +263,19 @@ func (c *UDPConn) Read(p []byte) (int, error) {
 	}
 	for {
 		var n int32
-		e := netRecv(c.fd, &p[0], int32(len(p)), &n)
-		if e == 0 {
-			return int(n), nil
+		c.mu.Lock()
+		if c.fd < 0 {
+			c.mu.Unlock()
+			return 0, ErrClosed
 		}
+		e := netRecv(c.fd, &p[0], int32(len(p)), &n)
 		if e == econnrefused && c.swallowRefused {
 			c.swallowRefused = false
 			e = eagain // asynchronous leftover: fall into the wait path
+		}
+		c.mu.Unlock()
+		if e == 0 {
+			return int(n), nil
 		}
 		if e != eagain {
 			return 0, errOf(e)
@@ -283,7 +301,13 @@ func (c *UDPConn) Write(p []byte) (int, error) {
 	}
 	for {
 		var n int32
+		c.mu.Lock()
+		if c.fd < 0 {
+			c.mu.Unlock()
+			return 0, ErrClosed
+		}
 		e := netSend(c.fd, &p[0], int32(len(p)), &n)
+		c.mu.Unlock()
 		if e == 0 {
 			return int(n), nil
 		}
@@ -301,7 +325,12 @@ func (c *UDPConn) Write(p []byte) (int, error) {
 // held open by the peer. Close is idempotent: a second Close, or any call
 // on a nil conn, reports ErrClosed exactly like the TCP side.
 func (c *UDPConn) Close() error {
-	if c == nil || c.fd < 0 {
+	if c == nil {
+		return ErrClosed
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fd < 0 {
 		return ErrClosed
 	}
 	fd := c.fd
@@ -315,7 +344,12 @@ func (c *UDPConn) Close() error {
 // same semantics as TCPConn.SetDeadline (relative ms; the wrap-safe
 // absolute bookkeeping lives in the shared socketDeadline fields).
 func (c *UDPConn) SetDeadline(ms int32) error {
-	if c == nil || c.fd < 0 {
+	if c == nil {
+		return ErrClosed
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.fd < 0 {
 		return ErrClosed
 	}
 	if ms < 0 {
