@@ -539,11 +539,15 @@ func (d *Driver) maybePruneRuntimeMemProfile(
 		return nil
 	}
 	rtOverlayDir := filepath.Clean(filepath.Join(prep.goTC.GOROOT, "src", "runtime"))
-	if userOverlayTouchesDir(cfg.Overlay, rtOverlayDir, origRTNode.Dir) {
+	userOv := prep.userOverlay
+	if userOv == nil {
+		userOv = cfg.Overlay
+	}
+	if userOverlayTouchesDir(userOv, rtOverlayDir, origRTNode.Dir) {
 		return nil
 	}
 	prunedOverlay, prunedIndex, err := d.effectiveOverlayWithIndex(
-		spec, prep.goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race || cfg.MSan, cfg.BuildTags, true, cfg.Overlay,
+		spec, prep.goTC, cfg.GCProfile, cfg.CoroMode, cfg.ASan || cfg.Race || cfg.MSan, cfg.BuildTags, true, userOv,
 	)
 	if err != nil {
 		return err

@@ -377,6 +377,37 @@ func estimateGoIRBytes(p *goir.Package) int64 {
 	return n
 }
 
+// estimateGoIRCodegenCost estimates native optimization cost for LPT package
+// ranking, adding a superlinear O(V^2) single-function term so packages with
+// oversized solo functions start immediately at codegen start.
+func estimateGoIRCodegenCost(p *goir.Package) int64 {
+	if p == nil {
+		return 0
+	}
+	var lin int64 = 1024 + int64(p.NumTypes())*96 + int64(p.NumGlobals())*128 + int64(p.NumSymbols())*32
+	var totalSuper, maxSuper int64
+	for fi := range p.NumFuncs() {
+		fn := p.FuncAt(fi)
+		if !fn.IsDefined() {
+			continue
+		}
+		nb, nv := int64(fn.NumBlocks()), int64(fn.NumValues())
+		lin += 256 + nb*64 + nv*48
+		fv := nv + nb*4
+		if fv > 512 {
+			v := min(fv, 1<<20)
+			s := (v * v) / 4
+			totalSuper += s
+			if s > maxSuper {
+				maxSuper = s
+			}
+		}
+	}
+	// Weight the single heaviest function strongly because an oversized solo
+	// unit cannot be parallelized across shards.
+	return lin + totalSuper + maxSuper*16
+}
+
 type diskCgoMeta struct {
 	PkgDir           string   `json:"pkg_dir"`
 	SrcDigest        [32]byte `json:"src_digest"`
