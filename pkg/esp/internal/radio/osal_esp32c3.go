@@ -23,6 +23,15 @@ const (
 	mutexLockTimeoutUs    = 250_000
 )
 
+// Vendor C calls these Go exports synchronously, so they must not publish a
+// stackless suspFrame; the runtime helpers advance the scheduler instead.
+//
+//go:linkname rtCgoCallbackStep runtime.rtCgoCallbackStep
+func rtCgoCallbackStep() bool
+
+//go:linkname rtCgoCallbackSleep runtime.rtCgoCallbackSleep
+func rtCgoCallbackSleep(ns int64)
+
 var (
 	schedStarted    bool
 	wifiInitDone    atomic.Uint32
@@ -170,7 +179,9 @@ func schedOnce() bool {
 
 //export espradio_pump_sched_once
 func espradio_pump_sched_once() {
-	pumpSched()
+	if !schedOnce() {
+		rtCgoCallbackStep()
+	}
 }
 
 // espradio_bt_sched_start starts the cooperative scheduler pump for a BLE-only
@@ -205,16 +216,21 @@ func espradio_time_us_now() uint64 {
 //export espradio_task_create_pinned_to_core
 func espradio_task_create_pinned_to_core(taskFunc unsafe.Pointer, name *byte, stackDepth uint32, param unsafe.Pointer, prio uint32, taskHandle *unsafe.Pointer, coreID uint32) int32 {
 	var ready atomic.Uint32
+	start := make(chan struct{})
 	go func() {
 		if taskHandle != nil {
 			*taskHandle = cCurrentTask()
 		}
 		ready.Store(1)
+		// Park at the ready boundary so task_create returns its handle before
+		// cRunTask enters a long-running vendor C loop.
+		<-start
 		cRunTask(taskFunc, param)
 	}()
 	for ready.Load() == 0 {
-		runtime.Gosched()
+		rtCgoCallbackStep()
 	}
+	close(start)
 	return 1
 }
 
@@ -232,21 +248,21 @@ func safeGosched() bool {
 	if wifiIntsOff > 0 || cInHWISR() {
 		return false
 	}
-	runtime.Gosched()
+	rtCgoCallbackStep()
 	return true
 }
 
 //export espradio_task_yield_go
 func espradio_task_yield_go() {
 	kickSchedThrottled()
-	runtime.Gosched()
+	rtCgoCallbackStep()
 }
 
 //export espradio_task_delay
 func espradio_task_delay(ticks uint32) {
 	const ticksPerMs = ticksPerSecond / 1000
 	ms := (ticks + ticksPerMs - 1) / ticksPerMs
-	time.Sleep(time.Duration(ms) * time.Millisecond)
+	rtCgoCallbackSleep(int64(ms) * int64(time.Millisecond))
 }
 
 //export espradio_task_ms_to_tick

@@ -20,7 +20,7 @@ func __wrap_gettimeofday(tv, tz unsafe.Pointer) int32 {
 }
 
 func blobSleep(d time.Duration) {
-	time.Sleep(max(d, time.Millisecond))
+	rtCgoCallbackSleep(int64(max(d, time.Millisecond)))
 }
 
 //export __wrap_sleep

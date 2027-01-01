@@ -493,20 +493,5 @@ func rtSleepNs(ns int64) {
 		rtPublishLeafFrame(frameRaw, pc)
 		return
 	}
-	if gp := rtCurrentG(); gp != nil && (rtMultiM != 0 || !runqEmpty() || rtTimerCount() > 0 || rtPollHasWaiters()) {
-		mp := rtTimerCurM()
-		t := gp.timer
-		reused := true
-		if t == nil {
-			t = (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
-			t.wakeG = gp
-			gp.timer = t
-			reused = false
-		}
-		rtSleepArmTimer(mp, gp, t, deadline, reused, false)
-		rtMainWaitFlag(&t.fired)
-		rtWaitDirectWakeDone(&t.fired, rtDirectWakeDone)
-		return
-	}
-	osSleepNs(ns)
+	rtSleepNsNoSuspend(ns, deadline)
 }
