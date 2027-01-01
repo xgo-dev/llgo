@@ -345,7 +345,7 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 			if cframeHasHeader() {
 				cframeSetParent(susp, nil)
 			}
-			gp.gcFrame = t.gcFrame
+			gp.gcFrame = nil
 			gp.status = gWaiting
 			if c.switched {
 				gp.setFlag(gFlagParked)
@@ -380,7 +380,7 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 				}
 				rtFreeCoroChain(oldRoot)
 			}
-			gp.gcFrame = t.gcFrame
+			gp.gcFrame = nil
 			gp.status = gWaiting
 			if c.switched {
 				gp.setFlag(gFlagParked)

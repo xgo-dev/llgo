@@ -14,7 +14,12 @@ func rtCgoCallbackStep() bool {
 	if rtMultiM != 0 || gTLS.m == nil || gTLS.curG == nil || gTLS.suspFrame != nil {
 		return false
 	}
-	return rtScheduleStep(false)
+	mp := gTLS.m
+	prevActive := mp.activeLoop
+	mp.activeLoop = true
+	ok := rtScheduleStep(false)
+	mp.activeLoop = prevActive
+	return ok
 }
 
 // rtSleepNsNoSuspend is the non-suspendable branch of rtSleepNs. It is

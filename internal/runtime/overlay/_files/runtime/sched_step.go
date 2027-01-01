@@ -460,7 +460,7 @@ func rtStepG(gp *g) {
 			}
 			rtAdvanceCursor(gp, susp)
 			t.suspFrame = nil
-			gp.gcFrame = t.gcFrame
+			gp.gcFrame = nil
 			rtCommitParkedG(mp, gp)
 		} else {
 			gp.gcFrame = nil
@@ -511,7 +511,7 @@ func rtStepG(gp *g) {
 
 			// Hot path: af re-suspended cleanly in O(1).
 			rtAdvanceCursor(gp, af)
-			gp.gcFrame = t.gcFrame
+			gp.gcFrame = nil
 			rtCommitParkedG(mp, gp)
 			break
 		}
@@ -669,6 +669,9 @@ func rtStepSingleM(mp *mState, allowBlock bool, done *uint32) bool {
 		if (mp.schedPollTicks & 63) == 0 {
 			if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
 				rtInvokeTimersPollHook(osNanotime())
+			}
+			if done != nil && rtAtomicLoad32(done) != 0 {
+				return true
 			}
 			if rtPollWaiterCount() > 0 {
 				if ng := rtInvokeNetpollPollNonBlockHook(mp); ng != nil {
