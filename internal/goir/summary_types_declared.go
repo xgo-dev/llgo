@@ -1,6 +1,7 @@
 package goir
 
 import (
+	"cmp"
 	gotypes "go/types"
 	"slices"
 	"strconv"
@@ -290,6 +291,7 @@ func (b *pkgBuilder) augmentDeclaredTypeChildren(raw *RawSummary) bool {
 		enqueue(named)
 	}
 
+	var unexpFieldEdges []MethodTypeEdge
 	for head := 0; head < len(worklist); head++ {
 		t := worklist[head]
 		pk := encode(t, nil)
@@ -319,14 +321,17 @@ func (b *pkgBuilder) augmentDeclaredTypeChildren(raw *RawSummary) bool {
 		case *gotypes.Chan:
 			visitChild(x.Elem())
 		case *gotypes.Struct:
+			var boxableSet, unexpSet map[string]struct{}
 			for i := range x.NumFields() {
-				fld := x.Field(i)
-				visitChild(fld.Type())
-				if fld.Embedded() {
-					if ck := encode(fld.Type(), nil); ck != "" {
+				f := x.Field(i)
+				ft := f.Type()
+				visitChild(ft)
+				ck := encode(ft, nil)
+				if f.Embedded() {
+					if ck != "" {
 						addEmbed(pk, ck)
 					}
-					if iface, ok := fld.Type().Underlying().(*gotypes.Interface); ok && iface.NumMethods() > 0 {
+					if iface, ok := ft.Underlying().(*gotypes.Interface); ok && iface.NumMethods() > 0 {
 						for mi := range iface.NumMethods() {
 							m := iface.Method(mi)
 							if !m.Exported() {
@@ -342,6 +347,36 @@ func (b *pkgBuilder) augmentDeclaredTypeChildren(raw *RawSummary) bool {
 							}
 						}
 					}
+				}
+				if ck == "" || ck == pk {
+					continue
+				}
+				if !f.Embedded() && f.Name() != "" && !f.Exported() {
+					if unexpSet == nil {
+						unexpSet = make(map[string]struct{})
+					}
+					unexpSet[ck] = struct{}{}
+				} else {
+					if boxableSet == nil {
+						boxableSet = make(map[string]struct{})
+					}
+					boxableSet[ck] = struct{}{}
+				}
+			}
+			if len(unexpSet) > 0 {
+				var unexpOnly []string
+				for ck := range unexpSet {
+					if _, also := boxableSet[ck]; !also {
+						unexpOnly = append(unexpOnly, ck)
+					}
+				}
+				if len(unexpOnly) > 0 {
+					slices.Sort(unexpOnly)
+					unexpFieldEdges = append(unexpFieldEdges, MethodTypeEdge{
+						Receiver:  pk,
+						MethodKey: "unexpfield:",
+						Types:     unexpOnly,
+					})
 				}
 			}
 		case *gotypes.Interface:
@@ -399,6 +434,20 @@ func (b *pkgBuilder) augmentDeclaredTypeChildren(raw *RawSummary) bool {
 				changed = true
 			}
 		}
+	}
+	if len(unexpFieldEdges) > 0 {
+		raw.MethodTypeChildren = append(raw.MethodTypeChildren, unexpFieldEdges...)
+		slices.SortFunc(raw.MethodTypeChildren, func(a, b MethodTypeEdge) int {
+			return cmp.Or(
+				cmp.Compare(a.Receiver, b.Receiver),
+				cmp.Compare(a.MethodKey, b.MethodKey),
+				slices.Compare(a.Types, b.Types),
+			)
+		})
+		raw.MethodTypeChildren = slices.CompactFunc(raw.MethodTypeChildren, func(a, b MethodTypeEdge) bool {
+			return a.Receiver == b.Receiver && a.MethodKey == b.MethodKey && slices.Equal(a.Types, b.Types)
+		})
+		changed = true
 	}
 	return changed
 }

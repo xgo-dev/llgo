@@ -17,7 +17,7 @@ import (
 const (
 	FlagSkip         uint32 = 1 << 0
 	FlagMainEntry    uint32 = 1 << 1
-	FlagCompact      uint32 = 1 << 2 // payload uses v2 compact format
+	FlagCompact      uint32 = 1 << 2 // payload uses canonical compact format
 	FlagPCShift2     uint32 = 1 << 3 // all PC offsets & inline ranges are 4-byte aligned (shifted >> 2)
 	FlagWrapper      uint32 = 1 << 4 // compiler-synthesized wrapper transparent to direct-defer recover()
 	FlagCoroBoundary uint32 = 1 << 5 // runtime coroutine entry boundary (rtCoroRunInitial / rtCoroRunResume)

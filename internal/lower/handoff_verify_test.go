@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/directive"
+	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
@@ -340,6 +341,12 @@ func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, raw
 	})
 
 	t.Run("enforced_unconditionally_without_verify_mode", func(t *testing.T) {
+		if !goir.VerifyEnabled() {
+			t.Fatal("downstream internal/lower test expected goir.VerifyEnabled() == true by default under go test")
+		}
+		if !lir.VerifyEnabled() {
+			t.Fatal("downstream internal/lower test expected lir.VerifyEnabled() == true by default under go test")
+		}
 		src := commonDecls + `
 //go:noinline
 //go:nosplit

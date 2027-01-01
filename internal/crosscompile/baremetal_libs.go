@@ -28,6 +28,26 @@ type BareMetalLibs struct {
 	LDFlags []string
 }
 
+// getCanonicalArchName returns the canonical architecture name for a target triple.
+func getCanonicalArchName(triple string) string {
+	arch := strings.Split(triple, "-")[0]
+	if arch == "arm64" {
+		return "aarch64"
+	}
+	if strings.HasPrefix(arch, "arm") || strings.HasPrefix(arch, "thumb") {
+		return "arm"
+	}
+	if arch == "mipsel" {
+		return "mips"
+	}
+	return arch
+}
+
+// ldFlagsFromFileName extracts the library name from an archive filename for -l flags.
+func ldFlagsFromFileName(fileName string) string {
+	return strings.TrimPrefix(strings.TrimSuffix(fileName, ".a"), "lib")
+}
+
 func bareMetalClangTriple(triple, cpu string) string {
 	t := strings.TrimSpace(triple)
 	if strings.EqualFold(t, "xtensa") {

@@ -373,3 +373,52 @@ func WithDefer(op int, x int64) (res int64) {
 		t.Fatalf("expected >= 2 outlined helpers for giant sequential chain, got %d", chainHelpers)
 	}
 }
+
+func TestOutlineSkipsIPAUnreachableFuncs(t *testing.T) {
+	var sb strings.Builder
+	sb.WriteString("package main\n\nfunc main() {}\n\n//go:noinline\nfunc deadHelper(x int64) int64 { return x ^ 1 }\n\nfunc deadGiant(op int, x int64) int64 {\n\tvar res int64\n\tswitch op {\n")
+	for c := range 24 {
+		fmt.Fprintf(&sb, "\tcase %d:\n\t\tacc := x + %d\n", c, c)
+		for k := range 120 {
+			fmt.Fprintf(&sb, "\t\tacc = (acc ^ %d) + (acc >> 1)\n", c*31+k)
+		}
+		sb.WriteString("\t\tres = deadHelper(acc)\n")
+	}
+	sb.WriteString("\t}\n\treturn res\n}\n")
+
+	pkg, spec := buildGoIRFromSrc(t, "main", sb.String())
+	facts := ipa.Analyze([]*goir.RawSummary{pkg.Summary()}, ipa.PlanOptions{EntryID: "main"})
+	if facts.Func("main.deadGiant").Reachable() {
+		t.Fatal("expected main.deadGiant to be IPA-unreachable")
+	}
+	work := pkg.Derive()
+	cache := &ssa.Cache{}
+	if err := opt.RunOn(work, facts, opt.Options{
+		Target:  spec,
+		CheckIR: true,
+		Cache:   cache,
+	}); err != nil {
+		t.Fatalf("opt.RunOn: %v", err)
+	}
+	for fi := range work.NumFuncs() {
+		fn := work.FuncAt(fi)
+		if fn.Valid() && fn.IsDefined() && strings.Contains(fn.Sym(), "$outline#") {
+			t.Fatalf("unreachable function was outlined into %s", fn.Sym())
+		}
+	}
+	if err := work.VerifyAndFreeze(); err != nil {
+		t.Fatalf("work.VerifyAndFreeze: %v", err)
+	}
+	cgu, err := lower.Run(work, facts, lower.Options{
+		Target: spec,
+		GCCaps: gc.ProfilePrecise.Caps(),
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	for _, fn := range cgu.Funcs {
+		if fn.NumBlocks() > 0 && (fn.Spec.Sym == "main.deadGiant" || fn.Spec.Sym == "main.deadHelper" || strings.Contains(fn.Spec.Sym, "$outline#")) {
+			t.Fatalf("lowered CGU resurrected unreachable symbol %s", fn.Spec.Sym)
+		}
+	}
+}

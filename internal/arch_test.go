@@ -110,7 +110,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/crosscompile/compile":       {allowedModuleImports: []string{"toolchain"}},
 	"internal/crosscompile/compile/libc":  {allowedModuleImports: []string{"internal/crosscompile/compile"}},
 	"internal/crosscompile/compile/rtlib": {allowedModuleImports: []string{"internal/crosscompile/compile"}},
-	"internal/crosscompile":               {allowedModuleImports: []string{"target", "toolchain", "internal/crosscompile/compile", "internal/crosscompile/compile/libc", "internal/crosscompile/compile/rtlib"}},
+	"internal/crosscompile":               {allowedModuleImports: []string{"target", "internal/crosscompile/compile", "internal/crosscompile/compile/libc", "internal/crosscompile/compile/rtlib"}},
 	"internal/ssa":                        {allowedModuleImports: []string{"internal/bitvec"}},
 	"internal/goir/summary":               {allowedModuleImports: []string{"internal/bincodec"}},
 	"internal/goir":                       {allowedModuleImports: []string{"directive", "types", "internal/bincodec", "internal/ssa", "internal/rtcontract", "internal/goir/summary"}},
@@ -266,6 +266,10 @@ func checkImportBoundaries(repoRoot string) []string {
 		directGraph[pkgRel] = imports
 
 		for _, imp := range imports {
+			if imp == "testing" {
+				violations = append(violations, fmt.Sprintf("%s: forbidden production import \"testing\" (must not leak testing package into production binaries)", pkgRel))
+				continue
+			}
 			if imp == "C" && !rule.allowCGo {
 				violations = append(violations, fmt.Sprintf("%s: forbidden import \"C\" (CGo disallowed in this layer)", pkgRel))
 				continue
@@ -512,6 +516,22 @@ func TestArchGuardrailRejectsCounterexamples(t *testing.T) {
 		writeFile(t, tmp, "internal/goir/summary/bad.go", "package summary\nimport _ \"github.com/xgo-dev/llgo/internal/goir\"\n")
 		if len(checkImportBoundaries(tmp)) == 0 {
 			t.Fatal("expected guardrail to reject internal/goir/summary importing internal/goir")
+		}
+	})
+
+	t.Run("goir_import_testing", func(t *testing.T) {
+		tmp := t.TempDir()
+		writeFile(t, tmp, "internal/goir/bad_testing.go", "package goir\nimport _ \"testing\"\n")
+		got := checkImportBoundaries(tmp)
+		found := false
+		for _, v := range got {
+			if strings.Contains(v, `forbidden production import "testing"`) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected guardrail to reject production import \"testing\", got: %v", got)
 		}
 	})
 

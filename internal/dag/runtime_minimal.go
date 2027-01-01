@@ -336,6 +336,7 @@ func newDeferredRuntimeCoordinator(
 	if n == 0 {
 		return nil
 	}
+	omitArgcArgv := !reachableSummariesRefArgcArgv(prepared, diskCache)
 	c := &deferredRuntimeCoordinator{
 		seen:   make(map[string]bool, n),
 		rem:    n,
@@ -368,7 +369,10 @@ func newDeferredRuntimeCoordinator(
 				go func() {
 					eRef, eErr := d.getOrBuildEntryMain(ctx,
 						diskCache, prepared.spec, nil, prepared.entryPkgPath+".main",
-						entryMainOpts{noUnwind: true}, baseCodegenCfg, backendOpts,
+						entryMainOpts{
+							noUnwind:     true,
+							omitArgcArgv: omitArgcArgv,
+						}, baseCodegenCfg, backendOpts,
 					)
 					entryCh <- struct {
 						ref ArtifactRef

@@ -13,20 +13,6 @@ import (
 	"testing"
 )
 
-func repoRootDir(t *testing.T) string {
-	t.Helper()
-	abs, err := filepath.Abs(filepath.Join("..", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	return abs
-}
-
-func repoTargetsDir(t *testing.T) string {
-	t.Helper()
-	return filepath.Join(repoRootDir(t), "targets")
-}
-
 // safeTempDir returns a temporary directory whose path never contains subtest
 // names or cmd.exe metacharacters such as parentheses, preventing Windows
 // .cmd wrapper execution failures.
@@ -95,15 +81,6 @@ func writeFakeESPClangFixture(t *testing.T, root string) string {
 		}
 	}
 	return clangRoot
-}
-
-func writeFakeWasiSDKDir(t *testing.T, root string) string {
-	t.Helper()
-	dir := filepath.Join(root, "crosscompile", "wasi-libc")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	return dir
 }
 
 func createTestTarGz(t *testing.T, files map[string]string) string {

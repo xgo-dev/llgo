@@ -1,6 +1,9 @@
 package linker
 
-import "strings"
+import (
+	"strconv"
+	"strings"
+)
 
 const darwinNonGlobalStripPlaceholder = "\x00llgo-darwin-non-global-strip-list"
 
@@ -61,4 +64,31 @@ func appendDarwinNonGlobalStripArgs(args []string, cfg Config, directLD bool) ([
 	const prefix = "-Wl,-non_global_symbols_strip_list,"
 	args = append(args, prefix+darwinNonGlobalStripPlaceholder)
 	return args, len(args), prefix
+}
+
+func darwinSupportsFixupChains(platform, minVer, arch string) bool {
+	majorStr, _, _ := strings.Cut(minVer, ".")
+	major, err := strconv.Atoi(majorStr)
+	if err != nil {
+		return false
+	}
+	switch platform {
+	case "macos":
+		return (arch == "arm64" && major >= 11) || major >= 12
+	case "ios", "ios-simulator":
+		return major >= 15
+	default:
+		return false
+	}
+}
+
+func hasDarwinFixupChainsFlag(flagSets ...[]string) bool {
+	for _, set := range flagSets {
+		for _, f := range set {
+			if strings.Contains(f, "fixup_chains") {
+				return true
+			}
+		}
+	}
+	return false
 }
