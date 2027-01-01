@@ -163,13 +163,14 @@ SECTIONS
     _end = .; PROVIDE (end = .);
   } > sram_seg
 
-  /* Dedicated DRAM for the wifi blob's allocator. It must live outside the
-     GC's conservative root window (which ends at _globals_end, i.e. the end
-     of .bss) and outside the GC heap (which starts at _heapStart), otherwise
-     either the collector walks blob buffers as if they were Go objects or the
-     blob's buffers get recycled under it. Only programs that reference the
-     section contribute bytes; everything else links it empty. */
-  .wifiarena (NOLOAD) :
+  /* Dedicated DRAM for the WiFi/BLE arena. It lives in the high SRAM band
+     after the vendor-task stack pool, outside the GC's conservative root
+     window (which ends at _globals_end, i.e. the end of .bss) and outside the
+     GC heap (which starts at _heapStart), otherwise either the collector
+     walks blob buffers as if they were Go objects or the blob's buffers get
+     recycled under it. Only programs that reference the section contribute
+     bytes; everything else links it empty. */
+  .wifiarena _wifiarena_start (NOLOAD) :
   {
     . = ALIGN(16);
     _arena_start = .;
@@ -236,11 +237,13 @@ SECTIONS
 }
 
 _globals_start = ALIGN(_data_start, 4);
-_globals_end = ALIGN(_end, 4);   /* end of .bss: the arena below is NOT a root */
-_heapStart = _arena_end;
+_globals_end = ALIGN(_end, 4);   /* end of .bss: the high arena is NOT a root */
+_heapStart = ALIGN(_end, 16);
 _heapEnd = WIFI_IRAM_DATA_BASE;
 PROVIDE(__heap_start = _heapStart);
 PROVIDE(__heap_end = _heapEnd);
 _stack_top = __stack;
 
-ASSERT(_arena_end < WIFI_IRAM_DATA_BASE, "region SRAM overflowed into .wifiiram / zero GC heap")
+ASSERT(_heapStart < WIFI_IRAM_DATA_BASE, "region SRAM overflowed into .wifiiram / zero GC heap")
+ASSERT(_fiber_stack_pool_end <= _arena_start, "fiber stack pool overlaps the WiFi arena")
+ASSERT(_arena_end <= 0x3fcde100, "WiFi arena overlaps the ROM lock counter")
