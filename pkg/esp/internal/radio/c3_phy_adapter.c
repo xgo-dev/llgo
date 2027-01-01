@@ -415,4 +415,3 @@ void esp_phy_disable(esp_phy_modem_t modem) {
     }
     espradio_phy_unlock();
 }
-

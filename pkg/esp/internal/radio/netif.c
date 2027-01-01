@@ -115,7 +115,7 @@ void espradio_netif_init_netstack_cb(void) {
     esp_wifi_internal_reg_netstack_buf_cb(netstack_buf_ref_noop,
                                           netstack_buf_free_noop);
     espradio_patch_blob_cb_vars();
-    
+
     /* Missing initialization steps required before esp_wifi_start() */
     esp_wifi_set_mode(WIFI_MODE_NULL);
     esp_wifi_set_tx_done_cb(espradio_tx_done_noop);

@@ -3,8 +3,7 @@
 package radio
 
 // Bare-metal implementation of the llgo_wifi_* C ABI (ABI version 2) consumed
-// by pkg/esp/wifi on esp32c3-flash, esp32s3 and esp32s31 without FreeRTOS or
-// ESP-IDF.
+// by pkg/esp/wifi on the esp32c3-flash target without FreeRTOS or ESP-IDF.
 
 import (
 	"sync/atomic"
@@ -240,7 +239,7 @@ func llgo_wifi_events_register() int32 {
 func llgo_wifi_print_version() int32 {
 	var used, cap uint32
 	cArenaStats(&used, &cap)
-	println("esp32c3-baremetal idf-v6.1.1+lwip2.2 arena=", used, "/", cap)
+	println("esp32c3-baremetal idf-v6.1.1 arena=", used, "/", cap)
 	return 0
 }
 
