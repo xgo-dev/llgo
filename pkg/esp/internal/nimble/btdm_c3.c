@@ -671,11 +671,11 @@ static const struct btdm_osi_funcs_t s_osi_funcs_ro = {
 static struct btdm_osi_funcs_t s_osi_funcs;
 static esp_bt_controller_status_t s_bt_status = ESP_BT_CONTROLLER_STATUS_IDLE;
 
+extern void espradio_modem_power_domain_on(void);
+
 static void bt_hw_power_and_clock_on(void) {
-    /* Power up BT digital domain and release isolation. */
-    REG32(C3_RTC_DIG_PWC_REG) &= ~C3_DIG_PWC_BT_FORCE_PD;
-    REG32(C3_RTC_DIG_ISO_REG) &= ~(C3_DIG_ISO_FORCE_OFF | C3_DIG_ISO_BT_FORCE_ISO);
-    /* Ensure common WiFi/BT clocks are enabled via shared HAL. */
+    /* Power up the shared modem domain once, then bring up BT clocks/reset. */
+    espradio_modem_power_domain_on();
     espradio_hal_init_clocks_go();
     REG32(C3_WIFI_CLK_EN_REG) |= C3_BT_CLK_EN_MASK;
     /* Pulse BT peripheral resets cleanly. */

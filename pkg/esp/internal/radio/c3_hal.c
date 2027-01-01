@@ -51,16 +51,31 @@ void espradio_c3_int_restore(uint32_t prev) {
 
 /* Atomic builtins (__atomic_*_4) are provided by llgo's runtime. */
 
+static uint32_t s_modem_power_domain_ref;
+
+/* Shared WiFi/BT modem power-domain bring-up. The modem reset pulse must run
+ * only when the domain transitions from off to on: doing it again when the
+ * second radio initializes resets the first radio's baseband/MAC (for
+ * example, WiFi Setup after BLE Init leaves WiFi scan unable to receive
+ * beacons and causes association reason 201 / NO_AP_FOUND). */
+void espradio_modem_power_domain_on(void) {
+    uint32_t s = espradio_c3_int_disable();
+    if (s_modem_power_domain_ref++ == 0u) {
+        REG32(C3_RTC_DIG_PWC_REG) &= ~(C3_DIG_PWC_WIFI_FORCE_PD | C3_DIG_PWC_BT_FORCE_PD);
+        REG32(C3_WIFI_RST_EN_REG) |= C3_MODEM_RESET_FIELD_WHEN_PU;
+        REG32(C3_WIFI_RST_EN_REG) &= ~C3_MODEM_RESET_FIELD_WHEN_PU;
+        REG32(C3_RTC_DIG_ISO_REG) &= ~(C3_DIG_ISO_FORCE_OFF | C3_DIG_ISO_WIFI_FORCE_ISO | C3_DIG_ISO_BT_FORCE_ISO);
+        __asm__ volatile("fence iorw, iorw" ::: "memory");
+    }
+    espradio_c3_int_restore(s);
+}
+
 /* Match espradio/radio_esp32c3.go initHardware(). */
 void espradio_c3_init_hardware(void) {
     /* Clear stale g_osi_funcs_p left across soft resets so wifi_osi_funcs_register runs full init. */
     extern wifi_osi_funcs_t *g_osi_funcs_p;
     g_osi_funcs_p = NULL;
-    REG32(C3_RTC_DIG_PWC_REG) &= ~(C3_DIG_PWC_WIFI_FORCE_PD | C3_DIG_PWC_BT_FORCE_PD);
-    REG32(C3_WIFI_RST_EN_REG) |= C3_MODEM_RESET_FIELD_WHEN_PU;
-    REG32(C3_WIFI_RST_EN_REG) &= ~C3_MODEM_RESET_FIELD_WHEN_PU;
-    REG32(C3_RTC_DIG_ISO_REG) &= ~(C3_DIG_ISO_FORCE_OFF | C3_DIG_ISO_WIFI_FORCE_ISO | C3_DIG_ISO_BT_FORCE_ISO);
-    __asm__ volatile("fence iorw, iorw" ::: "memory");
+    espradio_modem_power_domain_on();
 }
 
 /* Match espradio/esp32c3/esp32c3.go HAL callbacks. */
