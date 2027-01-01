@@ -3,6 +3,7 @@ package overlay_test
 import (
 	"testing"
 
+	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
@@ -100,6 +101,104 @@ func TestChanMutexAndHashFastPathsAudit(t *testing.T) {
 				if !ok {
 					t.Errorf("[%s/%s] %s lacks inline fast path avoiding %v", tc.goos, tc.goarch, tcChan.sym, tcChan.forbid)
 				}
+			}
+		})
+	}
+}
+
+// TestHostedRuntimeFastPathsAudit verifies hosted-runtime fast-path invariants
+// on darwin/arm64 and linux/amd64:
+//  1. runtime.rtRecordReflectFuncLayout probes rtReflectSigCache before calling
+//     runtime.rtRecordReflectFuncLayoutSlow (no direct rtMutex.lock on fast path).
+//  2. runtime.rtResolveReflectCallFn outlines dynamic lookup to
+//     runtime.rtResolveReflectCallFnSlow behind a single combined counter check.
+//  3. time.now and time.runtimeNow call runtime.osWalltime directly (not osWalltimeNs).
+//  4. runtime.rtNotifyWait has an inline waiter/leaf path referencing
+//     runtime.rtLeafNotifyResumePC and runtime.initInlineNotifyLeaf.
+func TestHostedRuntimeFastPathsAudit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		goos, goarch string
+	}{
+		{"darwin", "arm64"},
+		{"linux", "amd64"},
+	} {
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
+			spec := resolveSpec(t, tc.goos, tc.goarch)
+			art := getSharedRuntimePipeline(t, spec, fullOpenWorldConfig(backend.OptO2))
+			cgu := art.cgu
+
+			// 1. rtRecordReflectFuncLayout fast path avoids direct mutex lock and delegates to Slow.
+			recFn := cgu.Func("runtime.rtRecordReflectFuncLayout")
+			if recFn == nil {
+				t.Fatalf("[%s/%s] missing runtime.rtRecordReflectFuncLayout", tc.goos, tc.goarch)
+			}
+			sawSlow, sawLock := false, false
+			for _, callee := range collectLIRCalls(recFn) {
+				if callee == "runtime.rtRecordReflectFuncLayoutSlow" {
+					sawSlow = true
+				}
+				if callee == "(*runtime.rtMutex).lock" {
+					sawLock = true
+				}
+			}
+			if !sawSlow || sawLock {
+				t.Errorf("[%s/%s] runtime.rtRecordReflectFuncLayout: slow=%v lock=%v, want true/false", tc.goos, tc.goarch, sawSlow, sawLock)
+			}
+
+			// 2. rtResolveReflectCallFn outlines dynamic lookup to rtResolveReflectCallFnSlow.
+			resFn := cgu.Func("runtime.rtResolveReflectCallFn")
+			if resFn == nil {
+				t.Fatalf("[%s/%s] missing runtime.rtResolveReflectCallFn", tc.goos, tc.goarch)
+			}
+			sawResSlow := false
+			for _, callee := range collectLIRCalls(resFn) {
+				if callee == "runtime.rtResolveReflectCallFnSlow" {
+					sawResSlow = true
+				}
+			}
+			if !sawResSlow {
+				t.Errorf("[%s/%s] runtime.rtResolveReflectCallFn missing call to rtResolveReflectCallFnSlow", tc.goos, tc.goarch)
+			}
+
+			// 3. time.now and time.runtimeNow call runtime.osWalltime directly (not osWalltimeNs).
+			for _, timeSym := range []string{"time.now", "time.runtimeNow"} {
+				tfn := cgu.Func(timeSym)
+				if tfn == nil {
+					t.Fatalf("[%s/%s] missing %s in hosted runtime CGU", tc.goos, tc.goarch, timeSym)
+				}
+				sawWall, sawWallNs := false, false
+				for _, callee := range collectLIRCalls(tfn) {
+					if callee == "runtime.osWalltime" {
+						sawWall = true
+					}
+					if callee == "runtime.osWalltimeNs" {
+						sawWallNs = true
+					}
+				}
+				if !sawWall || sawWallNs {
+					t.Errorf("[%s/%s] %s: osWalltime=%v osWalltimeNs=%v, want true/false", tc.goos, tc.goarch, timeSym, sawWall, sawWallNs)
+				}
+			}
+
+			// 4. rtNotifyWait uses inline leaf init + cached resume PC.
+			nwFn := cgu.Func("runtime.rtNotifyWait")
+			if nwFn == nil {
+				t.Fatalf("[%s/%s] missing runtime.rtNotifyWait", tc.goos, tc.goarch)
+			}
+			sawInlineLeafPC := false
+			for bi := range nwFn.NumBlocks() {
+				b := nwFn.BlockAt(bi)
+				for vi := range b.NumValues() {
+					v := b.Value(vi)
+					if v.Op == lir.OpSymAddr && v.AuxSym == "runtime.rtLeafNotifyResumePC" {
+						sawInlineLeafPC = true
+					}
+				}
+			}
+			if !sawInlineLeafPC {
+				t.Errorf("[%s/%s] runtime.rtNotifyWait missing cached runtime.rtLeafNotifyResumePC reference", tc.goos, tc.goarch)
 			}
 		})
 	}

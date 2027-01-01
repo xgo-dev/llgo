@@ -155,8 +155,14 @@ func ifaceEq(ta *rtABIType, da unsafe.Pointer, tb *rtABIType, db unsafe.Pointer)
 		if da == db {
 			return true
 		}
-		if ta.size == 8 && da != nil && db != nil {
-			return *(*uint64)(da) == *(*uint64)(db)
+		if da != nil && db != nil {
+			if ta.size == 8 {
+				return *(*uint64)(da) == *(*uint64)(db)
+			}
+			if ta.size == 16 {
+				return *(*uint64)(da) == *(*uint64)(db) &&
+					*(*uint64)(unsafe.Add(da, 8)) == *(*uint64)(unsafe.Add(db, 8))
+			}
 		}
 		return memequal(da, db, ta.size)
 	}

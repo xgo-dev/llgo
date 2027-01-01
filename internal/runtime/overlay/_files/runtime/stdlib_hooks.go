@@ -121,20 +121,18 @@ func syncRegisterPoolCleanup(f func()) {
 
 //go:linkname timeNow time.now
 func timeNow() (sec int64, nsec int32, mono int64) {
-	w := osWalltimeNs()
-	sec = w / 1_000_000_000
-	nsec = int32(w - sec*1_000_000_000)
+	sec, nsec = osWalltime()
 	return sec, nsec, osNanotime()
 }
 
 //go:linkname timeRuntimeNow time.runtimeNow
 func timeRuntimeNow() (sec int64, nsec int32, mono int64) {
-	if sec, nsec, mono, ok := rtSynctestTimeNow(); ok {
-		return sec, nsec, mono
+	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
+		if sec, nsec, mono, ok := rtSynctestTimeNow(); ok {
+			return sec, nsec, mono
+		}
 	}
-	w := osWalltimeNs()
-	sec = w / 1_000_000_000
-	nsec = int32(w - sec*1_000_000_000)
+	sec, nsec = osWalltime()
 	return sec, nsec, osNanotime()
 }
 
@@ -399,10 +397,7 @@ func syscallRuntimeClearenv(env map[string]int) {
 
 //go:linkname syscallNow syscall.now
 func syscallNow() (sec int64, nsec int32) {
-	w := osWalltimeNs()
-	sec = w / 1_000_000_000
-	nsec = int32(w - sec*1_000_000_000)
-	return sec, nsec
+	return osWalltime()
 }
 
 //go:linkname syscallBeforeFork syscall.runtime_BeforeFork
