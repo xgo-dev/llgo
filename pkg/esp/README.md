@@ -153,8 +153,8 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   are built with `llgo build -force-esp-clang` for
   `esp32c3-basic`, `esp32c3-emu`, `esp32c3-flash-basic`, `esp32c3-flash`,
   `esp32s3`, `esp32s3-psram`, `esp32s31-flash` and `esp32s31-basic`. The full
-  gate additionally builds the TLS/net/opus/wakenet/audio/voice-loop/ble-s3
-  probes across their targets (35 build combinations total).
+  gate additionally builds the TLS/net/opus/wakenet/audio/voice-loop/ble-s3/
+  softap-s31 probes across their targets (36 build combinations total).
 - Emulator smoke: `llgo run -force-esp-clang -target=esp32c3-emu
   -emulator` on `_demo/esp-hello-dev` must print `hello esp baremetal`.
   `esp32c3-emu` is `esp32c3-basic` plus the UART0 console hook in
