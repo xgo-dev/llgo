@@ -553,11 +553,8 @@ func exitsyscallSlow(mp *mState) {
 		st := int32(rtAtomicLoadSeq32((*uint32)(unsafe.Pointer(&mp.cState))))
 		if st == mCStateInC {
 			if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateInC), uint32(mCStateGo)) {
-				if rtAtomicLoadSeq32(&mp.cSlow) != 0 {
+				if rtAtomicLoadSeq32(&mp.cSlow) != 0 || rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
 					continue
-				}
-				if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-					gcSTWPark()
 				}
 				break
 			}
@@ -613,7 +610,7 @@ func exitsyscallSlow(mp *mState) {
 			if !rtNeedsPForGo(mp) || rtAtomicLoadPtr(&mp.p) != nil {
 				if rtAtomicCas32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSTW), uint32(mCStateGo)) {
 					if rtAtomicLoadSeq32(&gcSTWRequested) != 0 {
-						gcSTWPark()
+						continue
 					}
 					goto haveStateGo
 				}

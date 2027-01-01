@@ -395,6 +395,12 @@ func (p *frontendPreParser) Close() {
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
 		p.closed = true
+		for i := range p.slots {
+			if c := p.slots[i].cancel; c != nil {
+				p.slots[i].cancel = nil
+				c()
+			}
+		}
 		p.cond.Broadcast()
 		p.mu.Unlock()
 		p.cancel()
