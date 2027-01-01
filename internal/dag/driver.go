@@ -522,15 +522,8 @@ func (d *Driver) buildWithGraphAndDiag(
 			cgoLibDirs = appendUniqueStrings(cgoLibDirs, ldDirs...)
 			cgoLibs = append(cgoLibs, ldLibs...)
 			cgoExtraFlags = append(cgoExtraFlags, ldExtra...)
-			if len(cm.companionC) > 0 {
-				compRefs, cerr := d.getOrBuildCgoPreambleObjects(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap))
-				if cerr != nil {
-					return nil, metrics, cerr
-				}
-				for _, compRef := range compRefs {
-					inputs = append(inputs, linker.Input{Path: compRef.Path, Kind: linker.InputObject})
-					inputDigests = append(inputDigests, compRef.Digest)
-				}
+			if cerr := d.appendCgoPreambleInputs(ctx, diskCache, prepared.spec, nativeTC, pkgPath, cm, cfg.TrimPath, disableShrinkWrap, shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap), &inputs, &inputDigests); cerr != nil {
+				return nil, metrics, cerr
 			}
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {

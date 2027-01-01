@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/cgo"
+	"github.com/xgo-dev/llgo/internal/linker"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
 )
@@ -65,6 +66,33 @@ func decodeCompanionCUnits(raw []byte) []cgo.GeneratedFile {
 		units[i] = cgo.GeneratedFile{Filename: fname, Content: it.Content}
 	}
 	return units
+}
+
+func (d *Driver) appendCgoPreambleInputs(
+	ctx context.Context,
+	diskCache *DiskCache,
+	spec *target.Spec,
+	native *toolchain.NativeToolchain,
+	pkgPath string,
+	cm *cgoPkgMeta,
+	trimPath bool,
+	disableShrinkWrap bool,
+	forceNoLTO bool,
+	inputs *[]linker.Input,
+	inputDigests *[][32]byte,
+) error {
+	if cm == nil || len(cm.companionC) == 0 {
+		return nil
+	}
+	compRefs, err := d.getOrBuildCgoPreambleObjects(ctx, diskCache, spec, native, pkgPath, cm, trimPath, disableShrinkWrap, forceNoLTO)
+	if err != nil {
+		return err
+	}
+	for _, compRef := range compRefs {
+		*inputs = append(*inputs, linker.Input{Path: compRef.Path, Kind: linker.InputObject})
+		*inputDigests = append(*inputDigests, compRef.Digest)
+	}
+	return nil
 }
 
 func (d *Driver) getOrBuildCgoPreambleObjects(
