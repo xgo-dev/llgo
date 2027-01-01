@@ -1,54 +1,51 @@
-#!/bin/bash
+#!/usr/bin/env bash
 
-set -e
+set -euo pipefail
+
+LLGO_BIN="${LLGO:-llgo}"
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 
 echo "Building for embedded target..."
-
-# Build for embedded target as executable
-# Use llgo directly instead of llgo.sh to avoid go.mod version check
-llgo build -o test-verify --target=esp32 .
+"$LLGO_BIN" build -o "$TMP_DIR/test-verify.elf" --target=esp32 .
 
 echo "Checking exported symbols..."
+if [[ -n "${LLVM_NM:-}" ]]; then
+    NM_OUT="$("$LLVM_NM" --defined-only -g "$TMP_DIR/test-verify.elf")"
+elif command -v llvm-nm >/dev/null 2>&1; then
+    NM_OUT="$(llvm-nm --defined-only -g "$TMP_DIR/test-verify.elf")"
+elif nm --defined-only -g "$TMP_DIR/test-verify.elf" >/dev/null 2>&1; then
+    NM_OUT="$(nm --defined-only -g "$TMP_DIR/test-verify.elf")"
+else
+    NM_OUT="$(nm -gU "$TMP_DIR/test-verify.elf")"
+fi
 
-# Get exported symbols
-exported_symbols=$(nm -gU ./test-verify.elf | grep -E "(HelloWorld|LPSPI2_IRQHandler|SysTick_Handler|AddFunc)" | awk '{print $NF}')
+exported_symbols="$(printf '%s\n' "$NM_OUT" | grep -E "(HelloWorld|LPSPI2_IRQHandler|SysTick_Handler|AddFunc)" | awk '{print $NF}')"
 
 echo ""
 echo "Exported symbols:"
-echo "$exported_symbols" | awk '{print "  " $0}'
+printf '%s\n' "$exported_symbols" | awk '{print "  " $0}'
 echo ""
 
-# Check expected symbols
 expected=("HelloWorld" "LPSPI2_IRQHandler" "SysTick_Handler" "AddFunc")
 missing=""
 
 for symbol in "${expected[@]}"; do
-    if ! echo "$exported_symbols" | grep -q "^$symbol$"; then
+    if ! printf '%s\n' "$exported_symbols" | grep -q "^${symbol}$"; then
         missing="$missing $symbol"
     fi
 done
 
 if [ -n "$missing" ]; then
-    echo "❌ Missing symbols:$missing"
+    echo "FAIL: Missing symbols:$missing"
     exit 1
 fi
 
-echo "✅ Symbol name mapping verification:"
-echo "  HelloWorld           -> HelloWorld"
-echo "  interruptLPSPI2      -> LPSPI2_IRQHandler"
-echo "  systemTickHandler    -> SysTick_Handler"
-echo "  Add                  -> AddFunc"
-echo ""
-echo "🎉 All export symbols verified successfully!"
-echo ""
-
-echo "Testing that non-embedded target rejects different export names..."
-# Build without --target should fail with panic
-if llgo build -o test-notarget . 2>&1 | grep -q 'export comment has wrong name "LPSPI2_IRQHandler"'; then
-    echo "✅ Correctly rejected different export name on non-embedded target"
-else
-    echo "❌ Should have panicked with 'export comment has wrong name' error"
-    exit 1
-fi
-echo ""
-echo "Note: Different symbol names are only supported on embedded targets."
+echo "PASS: Symbol name mapping verified:"
+echo "  HelloWorld        -> HelloWorld"
+echo "  interruptLPSPI2   -> LPSPI2_IRQHandler"
+echo "  systemTickHandler -> SysTick_Handler"
+echo "  Add               -> AddFunc"

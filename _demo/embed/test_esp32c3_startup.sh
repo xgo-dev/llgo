@@ -38,6 +38,8 @@ TEST_GO="$TEMP_DIR/main.go"
 TEST_ELF="test.elf"
 TEST_BIN="test.bin"
 
+LLGO_BIN="${LLGO:-llgo}"
+
 # A native target profile may put architecture-limited LLVM utilities first on
 # PATH. In particular, llvm-mingw's 386 bundle cannot inspect a RISC-V ELF.
 # CI can select host LLVM utilities explicitly while leaving the compiler and
@@ -76,8 +78,8 @@ run_case_and_compare() {
     local actual
     local expected_lines
 
-    echo "Running: llgo run -a -target=esp32c3-basic -emulator $case_dir"
-    if ! raw_output=$(llgo run -a -target=esp32c3-basic -emulator "$case_dir" 2>&1); then
+    echo "Running: $LLGO_BIN run -a -target=esp32c3-basic -emulator $case_dir"
+    if ! raw_output=$("$LLGO_BIN" run -a -target=esp32c3-basic -emulator "$case_dir" 2>&1); then
         echo "✗ FAIL: command failed for $case_dir"
         echo "$raw_output"
         return 1
@@ -102,25 +104,30 @@ run_case_and_compare() {
     return 1
 }
 
-# Check if esptool is installed. Invoke its Python module so the test does not
-# depend on the platform-specific console-script name. Prefer python3 because
-# pip3 may install into a different interpreter than an unversioned python.
-# Fall back to the Windows Python launcher when neither executable owns the
-# installed module.
-ESPTOOL_PYTHON=()
+# Check if esptool is installed. Prefer python -m esptool when available, and
+# fall back to the esptool / esptool.py CLI executable (e.g. Homebrew).
+ESPTOOL_CMD=()
 for python_cmd in python3 python; do
     if command -v "$python_cmd" > /dev/null 2>&1 && "$python_cmd" -c 'import esptool' &> /dev/null; then
-        ESPTOOL_PYTHON=("$python_cmd")
+        ESPTOOL_CMD=("$python_cmd" -m esptool)
         break
     fi
 done
-if [ ${#ESPTOOL_PYTHON[@]} -eq 0 ] && command -v py > /dev/null 2>&1 && py -3 -c 'import esptool' &> /dev/null; then
-    ESPTOOL_PYTHON=(py -3)
+if [ ${#ESPTOOL_CMD[@]} -eq 0 ] && command -v py > /dev/null 2>&1 && py -3 -c 'import esptool' &> /dev/null; then
+    ESPTOOL_CMD=(py -3 -m esptool)
+fi
+if [ ${#ESPTOOL_CMD[@]} -eq 0 ]; then
+    for cli_cmd in esptool esptool.py; do
+        if command -v "$cli_cmd" > /dev/null 2>&1; then
+            ESPTOOL_CMD=("$cli_cmd")
+            break
+        fi
+    done
 fi
 
 # esptool is required to parse ESP32-C3 BIN file format and verify
 # that constructor-related data is included in the firmware.
-if [ ${#ESPTOOL_PYTHON[@]} -eq 0 ]; then
+if [ ${#ESPTOOL_CMD[@]} -eq 0 ]; then
     echo "✗ FAIL: esptool not found"
     echo "Please install: python3 -m pip install esptool==5.1.0"
     exit 1
@@ -130,17 +137,17 @@ echo "==> Creating minimal test program..."
 cat > "$TEST_GO" << 'EOF'
 package main
 
-import "github.com/goplus/lib/c"
+import "github.com/xgo-dev/llgo/_demo/embed/cwrap"
 
 func main() {
     println("Hello World\n")
-	c.Printf(c.Str("Hello World\n"))
+	cwrap.Printf(cwrap.Str("Hello World\n\x00"))
 }
 EOF
 
 echo "==> Building for ESP32-C3 target (ELF + BIN)..."
 cd "$TEMP_DIR"
-llgo build -target=esp32c3 -o test -obin "$TEST_GO"
+"$LLGO_BIN" build -target=esp32c3 -o "$TEST_ELF" -obin "$TEST_GO"
 
 if [ ! -f "$TEST_ELF" ]; then
     echo "✗ FAIL: Build failed, $TEST_ELF not found"
@@ -234,7 +241,7 @@ echo "=== Test 3: Verify __init_array_start included in BIN file ==="
 #   $5+ = IRAM       (memory type)
 #
 # We extract $2 (length) and $3 (load addr) to verify __init_array_start is within bounds
-if ! BIN_INFO=$("${ESPTOOL_PYTHON[@]}" -m esptool --chip esp32c3 image_info "$TEST_BIN" 2>&1); then
+if ! BIN_INFO=$("${ESPTOOL_CMD[@]}" --chip esp32c3 image_info "$TEST_BIN" 2>&1); then
     echo "✗ FAIL: esptool failed to parse BIN file"
     echo "$BIN_INFO"
     exit 1
@@ -256,7 +263,13 @@ else
             FOUND_SEG=1
             break
         fi
-    done < <(echo "$BIN_INFO" | awk '$1 ~ /^[0-9]+$/ && $2 ~ /^0x/ && $3 ~ /^0x/ {print $1, $2, $3}')
+    done < <(echo "$BIN_INFO" | awk '
+        $1 ~ /^[0-9]+$/ && $2 ~ /^0x/ && $3 ~ /^0x/ { print $1, $2, $3; next }
+        $1 == "Segment" && $2 ~ /^[0-9]+:$/ && $3 == "len" && $4 ~ /^0x/ && $5 == "load" && $6 ~ /^0x/ {
+            sub(/:$/, "", $2)
+            print $2, $4, $6
+        }
+    ')
 
     if [ $FOUND_SEG -eq 0 ]; then
         echo "✗ FAIL: .init_array payload is NOT within any BIN segment"

@@ -276,6 +276,10 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 		e.out.WriteString(", align ")
 		e.out.WriteString(strconv.FormatInt(align, 10))
 	}
+	if dbgID := e.emitGlobalDebugMD(g); dbgID > 0 {
+		e.out.WriteString(", !dbg !")
+		e.out.WriteString(strconv.Itoa(dbgID))
+	}
 	e.out.WriteByte('\n')
 	return nil
 }
@@ -516,4 +520,13 @@ func (e *emitter) formatScalarBytes(kind lir.PhysKind, buf []byte) (string, bool
 	default:
 		return "", false
 	}
+}
+
+func isAllZero(data []byte) bool {
+	for _, b := range data {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
 }

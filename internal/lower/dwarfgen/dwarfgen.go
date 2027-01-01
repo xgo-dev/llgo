@@ -60,6 +60,9 @@ func Emit(cgu *lir.CGU, opts Options) error {
 		di.UseDWARFEH = true
 	}
 
+	if !opts.LineTablesOnly && len(cgu.DebugGlobals) > 0 {
+		di.Globals = slices.Clone(cgu.DebugGlobals)
+	}
 	for _, fn := range cgu.Funcs {
 		if fn == nil {
 			return fmt.Errorf("dwarfgen: nil lir.Func in CGU %q", cgu.ID)

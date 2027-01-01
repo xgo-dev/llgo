@@ -70,12 +70,12 @@ func (c Config) CacheKey() string {
 		b.WriteByte('|')
 	}
 	var (
-		goos, goarch, triple, wasmProvider string
-		ptrSize                            int64
-		bareMetal, wasm, emscripten        bool
-		freestanding                       = c.Freestanding
-		gcProfile                          = strings.ToLower(strings.TrimSpace(c.GCProfile))
-		scheduler                          = strings.ToLower(strings.TrimSpace(c.Scheduler))
+		goos, goarch, triple, wasmProvider          string
+		ptrSize                                     int64
+		bareMetal, bareMetalStdio, wasm, emscripten bool
+		freestanding                                = c.Freestanding
+		gcProfile                                   = strings.ToLower(strings.TrimSpace(c.GCProfile))
+		scheduler                                   = strings.ToLower(strings.TrimSpace(c.Scheduler))
 	)
 	if c.Target != nil {
 		goos = c.Target.GOOS
@@ -84,6 +84,7 @@ func (c Config) CacheKey() string {
 		wasmProvider = c.Target.WasmProvider
 		ptrSize = c.Target.PtrSize()
 		bareMetal = c.Target.IsBareMetal()
+		bareMetalStdio = isBareMetalStdioSpec(c.Target)
 		wasm = c.Target.IsWasm()
 		emscripten = isEmscriptenWasmSpec(c.Target)
 		freestanding = isFreestandingConfig(c)
@@ -100,6 +101,7 @@ func (c Config) CacheKey() string {
 	writeField(wasmProvider)
 	writeField(strconv.FormatInt(ptrSize, 10))
 	writeField(strconv.FormatBool(bareMetal))
+	writeField(strconv.FormatBool(bareMetalStdio))
 	writeField(strconv.FormatBool(wasm))
 	writeField(strconv.FormatBool(emscripten))
 	writeField(c.GOROOT)
@@ -143,6 +145,7 @@ var protectedRuntimeTags = map[string]bool{
 	"cgo":               true,
 	"embedded":          true,
 	"baremetal":         true,
+	"baremetal_stdio":   true,
 	"freestanding":      true,
 	"32bit":             true,
 	"64bit":             true,
@@ -405,7 +408,27 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 			ov[vpath] = stripLeadingBuildTag(sf.Src)
 		}
 	}
+	if cfg.Target.IsBareMetal() {
+		addBareMetalGOOSOverlay(ov, cfg.GOROOT)
+	}
 	return ov, nil
+}
+
+// addBareMetalGOOSOverlay synthesizes internal/goos/llgo_overlay_zgoos_none.go
+// from GOROOT's zgoos_wasip1.go when targeting bare-metal (effective GOOS="none")
+// so unmodified stdlib packages referencing internal/goos compile cleanly across
+// all Go 1.24+ versions without GOROOT source patches.
+func addBareMetalGOOSOverlay(ov map[string][]byte, goroot string) {
+	goosDir := filepath.Join(goroot, "src", "internal", "goos")
+	raw, err := os.ReadFile(filepath.Join(goosDir, "zgoos_wasip1.go"))
+	if err != nil {
+		return
+	}
+	src := string(stripLeadingBuildTag(raw))
+	src = strings.ReplaceAll(src, "`wasip1`", "`none`")
+	src = strings.ReplaceAll(src, `"wasip1"`, `"none"`)
+	src = strings.ReplaceAll(src, "= 1", "= 0")
+	ov[filepath.Join(goosDir, "llgo_overlay_zgoos_none.go")] = []byte(src)
 }
 
 func isFreestandingConfig(cfg Config) bool {
@@ -507,10 +530,19 @@ func isEmscriptenWasmSpec(spec *target.Spec) bool {
 		spec.PtrSize() == 8
 }
 
+func isBareMetalStdioSpec(spec *target.Spec) bool {
+	if spec == nil || !spec.IsBareMetal() {
+		return false
+	}
+	return slices.Contains(spec.BuildTags, "llgo.baremetal.stdio") ||
+		slices.Contains(spec.BuildTags, "esp")
+}
+
 func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfile, scheduler string, sanitizer, disableMemProfile bool, buildTags []string) func(string) bool {
 	isWasm := spec.IsWasm()
 	isEmscripten := isEmscriptenWasmSpec(spec)
 	isEmbedded := spec.IsBareMetal()
+	isBareMetalStdio := isBareMetalStdioSpec(spec)
 	isAVR := strings.EqualFold(spec.GOARCH, "avr") || strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Triple)), "avr")
 	isNoGC := isEmbedded && (gcProfile == "none" || gcProfile == "nogc" || gcProfile == "bump" || gcProfile == "leaking")
 	isSchedNone := isNoGC && (scheduler == "none" || scheduler == "single")
@@ -549,6 +581,8 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, gcProfi
 			return isAVR
 		case "embedded", "baremetal":
 			return isEmbedded
+		case "baremetal_stdio":
+			return isBareMetalStdio
 		case "freestanding":
 			return freestanding
 		case "gc_nogc":

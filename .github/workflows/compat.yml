@@ -705,14 +705,39 @@ jobs:
           clang-version: ${{ steps.clang.outputs.clang-version }}
           mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
-      - name: Install QEMU emulators and Node.js
+      - name: Install QEMU emulators, LLVM binutils, debuggers, esptool, and Node.js
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends qemu-system-misc qemu-system-arm nodejs
+          if ! grep -rq "llvm-toolchain-.*-23" /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null; then
+            codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-noble}")"
+            llvm_key="$(mktemp)"
+            trap 'rm -f "$llvm_key"' EXIT
+            sudo timeout --kill-after=30s 5m apt-get update -qq
+            sudo timeout --kill-after=30s 5m apt-get install -y --no-install-recommends ca-certificates curl gnupg
+            curl -4fsSL --retry 3 --retry-delay 2 --connect-timeout 15 \
+              -o "$llvm_key" https://apt.llvm.org/llvm-snapshot.gpg.key
+            sudo install -m 0644 "$llvm_key" /usr/share/keyrings/llvm-snapshot.asc
+            echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" \
+              | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+          fi
+          sudo timeout --kill-after=30s 5m apt-get update -qq
+          sudo timeout --kill-after=30s 5m apt-get install -y --no-install-recommends \
+            qemu-system-misc qemu-system-arm libsdl2-2.0-0 libslirp0 libpixman-1-0 libgcrypt20 \
+            nodejs llvm-23 gdb-multiarch lldb-23 python3-lldb-23 esptool
+          # Keep LLDB offline so Ubuntu's /etc/lldb/lldbinit debuginfod does not stall sessions.
+          lldb_wrapper="$RUNNER_TEMP/llgo-ci-lldb"
+          cat > "$lldb_wrapper" <<'EOF'
+          #!/usr/bin/env bash
+          exec /usr/bin/lldb-23 --no-lldbinit \
+            -O 'settings clear plugin.symbol-locator.debuginfod.server-urls' "$@"
+          EOF
+          chmod +x "$lldb_wrapper"
+          echo "LLGO_LLDB=$lldb_wrapper" >> "$GITHUB_ENV"
           qemu-system-riscv32 --version | head -n 1
           qemu-system-arm --version | head -n 1
+          gdb-multiarch --version | head -n 1
+          lldb-23 --version | head -n 1
           node --version
 
       - name: Cache pinned Wasmtime CLI
@@ -787,7 +812,7 @@ jobs:
           GOOS=wasip1 GOARCH=wasm go test -c -o "$TMP_DIR/coro.test" ./internal/coro
           GOOS=wasip1 GOARCH=wasm go test -c -tags=llgo.wasm.emscripten.memory64 -o "$TMP_DIR/coro64.test" ./internal/coro
 
-      - name: WASI-P1 build and Wasmtime smoke
+      - name: WASIP1 smoke and embedded target matrix (_demo/embed + QEMU + debug)
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -817,6 +842,7 @@ jobs:
             OUT="$(wasmtime "$TMP_DIR/smoke.wasm" 2>&1)"
             [[ "$OUT" == "llgo-wasi-ok" ]]
           )
+          bash ./chore/ci_compat_targets.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE"
           if [[ "$EVENT_NAME" == "push" ]]; then
             bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "${RUNNER_TEMP}/embed-wasm-cache.mark" 512
           fi

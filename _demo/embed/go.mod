@@ -1,5 +1,3 @@
 module github.com/xgo-dev/llgo/_demo/embed
 
-go 1.20
-
-require github.com/goplus/lib v0.5.1
+go 1.24

@@ -498,3 +498,42 @@ func (pl *pkgLowerer) populateCWrapperDebugMeta(
 	}
 	fn.DebugMeta = dm
 }
+
+func (pl *pkgLowerer) collectDebugGlobals(prunedGlobals map[string]bool) {
+	if !pl.opts.DebugInfo || pl.opts.LineTablesOnly {
+		return
+	}
+	defIdx := make(map[string]int, len(pl.cgu.Globals))
+	for i := range pl.cgu.Globals {
+		lg := &pl.cgu.Globals[i]
+		if !lg.ExternDecl && lg.Linkage != lir.LinkExternWeak {
+			defIdx[lg.Sym] = i
+		}
+	}
+	prefix := pl.pkg.PkgPath() + "."
+	seen := make(map[string]bool, pl.pkg.NumGlobals())
+	for i := range pl.pkg.NumGlobals() {
+		g := pl.pkg.Global(i)
+		if prunedGlobals[g.Sym] || g.External || g.Internal || g.ElemCount > 0 || seen[g.Sym] {
+			continue
+		}
+		gi, ok := defIdx[g.Sym]
+		if !ok {
+			continue
+		}
+		name, hasPrefix := strings.CutPrefix(g.Sym, prefix)
+		if !hasPrefix || name == "" || name == "_" || name[0] == '.' || strings.ContainsRune(name, '$') {
+			continue
+		}
+		seen[g.Sym] = true
+		lg := &pl.cgu.Globals[gi]
+		isLocal := lg.Linkage == lir.LinkInternal || lg.Linkage == lir.LinkPrivate
+		pl.cgu.DebugGlobals = append(pl.cgu.DebugGlobals, lir.DebugGlobal{
+			Sym:       g.Sym,
+			Name:      name,
+			TypeID:    lg.TypeID,
+			DebugType: pl.debugTypeOf(pl.pkg.Type(g.TypeID)),
+			IsLocal:   isLocal,
+		})
+	}
+}

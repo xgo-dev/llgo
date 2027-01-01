@@ -38,7 +38,7 @@ func testCGUCodecRoundTrip(t *testing.T, dwarf bool) {
 	c.AddFunc(FuncSpec{Sym: "external", Sig: sig})
 	f := c.AddFunc(FuncSpec{
 		Sym: "p.F", Sig: FuncSig{Params: []ParamSpec{}, Results: []TypeID{i32}},
-		Attr: AttrNoInline | AttrNoRace, Section: SectionAttr{Kind: 3, Name: ".text.f"},
+		Attr: AttrNoInline | AttrNoRace | AttrUsed, Section: SectionAttr{Kind: 3, Name: ".text.f"},
 		Platform: PlatformAttr{TargetFeatures: "+simd128"},
 	})
 	entry, left, right, join := f.AddBlock(), f.AddBlock(), f.AddBlock(), f.AddBlock()
@@ -81,9 +81,13 @@ func testCGUCodecRoundTrip(t *testing.T, dwarf bool) {
 	f.Block(right).SetTermInlSite(1)
 	v := FuncVarMeta{Name: "result", TypeID: i32, DebugType: dt, ValueID: phi, Loc: loc}
 	f.DebugMeta = &FuncDebugMeta{Name: "F", Loc: loc, RetDebugType: dt, Vars: []FuncVarMeta{v}, InlSites: sites}
+	c.DebugGlobals = []DebugGlobal{{
+		Sym: "p.Table", Name: "Table", TypeID: record, DebugType: dt, Loc: loc,
+	}}
 	if dwarf {
 		c.Debug = &DebugInfo{
 			DWARFVersion: 5, AddrSize: 8, Files: c.SrcFiles, Types: c.DebugTypes,
+			Globals: c.DebugGlobals,
 			Subprograms: []DebugSubprogram{{
 				Sym: "p.F", IsDefined: true, Loc: loc, RetDebugType: dt,
 				Vars: []DebugVar{DebugVar(v)}, InlSites: sites,

@@ -10,7 +10,7 @@ import (
 
 // This format is private to the compiler tools. Bump the version whenever
 // the record layout or an enum changes, including newly added values.
-const cguHeader = "LLGOLIR\x07"
+const cguHeader = "LLGOLIR\x08"
 
 var errInvalidCGU = errors.New("lir: invalid CGU encoding")
 
@@ -245,6 +245,7 @@ func (w *cguCodec) unit(c *CGU) {
 		w.string(&c.SrcFiles[i])
 	}
 	w.debugTypes(&c.DebugTypes)
+	w.debugGlobals(&c.DebugGlobals)
 	if present(w, &c.Debug) {
 		w.debugInfo(c.Debug)
 	}
@@ -401,6 +402,18 @@ func (w *cguCodec) inlSites(sites *[]DebugInlSite) {
 	}
 }
 
+func (w *cguCodec) debugGlobals(globals *[]DebugGlobal) {
+	for i := range reserve(w, globals, 8) {
+		g := &(*globals)[i]
+		w.string(&g.Sym)
+		w.string(&g.Name)
+		number(w, &g.TypeID)
+		number(w, &g.DebugType)
+		w.loc(&g.Loc)
+		w.flag(&g.IsLocal)
+	}
+}
+
 func (w *cguCodec) debugInfo(d *DebugInfo) {
 	w.string(&d.Producer)
 	w.string(&d.UnitName)
@@ -415,6 +428,7 @@ func (w *cguCodec) debugInfo(d *DebugInfo) {
 		w.string(&d.Files[i])
 	}
 	w.debugTypes(&d.Types)
+	w.debugGlobals(&d.Globals)
 	for i := range reserve(w, &d.Subprograms, 13) {
 		s := &d.Subprograms[i]
 		w.string(&s.Sym)

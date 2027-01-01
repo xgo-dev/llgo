@@ -1,9 +1,9 @@
 package main
 
-import "github.com/goplus/lib/c"
+import "github.com/xgo-dev/llgo/_demo/embed/cwrap"
 
 func main() {
 	println("go", 0)
-	c.Fflush(nil)
-	c.Printf(c.Str("f=%f\n"), 1.1)
+	cwrap.Fflush(nil)
+	cwrap.Printf(cwrap.Str("f=%f\n\x00"), 1.1)
 }

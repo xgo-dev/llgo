@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/xgo-dev/llgo/build"
@@ -129,11 +130,41 @@ func configureCrossCompileToolchain(cfg *build.Config, fileEnv map[string]string
 	return clangOverride, nil
 }
 
+func configureBareMetalLibs(cfg *build.Config, fileEnv map[string]string, wd, clangPath string) error {
+	if cfg == nil || cfg.Target == nil || !cfg.Target.IsBareMetal() {
+		return nil
+	}
+	envCfg := crosscompileEnvConfig(*cfg, fileEnv, wd)
+	libs, err := crosscompile.ResolveBareMetalLibs(envCfg, cfg.Target, crosscompile.BareMetalLibOptions{
+		ClangPath: clangPath,
+		OptLevel:  crosscompile.OptOz,
+	})
+	if err != nil {
+		return fmt.Errorf("resolve bare-metal libraries: %w", err)
+	}
+	if len(libs.CFlags) == 0 && len(libs.LDFlags) == 0 {
+		return nil
+	}
+	cloned := *cfg.Target
+	cloned.CFlags = append(slices.Clone(cfg.Target.CFlags), libs.CFlags...)
+	cloned.LDFlags = append(slices.Clone(cfg.Target.LDFlags), libs.LDFlags...)
+	cfg.Target = &cloned
+	return nil
+}
+
 func newDriverForBuildConfig(cfg *build.Config, fileEnv map[string]string, wd string) (*dag.Driver, error) {
 	return newDriverForCompilerMode(cfg, fileEnv, wd, modeInProcess, nil)
 }
 
+func newDriverForIRConfig(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode) (*dag.Driver, error) {
+	return newDriverForCompilerModeOpts(cfg, fileEnv, wd, mode, nil, false)
+}
+
 func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode, trace *dag.ActionTrace) (*dag.Driver, error) {
+	return newDriverForCompilerModeOpts(cfg, fileEnv, wd, mode, trace, true)
+}
+
+func newDriverForCompilerModeOpts(cfg *build.Config, fileEnv map[string]string, wd string, mode compilerMode, trace *dag.ActionTrace, resolveBareMetalLibs bool) (*dag.Driver, error) {
 	clangOverride, err := configureCrossCompileToolchain(cfg, fileEnv, wd)
 	if err != nil {
 		return nil, err
@@ -159,6 +190,12 @@ func newDriverForCompilerMode(cfg *build.Config, fileEnv map[string]string, wd s
 	be, err := llvm.New(llvm.Config{ClangPath: clangPath, CacheDir: effCacheDir})
 	if err != nil {
 		return nil, err
+	}
+	if resolveBareMetalLibs {
+		if err := configureBareMetalLibs(cfg, fileEnv, wd, be.ClangPath()); err != nil {
+			_ = be.Close()
+			return nil, err
+		}
 	}
 	var goTC *toolchain.GoToolchain
 	if goroot := pickEnvValue("GOROOT", fileEnv, ""); goroot != "" {

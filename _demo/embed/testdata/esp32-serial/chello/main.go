@@ -1,7 +1,7 @@
 package main
 
-import "github.com/goplus/lib/c"
+import "github.com/xgo-dev/llgo/_demo/embed/cwrap"
 
 func main() {
-	c.Printf(c.Str("Hello World\n"))
+	cwrap.Printf(cwrap.Str("Hello World\n\x00"))
 }

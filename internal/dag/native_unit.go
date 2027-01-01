@@ -377,10 +377,25 @@ func buildNativeUnitClangArgs(
 		args = append(args, "-funwind-tables")
 	}
 	if spec != nil && spec.Triple != "" {
-		args = append(args, "--target="+spec.Triple)
+		triple := spec.Triple
+		if strings.EqualFold(triple, "xtensa") {
+			cpu := strings.ToLower(strings.TrimSpace(spec.CPU))
+			if strings.HasPrefix(cpu, "esp") {
+				triple = "xtensa-" + cpu + "-elf"
+			} else {
+				triple = "xtensa-esp32-elf"
+			}
+		}
+		args = append(args, "--target="+triple)
 	}
 	if mmcu := avrMMCUFlag(spec); mmcu != "" {
 		args = append(args, mmcu)
+	} else if spec != nil && spec.IsBareMetal() {
+		if cpu := strings.TrimSpace(spec.CPU); cpu != "" && !strings.EqualFold(cpu, "generic") &&
+			!strings.HasPrefix(strings.ToLower(spec.Triple), "i386") &&
+			!strings.HasPrefix(strings.ToLower(spec.Triple), "x86_64") {
+			args = append(args, "-mcpu="+cpu)
+		}
 	}
 	if spec != nil && spec.IsBareMetal() {
 		if !isAsm {

@@ -9,8 +9,6 @@ import "unsafe"
 // (sync.Cond). Timer heaps and public timer APIs live in timer_heap.go and
 // timer_api.go.
 
-const syncTableBuckets = 64
-
 type semaWaiter struct {
 	addr     *uint32
 	g        *g

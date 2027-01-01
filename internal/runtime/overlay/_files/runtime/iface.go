@@ -276,8 +276,6 @@ func assertI2TCheck(wantRaw unsafe.Pointer, isEface uint8, tab unsafe.Pointer) b
 		(actual.kind&abiKindMask) == (want.kind&abiKindMask) && rtTypeName(actual) == rtTypeName(want))
 }
 
-const itabCacheSize = 2048 // power of two
-
 type itabCacheEntry struct {
 	inter unsafe.Pointer // Atomic *rtABIInterfaceType (write-once publish for lock-free reads)
 	typ   *rtABIType

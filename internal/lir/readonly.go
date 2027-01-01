@@ -67,6 +67,7 @@ func (c *CGU) isFrozenIntact() bool {
 		len(c.Funcs) == c.frozenNumFuncs &&
 		len(c.SrcFiles) == c.frozenNumSrcFiles &&
 		len(c.DebugTypes) == c.frozenNumDebugTypes &&
+		len(c.DebugGlobals) == c.frozenNumDebugGlobals &&
 		c.Debug == c.frozenDebug
 }
 
@@ -82,6 +83,7 @@ func (c *CGU) freezeVerified(hash [32]byte) {
 	c.frozenNumFuncs = len(c.Funcs)
 	c.frozenNumSrcFiles = len(c.SrcFiles)
 	c.frozenNumDebugTypes = len(c.DebugTypes)
+	c.frozenNumDebugGlobals = len(c.DebugGlobals)
 	c.frozenDebug = c.Debug
 	c.frozen.Store(true)
 }
