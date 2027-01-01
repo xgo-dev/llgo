@@ -9,6 +9,15 @@ const (
 	wrUUID  = 0xfff2
 )
 
+func printBonds(tag string) {
+	peers, err := ble.BondedPeers()
+	if err != nil {
+		println("pair-central: bonds", tag, "failed:", err.Error())
+		return
+	}
+	println("pair-central: bonds", tag, "=", len(peers))
+}
+
 func main() {
 	println("pair-central: start")
 	if err := ble.Init(); err != nil {
@@ -16,6 +25,7 @@ func main() {
 		return
 	}
 	println("pair-central: init ok backend=", ble.Backend())
+	printBonds("at-init")
 	if err := ble.SetSecurityParams(ble.SecurityParams{
 		IoCap: ble.IoCapNoInputNoOutput,
 		Bond:  true,
@@ -80,6 +90,7 @@ func main() {
 		}
 	}
 	println("pair-central: CONNECTED conn=", conn)
+	printBonds("connect")
 	if mtu, err := ble.MTU(conn); err != nil {
 		println("pair-central: MTU failed:", err.Error())
 	} else {
@@ -207,4 +218,5 @@ func main() {
 		}
 	}
 	println("pair-central: DONE")
+	printBonds("at-end")
 }

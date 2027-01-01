@@ -1085,12 +1085,6 @@ int ble_store_persist_peer_records(void)
 void ble_store_config_conf_init(void)
 {
     int err;
-    /* On C3 bring-up can run without restoring bonded records when the NVS
-     * store cannot fit in the C3 Go heap window; reads return ENOENT until
-     * paired. S3 has enough headroom to restore the stored keys at startup. */
-#if !defined(__XTENSA__)
-    return;
-#endif
     err = ble_nvs_restore_sec_keys();
     if (err != 0) {
         ESP_LOGE(TAG, "NVS operation failed, can't retrieve the bonding info");
