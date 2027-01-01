@@ -24,6 +24,7 @@ const (
 	// accessor that forces a local struct onto the heap.
 	sizeSharedMaxCost           = 14
 	sizePrivatePtrLeafMaxCost   = 24
+	sizeFastPathGuardMaxCost    = 24
 	sizeDevirtWrapperMaxCost    = 36
 	sizeLocalClosureSuspMaxCost = 100
 	sizeMaxInlinesPerCaller     = 24
@@ -115,15 +116,16 @@ func resolveInlineLimits(opts Options) inlinePolicyLimits {
 }
 
 type sizeCalleeInfo struct {
-	cost              int32
-	callCount         int
-	maySuspend        bool
-	hasDirectSuspend  bool
-	hasColdOrAlloc    bool
-	hasPanicOrCold    bool
-	hasContainerAlloc bool
-	hasIfaceCall      bool
-	hasLocalIfaceSrc  bool
+	cost                 int32
+	callCount            int
+	maySuspend           bool
+	hasDirectSuspend     bool
+	hasColdOrAlloc       bool
+	hasPanicOrCold       bool
+	hasContainerAlloc    bool
+	hasIfaceCall         bool
+	hasLocalIfaceSrc     bool
+	guardedFuncParamMask uint64
 }
 
 // analyzeSizeCallee evaluates code-size cost and anti-bloat traits of fn under
@@ -254,8 +256,166 @@ func analyzeSizeCallee(fn goir.Func, facts *ipa.ProgramFacts) sizeCalleeInfo {
 	}
 	if fn.HasLoops() {
 		info.cost += 20
+	} else if !info.hasPanicOrCold && !info.hasContainerAlloc && info.callCount <= 2 && info.cost <= sizeFastPathGuardMaxCost {
+		info.guardedFuncParamMask = computeGuardedFuncParamMask(fn, rpo, liveBlks, facts)
 	}
 	return info
+}
+
+// computeGuardedFuncParamMask returns a bitmask of TypeFunc parameter indices
+// of fn for which there exists a non-suspending fast path from entry to a
+// BlockRet that never references the parameter (e.g., sync.Once.Do's atomic
+// fast-path guard around a slow-path call consuming closure f).
+func computeGuardedFuncParamMask(fn goir.Func, rpo []ssa.BlockID, liveBlks []bool, facts *ipa.ProgramFacts) uint64 {
+	sig := fn.Sig()
+	if !sig.Valid() || fn.NumBlocks() < 2 {
+		return 0
+	}
+	var funcParamMask uint64
+	nParams := min(sig.NumParams(), 64)
+	for i := range nParams {
+		if sig.Param(i).Kind() == goir.TypeFunc {
+			funcParamMask |= 1 << uint(i)
+		}
+	}
+	if funcParamMask == 0 {
+		return 0
+	}
+	nBlks := fn.NumBlocks()
+	blkSusp := make([]bool, nBlks)
+	blkParamUse := make([]uint64, nBlks)
+	valParamMask := make([]uint64, fn.NumValues())
+	for _, bid := range rpo {
+		if !liveBlks[bid] {
+			continue
+		}
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpParam {
+				if idx := v.AuxInt(); idx >= 0 && idx < int64(nParams) && (funcParamMask&(1<<uint(idx))) != 0 {
+					valParamMask[v.ID()] = 1 << uint(idx)
+				}
+			}
+		}
+	}
+	for _, bid := range rpo {
+		if !liveBlks[bid] {
+			continue
+		}
+		b := fn.Block(bid)
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			op := v.Op()
+			var useMask uint64
+			for ai := range v.NumArgs() {
+				if m := valParamMask[v.ArgID(ai)]; m != 0 {
+					useMask |= m
+				}
+			}
+			if useMask != 0 {
+				blkParamUse[bid] |= useMask
+				switch op {
+				case goir.OpConvert, goir.OpPhi, goir.OpSelectN, goir.OpMakeTuple:
+					if !v.IsMemory() {
+						valParamMask[v.ID()] |= useMask
+					}
+				}
+			}
+			switch op {
+			case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
+				if !v.HasFlag(goir.FlagNonBlock) {
+					blkSusp[bid] = true
+				}
+			case goir.OpPreemptCheck:
+				if !fn.SuppressLoopPreempt() && !v.HasFlag(goir.FlagNonBlock) {
+					blkSusp[bid] = true
+				}
+			case goir.OpIfaceCall, goir.OpCallIndirect:
+				blkSusp[bid] = true
+			case goir.OpCall:
+				sym := v.SymName()
+				if facts != nil && facts.Func(sym).Reachable() && facts.Func(sym).MaySuspend() {
+					blkSusp[bid] = true
+				}
+			}
+		}
+		for ci := range b.NumControls() {
+			if cid := b.Control(ci); int(cid) >= 0 && int(cid) < len(valParamMask) {
+				blkParamUse[bid] |= valParamMask[cid]
+			}
+		}
+	}
+	if blkSusp[0] {
+		return 0
+	}
+	var guarded uint64
+	visited := make([]bool, nBlks)
+	queue := make([]ssa.BlockID, 0, nBlks)
+	for pi := range nParams {
+		bit := uint64(1) << uint(pi)
+		if funcParamMask&bit == 0 || blkParamUse[0]&bit != 0 {
+			continue
+		}
+		clear(visited)
+		visited[0] = true
+		queue = append(queue[:0], 0)
+		foundFastRet := false
+		for head := 0; head < len(queue); head++ {
+			cur := queue[head]
+			b := fn.Block(cur)
+			if b.Kind() == goir.BlockRet {
+				foundFastRet = true
+				break
+			}
+			for si := range b.NumSuccs() {
+				succ := b.Succ(si)
+				if !liveBlks[succ] || visited[succ] || blkSusp[succ] || blkParamUse[succ]&bit != 0 {
+					continue
+				}
+				visited[succ] = true
+				queue = append(queue, succ)
+			}
+		}
+		if foundFastRet {
+			guarded |= bit
+		}
+	}
+	return guarded
+}
+
+// callPassesLocalClosure reports whether callVal passes a locally constructed
+// OpMakeClosure value in any parameter slot selected by paramMask, skipping
+// argOffset leading operands (e.g. 1 for OpCallIndirect's callee operand).
+func callPassesLocalClosure(caller goir.Func, callVal goir.Value, argOffset int, paramMask uint64) bool {
+	if paramMask == 0 || argOffset < 0 || argOffset >= callVal.NumArgs() {
+		return false
+	}
+	nParams := min(callVal.NumArgs()-argOffset, 64)
+	for pi := range nParams {
+		if paramMask&(1<<uint(pi)) == 0 {
+			continue
+		}
+		v := caller.Value(callVal.ArgID(pi + argOffset))
+		for range 4 {
+			if !v.Valid() {
+				break
+			}
+			switch v.Op() {
+			case goir.OpMakeClosure:
+				return true
+			case goir.OpSelectN, goir.OpConvert:
+				if v.NumArgs() == 0 {
+					v = goir.Value{}
+					continue
+				}
+				v = caller.Value(v.ArgID(0))
+			default:
+				v = goir.Value{}
+			}
+		}
+	}
+	return false
 }
 
 func callReturnsInterface(v goir.Value) bool {
@@ -289,9 +449,11 @@ func funcHasPointerParam(fn goir.Func) bool {
 	return false
 }
 
-// isTailReturnCall reports whether callVal is immediately followed by BlockRet
-// (with only SelectN plumbing between the call and return). Keeping suspending
-// tail calls out-of-line preserves coro zero-$resume tail-passthrough.
+// isTailReturnCall reports whether callVal is a tail-return call whose results
+// are returned verbatim by BlockRet (with only SelectN plumbing between the
+// call and return). Keeping suspending tail calls out-of-line preserves coro
+// zero-$resume tail-passthrough, while calls like `once.Do(f); return p` whose
+// caller returns values unrelated to callVal are not tail-passthrough sites.
 func isTailReturnCall(caller goir.Func, callVal goir.Value) bool {
 	b := caller.Block(callVal.BlockID())
 	if b.Kind() != goir.BlockRet {
@@ -312,7 +474,40 @@ func isTailReturnCall(caller goir.Func, callVal goir.Value) bool {
 			return false
 		}
 	}
-	return seenCall
+	if !seenCall {
+		return false
+	}
+	callT := callVal.Type()
+	var nCallRes int
+	isTuple := false
+	if callT.Valid() && !callT.IsMemory() && callT.Kind() != goir.TypeVoid {
+		if callT.IsTuple() {
+			isTuple = true
+			for i := range callT.NumTupleElems() {
+				if et := callT.TupleElem(i); et.Valid() && !et.IsMemory() {
+					nCallRes++
+				}
+			}
+		} else {
+			nCallRes = 1
+		}
+	}
+	if b.NumControls() != nCallRes {
+		return false
+	}
+	if nCallRes == 0 {
+		return true
+	}
+	if !isTuple {
+		return b.Control(0) == callVal.ID()
+	}
+	for ri := range nCallRes {
+		cv := caller.Value(b.Control(ri))
+		if !cv.Valid() || cv.Op() != goir.OpSelectN || cv.NumArgs() == 0 || cv.ArgID(0) != callVal.ID() || cv.AuxInt() != int64(ri) {
+			return false
+		}
+	}
+	return true
 }
 
 // funcMaySuspendQuick reports whether caller already suspends (via IPA facts or
@@ -346,6 +541,7 @@ func funcMaySuspendQuick(fn goir.Func, facts *ipa.ProgramFacts) bool {
 func sizeInlineSiteBudget(
 	caller goir.Func,
 	callVal goir.Value,
+	argOffset int,
 	callee goir.Func,
 	info sizeCalleeInfo,
 	crossPkg bool,
@@ -365,19 +561,32 @@ func sizeInlineSiteBudget(
 	// eliminating both caller heap allocations and spurious coroutine splitting.
 	isDevirtWrapper := info.hasIfaceCall && info.hasLocalIfaceSrc && !info.hasDirectSuspend && !info.hasPanicOrCold &&
 		!info.hasContainerAlloc && !callee.HasLoops() && info.callCount <= 3
+	// Compact fast-path closure guards (e.g. sync.Once.Do) bypass a slow-path
+	// closure parameter on the non-suspending fast path. Inlining them at sites
+	// passing a local OpMakeClosure lets escape analysis sink both the closure
+	// and its read-only capture cells into the cold branch, eliminating fast-path
+	// allocations as well as dstack/EH plumbing that would otherwise bloat -Os.
+	isFastPathClosureGuard := info.guardedFuncParamMask != 0 &&
+		!info.hasPanicOrCold && !info.hasContainerAlloc && !callee.HasLoops() &&
+		info.callCount <= 2 && info.cost <= sizeFastPathGuardMaxCost &&
+		callPassesLocalClosure(caller, callVal, argOffset, info.guardedFuncParamMask)
 	if info.maySuspend {
 		if isDevirtWrapper {
 			return min(baseBudget, sizeDevirtWrapperMaxCost)
 		}
 		// Under -Os/-Oz, never inline a suspending callee into a non-suspending
 		// caller, across packages, into a loop, or at a tail-return site
-		// (preserving zero-$resume tail-passthrough). Allow single-use private
-		// helpers (eliminating the helper and its $resume) and compact 2-use
+		// (preserving zero-$resume tail-passthrough). Allow compact fast-path
+		// closure guards at local OpMakeClosure sites, single-use private
+		// helpers (eliminating the helper and its $resume), and compact 2-use
 		// non-panicking local closures (avoiding an extra out-of-line cframe
 		// allocation on warmup+measured helper closures inside an already-
 		// suspending caller).
 		if loopDepth > 0 || !funcMaySuspendQuick(caller, facts) || isTailReturnCall(caller, callVal) {
 			return -1
+		}
+		if isFastPathClosureGuard {
+			return min(baseBudget, sizeFastPathGuardMaxCost)
 		}
 		if singleUsePrivate {
 			return baseBudget
@@ -391,6 +600,9 @@ func sizeInlineSiteBudget(
 	if info.hasColdOrAlloc {
 		if !singleUsePrivate && isDevirtWrapper {
 			return min(baseBudget, sizeDevirtWrapperMaxCost)
+		}
+		if !singleUsePrivate && isFastPathClosureGuard {
+			return min(baseBudget, sizeFastPathGuardMaxCost)
 		}
 		// Never duplicate cold panic, container/closure allocation, or
 		// multi-call formatting helpers across multiple call sites or across
