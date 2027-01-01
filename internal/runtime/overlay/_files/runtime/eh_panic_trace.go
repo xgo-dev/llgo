@@ -112,18 +112,31 @@ func ehInitPanicChainAndTrace(ex *llgoException) {
 	if ehWrapMaxFP(mp) != 0 {
 		fpPtr = &curFPs[0]
 	}
+	leafPC := ehFaultLeafPC(unsafe.Pointer(ex))
+	offset := 0
+	if leafPC != 0 {
+		curPCs[0] = leafPC
+		curEntries[0] = 0
+		offset = 1
+	}
+	var capFPPtr *uintptr
+	if fpPtr != nil {
+		capFPPtr = &curFPs[offset]
+	}
+	capMax := ehMaxTraceFrames - offset
 	var curN int
 	if ex.flags&(ehFlagFault|ehFlagFaultTrace) != 0 {
-		curN = ehBacktraceUnwindWithFP(2, &curPCs[0], &curEntries[0], fpPtr, ehMaxTraceFrames, ehMaxTraceFrames)
+		curN = ehBacktraceUnwindWithFP(2, &curPCs[offset], &curEntries[offset], capFPPtr, capMax, capMax)
 	} else {
-		curN = ehBacktraceWithFP(2, &curPCs[0], &curEntries[0], fpPtr, ehMaxTraceFrames, ehMaxTraceFrames)
+		curN = ehBacktraceWithFP(2, &curPCs[offset], &curEntries[offset], capFPPtr, capMax, capMax)
 	}
-	if curN > ehMaxTraceFrames {
-		curN = ehMaxTraceFrames
+	if curN > capMax {
+		curN = capMax
 	}
 	if fpPtr != nil && curN > 0 {
-		curN = ehFilterSingleBodyPCs(mp, &curPCs[0], &curEntries[0], fpPtr, curN)
+		curN = ehFilterSingleBodyPCs(mp, &curPCs[offset], &curEntries[offset], capFPPtr, curN)
 	}
+	curN += offset
 	prevEx := ex.prevPanic
 	var prevPCs [ehMaxTraceFrames]uintptr
 	var prevEntries [ehMaxTraceFrames]uintptr

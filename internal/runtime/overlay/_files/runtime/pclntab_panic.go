@@ -89,17 +89,33 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 			skip = 5
 		}
 	}
+	leafPC := ehFaultLeafPC(ex)
+	offset := 0
+	if leafPC != 0 {
+		slot.pcs[0] = leafPC
+		slot.entries[0] = 0
+		offset = 1
+	}
+	ptrSz := unsafe.Sizeof(uintptr(0))
+	capPCsPtr := (*uintptr)(unsafe.Add(unsafe.Pointer(pcsPtr), uintptr(offset)*ptrSz))
+	capEntPtr := (*uintptr)(unsafe.Add(unsafe.Pointer(entPtr), uintptr(offset)*ptrSz))
+	var capFPPtr *uintptr
+	if inlineFPPtr != nil {
+		capFPPtr = (*uintptr)(unsafe.Add(unsafe.Pointer(inlineFPPtr), uintptr(offset)*ptrSz))
+	}
+	inlineCap := rtPanicInlineFrames - offset
 	var rawN int
 	if isFault {
-		rawN = ehBacktraceUnwindWithFP(skip, pcsPtr, entPtr, inlineFPPtr, rtPanicInlineFrames, rtPanicInlineFrames)
+		rawN = ehBacktraceUnwindWithFP(skip, capPCsPtr, capEntPtr, capFPPtr, inlineCap, inlineCap)
 	} else {
-		rawN = ehBacktraceWithFP(skip, pcsPtr, entPtr, inlineFPPtr, rtPanicInlineFrames, rtPanicInlineFrames)
+		rawN = ehBacktraceWithFP(skip, capPCsPtr, capEntPtr, capFPPtr, inlineCap, inlineCap)
 	}
 	n := rawN
 	if wantFPs && n > 0 {
-		n = ehFilterSingleBodyPCs(mp, pcsPtr, entPtr, inlineFPPtr, n)
+		n = ehFilterSingleBodyPCs(mp, capPCsPtr, capEntPtr, capFPPtr, n)
 	}
-	if rawN == rtPanicInlineFrames {
+	n += offset
+	if rawN == inlineCap {
 		ovSeq := uint32(rtAtomicXadd32(&rtPanicOverflowSeq, 1) - 1)
 		var ovIdx uintptr
 		var ov *rtPanicOverflowTrace
@@ -122,16 +138,28 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 		if wantFPs {
 			ovFPPtr = (*uintptr)(unsafe.Pointer(&rtPanicOverflowFPs[ovIdx][0]))
 		}
+		if leafPC != 0 {
+			ov.pcs[0] = leafPC
+			ov.entries[0] = 0
+		}
+		ovCapPCs := (*uintptr)(unsafe.Add(unsafe.Pointer(ovPCs), uintptr(offset)*ptrSz))
+		ovCapEnt := (*uintptr)(unsafe.Add(unsafe.Pointer(ovEnt), uintptr(offset)*ptrSz))
+		var ovCapFP *uintptr
+		if ovFPPtr != nil {
+			ovCapFP = (*uintptr)(unsafe.Add(unsafe.Pointer(ovFPPtr), uintptr(offset)*ptrSz))
+		}
+		ovCap := rtPanicMaxFrames - offset
 		var ovN int
 		if isFault {
-			ovN = ehBacktraceUnwindWithFP(skip, ovPCs, ovEnt, ovFPPtr, rtPanicMaxFrames, rtPanicMaxFrames)
+			ovN = ehBacktraceUnwindWithFP(skip, ovCapPCs, ovCapEnt, ovCapFP, ovCap, ovCap)
 		} else {
-			ovN = ehBacktraceWithFP(skip, ovPCs, ovEnt, ovFPPtr, rtPanicMaxFrames, rtPanicMaxFrames)
+			ovN = ehBacktraceWithFP(skip, ovCapPCs, ovCapEnt, ovCapFP, ovCap, ovCap)
 		}
 		if wantFPs && ovN > 0 {
-			ovN = ehFilterSingleBodyPCs(mp, ovPCs, ovEnt, ovFPPtr, ovN)
+			ovN = ehFilterSingleBodyPCs(mp, ovCapPCs, ovCapEnt, ovCapFP, ovN)
 		}
 		if ovN > 0 {
+			ovN += offset
 			rtAtomicStore32((*uint32)(unsafe.Pointer(&ov.n)), uint32(ovN))
 			rtAtomicStorePtr(&ov.ex, ex)
 			rtAtomicStore32((*uint32)(unsafe.Pointer(&slot.ovIdx)), uint32(ovIdx+1))

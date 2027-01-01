@@ -267,6 +267,7 @@ var rtCoreSyms = []string{
 	"runtime.rtAtomicStoreRelaxedPtrWB",
 	"runtime.indexByte",
 	"runtime.makeslice",
+	"runtime.makesliceNoScanUninit",
 	"runtime.growslice",
 	"runtime.growsliceNoScan",
 	"runtime.slicecopy",
@@ -373,6 +374,9 @@ var rtMapSyms = []string{
 var rtGCSyms = []string{
 	"runtime.gcAlloc",
 	"runtime.gcAllocNoScan",
+	"runtime.gcAllocFromPM",
+	"runtime.gcAllocNoScanFromPM",
+	"runtime.gcAllocNoScanUninit",
 	"runtime.gcPush",
 	"runtime.gcPush1",
 	"runtime.gcPush2",

@@ -101,6 +101,7 @@ type ehPlatformHeader struct {
 
 type ehPlatformTail struct {
 	skipFaultFP uintptr
+	faultLeafPC uintptr
 	traceN      int32
 	tracePCs    [ehInlineTraceCap]uintptr
 	traceEnts   [ehInlineTraceCap]uintptr
@@ -386,9 +387,18 @@ func ehFaultAnchor() {
 	}
 }
 
+//go:nosplit
+//go:nowritebarrierrec
+func ehFaultLeafPC(raw unsafe.Pointer) uintptr {
+	if !ehIsGoException(raw) {
+		return 0
+	}
+	return (*llgoException)(raw).tail.faultLeafPC
+}
+
 //go:noinline
 //go:nosplit
-func ehRaiseFaultVal(ef efaceWord) {
+func ehRaiseFaultVal(ef efaceWord, leafPC uintptr) {
 	ex := ehAllocException()
 	if ex == nil {
 		ehWriteStr("panic: ")
@@ -398,6 +408,7 @@ func ehRaiseFaultVal(ef efaceWord) {
 	}
 	ex.panicVal = ef
 	ex.flags |= ehFlagFault | ehFlagFaultTrace
+	ex.tail.faultLeafPC = leafPC
 	if slotRaw := ehGetSlot(); slotRaw != nil {
 		slot := (*llgoEHSlot)(slotRaw)
 		if prevEx := slot.ex; prevEx != nil && prevEx != ex && prevEx.flags&(ehFlagGoexit|ehFlagForeignCxx) == 0 {

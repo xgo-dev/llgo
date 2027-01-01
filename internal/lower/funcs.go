@@ -290,11 +290,12 @@ type funcLowerer struct {
 	sharedDeferLPad      ssa.BlockID
 	unwindDrainBlk       ssa.BlockID
 	unwindDrainExIn      []ssa.ValueID
-	deferRetSlots        []ssa.ValueID // Entry-block return slots preserved across recover()
-	deferRetFromRet      bool          // True once recorded from a reachable BlockRet after OpDeferRun
-	ownsDStackFrame      bool          // True when fn pushes or resumes an owned Per-G LIFO dstack frame
-	dstackFrameAnchorOff int64         // CoroFrameMeta.DStackAnchorOffset for single-body/$resume reload
-	dstackAnchorSlot     ssa.ValueID   // Entry-block OpStackAlloc holding current owned *dstackFrame
+	deferRetSlots        []ssa.ValueID        // Entry-block return slots preserved across recover()
+	entryDomBlks         map[ssa.BlockID]bool // Non-unwinding hammock merges dominating entry exit/LPad
+	deferRetFromRet      bool                 // True once recorded from a reachable BlockRet after OpDeferRun
+	ownsDStackFrame      bool                 // True when fn pushes or resumes an owned Per-G LIFO dstack frame
+	dstackFrameAnchorOff int64                // CoroFrameMeta.DStackAnchorOffset for single-body/$resume reload
+	dstackAnchorSlot     ssa.ValueID          // Entry-block OpStackAlloc holding current owned *dstackFrame
 }
 
 func applyGoFuncPolicyAttrs(spec *lir.FuncSpec, fn goir.Func) {

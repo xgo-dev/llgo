@@ -320,16 +320,16 @@ func gcSetSmallHeapBits(p unsafe.Pointer, size uintptr, rt *rtABIType) {
 	gcWriteSmallHeapBitsTiled(sp.heapBits, startWord, slotWords, size, rt)
 }
 
-// gcAllocLargeWithTrigger allocates a large (> 32 KiB) GC-managed span with
-// trigger pacing, mutator assist, optional element RTTI, and MemProfile sampling.
+// gcAllocLargeCore allocates a large (> 32 KiB) GC-managed span with trigger
+// pacing, mutator assist, and optional element RTTI. MemProfile sampling is
+// performed by its //go:noinline caller (gcAllocObjectSlow or
+// gcAllocLargeWithTrigger) so sampled stacks always skip exact allocator frames
+// regardless of tail-call optimization at -O0 or -O2.
 //
 //go:noinline
 //go:nosplit
 //go:nowritebarrierrec
-func gcAllocLargeWithTrigger(mp *mState, size uintptr, noscan bool, mode uintptr, elemType unsafe.Pointer) unsafe.Pointer {
-	if mp == nil {
-		mp = rtCurrentM()
-	}
+func gcAllocLargeCore(mp *mState, size uintptr, noscan bool, mode uintptr, elemType unsafe.Pointer) (unsafe.Pointer, uintptr, bool) {
 	var ns uint8
 	if noscan {
 		ns = 1
@@ -356,9 +356,25 @@ func gcAllocLargeWithTrigger(mp *mState, size uintptr, noscan bool, mode uintptr
 	if rtDSimOn && canCollect {
 		dsimOnGCAllocSlow(mp, spanBytes)
 	}
+	return p, spanBytes, dirty
+}
+
+// gcAllocLargeWithTrigger allocates a large (> 32 KiB) GC-managed span with
+// trigger pacing, mutator assist, optional element RTTI, and MemProfile sampling.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocLargeWithTrigger(mp *mState, size uintptr, noscan bool, mode uintptr, elemType unsafe.Pointer) unsafe.Pointer {
+	extraSkip := int(mode >> 2)
+	mode &= 3
+	if mp == nil {
+		mp = rtCurrentM()
+	}
+	p, spanBytes, dirty := gcAllocLargeCore(mp, size, noscan, mode, elemType)
 	if rate := gcMProfRate(); rate > 0 {
 		if profSize := gcMProfSize(size, spanBytes, noscan); gcMProfCharge(mp, profSize, rate, false) {
-			gcMProfSample(mp, p, profSize, rate)
+			gcMProfSample(mp, p, profSize, rate, extraSkip)
 		}
 	}
 	if mode == 2 && dirty {

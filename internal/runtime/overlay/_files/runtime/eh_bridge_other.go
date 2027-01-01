@@ -26,6 +26,10 @@ func ehHasValidClass(ex *llgoException) bool { return ex != nil }
 
 //go:nosplit
 //go:nowritebarrierrec
+func ehFaultLeafPC(raw unsafe.Pointer) uintptr { _ = raw; return 0 }
+
+//go:nosplit
+//go:nowritebarrierrec
 func ehCaptureInlineTrace(ex *llgoException) { _ = ex }
 
 //go:nosplit

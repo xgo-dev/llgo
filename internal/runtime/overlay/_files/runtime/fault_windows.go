@@ -84,7 +84,7 @@ var rtFaultNoTailGuard uint32
 // hardware faults intercepted by the Windows Vectored Exception Handler.
 //
 //go:noinline
-func rtPanicFault(addr uintptr, kind uint32) {
+func rtPanicFault(addr uintptr, kind uint32, leafPC uintptr) {
 	var e any
 	switch kind {
 	case winFaultKindMemAddr:
@@ -99,7 +99,7 @@ func rtPanicFault(addr uintptr, kind uint32) {
 	default:
 		e = errorString("invalid memory address or nil pointer dereference")
 	}
-	ehRaiseFaultVal(*(*efaceWord)(unsafe.Pointer(&e)))
+	ehRaiseFaultVal(*(*efaceWord)(unsafe.Pointer(&e)), leafPC)
 	rtAtomicStoreRelaxed32(&rtFaultNoTailGuard, 1)
 }
 
@@ -312,6 +312,7 @@ func rtWinVEHHandler(ep *winExceptionPointers) int32 {
 		}
 		ctx.rcx = uint64(faultAddr)
 		ctx.rdx = uint64(kind)
+		ctx.r8 = 0
 		ctx.rip = uint64(panicPC)
 		ctx.eFlags &^= winEFlagsDF
 		return winExceptionContinueExecution
@@ -328,7 +329,8 @@ func rtWinVEHHandler(ep *winExceptionPointers) int32 {
 		return winExceptionContinueSearch
 	}
 
-	// Synthesize a Win64-aligned call entry for rtPanicFault(addr, kind):
+	var leafPC uintptr
+	// Synthesize a Win64-aligned call entry for rtPanicFault(addr, kind, leafPC):
 	// Win64 function entry requires (RSP % 16) == 8 with return PC at [RSP].
 	if (faultRSP & 15) == 0 {
 		// Standard non-leaf or aligned frame: push faultPC+1 so unwinding
@@ -339,11 +341,13 @@ func rtWinVEHHandler(ep *winExceptionPointers) int32 {
 		ctx.rsp = uint64(newRSP)
 	} else if fn == nil {
 		// Frameless leaf: [faultRSP] already holds the caller's return PC at
-		// (faultRSP % 16) == 8.
+		// (faultRSP % 16) == 8. Pass faultPC+1 via R8 so panic backtracing
+		// retains the faulting leaf frame and statement line.
 		retPC := *(*uintptr)(unsafe.Pointer(faultRSP))
 		if !rtWinIsExePC(retPC) {
 			return winExceptionContinueSearch
 		}
+		leafPC = faultPC + 1
 	} else if rtWinHasActiveFrameReg(fn, imageBase, faultPC) {
 		// Leaf frame with FrameRegister (RBP) active (e.g. -O0 leaf with an
 		// odd 8-byte stack push): subtract 16 so entry RSP % 16 == 8 while
@@ -351,12 +355,16 @@ func rtWinVEHHandler(ep *winExceptionPointers) int32 {
 		newRSP := faultRSP - 16
 		*(*uint64)(unsafe.Pointer(newRSP)) = uint64(faultPC + 1)
 		ctx.rsp = uint64(newRSP)
-	} else if !rtWinUnwindLeafToAligned(ctx, fn, imageBase, faultPC, stackLo, stackHi) {
-		return winExceptionContinueSearch
+	} else {
+		if !rtWinUnwindLeafToAligned(ctx, fn, imageBase, faultPC, stackLo, stackHi) {
+			return winExceptionContinueSearch
+		}
+		leafPC = faultPC + 1
 	}
 
 	ctx.rcx = uint64(faultAddr)
 	ctx.rdx = uint64(kind)
+	ctx.r8 = uint64(leafPC)
 	ctx.rip = uint64(panicPC)
 	ctx.eFlags &^= winEFlagsDF
 	return winExceptionContinueExecution

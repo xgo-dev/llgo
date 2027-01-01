@@ -15,13 +15,13 @@ import "unsafe"
 //go:nowritebarrierrec
 func gcAllocNoScanUninit(size uintptr) unsafe.Pointer {
 	if size-1 < 512 {
-		tlab := (*[gcNumBins][2]unsafe.Pointer)(gTLS.mcache)
+		tlab := (*[2][gcNumBins]unsafe.Pointer)(gTLS.mcache)
 		if tlab != nil && !gcMProfDirect() {
 			cls := int(gcSmallClassTable[(size-1)>>3])
 			bin := (cls << 1) | 1
-			p := tlab[bin][0]
-			if uintptr(p) < (uintptr(tlab[bin][1]) &^ 1) {
-				gcSetTLABPtr(&tlab[bin][0], unsafe.Add(p, uintptr(gcClassSizeTab[cls])))
+			p := tlab[0][bin]
+			if uintptr(p) < (uintptr(tlab[1][bin]) &^ 1) {
+				gcSetTLABPtr(&tlab[0][bin], unsafe.Add(p, uintptr(gcClassSizeTab[cls])))
 				return p
 			}
 		}
@@ -38,14 +38,14 @@ func gcAllocNoScanUninit(size uintptr) unsafe.Pointer {
 //go:nowritebarrierrec
 func gcAllocNoScanRaw(size uintptr) (unsafe.Pointer, bool) {
 	if size-1 < 512 {
-		tlab := (*[gcNumBins][2]unsafe.Pointer)(gTLS.mcache)
+		tlab := (*[2][gcNumBins]unsafe.Pointer)(gTLS.mcache)
 		if tlab != nil && !gcMProfDirect() {
 			cls := int(gcSmallClassTable[(size-1)>>3])
 			bin := (cls << 1) | 1
-			p := tlab[bin][0]
-			endRaw := uintptr(tlab[bin][1])
+			p := tlab[0][bin]
+			endRaw := uintptr(tlab[1][bin])
 			if uintptr(p) < (endRaw &^ 1) {
-				gcSetTLABPtr(&tlab[bin][0], unsafe.Add(p, uintptr(gcClassSizeTab[cls])))
+				gcSetTLABPtr(&tlab[0][bin], unsafe.Add(p, uintptr(gcClassSizeTab[cls])))
 				return p, (endRaw & 1) != 0
 			}
 		}
@@ -54,4 +54,32 @@ func gcAllocNoScanRaw(size uintptr) (unsafe.Pointer, bool) {
 	}
 	raw := gcAllocObjectSlow(gTLS.m, size, true, 2)
 	return unsafe.Pointer(uintptr(raw) &^ 1), (uintptr(raw) & 1) != 0
+}
+
+// gcAllocFromPM and gcAllocNoScanFromPM are called exclusively by compiler-emitted
+// preserve_mostcc cold allocation thunks (__llgo.pm.gcAlloc*), passing mode=4 so
+// MemProfile backtracing skips the synthetic thunk frame and attributes samples
+// directly to the user leaf caller.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocFromPM(size uintptr, rtti unsafe.Pointer) unsafe.Pointer {
+	if rtti != nil {
+		rt := (*rtABIType)(rtti)
+		if rt.ptrBytes == 0 {
+			return gcAllocObjectSlow(gTLS.m, size, true, 4)
+		}
+		p := gcAllocObjectSlow(gTLS.m, size, false, 4)
+		if size <= gcMaxSmallSize && rtTypeHasFlatGCData(rt) && rt.size > 0 && size >= rt.size {
+			gcSetSmallHeapBits(p, size, rt)
+		}
+		return p
+	}
+	return gcAllocObjectSlow(gTLS.m, size, false, 4)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocNoScanFromPM(size uintptr) unsafe.Pointer {
+	return gcAllocObjectSlow(gTLS.m, size, true, 4)
 }

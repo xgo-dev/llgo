@@ -945,7 +945,7 @@ bb27:
   %v149 = inttoptr i64 %v111 to ptr
   %v150 = getelementptr i8, ptr %v149, i64 8
   store i64 0, ptr %v150, align 8
-  %v151 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v151 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v152 = getelementptr inbounds i8, ptr %v151, i64 0
   store { ptr, i64 } %v16, ptr %v152, align 8
   %v153 = getelementptr inbounds i8, ptr %v151, i64 16
@@ -1127,7 +1127,7 @@ bb48:
   %v234 = extractvalue { ptr, i64 } %v91, 0
   %v235 = getelementptr i8, ptr %v3, i64 16
   store ptr %v234, ptr %v235, align 8
-  %v236 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v236 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v237 = getelementptr inbounds i8, ptr %v236, i64 0
   %v238 = extractvalue { ptr, i64 } %v91, 0
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrier"(ptr %v237, ptr %v238, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
@@ -1684,7 +1684,7 @@ bb27:
   %v149 = inttoptr i64 %v111 to ptr
   %v150 = getelementptr i8, ptr %v149, i64 8
   store i64 0, ptr %v150, align 8
-  %v151 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v151 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v152 = getelementptr inbounds i8, ptr %v151, i64 0
   store { ptr, i64 } %v16, ptr %v152, align 8
   %v153 = getelementptr inbounds i8, ptr %v151, i64 16
@@ -1854,7 +1854,7 @@ bb48:
   %v227 = extractvalue { ptr, i64 } %v91, 0
   %v228 = getelementptr i8, ptr %v3, i64 16
   store ptr %v227, ptr %v228, align 8
-  %v229 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v229 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v230 = getelementptr inbounds i8, ptr %v229, i64 0
   %v231 = extractvalue { ptr, i64 } %v91, 0
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrier"(ptr %v230, ptr %v231, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
@@ -2366,7 +2366,7 @@ bb28:
   %v158 = inttoptr i64 %v120 to ptr
   %v159 = getelementptr i8, ptr %v158, i64 8
   store i64 0, ptr %v159, align 8
-  %v160 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v160 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
   %v161 = getelementptr inbounds i8, ptr %v160, i64 0
   store { ptr, i64 } %v19, ptr %v161, align 8
   %v162 = getelementptr inbounds i8, ptr %v160, i64 16
@@ -2805,7 +2805,7 @@ bb88:
   %v345 = extractvalue { ptr, i64 } %v176, 0
   %v346 = getelementptr i8, ptr %v4, i64 16
   store ptr %v345, ptr %v346, align 8
-  %v347 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v347 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
   %v348 = getelementptr inbounds i8, ptr %v347, i64 0
   %v349 = extractvalue { ptr, i64 } %v176, 0
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrier"(ptr %v348, ptr %v349, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
@@ -3171,7 +3171,7 @@ bb25:
   %v139 = inttoptr i64 %v101 to ptr
   %v140 = getelementptr i8, ptr %v139, i64 8
   store i64 0, ptr %v140, align 8
-  %v141 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v141 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v142 = getelementptr inbounds i8, ptr %v141, i64 0
   store { ptr, i64 } %v19, ptr %v142, align 8
   %v143 = getelementptr inbounds i8, ptr %v141, i64 16
@@ -3563,7 +3563,7 @@ bb80:
   %v307 = extractvalue { ptr, i64 } %v157, 0
   %v308 = getelementptr i8, ptr %v4, i64 16
   store ptr %v307, ptr %v308, align 8
-  %v309 = call ptr @"runtime.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v309 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 24, ptr @"rtti.type.reflect.ValueError.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v310 = getelementptr inbounds i8, ptr %v309, i64 0
   %v311 = extractvalue { ptr, i64 } %v157, 0
   call preserve_mostcc void @"__llgo.pm.gcWriteBarrier"(ptr %v310, ptr %v311, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind

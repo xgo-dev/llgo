@@ -94,6 +94,9 @@ func ehFreeException(ex *llgoException) {
 	if ex == nil {
 		return
 	}
+	if ex.flags&(ehFlagFault|ehFlagFaultTrace|ehFlagHasPanicRing) != 0 {
+		rtClearPanicTrace(unsafe.Pointer(ex))
+	}
 	isFB := ex.flags&ehFlagFallback != 0
 	*ex = llgoException{}
 	if isFB {
@@ -101,6 +104,29 @@ func ehFreeException(ex *llgoException) {
 		return
 	}
 	ehPushFreeEx(ex)
+}
+
+// ehConvertToGoexit converts a recovered panic carrier carrying an active
+// Goexit into a pure Goexit carrier, clearing any recorded panic-origin trace
+// and releasing unreferenced prior panic links before overwriting ex.flags.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func ehConvertToGoexit(ex *llgoException) {
+	if ex == nil {
+		return
+	}
+	if ex.flags&(ehFlagFault|ehFlagFaultTrace|ehFlagHasPanicRing) != 0 {
+		rtClearPanicTrace(unsafe.Pointer(ex))
+	}
+	prev := ex.prevPanic
+	ex.prevPanic = nil
+	if prev != nil {
+		ehReleaseEx(prev)
+	}
+	ex.flags = (ex.flags & ehFlagFallback) | ehFlagGoexit
+	ex.panicVal = efaceWord{}
+	ex.overflowTrace = nil
 }
 
 //go:nosplit
@@ -133,9 +159,6 @@ func ehReleaseEx(ex *llgoException) {
 			return
 		}
 		prev := ex.prevPanic
-		if ex.flags&(ehFlagFault|ehFlagFaultTrace|ehFlagHasPanicRing) != 0 {
-			rtClearPanicTrace(unsafe.Pointer(ex))
-		}
 		ehFreeException(ex)
 		ex = prev
 	}
@@ -354,8 +377,7 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 			ehReleaseEx(e)
 		}
 		if gx != nil {
-			gx.flags = (gx.flags & ehFlagFallback) | ehFlagGoexit
-			gx.panicVal = efaceWord{}
+			ehConvertToGoexit(gx)
 		}
 		ehWrapSuspendedGoexitDefer(gx)
 		return true
@@ -385,8 +407,7 @@ func ehEndCatch(slot unsafe.Pointer) bool {
 			if savedGoexit != nil && savedGoexit != e {
 				ehReleaseEx(savedGoexit)
 			}
-			e.flags = (e.flags & ehFlagFallback) | ehFlagGoexit
-			e.panicVal = efaceWord{}
+			ehConvertToGoexit(e)
 			return false
 		}
 		ehReleaseEx(e)

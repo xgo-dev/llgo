@@ -345,8 +345,7 @@ func panicDeferResume(tls, frame, retOut unsafe.Pointer) int32 {
 	if ex != nil {
 		if ex.flags&ehFlagRecovered != 0 {
 			if ex.flags&ehFlagGoexitCarry != 0 {
-				ex.flags = (ex.flags & ehFlagFallback) | ehFlagGoexit
-				ex.panicVal = efaceWord{}
+				ehConvertToGoexit(ex)
 				ehRethrow(unsafe.Pointer(ex))
 				return coroUnwind
 			}

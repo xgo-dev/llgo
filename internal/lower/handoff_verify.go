@@ -250,6 +250,8 @@ var gcSafepointSeedSyms = map[string]bool{
 	// Explicitly excludes runtime.rtAllocZeroed and runtime.gcAllocObjectNoTrigger.
 	"runtime.gcAlloc":                 true,
 	"runtime.gcAllocNoScan":           true,
+	"runtime.gcAllocFromPM":           true,
+	"runtime.gcAllocNoScanFromPM":     true,
 	"runtime.gcAllocNoScanUninit":     true,
 	"runtime.gcAllocNoScanRaw":        true,
 	"runtime.gcAllocObject":           true,
@@ -259,6 +261,7 @@ var gcSafepointSeedSyms = map[string]bool{
 	"runtime.growsliceImpl":           true,
 	"runtime.makeslice":               true,
 	"runtime.makesliceNoScan":         true,
+	"runtime.makesliceNoScanUninit":   true,
 	"runtime.makeByteNoZero":          true,
 	"runtime.makeClosure":             true,
 	"runtime.makemap":                 true,

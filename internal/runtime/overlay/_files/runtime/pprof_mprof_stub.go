@@ -6,6 +6,10 @@ import "unsafe"
 
 // Zero-overhead MemProfile hooks for freestanding targets (wasm/embedded).
 
+// MemProfileRate is zero in freestanding runtime units (profiling disabled),
+// keeping the symbol link-compatible with user-package inline TLAB bump checks.
+var MemProfileRate int
+
 const gcMProfDirectMaxRate = 16384
 
 //go:nosplit
@@ -39,8 +43,8 @@ func gcMProfCharge(mp *mState, charge uintptr, rate int, carryOvershoot bool) bo
 }
 
 //go:nosplit
-func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate int) {
-	_, _, _, _ = mp, p, size, rate
+func gcMProfSample(mp *mState, p unsafe.Pointer, size uintptr, rate, extraSkip int) {
+	_, _, _, _, _ = mp, p, size, rate, extraSkip
 }
 
 //go:nosplit

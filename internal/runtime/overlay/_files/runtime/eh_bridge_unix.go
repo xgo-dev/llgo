@@ -76,6 +76,10 @@ func ehClearUnwindPrivate(ex *llgoException) {
 //go:nowritebarrierrec
 func ehHasValidClass(ex *llgoException) bool { return ex.hdr.exceptionClass == llgoExceptionClass }
 
+//go:nosplit
+//go:nowritebarrierrec
+func ehFaultLeafPC(raw unsafe.Pointer) uintptr { _ = raw; return 0 }
+
 //llgo:nonblocking
 //go:linkname unwindRaiseException C._Unwind_RaiseException
 func unwindRaiseException(ex unsafe.Pointer) int32

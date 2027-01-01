@@ -134,8 +134,8 @@ func TestCodegenMemoryHelpers(t *testing.T) {
 			t.Fatalf("giant package shard opts = %+v, want MaxShards=%d MaxShardWeight=%d FixedBuckets=0",
 				gotGiant, giantPkgMaxShards, giantPkgMaxShardWeight)
 		}
-		if got := resolvePkgShardOpts(lir.ShardOptions{}, "runtime", giantNode, overlay); got != (lir.ShardOptions{}) {
-			t.Fatalf("runtime package shard opts = %+v, want zero", got)
+		if got := resolvePkgShardOpts(lir.ShardOptions{}, "runtime", giantNode, overlay); got != (lir.ShardOptions{MaxShards: 8}) {
+			t.Fatalf("runtime package shard opts = %+v, want MaxShards=8", got)
 		}
 		explicit := lir.ShardOptions{MaxShards: 2, FixedBuckets: 2}
 		if got := resolvePkgShardOpts(explicit, "main", giantNode, overlay); got != explicit {

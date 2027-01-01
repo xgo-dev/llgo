@@ -6,11 +6,6 @@ import "unsafe"
 
 // WASI Preview 1 OS substrate via standard //go:wasmimport (zero C runtime).
 
-type wasiIOVec struct {
-	buf uint32
-	len uint32
-}
-
 //go:noescape
 //go:wasmimport wasi_snapshot_preview1 args_sizes_get
 func wasiArgsSizesGet(argc, argvBufLen *uint32) uint32
@@ -28,10 +23,6 @@ func wasiEnvironSizesGet(count, bufLen *uint32) uint32
 func wasiEnvironGet(environ *uint32, environBuf *byte) uint32
 
 //go:noescape
-//go:wasmimport wasi_snapshot_preview1 fd_write
-func wasiFDWrite(fd uint32, iovs unsafe.Pointer, iovsLen uint32, nwritten *uint32) uint32
-
-//go:noescape
 //go:wasmimport wasi_snapshot_preview1 clock_time_get
 func wasiClockTimeGet(id uint32, precision uint64, outTime *uint64) uint32
 
@@ -42,9 +33,6 @@ func wasiRandomGet(buf unsafe.Pointer, bufLen uint32) uint32
 //go:noescape
 //go:wasmimport wasi_snapshot_preview1 poll_oneoff
 func wasiPollOneoff(in, out unsafe.Pointer, nsubscriptions uint32, nevents *uint32) uint32
-
-//go:wasmimport wasi_snapshot_preview1 proc_exit
-func wasiProcExit(code uint32)
 
 //go:wasmimport wasi_snapshot_preview1 sched_yield
 func wasiSchedYield() uint32
@@ -149,20 +137,6 @@ func osWasmEnvs() []string {
 func osOnWasmMemoryGrow() {}
 
 //go:nosplit
-//go:norace
-func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
-	if n <= 0 || p == nil {
-		return 0
-	}
-	iov := wasiIOVec{buf: uint32(uintptr(p)), len: uint32(n)}
-	var written uint32
-	if wasiFDWrite(uint32(fd), unsafe.Pointer(&iov), 1, &written) != 0 {
-		return -1
-	}
-	return int32(written)
-}
-
-//go:nosplit
 func osAllocPages(size uintptr) unsafe.Pointer {
 	return wasmAllocPages(size)
 }
@@ -228,9 +202,6 @@ func osSleepNs(ns int64) {
 func osYield() { wasiSchedYield() }
 
 //go:nosplit
-func osExit(code int32) { wasiProcExit(uint32(code)) }
-
-//go:nosplit
 func osFcntl(fd, cmd, arg int32) (int32, int32) { _, _, _ = fd, cmd, arg; return -1, 1 }
 
 func osPageSize() int { return 65536 }
@@ -255,6 +226,9 @@ func osAsymBarrier(initOnly bool) bool {
 	}
 	return false
 }
+
+//go:nosplit
+func osExit(code int32) { osRawExit(code) }
 
 //go:nosplit
 func osThreadStart(fn, arg unsafe.Pointer) bool { _, _ = fn, arg; return false }

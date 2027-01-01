@@ -547,8 +547,8 @@ func gcEstimateUnusedTLAB(mp *mState) (bytes, objs uint64) {
 		return 0, 0
 	}
 	for bin := 0; bin < gcNumBins; bin++ {
-		cur := rtAtomicLoadPtr(&mp.tlab[bin][0])
-		end := rtAtomicLoadPtr(&mp.tlab[bin][1])
+		cur := rtAtomicLoadPtr(&mp.tlab[0][bin])
+		end := rtAtomicLoadPtr(&mp.tlab[1][bin])
 		if cur == nil || end == nil {
 			continue
 		}

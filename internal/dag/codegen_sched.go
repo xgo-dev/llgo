@@ -347,8 +347,15 @@ func resolvePkgShardOpts(base lir.ShardOptions, pkgPath string, node *packages.G
 }
 
 func resolvePkgShardOptsWithL2(base lir.ShardOptions, pkgPath string, node *packages.GraphNode, l2 *l2Entry, overlay map[string][]byte) lir.ShardOptions {
-	if base != (lir.ShardOptions{}) || pkgPath == "runtime" {
+	if base != (lir.ShardOptions{}) {
 		return base
+	}
+	if pkgPath == "runtime" {
+		// Package "runtime" defines 5 affinity subsystems (chan/sync, sched, GC,
+		// poll/timer, containers) plus overflow buckets; allow up to 8 balanced
+		// shards matching runtime_unit.go so cold runtime codegen scales across
+		// cores without colliding affinity groups.
+		return lir.ShardOptions{MaxShards: 8}
 	}
 	var srcBytes int64
 	if l2 != nil && l2.srcBytes > 0 {

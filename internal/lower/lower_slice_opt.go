@@ -190,6 +190,32 @@ func (fl *funcLowerer) emitMakeSliceTrapGuard(v goir.Value, elemT goir.Type, con
 	fl.curBlk = bOK
 }
 
+func (fl *funcLowerer) emitGrowSliceCall(
+	bGrow, bMerge ssa.BlockID,
+	v goir.Value,
+	growSym string,
+	elemT goir.Type,
+	oldPtr, oldLen, oldCap, addLen, elemSzVal, outCapPtr ssa.ValueID,
+) (grownPtr, grownCap ssa.ValueID) {
+	growArg := elemSzVal
+	if growSym == "runtime.growslice" {
+		growArg = fl.lirFn.AddValue(bGrow, lir.OpSymAddr, fl.tl.ptrT, 0, fl.pl.typeGCRTTISym(elemT))
+	}
+	grownPtr = fl.lirFn.AddValue(bGrow, lir.OpCall, fl.tl.ptrT, 0, growSym, oldPtr, oldLen, oldCap, addLen, growArg, outCapPtr)
+	fl.setValDebug(grownPtr, v)
+	fl.markSafepoint(grownPtr, nil)
+	loadBlk := bGrow
+	if fl.hasDefer {
+		bNorm := fl.lirFn.AddBlock()
+		bLPad := fl.getSharedDeferLPad()
+		fl.lirFn.SetBlock(bGrow, lir.BlockInvoke, []ssa.ValueID{grownPtr}, []ssa.BlockID{bNorm, bLPad})
+		loadBlk = bNorm
+	}
+	grownCap = fl.lirFn.AddValue(loadBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordAlign, "", outCapPtr)
+	fl.lirFn.SetBlock(loadBlk, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+	return grownPtr, grownCap
+}
+
 // lowerFusedAppendMake lowers `append(s, make([]T, len[, cap])...)` in a single
 // allocation: validates make bounds, grows s directly if needed (reusing
 // growslice's freshly zeroed tail), or zeroes oldPtr[oldLen:oldLen+len] in

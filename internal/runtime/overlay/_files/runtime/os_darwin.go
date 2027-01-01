@@ -47,11 +47,6 @@ var (
 	darwinSpawnTID  uintptr
 )
 
-//go:noescape
-//llgo:nonblocking
-//go:linkname darwinWrite C.write
-func darwinWrite(fd int32, p unsafe.Pointer, n uintptr) int
-
 //llgo:nonblocking
 //go:linkname darwinMmap C.mmap
 func darwinMmap(addr unsafe.Pointer, length uintptr, prot, flags, fd int32, offset int64) unsafe.Pointer
@@ -77,10 +72,6 @@ func darwinClockGettimeNsec(clkID int32) uint64
 //llgo:nonblocking
 //go:linkname darwinGetentropy C.getentropy
 func darwinGetentropy(buf unsafe.Pointer, buflen uintptr) int32
-
-//llgo:nonblocking
-//go:linkname darwinExit C._exit
-func darwinExit(code int32)
 
 //go:noescape
 //llgo:nonblocking
@@ -153,15 +144,6 @@ func darwinPthreadGetStackAddr(thread uintptr) uintptr
 //llgo:nonblocking
 //go:linkname darwinPthreadGetStackSize C.pthread_get_stacksize_np
 func darwinPthreadGetStackSize(thread uintptr) uintptr
-
-//go:nosplit
-//go:norace
-func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
-	if n <= 0 || p == nil {
-		return 0
-	}
-	return int32(darwinWrite(int32(fd), p, uintptr(n)))
-}
 
 //go:nosplit
 func osAllocPages(size uintptr) unsafe.Pointer {
@@ -298,7 +280,7 @@ func osExit(code int32) {
 			dsimFail("runtime exited with non-zero status", uint64(uint32(code)), 0)
 		}
 	}
-	darwinExit(code)
+	osRawExit(code)
 }
 
 //go:nosplit

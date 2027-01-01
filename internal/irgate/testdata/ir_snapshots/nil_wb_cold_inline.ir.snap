@@ -161,23 +161,46 @@ bb0:
 define hidden ptr @"main.NewPairPtr"(ptr readonly %arg0, ptr readonly %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
 bb0:
   %v0 = alloca [32 x i8], align 16
-  %v1 = getelementptr i8, ptr %v0, i64 16
-  store ptr null, ptr %v1, align 8
-  %v2 = getelementptr i8, ptr %v0, i64 24
-  store ptr null, ptr %v2, align 8
+  %v1 = getelementptr inbounds i8, ptr %arg2, i64 48
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = icmp eq ptr %v2, null
+  %v4 = call i1 @"llvm.expect.i1"(i1 %v3, i1 false)
+  br i1 %v4, label %bb3, label %bb1
+bb1:
+  %v5 = getelementptr inbounds i8, ptr %v2, i64 16
+  %v6 = getelementptr inbounds i8, ptr %v2, i64 400
+  %v7 = load ptr, ptr %v5, align 8
+  %v8 = load ptr, ptr %v6, align 8
+  %v9 = ptrtoint ptr %v7 to i64
+  %v10 = ptrtoint ptr %v8 to i64
+  %v11 = icmp ult i64 %v9, %v10
+  %v12 = call i1 @"llvm.expect.i1"(i1 %v11, i1 true)
+  br i1 %v12, label %bb2, label %bb3
+bb2:
+  %v13 = getelementptr inbounds i8, ptr %v7, i64 16
+  store ptr %v13, ptr %v5, align 8
+  br label %bb4
+bb3:
+  %v14 = getelementptr i8, ptr %v0, i64 16
+  store ptr null, ptr %v14, align 8
+  %v15 = getelementptr i8, ptr %v0, i64 24
+  store ptr null, ptr %v15, align 8
   call void @"runtime.gcPush2"(ptr %arg2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  %v3 = getelementptr i8, ptr %v0, i64 16
-  store ptr %arg0, ptr %v3, align 8
-  %v4 = getelementptr i8, ptr %v0, i64 24
-  store ptr %arg1, ptr %v4, align 8
-  %v5 = call ptr @"runtime.gcAlloc"(i64 16, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  %v6 = getelementptr inbounds i8, ptr %v5, i64 0
-  store ptr %arg0, ptr %v6, align 8
-  %v7 = getelementptr inbounds i8, ptr %v5, i64 8
-  store ptr %arg1, ptr %v7, align 8
-  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v5, i64 16, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v16 = getelementptr i8, ptr %v0, i64 16
+  store ptr %arg0, ptr %v16, align 8
+  %v17 = getelementptr i8, ptr %v0, i64 24
+  store ptr %arg1, ptr %v17, align 8
+  %v18 = call preserve_mostcc ptr @"__llgo.pm.gcAlloc"(i64 16, ptr @"rtti.llgo.gc.<hash>", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   call void @"runtime.gcPop"(ptr %arg2, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  ret ptr %v5
+  br label %bb4
+bb4:
+  %v19 = phi ptr [ %v7, %bb2 ], [ %v18, %bb3 ]
+  %v20 = getelementptr inbounds i8, ptr %v19, i64 0
+  store ptr %arg0, ptr %v20, align 8
+  %v21 = getelementptr inbounds i8, ptr %v19, i64 8
+  store ptr %arg1, ptr %v21, align 8
+  call void @"__llgo.inline.gcWriteBarrierRange"(ptr %v19, i64 16, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  ret ptr %v19
 }
 
 define hidden void @"main.LoopStore"({ ptr, i64, i64 } %arg0, ptr %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {

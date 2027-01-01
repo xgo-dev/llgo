@@ -232,35 +232,87 @@ bb0:
 
 define hidden ptr @"main.newAllocBox"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
 bb0:
-  %v0 = call ptr @"runtime.gcAllocNoScan"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  %v1 = getelementptr inbounds i8, ptr %v0, i64 0
-  store i64 %arg0, ptr %v1, align 8
-  ret ptr %v0
+  %v0 = getelementptr inbounds i8, ptr %arg1, i64 48
+  %v1 = load ptr, ptr %v0, align 8
+  %v2 = icmp eq ptr %v1, null
+  %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
+  br i1 %v3, label %bb3, label %bb1
+bb1:
+  %v4 = getelementptr inbounds i8, ptr %v1, i64 56
+  %v5 = getelementptr inbounds i8, ptr %v1, i64 440
+  %v6 = load ptr, ptr %v4, align 8
+  %v7 = load ptr, ptr %v5, align 8
+  %v8 = ptrtoint ptr %v6 to i64
+  %v9 = ptrtoint ptr %v7 to i64
+  %v10 = icmp ult i64 %v8, %v9
+  %v11 = and i64 %v9, 1
+  %v12 = icmp eq i64 %v11, 0
+  %v13 = and i1 %v12, %v10
+  %v14 = call i1 @"llvm.expect.i1"(i1 %v13, i1 true)
+  br i1 %v14, label %bb2, label %bb3
+bb2:
+  %v15 = getelementptr inbounds i8, ptr %v6, i64 32
+  store ptr %v15, ptr %v4, align 8
+  br label %bb4
+bb3:
+  %v16 = call preserve_mostcc ptr @"__llgo.pm.gcAllocNoScan"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  br label %bb4
+bb4:
+  %v17 = phi ptr [ %v6, %bb2 ], [ %v16, %bb3 ]
+  %v18 = getelementptr inbounds i8, ptr %v17, i64 0
+  store i64 %arg0, ptr %v18, align 8
+  ret ptr %v17
 }
 
 define hidden i64 @"main.FreshHeapAllocDeref"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
 bb0:
   %v0 = alloca [24 x i8], align 8
-  %v1 = getelementptr i8, ptr %v0, i64 16
-  store ptr null, ptr %v1, align 8
+  %v1 = getelementptr inbounds i8, ptr %arg1, i64 48
+  %v2 = load ptr, ptr %v1, align 8
+  %v3 = icmp eq ptr %v2, null
+  %v4 = call i1 @"llvm.expect.i1"(i1 %v3, i1 false)
+  br i1 %v4, label %bb3, label %bb1
+bb1:
+  %v5 = getelementptr inbounds i8, ptr %v2, i64 56
+  %v6 = getelementptr inbounds i8, ptr %v2, i64 440
+  %v7 = load ptr, ptr %v5, align 8
+  %v8 = load ptr, ptr %v6, align 8
+  %v9 = ptrtoint ptr %v7 to i64
+  %v10 = ptrtoint ptr %v8 to i64
+  %v11 = icmp ult i64 %v9, %v10
+  %v12 = and i64 %v10, 1
+  %v13 = icmp eq i64 %v12, 0
+  %v14 = and i1 %v13, %v11
+  %v15 = call i1 @"llvm.expect.i1"(i1 %v14, i1 true)
+  br i1 %v15, label %bb2, label %bb3
+bb2:
+  %v16 = getelementptr inbounds i8, ptr %v7, i64 32
+  store ptr %v16, ptr %v5, align 8
+  br label %bb4
+bb3:
+  %v17 = call preserve_mostcc ptr @"__llgo.pm.gcAllocNoScan"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  br label %bb4
+bb4:
+  %v18 = phi ptr [ %v7, %bb2 ], [ %v17, %bb3 ]
+  %v19 = getelementptr i8, ptr %v0, i64 16
+  store ptr null, ptr %v19, align 8
   call void @"runtime.gcPush1"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  %v2 = call ptr @"runtime.gcAllocNoScan"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  %v3 = getelementptr inbounds i8, ptr %v2, i64 0
-  store i64 %arg0, ptr %v3, align 8
-  call void @"__llgo.inline.gcWriteBarrier"(ptr @"main.boxSink", ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  store ptr %v2, ptr @"main.boxSink", align 8
-  %v4 = add i64 %arg0, 1
-  %v5 = getelementptr i8, ptr %v0, i64 16
-  store ptr %v2, ptr %v5, align 8
-  %v6 = call ptr @"main.newAllocBox"(i64 %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  call void @"__llgo.inline.gcWriteBarrier"(ptr @"main.boxSink", ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  store ptr %v6, ptr @"main.boxSink", align 8
-  %v7 = getelementptr inbounds i8, ptr %v2, i64 0
-  %v8 = load i64, ptr %v7, align 8
-  %v9 = getelementptr inbounds i8, ptr %v6, i64 0
-  %v10 = load i64, ptr %v9, align 8
-  %v11 = add i64 %v8, %v10
+  %v20 = getelementptr inbounds i8, ptr %v18, i64 0
+  store i64 %arg0, ptr %v20, align 8
+  call void @"__llgo.inline.gcWriteBarrier"(ptr @"main.boxSink", ptr %v18, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  store ptr %v18, ptr @"main.boxSink", align 8
+  %v21 = add i64 %arg0, 1
+  %v22 = getelementptr i8, ptr %v0, i64 16
+  store ptr %v18, ptr %v22, align 8
+  %v23 = call ptr @"main.newAllocBox"(i64 %v21, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call void @"__llgo.inline.gcWriteBarrier"(ptr @"main.boxSink", ptr %v23, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  store ptr %v23, ptr @"main.boxSink", align 8
+  %v24 = getelementptr inbounds i8, ptr %v18, i64 0
+  %v25 = load i64, ptr %v24, align 8
+  %v26 = getelementptr inbounds i8, ptr %v23, i64 0
+  %v27 = load i64, ptr %v26, align 8
+  %v28 = add i64 %v25, %v27
   call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  ret i64 %v11
+  ret i64 %v28
 }
 
