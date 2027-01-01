@@ -237,6 +237,9 @@ func GOMAXPROCS(n int) int {
 			rtEnableMultiM()
 		}
 		rtOnSetGOMAXPROCS(prev, n)
+		if rtDSimOn {
+			dsimOnProcsResize(prev, n)
+		}
 		return prev
 	}
 
@@ -302,6 +305,9 @@ func GOMAXPROCS(n int) int {
 	rtWakeAllWorkers()
 	if n == 1 {
 		rtWakeMainM()
+	}
+	if rtDSimOn {
+		dsimOnProcsResize(prev, n)
 	}
 	return prev
 }

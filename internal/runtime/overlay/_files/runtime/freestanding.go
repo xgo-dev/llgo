@@ -141,7 +141,7 @@ func fsAllocArray(elemSize uintptr, count int) unsafe.Pointer {
 		rtFatalWrite("llgo runtime: map allocation overflow\n")
 		osExit(2)
 	}
-	return rtAllocZeroed(elemSize * uintptr(count))
+	return gcAlloc(elemSize*uintptr(count), nil)
 }
 
 func fsKeyEqual(mp *fsMap, a, b unsafe.Pointer) bool {
@@ -217,7 +217,7 @@ func fsGrowMap(mp *fsMap) int {
 
 func makemap(t unsafe.Pointer, hint int, m unsafe.Pointer) unsafe.Pointer {
 	_ = m
-	mp := (*fsMap)(rtAllocZeroed(unsafe.Sizeof(fsMap{})))
+	mp := (*fsMap)(gcAlloc(unsafe.Sizeof(fsMap{}), nil))
 	mp.keySize, mp.elemSize, mp.keyEq, mp.keyKind, mp.keyType = fsMapSizes(t)
 	c := 8
 	if hint > c {

@@ -156,7 +156,7 @@ func TestGetOrBuildRuntimeUnitBuildTagsDiskCacheIsolation(t *testing.T) {
 	beOpts := backend.Options{Target: spec, OptLevel: backend.OptO2, EmitObject: true}
 
 	baseRefs, _, err := drv.getOrBuildRuntimeUnit(
-		context.Background(), drv.diskCache, spec, goTC, baseCfg,
+		context.Background(), drv.diskCache, spec, goTC, nil, baseCfg,
 		gc.ProfilePrecise, coro.ModeStackless, baseCodegen, beOpts, 2, nil,
 	)
 	if err != nil {
@@ -171,7 +171,7 @@ func TestGetOrBuildRuntimeUnitBuildTagsDiskCacheIsolation(t *testing.T) {
 	}
 
 	statsRefs, _, err := drv.getOrBuildRuntimeUnit(
-		context.Background(), drv.diskCache, spec, goTC, statsCfg,
+		context.Background(), drv.diskCache, spec, goTC, nil, statsCfg,
 		gc.ProfilePrecise, coro.ModeStackless, baseCodegen, beOpts, 2, nil,
 	)
 	if err != nil {
@@ -201,7 +201,7 @@ func TestGetOrBuildRuntimeUnitBuildTagsDiskCacheIsolation(t *testing.T) {
 
 	// Equivalent normalized tags must hit the disk cache with zero additional backend compiles.
 	repeatRefs, _, err := drv.getOrBuildRuntimeUnit(
-		context.Background(), drv.diskCache, spec, goTC, statsRepeatCfg,
+		context.Background(), drv.diskCache, spec, goTC, nil, statsRepeatCfg,
 		gc.ProfilePrecise, coro.ModeStackless, baseCodegen, beOpts, 2, nil,
 	)
 	if err != nil {

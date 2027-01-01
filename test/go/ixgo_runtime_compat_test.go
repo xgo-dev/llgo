@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type deferNonVoidBig struct {
@@ -46,8 +47,8 @@ func TestDeferAndGoNonVoidReturn(t *testing.T) {
 	ch := make(chan int, 1)
 	done := make(chan struct{})
 	go func() {
-		defer counter.Add(-2)
 		defer close(done)
+		defer counter.Add(-2)
 		v := <-ch
 		if v != 99 {
 			t.Errorf("chan recv = %d, want 99", v)
@@ -70,11 +71,16 @@ func TestDeferAndGoNonVoidReturn(t *testing.T) {
 		return deferNonVoidBig{A: 1, B: 2, C: 3, D: 4, E: 5, F: 6}
 	}()
 
-	for i := 0; i < 100000; i++ {
-		if goDone.Load() == 60 && counter.Load() == 6 {
+	deadline := time.Now().Add(5 * time.Second)
+	for yields := 0; goDone.Load() != 60 || counter.Load() != 6; yields++ {
+		if time.Now().After(deadline) {
 			break
 		}
-		runtime.Gosched()
+		if yields < 64 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
 	}
 	if got := goDone.Load(); got != 60 {
 		t.Fatalf("goDone = %d, want 60", got)

@@ -336,6 +336,9 @@ func rtWorkerEntry(arg unsafe.Pointer) unsafe.Pointer {
 	rtExitIdleM(mp)
 	rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&mp.tls)), unsafe.Pointer(&gTLS))
 	rtAtomicStoreSeq32(&mp.tlsGate, 1)
+	if rtDSimOn {
+		dsimOnWorkerStarted(mp)
+	}
 	if pp := rtAcquireIdlePForWorker(nil); pp != nil {
 		rtAttachP(mp, pp)
 	}
@@ -344,6 +347,9 @@ func rtWorkerEntry(arg unsafe.Pointer) unsafe.Pointer {
 	rtExitWorkerMPrepare(mp)
 	rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	rtExitWorkerMFinish(mp)
+	if rtDSimOn {
+		dsimOnWorkerExit(mp)
+	}
 	osThreadExit()
 	return nil
 }
@@ -396,6 +402,9 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			return true
 		}
 		gcSTWCheck()
+		if rtDSimOn {
+			dsimWorkerTurn(mp, dsimPtLoopTop)
+		}
 
 		curP := (*pState)(mp.p)
 		if curP != nil && curP.id >= rtNumProcs() {

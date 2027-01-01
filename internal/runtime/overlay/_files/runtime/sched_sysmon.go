@@ -28,7 +28,7 @@ const (
 )
 
 var (
-	rtSysmonStarted         uint32 // Atomic: 0=not started, 1=started
+	rtSysmonStarted         uint32 // Atomic: 0=not started, 1=starting/disabled, 2=running
 	rtSysmonParked          uint32 // Atomic: 1 while sysmon sleeps at 0 Hz
 	rtSysmonFutex           uint32 // Atomic futex wake sequence for sysmon
 	rtSysmonInRetake        uint32 // Atomic: 1 while sysmon is inspecting/retaking Ms
@@ -65,6 +65,8 @@ func rtSysmonEnsureStarted() {
 		entry := rtAtomicLoadPtr(&rtSysmonEntryPC)
 		if entry == nil || !osThreadStart(entry, nil) {
 			rtAtomicStoreSeq32(&rtSysmonStarted, 0)
+		} else {
+			rtAtomicStoreSeq32(&rtSysmonStarted, 2)
 		}
 	}
 }
@@ -200,6 +202,19 @@ func rtSysmonLoop() {
 	sleepNs := rtSysmonMinSleepNs
 	idleTicks := 0
 	for {
+		if rtDSimOn {
+			if dsimSysmonShouldPark() {
+				if rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
+					rtDrainSpawnHandoffs()
+					continue
+				}
+				seq := rtAtomicLoadSeq32(&rtSysmonFutex)
+				if rtAtomicLoadSeq32(&rtSpawnHandoffCount) == 0 && dsimSysmonShouldPark() {
+					osFutexWait(&rtSysmonFutex, seq, -1)
+				}
+				continue
+			}
+		}
 		if rtAtomicLoadSeq32(&rtSpawnHandoffCount) != 0 {
 			rtDrainSpawnHandoffs()
 			idleTicks = 0

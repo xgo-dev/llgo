@@ -5,6 +5,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/xgo-dev/llgo/types"
@@ -137,6 +138,10 @@ type Package struct {
 	wordSize      int64 // Target Go pointer/word storage width (4 or 8)
 	addrSize      int64 // Target physical C address width (4 or 8, <= wordSize)
 	frozen        atomic.Bool
+	importOnce    sync.Once
+	importBytes   []byte
+	importErr     error
+	exportOnly    bool // Selective cross-package view, missing definitions and package state.
 	parent        *Package
 	baseTypes     int
 	baseSyms      int

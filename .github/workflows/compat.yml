@@ -124,11 +124,10 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
-          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
           EXTRA_ARGS=()
@@ -145,6 +144,9 @@ jobs:
             --shard "$SHARD" \
             --shards 4 \
             "${EXTRA_ARGS[@]}"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   compat-tsan:
     name: Compatibility TSan concurrency (Linux)
@@ -200,24 +202,23 @@ jobs:
           GOGC: "50"
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
-          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
           bash ./chore/ci_compat_tsan.sh \
             --llgo "$TMP_DIR/llgo" \
             --cache-dir "$LLGO_CACHE"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   compat-goroot:
     name: Compatibility GOROOT/test (Linux ${{ matrix.label }})
     needs: prepare
-    # Offloaded to llgo-compat/ci-dev (goroot.yml) while build/run pipeline
-    # parallelism optimization is in progress (#3677); keep definition intact
-    # and runnable via manual workflow_dispatch (suite=goroot).
-    if: needs.prepare.outputs.suite == 'goroot'
+    if: needs.prepare.outputs.suite == 'all' || needs.prepare.outputs.suite == 'goroot'
     runs-on: ${{ fromJSON(needs.prepare.outputs.linux_large_runner) }}
     timeout-minutes: 30
     strategy:
@@ -228,18 +229,22 @@ jobs:
             profile: compile-errorcheck-nonrun
             shard: 1
             shards: 1
-          - label: run-1-of-3
+          - label: run-1-of-4
             profile: run-shard
             shard: 1
-            shards: 3
-          - label: run-2-of-3
+            shards: 4
+          - label: run-2-of-4
             profile: run-shard
             shard: 2
-            shards: 3
-          - label: run-3-of-3
+            shards: 4
+          - label: run-3-of-4
             profile: run-shard
             shard: 3
-            shards: 3
+            shards: 4
+          - label: run-4-of-4
+            profile: run-shard
+            shard: 4
+            shards: 4
     steps:
       - uses: actions/checkout@v7
 
@@ -265,11 +270,10 @@ jobs:
           GOGC: "50"
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
-          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
           bash ./chore/ci_compat_goroot.sh \
@@ -279,6 +283,9 @@ jobs:
             --profile "${{ matrix.profile }}" \
             --shard "${{ matrix.shard }}" \
             --shards "${{ matrix.shards }}"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   compat-extras:
     name: Compatibility extras (cmd, cgo, e2e, installer, wasm, simd, demos)
@@ -318,17 +325,19 @@ jobs:
           GOGC: "50"
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
-          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
           bash ./chore/ci_compat_extras.sh \
             --llgo "$TMP_DIR/llgo" \
             --cache-dir "$LLGO_CACHE" \
             --mode unix
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   windows-std:
     name: Compatibility std + go + windows (Windows shard ${{ matrix.shard }}/3)
@@ -385,15 +394,10 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: |
           set -euo pipefail
-          CACHE_CLEAN="${LLGO_CACHE:-}"
-          if [[ -n "$CACHE_CLEAN" ]] && command -v cygpath >/dev/null 2>&1; then
-            CACHE_CLEAN="$(cygpath -u "$CACHE_CLEAN")"
-          fi
-          if [[ "$EVENT_NAME" == "push" && -n "$CACHE_CLEAN" && -d "$CACHE_CLEAN" ]]; then
-            find "$CACHE_CLEAN" -mindepth 1 -delete
-          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
           "$TMP_DIR/llgo.exe" version
           EXTRA_ARGS=()
@@ -410,6 +414,9 @@ jobs:
             --shard "$SHARD" \
             --shards 3 \
             "${EXTRA_ARGS[@]}"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   windows-goroot-e2e:
     name: Compatibility GOROOT + e2e + extras (Windows amd64)
@@ -462,15 +469,10 @@ jobs:
           SUITE: ${{ needs.prepare.outputs.suite }}
         run: |
           set -euo pipefail
-          CACHE_CLEAN="${LLGO_CACHE:-}"
-          if [[ -n "$CACHE_CLEAN" ]] && command -v cygpath >/dev/null 2>&1; then
-            CACHE_CLEAN="$(cygpath -u "$CACHE_CLEAN")"
-          fi
-          if [[ "$EVENT_NAME" == "push" && -n "$CACHE_CLEAN" && -d "$CACHE_CLEAN" ]]; then
-            find "$CACHE_CLEAN" -mindepth 1 -delete
-          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo.exe" ./cmd/llgo
           "$TMP_DIR/llgo.exe" version
           if [[ "${SUITE:-}" != "goroot" ]]; then
@@ -488,6 +490,9 @@ jobs:
               --cache-dir "$LLGO_CACHE" \
               --mode windows \
               --profile windows-smoke
+          fi
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
           fi
 
   linux-arm64-packages:
@@ -521,16 +526,49 @@ jobs:
           GOGC: "50"
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
-          fi
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
           PKGS=()
           while IFS= read -r line; do
             line="${line%$'\r'}"
             [[ -n "$line" ]] && PKGS+=("$line")
           done < <(go list ./... | grep -v '^github.com/xgo-dev/llgo/dev/')
+          if [[ "${#PKGS[@]}" -eq 0 ]]; then
+            echo "FAIL: discovered zero Go packages on Linux arm64" >&2
+            exit 1
+          fi
 
-          go test -count=1 -timeout 20m "${PKGS[@]}"
+          # Schedule heaviest packages first (LPT) so dag, irgate, overlay, and cmd/llgo
+          # start immediately while smaller packages pack into remaining CPU slots.
+          python3 - "${PKGS[@]}" > "$TMP_DIR/ordered_pkgs.txt" <<'PYEOF'
+          import sys
+          priority = [
+              "github.com/xgo-dev/llgo/internal/dag",
+              "github.com/xgo-dev/llgo/internal/irgate",
+              "github.com/xgo-dev/llgo/internal/runtime/overlay",
+              "github.com/xgo-dev/llgo/cmd/llgo",
+              "github.com/xgo-dev/llgo/internal/llvmfmv",
+          ]
+          rank = {p: i for i, p in enumerate(priority)}
+          for p in sorted(sys.argv[1:], key=lambda x: (rank.get(x, len(priority)), x)):
+              print(p)
+          PYEOF
+          ORDERED_PKGS=()
+          while IFS= read -r line; do
+            line="${line%$'\r'}"
+            [[ -n "$line" ]] && ORDERED_PKGS+=("$line")
+          done < "$TMP_DIR/ordered_pkgs.txt"
+          if [[ "${#ORDERED_PKGS[@]}" -ne "${#PKGS[@]}" ]]; then
+            echo "FAIL: Linux arm64 package ordering mismatch (ordered=${#ORDERED_PKGS[@]}, discovered=${#PKGS[@]})" >&2
+            exit 1
+          fi
+
+          go test -buildvcs=false -count=1 -parallel 4 -timeout 20m "${ORDERED_PKGS[@]}"
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   linux-arm64-gate:
     name: Native Linux arm64 curated gate and SIMD
@@ -548,6 +586,29 @@ jobs:
         id: clang
         uses: ./.github/actions/setup-clang
 
+      - name: Ensure llvm-symbolizer is installed
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v llvm-symbolizer >/dev/null 2>&1 \
+            && ! command -v llvm-symbolizer-23 >/dev/null 2>&1 \
+            && [[ ! -x /usr/lib/llvm-23/bin/llvm-symbolizer ]]; then
+            if ! grep -rq "llvm-toolchain-.*-23" /etc/apt/sources.list /etc/apt/sources.list.d 2>/dev/null; then
+              codename="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-noble}")"
+              llvm_key="$(mktemp)"
+              trap 'rm -f "$llvm_key"' EXIT
+              sudo timeout --kill-after=30s 5m apt-get update -qq
+              sudo timeout --kill-after=30s 5m apt-get install -y --no-install-recommends ca-certificates curl gnupg
+              curl -4fsSL --retry 3 --retry-delay 2 --connect-timeout 15 \
+                -o "$llvm_key" https://apt.llvm.org/llvm-snapshot.gpg.key
+              sudo install -m 0644 "$llvm_key" /usr/share/keyrings/llvm-snapshot.asc
+              echo "deb [signed-by=/usr/share/keyrings/llvm-snapshot.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-23 main" \
+                | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
+            fi
+            sudo timeout --kill-after=30s 5m apt-get update -qq
+            sudo timeout --kill-after=30s 5m apt-get install -y --no-install-recommends llvm-23
+          fi
+
       - name: Set up LLGo cache
         uses: ./.github/actions/setup-llgo-cache
         with:
@@ -555,7 +616,7 @@ jobs:
           clang-version: ${{ steps.clang.outputs.clang-version }}
           mode: ${{ github.event_name == 'pull_request' && 'restore' || 'both' }}
 
-      - name: Build llgo and run native Linux arm64 smoke, curated gate, and SIMD
+      - name: Build llgo and run native Linux arm64 smoke, curated gate, TSan, and SIMD
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -563,11 +624,10 @@ jobs:
           GOGC: "50"
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
-          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
           "$TMP_DIR/llgo" version
           mkdir -p "$TMP_DIR/smoke"
@@ -592,6 +652,24 @@ jobs:
             [[ "$OUT" == "llgo-linux-arm64-ok" ]]
           )
           bash ./chore/ci_curated_gate.sh --llgo "$TMP_DIR/llgo" --cache-dir "$LLGO_CACHE" --mode unix
+          TSAN_SYM=""
+          for cand in \
+            "$(command -v llvm-symbolizer 2>/dev/null || true)" \
+            "$(command -v llvm-symbolizer-23 2>/dev/null || true)" \
+            "/usr/lib/llvm-23/bin/llvm-symbolizer"; do
+            if [[ -n "$cand" && -x "$cand" ]]; then
+              TSAN_SYM="$cand"
+              break
+            fi
+          done
+          (
+            cd test
+            go mod download
+            if [[ -n "$TSAN_SYM" && "${TSAN_OPTIONS:-}" != *external_symbolizer_path=* ]]; then
+              export TSAN_OPTIONS="${TSAN_OPTIONS:+${TSAN_OPTIONS}:}external_symbolizer_path=${TSAN_SYM}"
+            fi
+            "$TMP_DIR/llgo" test -race -cpu=1,4 -count=1 -timeout 4m -cache-dir="$LLGO_CACHE" ./go/concurrency ./go/sched
+          )
           (
             cd test
             GOEXPERIMENT=simd "$TMP_DIR/llgo" test -O0 -count=1 -cache-dir="$LLGO_CACHE" ./simd/... ./std/simd
@@ -600,6 +678,9 @@ jobs:
             GOEXPERIMENT=simd GODEBUG=cpu.pmull=off "$TMP_DIR/llgo" test -O2 -count=1 -cache-dir="$LLGO_CACHE" \
               -run '^(TestSIMDGuardedPMULL|TestPortableSelection|TestPortableBridgeCarryless)$' ./simd ./simd/portable
           )
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   embedded-wasm:
     name: Embedded bare-metal (QEMU) and Wasm matrix
@@ -673,11 +754,13 @@ jobs:
           GOGC: "50"
         run: |
           set -euo pipefail
+          : > "${RUNNER_TEMP}/embed-wasm-cache.mark"
           go test -count=1 ./target/...
 
           # Run embedded and Wasm E2E tests across both root (internal/dag) and
           # test module (test/e2e), checking each package with -list first so
-          # empty matches do not warn or fail.
+          # empty matches do not warn or fail. Bound -parallel 4 so concurrent
+          # clang/wasmtime/node/qemu builds stay safely within e2b sandbox RAM.
           PATTERN='^TestE2E_(Embedded|Wasm)'
           RAN_EMBEDDED_WASM=0
           run_matching_tests() {
@@ -687,7 +770,7 @@ jobs:
             matched="$(cd "$mod_dir" && GOWORK=off go test -list "$PATTERN" "$pkg")"
             if grep -Eq "$PATTERN" <<< "$matched"; then
               RAN_EMBEDDED_WASM=1
-              (cd "$mod_dir" && GOWORK=off go test -count=1 -v -run "$PATTERN" "$pkg")
+              (cd "$mod_dir" && GOWORK=off go test -count=1 -v -parallel 4 -run "$PATTERN" "$pkg")
             fi
           }
           run_matching_tests . ./internal/dag
@@ -712,9 +795,6 @@ jobs:
           GOGC: "50"
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
-          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo" ./cmd/llgo
@@ -737,6 +817,9 @@ jobs:
             OUT="$(wasmtime "$TMP_DIR/smoke.wasm" 2>&1)"
             [[ "$OUT" == "llgo-wasi-ok" ]]
           )
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "${RUNNER_TEMP}/embed-wasm-cache.mark" 512
+          fi
 
   self-host:
     name: Self-host bootstrap and smoke
@@ -769,11 +852,10 @@ jobs:
           GOGC: "50"
         run: |
           set -euo pipefail
-          if [[ "$EVENT_NAME" == "push" && -n "${LLGO_CACHE:-}" && -d "$LLGO_CACHE" ]]; then
-            find "$LLGO_CACHE" -mindepth 1 -delete
-          fi
           TMP_DIR="$(mktemp -d)"
           trap 'rm -rf "$TMP_DIR"' EXIT
+          CACHE_MARK="$TMP_DIR/cache.mark"
+          : > "$CACHE_MARK"
 
           # Bootstrap compiler built by stock Go.
           go build -trimpath -buildvcs=false -o "$TMP_DIR/llgo-boot" ./cmd/llgo
@@ -806,6 +888,9 @@ jobs:
             OUT="$(timeout --kill-after=30s 10m "$TMP_DIR/smoke-bin" 2>&1)"
             [[ "$OUT" == "llgo-selfhost-ok" ]]
           )
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            bash ./chore/ci_prune_cache.sh "${LLGO_CACHE:-}" "$CACHE_MARK" 512
+          fi
 
   macos-compat:
     name: Nightly compatibility (macOS arm64)
@@ -927,6 +1012,7 @@ jobs:
             required=(
               "compat-std:${COMPAT_STD_RESULT}"
               "compat-tsan:${COMPAT_TSAN_RESULT}"
+              "compat-goroot:${COMPAT_GOROOT_RESULT}"
               "compat-extras:${COMPAT_EXTRAS_RESULT}"
               "windows-std:${WINDOWS_STD_RESULT}"
               "windows-goroot-e2e:${WINDOWS_GOROOT_E2E_RESULT}"

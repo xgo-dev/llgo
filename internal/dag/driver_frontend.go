@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"go/ast"
-	gotypes "go/types"
 	"maps"
 	"sync"
 	"sync/atomic"
@@ -13,20 +12,15 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/diag"
-	"github.com/xgo-dev/llgo/directive"
-	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
-	"github.com/xgo-dev/llgo/internal/lower"
-	"github.com/xgo-dev/llgo/internal/midway"
-	"github.com/xgo-dev/llgo/internal/opt/inline"
 	"github.com/xgo-dev/llgo/internal/pgo"
 	"github.com/xgo-dev/llgo/internal/plan9asm"
 	"github.com/xgo-dev/llgo/internal/specialize"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/toolchain"
-	"github.com/xgo-dev/llgo/types"
 )
 
 type l1Entry struct {
@@ -40,27 +34,28 @@ type l1Entry struct {
 
 // l2Entry stores strictly pure data (never closures capturing prior ctx/cfg).
 type l2Entry struct {
-	pkgPath       string
-	srcDigest     [32]byte
-	l2Key         [32]byte
-	srcBytes      int64
-	pkgMu         sync.Mutex
-	pkg           *goir.Package
-	exportPkg     *goir.Package
-	rawSummary    *goir.RawSummary
-	exportSaved   atomic.Bool
-	summarySaved  atomic.Bool
-	summaryDigest [32]byte
-	hasPkgInit    bool
-	definesMain   bool
-	hasGCRoots    bool
-	hasTypelinks  bool
-	goVersion     string
-	cgoMeta       *cgoPkgMeta
-	hasAsm        bool
-	asmSigs       map[string]plan9asm.FuncSig
-	asmGoAsmH     string
-	asmSymAliases map[string]string
+	pkgPath         string
+	srcDigest       [32]byte
+	l2Key           [32]byte
+	srcBytes        int64
+	codegenWorkCost int64
+	pkgMu           sync.Mutex
+	pkg             *goir.Package
+	exportPkg       *goir.Package
+	rawSummary      *goir.RawSummary
+	exportSaved     atomic.Bool
+	summarySaved    atomic.Bool
+	summaryDigest   [32]byte
+	hasPkgInit      bool
+	definesMain     bool
+	hasGCRoots      bool
+	hasTypelinks    bool
+	goVersion       string
+	cgoMeta         *cgoPkgMeta
+	hasAsm          bool
+	asmSigs         map[string]plan9asm.FuncSig
+	asmGoAsmH       string
+	asmSymAliases   map[string]string
 }
 
 func (e *l2Entry) pkgSnapshot() *goir.Package {
@@ -89,6 +84,7 @@ func (e *l2Entry) asmSigsSnapshot() map[string]plan9asm.FuncSig {
 type preparedBuild struct {
 	spec               *target.Spec
 	goTC               *toolchain.GoToolchain
+	userOverlay        map[string][]byte
 	effectiveOverlay   map[string][]byte
 	overlayIndex       *overlayIndex
 	graph              *packages.Graph
@@ -100,8 +96,10 @@ type preparedBuild struct {
 	l1ByPkg            map[string]*l1Entry
 	l2ByPkg            map[string]*l2Entry
 	transDepsByPkg     map[string][]string
+	disableDStack      bool
 	planOpts           ipa.PlanOptions
 	facts              *ipa.ProgramFacts
+	factsEncoding      *compiler.FactsEncoding
 	reachableOrder     []string
 	ldSpec             build.LDFlagsSpec
 	pkgOverrides       map[string]map[string]string
@@ -263,109 +261,23 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	entryPkgPath := pkgPathByID[entryNode.ID]
 	transDepsByPkg := computeTransitiveDeps(topo, pkgPathByID, nodeByPkg)
 
-	// Stage 1 -> Stage 2 scheduled concurrently in topological dependency order on dag.Scheduler.
-	l1Results := make([]*l1Entry, len(topo))
-	l2Results := make([]*l2Entry, len(topo))
-	diagResults := make([][]diag.Diagnostic, len(topo))
-	frontSpans := make([]traceSpanRef, len(topo))
-	var cgoNS, parseTypeNS, goirNS, compiledStage2 atomic.Int64
-
-	stage12Actions := make([]Action, len(topo))
-	for i, node := range topo {
-		pkgIdx := i
-		pkgNode := node
-		pkgPath := pkgPathByID[pkgNode.ID]
-
-		var preParsed *parsedNodeFiles
-		if entryParsed != nil && entryParsed.node != nil && pkgNode.ID == entryParsed.node.ID {
-			preParsed = entryParsed
-			entryParsed = nil
-		}
-		depActIDs := make([]string, 0, len(pkgNode.Imports))
-		for _, depID := range pkgNode.Imports {
-			if depPath, ok := pkgPathByID[depID]; ok && depPath != pkgPath {
-				depActIDs = append(depActIDs, "stage12:"+depPath)
-			}
-		}
-
-		stage12Actions[i] = Action{
-			ID:       "stage12:" + pkgPath,
-			Stage:    "frontend",
-			Priority: PriorityFront,
-			EstBytes: estimateSourceWorkBytesFast(pkgNode, ovIndex, d.statIndex),
-			Deps:     depActIDs,
-			Run: func(runCtx context.Context) error {
-				localPreParsed := preParsed
-				preParsed = nil
-				if err := runCtx.Err(); err != nil {
-					return err
-				}
-				srcDigest, srcBytes, err := d.computeNodeSourceDigestWithIndex(pkgNode, pkgPath, spec, goTC, effectiveTags, ovIndex)
-				if err != nil {
-					return fmt.Errorf("dag: digest package %s: %w", pkgPath, err)
-				}
-				srcDigest, err = mixBuildOptionsDigest(srcDigest, cfg)
-				if err != nil {
-					return fmt.Errorf("dag: digest build options %s: %w", pkgPath, err)
-				}
-
-				transDeps := transDepsByPkg[pkgPath]
-				depExportHashes := make([][32]byte, 0, len(transDeps))
-				for _, depPkgPath := range transDeps {
-					if depIdx, ok := idxByPkg[depPkgPath]; ok {
-						if depL1 := l1Results[depIdx]; depL1 != nil {
-							depExportHashes = append(depExportHashes, depL1.exportHash)
-						}
-					}
-				}
-
-				l1Key := computeStage12Key("llgo-l1-v2", srcDigest, depExportHashes)
-				l2Key := mixL2InlineCostKey(computeL2CacheKey(srcDigest, depExportHashes, cfg.TrimPath, pkgNode.PkgPath, pkgNode.Dir), inline.PGOInlineCostLimit(spec, pkgPath))
-
-				depLookup := depExportLookup{
-					knownPaths: transDeps,
-					lookup: func(dp string) ([]byte, bool) {
-						if depIdx, ok := idxByPkg[dp]; ok {
-							if depL1 := l1Results[depIdx]; depL1 != nil {
-								return depL1.ExportData(), true
-							}
-						}
-						return nil, false
-					},
-				}
-				estBytes := max(srcBytes*8, 16<<10)
-				builtL1, builtL2, pkgDiags, s12Timings, compiled, err := d.getOrCompileFrontPkg(
-					runCtx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIndex,
-					pkgNode, pkgPath, srcDigest, l1Key, l2Key, srcBytes, depLookup, localPreParsed, frontSem, estBytes, trace,
-				)
-				localPreParsed = nil
-				diagResults[pkgIdx] = pkgDiags
-				if err != nil {
-					return err
-				}
-				if compiled {
-					cgoNS.Add(s12Timings.cgo.Nanoseconds())
-					parseTypeNS.Add(s12Timings.parseType.Nanoseconds())
-					goirNS.Add(s12Timings.goir.Nanoseconds())
-					compiledStage2.Add(1)
-					frontSpans[pkgIdx] = s12Timings.endSpan
-				}
-				l1Results[pkgIdx] = builtL1
-				l2Results[pkgIdx] = builtL2
-				return nil
-			},
-		}
-	}
-
+	frontRes, err := d.runFrontendDAG(
+		ctx, cfg, spec, goTC, effectiveTags, effectiveOverlay, ovIndex, diskCache, diskWriter,
+		sched, frontSem, topo, pkgPathByID, idxByPkg, transDepsByPkg, entryParsed, trace,
+	)
 	entryParsed = nil
-	if _, err := sched.Run(ctx, stage12Actions); err != nil {
+	if err != nil {
 		return nil, err
 	}
 
-	metrics.StageDurations.CGo = time.Duration(cgoNS.Load())
-	metrics.StageDurations.ParseTypecheck = time.Duration(parseTypeNS.Load())
-	metrics.StageDurations.GoIR = time.Duration(goirNS.Load())
-	metrics.PackagesCompiledStage2 = int(compiledStage2.Load())
+	metrics.StageDurations.CGo = frontRes.cgoDur
+	metrics.StageDurations.ParseTypecheck = frontRes.parseTypeDur
+	metrics.StageDurations.GoIR = frontRes.goirDur
+	metrics.PackagesCompiledStage2 = frontRes.compiledGoIRCt
+	l1Results := frontRes.l1Results
+	l2Results := frontRes.l2Results
+	diagResults := frontRes.diagResults
+	frontSpans := frontRes.frontSpans
 
 	l1ByPkg := make(map[string]*l1Entry, len(topo))
 	l2ByPkg := make(map[string]*l2Entry, len(topo))
@@ -382,6 +294,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	prep := &preparedBuild{
 		spec:             spec,
 		goTC:             goTC,
+		userOverlay:      userOverlay,
 		effectiveOverlay: effectiveOverlay,
 		overlayIndex:     ovIndex,
 		graph:            graph,
@@ -412,13 +325,14 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err != nil {
 		return nil, err
 	}
+	prep.disableDStack = disableDStackForBuild(spec, coroMode)
 	planOpts := ipa.PlanOptions{
 		EntryID:             entryPkgPath,
 		KeepAllSafeStd:      selectSharedStdPkgs(ctx, cfg, prep),
 		PluginHostOpenWorld: cfg.Mode == build.ModePlugin,
-		EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal() && coroMode == coro.ModeStackless,
+		EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal() && coroMode == compiler.CoroStackless,
 		NeedPCLNBackground:  !spec.IsWasm() && !spec.IsBareMetal() && cfg.PCLNMode == build.PCLNExternal && cfg.PCLNLoad == build.PCLNLoadBackground,
-		BuildConfigSalt:     computePlanConfigSalt(spec, cfg.Mode),
+		BuildConfigSalt:     d.compilerKey(computePlanConfigSalt(spec, cfg.Mode)),
 	}
 	planKey := ipa.PlanKey(depDigests, l2ByPkg[entryPkgPath].summaryDigest, planOpts)
 	useMemCache := d.usesDriverMemCache(cfg, diskCache)
@@ -464,15 +378,20 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		if err := runBoundedTasks(ctx, sched.maxWorkers, tasks); err != nil {
 			return nil, err
 		}
-		var ipaErr error
-		facts, ipaErr = ipa.AnalyzeChecked(summaries, planOpts)
-		if ipaErr != nil {
-			return nil, fmt.Errorf("dag: ipa verify: %w", ipaErr)
+		result, err := d.compilerAPI().AnalyzeProgram(ctx, &compiler.AnalyzeRequest{
+			Summaries: summaries, Options: planOpts,
+		})
+		if err != nil {
+			return nil, fmt.Errorf("dag: analyze %s: %w", entryPkgPath, err)
 		}
+		if result == nil || result.Facts == nil {
+			return nil, fmt.Errorf("dag: analyze %s: compiler returned no facts", entryPkgPath)
+		}
+		facts = result.Facts
 		if useMemCache {
 			d.planCache.Put(planKey, facts)
 		}
-		enqueueSaveDiskPlan(diskWriter, diskCache, planKey, facts)
+		enqueueSaveDiskPlan(diskWriter, diskCache, planKey, result)
 	}
 	ipaEnd := time.Now()
 	metrics.StageDurations.IPA = ipaEnd.Sub(ipaStart)
@@ -493,6 +412,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 
 	prep.planOpts = planOpts
 	prep.facts = facts
+	prep.factsEncoding = compiler.NewFactsEncoding(facts)
 	prep.reachableOrder = reachableOrder
 	if err := d.maybePruneRuntimeMemProfile(ctx, cfg, spec, prep, diskCache, effectiveTags, trace); err != nil {
 		return nil, err
@@ -511,132 +431,135 @@ type stage12Timings struct {
 	endSpan   traceSpanRef
 }
 
+type frontExportTransition func(data []byte, hash [32]byte, s1Start time.Time) (nextLane int, s2Start time.Time, s1Ref traceSpanRef, err error)
+
 func (d *Driver) compileStage12Package(
 	ctx context.Context, cfg build.Config, spec *target.Spec, goTC *toolchain.GoToolchain, diskCache *DiskCache, diskWriter *asyncDiskWriter,
 	effectiveOverlay map[string][]byte, ovIdx *overlayIndex, node *packages.GraphNode, pkgPath string,
 	srcDigest, l2Key [32]byte, srcBytes int64, depLookup depExportLookup, preParsed *parsedNodeFiles, trace *traceRecorder, tid int,
 ) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, error) {
-	var pkgDiags []diag.Diagnostic
+	return d.compileStage12PackageWithHook(
+		ctx, cfg, spec, goTC, diskCache, diskWriter, effectiveOverlay, ovIdx,
+		node, pkgPath, srcDigest, l2Key, srcBytes, depLookup, preParsed, trace, tid, nil,
+	)
+}
+
+func (d *Driver) compileStage12PackageWithHook(
+	ctx context.Context, cfg build.Config, spec *target.Spec, goTC *toolchain.GoToolchain, diskCache *DiskCache, diskWriter *asyncDiskWriter,
+	effectiveOverlay map[string][]byte, ovIdx *overlayIndex, node *packages.GraphNode, pkgPath string,
+	srcDigest, l2Key [32]byte, srcBytes int64, depLookup depExportLookup, preParsed *parsedNodeFiles, trace *traceRecorder, tid int,
+	onExport frontExportTransition,
+) (*l1Entry, *l2Entry, []diag.Diagnostic, stage12Timings, error) {
 	var timings stage12Timings
-	s1Start := time.Now()
-	parsed := preParsed
-	if parsed == nil || parsed.node == nil || parsed.node.ID != node.ID || parsed.fset == nil || len(parsed.files) != len(node.GoFiles) {
-		var perr error
-		if parsed, perr = d.parseNodeGoFiles(node, spec, effectiveOverlay); perr != nil {
-			if parsed != nil {
-				pkgDiags = append(pkgDiags, parsed.diags...)
-			}
-			return nil, nil, pkgDiags, timings, perr
+	req := &compiler.CompileRequest{
+		PkgPath:       pkgPath,
+		GoVersion:     node.GoVersion,
+		Target:        spec,
+		Scope:         node.Scope(),
+		Files:         make([]compiler.SourceFile, len(node.GoFiles)),
+		HasAsm:        node.HasPlan9Asm(),
+		AsmGlobalDefs: node.AsmGlobalDefs,
+		MaxInlineCost: compiler.PGOInlineCostLimit(spec, pkgPath),
+		TrimPath:      d.buildNodeTrimPath(cfg.TrimPath, node, goTC),
+	}
+	req.SetDepExportLookup(depLookup.knownPaths, depLookup.lookup)
+	if preParsed != nil && (preParsed.node == nil || preParsed.node.ID != node.ID || preParsed.fset == nil || len(preParsed.files) != len(node.GoFiles)) {
+		preParsed = nil
+	}
+	for i, gf := range node.GoFiles {
+		if preParsed != nil {
+			req.Files[i] = compiler.SourceFile{Name: gf, Data: preParsed.rawSources[gf]}
+			continue
+		}
+		data, err := readSourceBytes(gf, node, effectiveOverlay)
+		if err != nil {
+			return nil, nil, nil, timings, fmt.Errorf("dag: read %s: %w", gf, err)
+		}
+		req.Files[i] = compiler.SourceFile{Name: gf, Data: data}
+	}
+
+	var cgoMeta *cgoPkgMeta
+	var pkgDiags []diag.Diagnostic
+	runCGo := func() error {
+		meta, diags, elapsed, err := d.runStage15CGo(
+			ctx, cfg, goTC, diskCache, node, srcDigest, effectiveOverlay, ovIdx, req, trace, tid,
+		)
+		cgoMeta, timings.cgo = meta, elapsed
+		pkgDiags = append(pkgDiags, diags...)
+		return err
+	}
+	if node.HasImportC() {
+		if err := runCGo(); err != nil {
+			return nil, nil, pkgDiags, timings, err
 		}
 	}
-	pkgDiags = append(pkgDiags, parsed.diags...)
-	fset, parsedFiles, rawSources := parsed.fset, parsed.files, parsed.rawSources
-
-	fset, parsedFiles, cgoMeta, cgoDiags, cgoDur, err := d.runStage15CGo(
-		ctx, cfg, spec, goTC, diskCache, node, pkgPath, srcDigest, fset, parsedFiles, rawSources, trace, tid,
+	// Only an unchanged entry may reuse the specialization pass's parse.
+	// An exec compiler always reparses the effective files in the request.
+	if preParsed != nil && cgoMeta == nil {
+		req.ReuseParsedFiles(preParsed.fset, preParsed.files)
+	}
+	if hook := d.parseHook.Load(); hook != nil {
+		req.SetParseHook(*hook)
+	}
+	var (
+		hookFired bool
+		s1Ref     traceSpanRef
+		s2Start   time.Time
+		s2Lane    = tid
 	)
-	timings.cgo = cgoDur
-	pkgDiags = append(pkgDiags, cgoDiags...)
-	if err != nil {
-		return nil, nil, pkgDiags, timings, err
+	if onExport != nil {
+		s1Start := time.Now()
+		req.SetExportHook(func(data []byte, hash [32]byte) error {
+			nextLane, nextStart, ref, herr := onExport(data, hash, s1Start)
+			if herr != nil {
+				return herr
+			}
+			hookFired, s1Ref, s2Start, s2Lane = true, ref, nextStart, nextLane
+			return nil
+		})
 	}
-
-	astFiles := make([]*ast.File, len(parsedFiles))
-	fileDirs := make([]*directive.FileDirectives, len(parsedFiles))
-	for i, pf := range parsedFiles {
-		astFiles[i] = pf.AST
-		fileDirs[i] = pf.Directives
-	}
-
-	info := &gotypes.Info{
-		Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-		Instances:  make(map[*ast.Ident]gotypes.Instance),
-		Defs:       make(map[*ast.Ident]gotypes.Object),
-		Uses:       make(map[*ast.Ident]gotypes.Object),
-		Implicits:  make(map[ast.Node]gotypes.Object),
-		Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-		Scopes:     make(map[ast.Node]*gotypes.Scope),
-	}
-
-	var fallback gotypes.Importer
-	if cgoMeta != nil {
-		fallback = d.getGorootSourceImporter(spec, goTC, effectiveOverlay, ovIdx.Digest()).newSessionImporter()
-	}
-	tcfg := &types.Config{
-		Target:    spec,
-		GoVersion: node.GoVersion,
-		Scope:     node.Scope(),
-		Importer:  types.ImporterFromExportDataLazy(depLookup.knownPaths, depLookup.lookup, fallback),
-	}
-	embeds, err := readEmbedMap(node, effectiveOverlay)
+	var err error
+	req.Embeds, err = readEmbedMap(node, effectiveOverlay)
 	if err != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: read embeds %s: %w", pkgPath, err)
 	}
-	tpkg, checkErr := tcfg.Check(fset, pkgPath, astFiles, fileDirs, info)
-	if tpkg != nil {
-		pkgDiags = append(pkgDiags, tpkg.Diagnostics()...)
+	out, err := d.compilerAPI().CompilePackage(ctx, req)
+	if out != nil {
+		pkgDiags = append(pkgDiags, out.Diagnostics...)
 	}
-	if checkErr != nil {
-		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: typecheck %s: %w", pkgPath, checkErr)
-	}
-	if changed, _, merr := midway.Rewrite(fset, tpkg.GoPackage(), info, astFiles, spec.GOARCH); merr != nil {
-		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: midway %s: %w", pkgPath, merr)
-	} else if changed {
-		for i, f := range astFiles {
-			fileDirs[i] = directive.ParseFile(fset, f, spec.GOOS, spec.GOARCH, node.Scope())
-		}
-		info = &gotypes.Info{
-			Types:      make(map[ast.Expr]gotypes.TypeAndValue),
-			Instances:  make(map[*ast.Ident]gotypes.Instance),
-			Defs:       make(map[*ast.Ident]gotypes.Object),
-			Uses:       make(map[*ast.Ident]gotypes.Object),
-			Implicits:  make(map[ast.Node]gotypes.Object),
-			Selections: make(map[*ast.SelectorExpr]*gotypes.Selection),
-			Scopes:     make(map[ast.Node]*gotypes.Scope),
-		}
-		tpkg, checkErr = tcfg.Check(fset, pkgPath, astFiles, fileDirs, info)
-		if tpkg != nil {
-			pkgDiags = append(pkgDiags, tpkg.Diagnostics()...)
-		}
-		if checkErr != nil {
-			return nil, nil, pkgDiags, timings, fmt.Errorf("dag: midway re-typecheck %s: %w", pkgPath, checkErr)
-		}
-	}
-	s1End := time.Now()
-	timings.parseType = s1End.Sub(s1Start)
-	if trace != nil {
-		trace.recordSpan("stage1:"+pkgPath, "stage1", tid, s1Start, s1End, map[string]any{"pkg": pkgPath})
-	}
-
-	var asmSigs map[string]plan9asm.FuncSig
-	var asmGoAsmH string
-	var asmSymAliases map[string]string
-	if len(node.AsmFiles) > 0 {
-		asmSigs = plan9asm.ExtractSigs(pkgPath, astFiles, fileDirs, info, spec)
-		asmGoAsmH = plan9asm.GenerateGoAsmHeader(tpkg)
-		asmSymAliases = plan9asm.ExtractSymAliases(fileDirs)
-	}
-
-	l1 := &l1Entry{exportData: tpkg.ExportData(), exportHash: tpkg.ExportHash(), goVersion: node.GoVersion}
-
-	// Stage 2: Canonical GoIR (100% -ldflags -X free).
-	s2Start := time.Now()
-	gpkg, err := goir.BuildPackage(goir.BuildConfig{
-		Dirs:          fileDirs,
-		GOOS:          spec.GOOS,
-		GOARCH:        spec.GOARCH,
-		Scope:         node.Scope(),
-		GoWordSize:    spec.WordSize(),
-		PhysAddrSize:  spec.PtrSize(),
-		EmbedFiles:    embeds,
-		AsmGlobalDefs: node.AsmGlobalDefs,
-		MaxInlineCost: inline.PGOInlineCostLimit(spec, pkgPath),
-		TrimPath:      d.buildNodeTrimPath(cfg.TrimPath, node, goTC),
-	}, tpkg, fset, astFiles, info)
 	if err != nil {
-		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: goir %s: %w", pkgPath, err)
+		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: %w", err)
 	}
-	rawSum := buildPackageRawSummary(gpkg, pkgPath, node, effectiveOverlay, asmSymAliases)
+	if out == nil || out.Package == nil {
+		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: compile %s: compiler returned an incomplete package", pkgPath)
+	}
+	// Without import "C" only linker metadata is needed. Rely on validated
+	// directives from the frontend instead of scanning every source again.
+	if !node.HasImportC() && out.HasCgoLDFlag {
+		tid = s2Lane
+		if err := runCGo(); err != nil {
+			return nil, nil, pkgDiags, timings, err
+		}
+	}
+	timings.parseType, timings.goir = out.ParseTypeTime, out.GoIRTime
+	if trace != nil {
+		if hookFired {
+			timings.endSpan = trace.recordSpan("stage2:"+pkgPath, "stage2", s2Lane, s2Start, s2Start.Add(out.GoIRTime), map[string]any{"pkg": pkgPath})
+			trace.recordFlow(s1Ref, timings.endSpan)
+		} else {
+			s2Start := out.Start.Add(out.ParseTypeTime)
+			trace.recordSpan("stage1:"+pkgPath, "stage1", tid, out.Start, s2Start, map[string]any{"pkg": pkgPath})
+			timings.endSpan = trace.recordSpan("stage2:"+pkgPath, "stage2", tid, s2Start, s2Start.Add(out.GoIRTime), map[string]any{"pkg": pkgPath})
+		}
+	}
+	l1 := &l1Entry{
+		exportData: out.ExportData,
+		exportHash: out.ExportHash,
+		goVersion:  node.GoVersion,
+	}
+
+	gpkg := out.Package
+	rawSum := buildPackageRawSummary(gpkg, pkgPath, node, effectiveOverlay, out.AsmSymAliases)
 	if rawSum == nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: missing raw summary %s", pkgPath)
 	}
@@ -645,30 +568,26 @@ func (d *Driver) compileStage12Package(
 	if err != nil {
 		return nil, nil, pkgDiags, timings, fmt.Errorf("dag: encode raw summary %s: %w", pkgPath, err)
 	}
-	s2End := time.Now()
-	timings.goir = s2End.Sub(s2Start)
-	if trace != nil {
-		timings.endSpan = trace.recordSpan("stage2:"+pkgPath, "stage2", tid, s2Start, s2End, map[string]any{"pkg": pkgPath})
-	}
 
 	l2 := &l2Entry{
-		pkgPath:       pkgPath,
-		srcDigest:     srcDigest,
-		l2Key:         l2Key,
-		srcBytes:      srcBytes,
-		pkg:           gpkg,
-		rawSummary:    rawSum,
-		summaryDigest: sumDigest,
-		hasPkgInit:    gpkg.Func(pkgPath + ".init").IsDefined(),
-		definesMain:   gpkg.Func("main").IsDefined(),
-		hasGCRoots:    lower.HasGlobalGCRoots(gpkg),
-		hasTypelinks:  lower.HasTypelinks(gpkg),
-		goVersion:     node.GoVersion,
-		cgoMeta:       cgoMeta,
-		hasAsm:        len(node.AsmFiles) > 0,
-		asmSigs:       asmSigs,
-		asmGoAsmH:     asmGoAsmH,
-		asmSymAliases: asmSymAliases,
+		pkgPath:         pkgPath,
+		srcDigest:       srcDigest,
+		l2Key:           l2Key,
+		srcBytes:        srcBytes,
+		codegenWorkCost: estimateGoIRCodegenCost(gpkg),
+		pkg:             gpkg,
+		rawSummary:      rawSum,
+		summaryDigest:   sumDigest,
+		hasPkgInit:      gpkg.Func(pkgPath + ".init").IsDefined(),
+		definesMain:     gpkg.Func("main").IsDefined(),
+		hasGCRoots:      out.HasGCRoots,
+		hasTypelinks:    out.HasTypelinks,
+		goVersion:       node.GoVersion,
+		cgoMeta:         cgoMeta,
+		hasAsm:          len(node.AsmFiles) > 0,
+		asmSigs:         out.AsmSigs,
+		asmGoAsmH:       out.AsmGoAsmH,
+		asmSymAliases:   out.AsmSymAliases,
 	}
 	if saveDiskL2Summary(diskCache, l2Key, rawSumBytes) {
 		l2.summarySaved.Store(true)

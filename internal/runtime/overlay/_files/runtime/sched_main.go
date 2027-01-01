@@ -587,6 +587,9 @@ func rtRunMain(mainFn unsafe.Pointer) {
 		rtSchedStatIncFutexWake()
 	}
 	osFutexWake(&rtMainExited, 0x7fffffff)
+	if rtDSimOn {
+		dsimBeforeExit(0)
+	}
 	rtEnsurePForGo(mp)
 }
 

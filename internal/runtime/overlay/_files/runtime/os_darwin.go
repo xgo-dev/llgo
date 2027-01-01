@@ -196,6 +196,11 @@ func osScavengePages(p unsafe.Pointer, size uintptr) {
 
 //go:nosplit
 func osNanotime() int64 {
+	if rtDSimOn {
+		if ns, ok := dsimNanotime(); ok {
+			return ns
+		}
+	}
 	return int64(darwinClockGettimeNsec(darwinClockUptimeRaw))
 }
 
@@ -217,12 +222,22 @@ func osSignalNanotime() int64 {
 
 //go:nosplit
 func osWalltimeNs() int64 {
+	if rtDSimOn {
+		if ns, ok := dsimWalltimeNs(); ok {
+			return ns
+		}
+	}
 	var ts darwinTimespec
 	darwinClockGettime(darwinClockRealtime, &ts)
 	return ts.sec*1_000_000_000 + ts.nsec
 }
 
 func osGetRandom(dst *byte, n uintptr) {
+	if rtDSimOn {
+		if dsimGetRandom(dst, n) {
+			return
+		}
+	}
 	var off uintptr
 	for off < n {
 		chunk := n - off
@@ -241,6 +256,11 @@ func osSleepNs(ns int64) {
 	if ns <= 0 {
 		return
 	}
+	if rtDSimOn {
+		if dsimSleepNs(ns) {
+			return
+		}
+	}
 	var ts darwinTimespec
 	ts.sec = ns / 1_000_000_000
 	ts.nsec = ns % 1_000_000_000
@@ -249,6 +269,11 @@ func osSleepNs(ns int64) {
 
 //go:nosplit
 func osYield() {
+	if rtDSimOn {
+		if dsimYield() {
+			return
+		}
+	}
 	// Match upstream Go's darwin osyield: XNU sched_yield (swtch_pri)
 	// depresses the calling thread's priority for 10ms, starving yielding
 	// threads under contention. A 1us nanosleep yields cleanly without
@@ -260,7 +285,14 @@ func osYield() {
 
 //go:nosplit
 //go:norace
-func osExit(code int32) { darwinExit(code) }
+func osExit(code int32) {
+	if rtDSimOn {
+		if code != 0 && dsimActive() {
+			dsimFail("runtime exited with non-zero status", uint64(uint32(code)), 0)
+		}
+	}
+	darwinExit(code)
+}
 
 //go:nosplit
 func osFcntl(fd, cmd, arg int32) (int32, int32) {
@@ -293,6 +325,11 @@ func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 	if addr == nil || timeoutNs == 0 {
 		return
 	}
+	if rtDSimOn {
+		if dsimFutexWait(addr, val, timeoutNs) {
+			return
+		}
+	}
 	var timeoutUS uint32
 	if timeoutNs > 0 {
 		us := uint64(timeoutNs+999) / 1000
@@ -311,6 +348,11 @@ func osFutexWait(addr *uint32, val uint32, timeoutNs int64) {
 func osFutexWake(addr *uint32, count int32) {
 	if addr == nil || count <= 0 {
 		return
+	}
+	if rtDSimOn {
+		if dsimFutexWake(addr, count) {
+			return
+		}
 	}
 	op := darwinULCompareAndWait | darwinULFNoErrno
 	if count > 64 {

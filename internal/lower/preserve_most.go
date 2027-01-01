@@ -5,9 +5,36 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
+
+func runtimeDeclAttrs(sym string, spec *target.Spec) (lir.FuncAttr, bool) {
+	a := rtcontract.Lookup(sym)
+	var attr lir.FuncAttr
+	switch {
+	case a.Has(rtcontract.AttrNoReturn):
+		attr = lir.AttrCold
+		if targetHasNoReturnTrap(spec) {
+			attr |= lir.AttrNoReturn
+		}
+	case a.Has(rtcontract.AttrCold):
+		attr = lir.AttrCold
+		if a.Has(rtcontract.AttrNoPanic) {
+			attr |= lir.AttrNoUnwind
+		}
+	case a.Has(rtcontract.AttrReadOnly):
+		attr = lir.AttrReadOnly | lir.AttrNoUnwind
+	}
+	if a.Has(rtcontract.AttrRetNonNull) {
+		attr |= lir.AttrRetNonNull
+		if a.Has(rtcontract.AttrNoPanic) {
+			attr |= lir.AttrNoUnwind
+		}
+	}
+	return attr, attr != 0
+}
 
 // TargetSupportsPreserveMostCC reports whether spec supports LLVM's
 // preserve_mostcc calling convention alongside swiftself TLS.
@@ -226,6 +253,10 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 		attr := lir.AttrCold | lir.AttrNoInline
 		if pt.target.noUnwind {
 			attr |= lir.AttrNoUnwind
+		}
+		if len(pt.pmSig.Results) == 1 && cgu.Type(pt.pmSig.Results[0]).Kind() == lir.PhysPtr &&
+			rtcontract.Lookup(pt.target.targetSym).Has(rtcontract.AttrRetNonNull) {
+			attr |= lir.AttrRetNonNull
 		}
 		thunk := cgu.AddFunc(lir.FuncSpec{
 			Sym:     pt.target.thunkSym,

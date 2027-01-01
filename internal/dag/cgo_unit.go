@@ -1,22 +1,22 @@
 package dag
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"go/ast"
+	goparser "go/parser"
 	"go/token"
 	gotypes "go/types"
-	"io"
 	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +26,7 @@ import (
 	"github.com/xgo-dev/llgo/diag"
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/cgo"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/parser"
 	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
@@ -80,35 +81,57 @@ func loadCachedCgoCXXFlags(dc *DiskCache, cgoHash [32]byte) []string {
 	return flags
 }
 
+// runStage15CGo materializes CGo rewrites as ordinary compiler inputs.
+// Packages with only linker directives require no rewriting and can run
+// this step after the frontend has identified those directives.
 func (d *Driver) runStage15CGo(
 	ctx context.Context,
 	cfg build.Config,
-	spec *target.Spec,
 	goTC *toolchain.GoToolchain,
 	diskCache *DiskCache,
 	node *packages.GraphNode,
-	pkgPath string,
 	srcDigest [32]byte,
-	fset *token.FileSet,
-	parsedFiles []*parser.ParsedFile,
-	rawSources map[string][]byte,
+	effectiveOverlay map[string][]byte,
+	ovIdx *overlayIndex,
+	req *compiler.CompileRequest,
 	trace *traceRecorder,
 	tid int,
-) (*token.FileSet, []*parser.ParsedFile, *cgoPkgMeta, []diag.Diagnostic, time.Duration, error) {
+) (*cgoPkgMeta, []diag.Diagnostic, time.Duration, error) {
+	cgoStart := time.Now()
+	var diags []diag.Diagnostic
+	spec, pkgPath := req.Target, req.PkgPath
+	fset := token.NewFileSet()
+	parsedFiles := make([]*parser.ParsedFile, len(req.Files))
+	rawSources := make(map[string][]byte, len(req.Files))
+	for i, src := range req.Files {
+		data := src.Contents()
+		pf, err := parser.ParseFile(fset, src.Name, data, spec.GOOS, spec.GOARCH, req.Scope)
+		diags = append(diags, pf.Diagnostics()...)
+		if err != nil {
+			return nil, diags, 0, fmt.Errorf("dag: parse %s: %w", src.Name, err)
+		}
+		parsedFiles[i] = pf
+		rawSources[src.Name] = data
+	}
+	// Rewriting removes the preamble, so report directive errors here.
+	// On success only the frontend reports non-fatal parse diagnostics.
+	for _, item := range diags {
+		if item.IsError() {
+			return nil, diags, 0, fmt.Errorf("dag: parse %s: %s", pkgPath, item.Error())
+		}
+	}
+	diags = nil
 	cgoMode := cgo.Classify(parsedFiles)
 	if cgoMode == cgo.ModeNone {
-		return fset, parsedFiles, nil, nil, 0, nil
+		return nil, nil, 0, nil
 	}
-
-	var diags []diag.Diagnostic
-	cgoStart := time.Now()
 	cacheDir := ""
 	if diskCache != nil {
 		cacheDir = diskCache.Dir()
 	}
 	nativeTC, err := d.resolveNativeToolchain(cfg, spec, cacheDir)
 	if err != nil {
-		return fset, parsedFiles, nil, diags, 0, fmt.Errorf("dag: resolve native toolchain for cgo %s: %w", pkgPath, err)
+		return nil, diags, 0, fmt.Errorf("dag: resolve native toolchain for cgo %s: %w", pkgPath, err)
 	}
 	tcSet := &toolchain.Set{Go: goTC, Native: nativeTC}
 	cgoRes, cgoErr := cgo.Process(ctx, parsedFiles, cgo.Options{
@@ -125,42 +148,32 @@ func (d *Driver) runStage15CGo(
 		diags = append(diags, cgoRes.Diagnostics...)
 	}
 	if cgoErr != nil {
-		return fset, parsedFiles, nil, diags, 0, fmt.Errorf("dag: stage 1.5 cgo %s: %w", pkgPath, cgoErr)
+		return nil, diags, 0, fmt.Errorf("dag: stage 1.5 cgo %s: %w", pkgPath, cgoErr)
 	}
 	for _, dItem := range cgoRes.Diagnostics {
 		if dItem.IsError() {
-			return fset, parsedFiles, nil, diags, 0, fmt.Errorf("dag: stage 1.5 cgo %s: %s", pkgPath, dItem.Error())
+			return nil, diags, 0, fmt.Errorf("dag: stage 1.5 cgo %s: %s", pkgPath, dItem.Error())
 		}
 	}
 
 	for _, rf := range cgoRes.RewrittenFiles {
 		rawSources[rf.Filename] = rf.Content
 	}
-	newFset := token.NewFileSet()
-	rewrittenParsed := make([]*parser.ParsedFile, 0, len(node.GoFiles)+1)
-	for _, gf := range node.GoFiles {
-		pf, parseErr := parser.ParseFile(newFset, gf, rawSources[gf], spec.GOOS, spec.GOARCH, node.Scope())
-		if pf != nil {
-			diags = append(diags, pf.Diagnostics()...)
-		}
-		if parseErr != nil {
-			return newFset, nil, nil, diags, 0, fmt.Errorf("dag: reparse cgo %s: %w", gf, parseErr)
-		}
-		rewrittenParsed = append(rewrittenParsed, pf)
+	for i := range req.Files {
+		req.Files[i].Data = rawSources[req.Files[i].Name]
 	}
-	if cgoRes.GeneratedGoFile != nil && len(cgoRes.GeneratedGoFile.Content) > 0 {
-		genPath := cgoRes.GeneratedGoFile.Filename
+	if gen := cgoRes.GeneratedGoFile; gen != nil && len(gen.Content) > 0 {
+		genPath := gen.Filename
 		if node.Dir != "" && !filepath.IsAbs(genPath) {
 			genPath = filepath.Join(node.Dir, genPath)
 		}
-		pf, parseErr := parser.ParseFile(newFset, genPath, cgoRes.GeneratedGoFile.Content, spec.GOOS, spec.GOARCH, node.Scope())
-		if pf != nil {
-			diags = append(diags, pf.Diagnostics()...)
+		req.Files = append(req.Files, compiler.SourceFile{Name: genPath, Data: gen.Content})
+	}
+	if len(cgoRes.RewrittenFiles) > 0 || cgoRes.GeneratedGoFile != nil {
+		imp := d.getGorootSourceImporter(spec, goTC, effectiveOverlay, ovIdx.Digest())
+		if err := imp.addCGoImports(req, parsedFiles, cgoRes); err != nil {
+			return nil, diags, 0, fmt.Errorf("dag: generated CGo imports %s: %w", pkgPath, err)
 		}
-		if parseErr != nil {
-			return newFset, nil, nil, diags, 0, fmt.Errorf("dag: parse generated cgo file %s: %w", genPath, parseErr)
-		}
-		rewrittenParsed = append(rewrittenParsed, pf)
 	}
 
 	meta := &cgoPkgMeta{
@@ -199,7 +212,7 @@ func (d *Driver) runStage15CGo(
 			"mode": cgoMode.String(),
 		})
 	}
-	return newFset, rewrittenParsed, meta, diags, dur, nil
+	return meta, diags, dur, nil
 }
 
 type pkgDirHeaderProbe struct {
@@ -282,6 +295,62 @@ func (d *Driver) getGorootSourceImporter(
 	d.gorootImps[key] = imp
 	d.gorootImpMu.Unlock()
 	return imp
+}
+
+// addCGoImports scans both kinds of Stage 1.5 output. Skip pre-existing
+// imports by their source spelling: vendoring can change the graph path.
+func (g *gorootSourceImporter) addCGoImports(req *compiler.CompileRequest, files []*parser.ParsedFile, res *cgo.Result) error {
+	original := make(map[string]bool)
+	for _, pf := range files {
+		for _, spec := range pf.AST.Imports {
+			path, err := strconv.Unquote(spec.Path.Value)
+			if err != nil {
+				return err
+			}
+			original[path] = true
+		}
+	}
+	for _, rf := range res.RewrittenFiles {
+		if err := g.addGeneratedImports(req, rf.Filename, rf.Content, original); err != nil {
+			return err
+		}
+	}
+	if gen := res.GeneratedGoFile; gen != nil && len(gen.Content) > 0 {
+		return g.addGeneratedImports(req, gen.Filename, gen.Content, original)
+	}
+	return nil
+}
+
+// addGeneratedImports supplies the transitive exports of synthetic imports
+// (e.g. structs.HostLayout) introduced after the source graph was resolved.
+// Keep the original graph exports authoritative for shared dependencies.
+func (g *gorootSourceImporter) addGeneratedImports(req *compiler.CompileRequest, name string, data []byte, original map[string]bool) error {
+	file, err := goparser.ParseFile(token.NewFileSet(), name, data, goparser.ImportsOnly)
+	if err != nil {
+		return err
+	}
+	for _, spec := range file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			return err
+		}
+		if path == "unsafe" || original[path] || req.HasDepExport(path) {
+			continue
+		}
+		exports, deps, err := g.ensureExports(path)
+		if err != nil {
+			return err
+		}
+		if req.DepExports == nil {
+			req.DepExports = make(map[string][]byte, len(deps))
+		}
+		for _, dep := range deps {
+			if !req.HasDepExport(dep) {
+				req.DepExports[dep] = exports[dep]
+			}
+		}
+	}
+	return nil
 }
 
 func (g *gorootSourceImporter) ensureExports(path string) (map[string][]byte, []string, error) {
@@ -441,107 +510,6 @@ func (s *gorootSessionImporter) Import(path string) (*gotypes.Package, error) {
 		return nil, fmt.Errorf("dag: GOROOT package %q not found", path)
 	}
 	return p, nil
-}
-
-func (d *Driver) getOrBuildCgoPreambleObject(
-	ctx context.Context,
-	diskCache *DiskCache,
-	spec *target.Spec,
-	native *toolchain.NativeToolchain,
-	pkgPath string,
-	cm *cgoPkgMeta,
-	trimPath bool,
-	disableShrinkWrap bool,
-	forceNoLTO bool,
-) (ArtifactRef, error) {
-	return d.getOrBuildCgoPreambleObjectNamed(ctx, diskCache, spec, native, pkgPath, cm, "cgo_preamble.c", trimPath, disableShrinkWrap, forceNoLTO)
-}
-
-func (d *Driver) getOrBuildCgoPreambleObjectNamed(
-	ctx context.Context,
-	diskCache *DiskCache,
-	spec *target.Spec,
-	native *toolchain.NativeToolchain,
-	pkgPath string,
-	cm *cgoPkgMeta,
-	unitName string,
-	trimPath bool,
-	disableShrinkWrap bool,
-	forceNoLTO bool,
-) (ArtifactRef, error) {
-	clangPath, err := d.resolveClangPath(native)
-	if err != nil {
-		return ArtifactRef{}, err
-	}
-
-	key := mixNativeShrinkWrapAndNoLTO(computeCgoPreambleCacheKey(clangPath, spec, native, pkgPath, cm, trimPath), disableShrinkWrap, forceNoLTO)
-	if unitName != "" && unitName != "cgo_preamble.c" {
-		key = deriveDiskKey("llgo-cgo-preamble-unit:"+unitName, key)
-	}
-
-	if diskCache == nil {
-		diskCache = d.diskCache
-	}
-	ref, _, err := diskCache.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
-		extra := make([]string, 0, len(cm.cppFlags)+len(cm.cFlags)+10)
-		extra = append(extra, "-I", workDir)
-		if cm.pkgDir != "" {
-			extra = append(extra, "-I", cm.pkgDir)
-		}
-		extra = append(extra, d.clangFilePrefixMapFlags(trimPath, pkgPath, workDir, cm.pkgDir)...)
-		if len(cm.exportHeader) > 0 {
-			if err := os.WriteFile(filepath.Join(workDir, "_cgo_export.h"), cm.exportHeader, 0o644); err != nil {
-				return fmt.Errorf("dag: write _cgo_export.h: %w", err)
-			}
-		}
-		extra = append(extra, cm.cppFlags...)
-		extra = append(extra, cm.cFlags...)
-		extra = append(extra, nativeDisableShrinkWrapFlags(unitName, disableShrinkWrap, forceNoLTO)...)
-		return compileCgoSourceToObjectNamed(ctx, clangPath, spec, native, unitName, cm.companionC, extra, workDir, out)
-	})
-	return ref, err
-}
-
-func compileCgoSourceToObjectNamed(
-	ctx context.Context,
-	clangPath string,
-	spec *target.Spec,
-	native *toolchain.NativeToolchain,
-	unitName string,
-	cSource []byte,
-	extraFlags []string,
-	workDir string,
-	out io.Writer,
-) error {
-	if unitName == "" {
-		unitName = "cgo_preamble.c"
-	}
-	srcPath := filepath.Join(workDir, unitName)
-	objPath := filepath.Join(workDir, strings.TrimSuffix(unitName, ".c")+".o")
-	if err := os.WriteFile(srcPath, cSource, 0o644); err != nil {
-		return fmt.Errorf("dag: write cgo C preamble: %w", err)
-	}
-	args := buildCgoPreambleClangArgs(spec, native, srcPath, objPath, extraFlags)
-
-	cmd := exec.CommandContext(ctx, clangPath, args...)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Run(); err != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg != "" {
-			return fmt.Errorf("dag: compile cgo preamble (%s) failed: %w\n%s", clangPath, err, msg)
-		}
-		return fmt.Errorf("dag: compile cgo preamble (%s) failed: %w", clangPath, err)
-	}
-	f, err := os.Open(objPath)
-	if err != nil {
-		return fmt.Errorf("dag: open compiled cgo object: %w", err)
-	}
-	defer f.Close()
-	if _, err := io.Copy(out, f); err != nil {
-		return fmt.Errorf("dag: stream compiled cgo object: %w", err)
-	}
-	return nil
 }
 
 func splitCgoLDFlags(flags []string) (frameworks, libDirs, libs, extra []string) {

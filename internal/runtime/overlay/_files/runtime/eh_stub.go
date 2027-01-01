@@ -390,6 +390,9 @@ func ehScanRoots() {
 	for e := ehInFlight; e != nil; e = e.prevInFlight {
 		ehScanPanicPtr(unsafe.Pointer(e))
 	}
+	for e := ehFreeEx; e != nil; e = e.prevInFlight {
+		gcShade(unsafe.Pointer(e))
+	}
 }
 
 //go:noinline

@@ -41,6 +41,7 @@ TSAN_PKGS=(
   ./std/sync
   ./std/runtime
   ./go/sched
+  ./go/concurrency
   ./go/multicore
 )
 
@@ -115,9 +116,22 @@ for pkg in "${TSAN_PKGS[@]}"; do
   T0="$(date +%s)"
   LOG_FILE="$TMP_WORK/pkg_${PKG_IDX}.log"
   PKG_IDX=$((PKG_IDX + 1))
-  TEST_CMD=("$LLGO_ABS" test -race -v -count=1 -timeout 4m -cache-dir="$CACHE_ABS" "$pkg")
+  PKG_TIMEOUT="4m"
+  OUTER_TIMEOUT="5m"
+  EXTRA_ARGS=(-count=1)
+  case "$pkg" in
+    ./go/concurrency)
+      PKG_TIMEOUT="6m"
+      OUTER_TIMEOUT="8m"
+      EXTRA_ARGS=(-cpu=1,4 -count=2)
+      ;;
+    ./go/sched)
+      EXTRA_ARGS=(-cpu=1,4 -count=1)
+      ;;
+  esac
+  TEST_CMD=("$LLGO_ABS" test -race -v -timeout "$PKG_TIMEOUT" -cache-dir="$CACHE_ABS" "${EXTRA_ARGS[@]}" "$pkg")
   if command -v timeout >/dev/null 2>&1; then
-    TEST_CMD=(timeout --signal=ABRT --kill-after=15s 5m "${TEST_CMD[@]}")
+    TEST_CMD=(timeout --signal=ABRT --kill-after=15s "$OUTER_TIMEOUT" "${TEST_CMD[@]}")
   fi
   echo "==> [compat-tsan] Running llgo test -race: ${pkg}"
   set +e

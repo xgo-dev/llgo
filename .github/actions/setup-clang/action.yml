@@ -135,12 +135,12 @@ runs:
         sdkroot="$(xcrun --show-sdk-path)"
         echo "SDKROOT=${sdkroot}" >> "$GITHUB_ENV"
 
-    - name: Cache Windows LLVM 23 archive
+    - name: Cache Windows LLVM 23 toolchain
       if: runner.os == 'Windows'
       uses: actions/cache@v4
       with:
-        path: ${{ runner.tool_cache }}\llgo-llvm-archives\${{ runner.arch == 'ARM64' && format('clang+llvm-{0}-aarch64-pc-windows-msvc.tar.xz', inputs.windows-llvm-version) || format('clang+llvm-{0}-x86_64-pc-windows-msvc.tar.xz', inputs.windows-llvm-version) }}
-        key: llgo-llvm-${{ inputs.windows-llvm-version }}-${{ runner.arch }}-16af0591-fa5a25df-v1
+        path: ${{ runner.tool_cache }}\llgo-llvm\clang+llvm-${{ inputs.windows-llvm-version }}-${{ runner.arch == 'ARM64' && 'aarch64' || 'x86_64' }}-pc-windows-msvc
+        key: llgo-llvm-slim-${{ inputs.windows-llvm-version }}-${{ runner.arch }}-16af0591-fa5a25df-v2
 
     - name: Install LLVM 23 on Windows
       if: runner.os == 'Windows'
@@ -160,18 +160,20 @@ runs:
           ""
         }
         $archiveName = "clang+llvm-$env:LLVM_VERSION-$hostArch-pc-windows-msvc.tar.xz"
-        $archiveParent = Join-Path $env:RUNNER_TOOL_CACHE "llgo-llvm-archives"
-        $archive = Join-Path $archiveParent $archiveName
         $installRoot = Join-Path $env:RUNNER_TOOL_CACHE "llgo-llvm\clang+llvm-$env:LLVM_VERSION-$hostArch-pc-windows-msvc"
         if (-not (Test-Path -LiteralPath (Join-Path $installRoot "bin\clang.exe"))) {
-          New-Item -ItemType Directory -Force $archiveParent | Out-Null
-          if (-not (Test-Path -LiteralPath $archive)) {
-            $urlAsset = $archiveName.Replace("+", "%2B")
-            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$urlAsset"
-            & curl.exe --fail --location --retry 5 --retry-all-errors --output $archive $url
-            if ($LASTEXITCODE -ne 0) {
-              throw "Downloading LLVM $env:LLVM_VERSION failed with exit code $LASTEXITCODE"
-            }
+          $extractParent = Join-Path $env:RUNNER_TEMP "llgo-llvm-extract"
+          $installParent = Split-Path -Parent $installRoot
+          if (Test-Path -LiteralPath $extractParent) {
+            Remove-Item -LiteralPath $extractParent -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force $extractParent, $installParent | Out-Null
+          $archive = Join-Path $extractParent $archiveName
+          $urlAsset = $archiveName.Replace("+", "%2B")
+          $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$urlAsset"
+          & curl.exe --fail --location --retry 5 --retry-all-errors --output $archive $url
+          if ($LASTEXITCODE -ne 0) {
+            throw "Downloading LLVM $env:LLVM_VERSION failed with exit code $LASTEXITCODE"
           }
           if ($expectedSha256 -ne "") {
             $actual = (Get-FileHash -Algorithm SHA256 $archive).Hash
@@ -179,18 +181,13 @@ runs:
               throw "LLVM archive SHA-256 mismatch: got $actual, want $expectedSha256"
             }
           }
-          $extractParent = Join-Path $env:RUNNER_TEMP "llgo-llvm-extract"
-          $installParent = Split-Path -Parent $installRoot
-          if (Test-Path -LiteralPath $extractParent) {
-            Remove-Item -LiteralPath $extractParent -Recurse -Force
-          }
-          New-Item -ItemType Directory -Force $extractParent, $installParent | Out-Null
           $sevenZip = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
           if (-not (Test-Path -LiteralPath $sevenZip)) {
             throw "7-Zip not found at $sevenZip"
           }
           & $sevenZip x -y "-o$extractParent" $archive | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "Decompressing LLVM xz failed" }
+          Remove-Item -LiteralPath $archive -Force
           $tar = Get-ChildItem -LiteralPath $extractParent -Filter "*.tar" | Select-Object -First 1
           if (-not $tar) { throw "Missing tar stream in LLVM archive" }
           & $sevenZip x -y "-o$extractParent" $tar.FullName | Out-Null
@@ -199,10 +196,43 @@ runs:
             Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName "bin\clang.exe") } |
             Select-Object -First 1
           if (-not $extractedRoot) { throw "clang.exe not found in extracted LLVM archive" }
+
+          # Stage only the compiler, linker, binutils, and Clang resource headers/libs
+          # needed by LLGo so actions/cache restores an extracted slim toolchain in ~10s
+          # instead of re-extracting the 2.5 GB full LLVM archive on every Windows job.
+          $slimRoot = Join-Path $extractParent "slim"
+          $slimBin = Join-Path $slimRoot "bin"
+          $slimLib = Join-Path $slimRoot "lib"
+          New-Item -ItemType Directory -Force $slimBin, $slimLib | Out-Null
+          $keepBins = @(
+            "clang.exe", "clang++.exe", "clang-cl.exe",
+            "lld.exe", "lld-link.exe", "ld.lld.exe", "ld64.lld.exe", "wasm-ld.exe",
+            "llvm-ar.exe", "llvm-lib.exe", "llvm-ranlib.exe", "llvm-dlltool.exe",
+            "llvm-nm.exe", "llvm-objcopy.exe", "llvm-strip.exe", "llvm-objdump.exe",
+            "llvm-readobj.exe", "llvm-readelf.exe", "llvm-dwarfdump.exe", "llvm-symbolizer.exe",
+            "llvm-profdata.exe", "llvm-cov.exe", "llvm-as.exe", "llvm-dis.exe",
+            "llvm-extract.exe", "llvm-config.exe", "llc.exe", "opt.exe"
+          )
+          $srcBin = Join-Path $extractedRoot.FullName "bin"
+          foreach ($name in $keepBins) {
+            $src = Join-Path $srcBin $name
+            if (Test-Path -LiteralPath $src) {
+              Move-Item -LiteralPath $src -Destination (Join-Path $slimBin $name)
+            }
+          }
+          Get-ChildItem -LiteralPath $srcBin -Filter "*.dll" -File |
+            Where-Object { $_.Name -notin @("libclang.dll", "liblldb.dll") } |
+            ForEach-Object {
+              Move-Item -LiteralPath $_.FullName -Destination (Join-Path $slimBin $_.Name)
+            }
+          $srcClangLib = Join-Path $extractedRoot.FullName "lib\clang"
+          if (Test-Path -LiteralPath $srcClangLib) {
+            Move-Item -LiteralPath $srcClangLib -Destination (Join-Path $slimLib "clang")
+          }
           if (Test-Path -LiteralPath $installRoot) {
             Remove-Item -LiteralPath $installRoot -Recurse -Force
           }
-          Move-Item -LiteralPath $extractedRoot.FullName -Destination $installRoot
+          Move-Item -LiteralPath $slimRoot -Destination $installRoot
           Remove-Item -LiteralPath $extractParent -Recurse -Force
         }
         $llvmBin = Join-Path $installRoot "bin"
@@ -225,6 +255,9 @@ runs:
           ld.lld --version
         elif command -v lld-link >/dev/null 2>&1; then
           lld-link --version
+        fi
+        if [[ "${RUNNER_OS:-}" == "Windows" ]]; then
+          llvm-config --version
         fi
         key="$(printf '%s' "$raw" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/^-//; s/-$//' | cut -c1-48)"
         echo "clang-version=${key:-clang-${LLVM_MAJOR}}" >> "$GITHUB_OUTPUT"

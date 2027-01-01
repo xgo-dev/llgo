@@ -10,6 +10,23 @@ import (
 
 var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 4}
 
+// irTables describes a projection of the package arenas. Cross-package
+// exports keep signatures for all definitions, selected bodies, and the
+// types, symbols and files they reference. Complete snapshots preserve
+// arena IDs, including symbol zero. Both formats leave TypeMem (ID 0) implicit.
+type irTables struct {
+	types, typeRemap []TypeID
+	symbols, files   []string
+	funcs            []encodedFunc
+	remapLoc         func(SrcLoc) SrcLoc
+	symMap           map[string]SymID
+}
+
+type encodedFunc struct {
+	rec      *funcData
+	withBody bool
+}
+
 // EncodeExportedBodies encodes a compact, self-contained binary snapshot of
 // pkg's cross-package optimization surface: full SSA bodies for symbols in
 // inlineSyms (typically RawSummary InlineCandidate functions) plus
@@ -77,17 +94,13 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 		return SrcLoc{FileIdx: internFile(loc.FileIdx), Line: loc.Line, Col: loc.Col}
 	}
 
-	type encFunc struct {
-		rec      *funcData
-		withBody bool
-	}
-	funcs := make([]encFunc, 0, len(pkg.funcs))
+	funcs := make([]encodedFunc, 0, len(pkg.funcs))
 	for _, rec := range pkg.funcs {
 		if rec == nil || len(rec.blocks) == 0 {
 			continue
 		}
 		withBody := inlineSyms != nil && inlineSyms[rec.sym]
-		funcs = append(funcs, encFunc{rec: rec, withBody: withBody})
+		funcs = append(funcs, encodedFunc{rec: rec, withBody: withBody})
 		visitType(rec.sigID)
 		internFile(rec.loc.FileIdx)
 		if withBody {
@@ -149,14 +162,27 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 
 	enc := bincodec.NewEncoder(4096)
 	enc.WriteRaw(exportIRMagic[:])
+	encodeIR(enc, pkg, irTables{
+		types: typeQueue, typeRemap: typeRemap,
+		symbols: symList[1:], files: fileList, funcs: funcs,
+		remapLoc: remapLoc, symMap: symMap,
+	})
+	return enc.Bytes()
+}
+
+// encodeIR shares the type and SSA format between the two codecs. Only
+// compact exports renumber symbols, types and source locations.
+func encodeIR(enc *bincodec.Encoder, pkg *Package, t irTables) {
+	full := t.symMap == nil
+	typeRemap := t.typeRemap
 	enc.WriteString(pkg.pkgPath)
 	ws, as := pkg.layoutWidths()
 	enc.WriteUint8(byte(ws))
 	enc.WriteUint8(byte(as))
 
-	// Types table (1..len(typeQueue)).
-	enc.WriteUvarint(uint64(len(typeQueue)))
-	for _, oldID := range typeQueue {
+	// Types table. ID zero is always the implicit TypeMem.
+	enc.WriteUvarint(uint64(len(t.types)))
+	for _, oldID := range t.types {
 		tr := &pkg.types[oldID]
 		enc.WriteUint8(byte(tr.kind))
 		enc.WriteString(tr.name)
@@ -208,15 +234,15 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 		}
 	}
 
-	// Symbols table (1..len(symList)-1; index 0 is "").
-	enc.WriteUvarint(uint64(len(symList) - 1))
-	for _, s := range symList[1:] {
+	// Only compact exports have an implicit empty string at index zero.
+	enc.WriteUvarint(uint64(len(t.symbols)))
+	for _, s := range t.symbols {
 		enc.WriteString(s)
 	}
 
 	// Source files table (1-based FileIdx).
-	enc.WriteUvarint(uint64(len(fileList)))
-	for _, f := range fileList {
+	enc.WriteUvarint(uint64(len(t.files)))
+	for _, f := range t.files {
 		enc.WriteString(f)
 	}
 
@@ -237,15 +263,15 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 	}
 
 	writeLoc := func(loc SrcLoc) {
-		r := remapLoc(loc)
+		r := t.remapLoc(loc)
 		enc.WriteUvarint(uint64(r.FileIdx))
 		enc.WriteUvarint(uint64(r.Line))
 		enc.WriteUvarint(uint64(r.Col))
 	}
 
 	// Functions table.
-	enc.WriteUvarint(uint64(len(funcs)))
-	for _, ef := range funcs {
+	enc.WriteUvarint(uint64(len(t.funcs)))
+	for _, ef := range t.funcs {
 		rec := ef.rec
 		enc.WriteString(rec.sym)
 		enc.WriteUvarint(uint64(typeRemap[rec.sigID]))
@@ -273,17 +299,21 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 			enc.WriteUvarint(uint64(typeRemap[vd.typeID]))
 
 			var auxSym SymID
-			if vd.op.usesAuxSym() && pkg.validSymID(vd.auxSym) {
-				auxSym = symMap[pkg.symbols[vd.auxSym]]
-			}
 			var auxType TypeID
-			if vd.op.usesAuxType() && vd.auxType != 0 && pkg.validTypeID(vd.auxType) {
-				auxType = typeRemap[vd.auxType]
+			if full {
+				auxSym, auxType = vd.auxSym, vd.auxType
+			} else {
+				if vd.op.usesAuxSym() && pkg.validSymID(vd.auxSym) {
+					auxSym = t.symMap[pkg.symbols[vd.auxSym]]
+				}
+				if vd.op.usesAuxType() && vd.auxType != 0 && pkg.validTypeID(vd.auxType) {
+					auxType = typeRemap[vd.auxType]
+				}
 			}
 
 			mask := bincodec.PackBits8(
 				vd.mem != ssa.NoValue,
-				vd.argLen != 0,
+				vd.argLen != 0 || (full && vd.argOff != 0),
 				vd.flags != 0,
 				vd.auxInt != 0,
 				auxSym != 0,
@@ -368,5 +398,4 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 			enc.WriteVarint(int64(inl.Parent))
 		}
 	}
-	return enc.Bytes()
 }

@@ -434,11 +434,10 @@ func canFullMergeSpillsBounded(plan *funcPlan, minSites int, maxPhiWords, maxDea
 		}
 		w := (sl.Size + ws - 1) / ws
 		phiWords += w
-		// Dead scalar slots pass OpUndef (0 instructions on cold edges); only
-		// dead pointer slots emit explicit zero-init moves.
-		if sl.hasPtr {
-			deadEdgeWords += int64(nSites-slotLiveCount[i]) * w
-		}
+		// Every dead slot (pointers, sunk dstack anchors, and scalars) emits an
+		// explicit typed zero-init on cold edges so OpUndef never writes stack
+		// garbage into coroutine frames.
+		deadEdgeWords += int64(nSites-slotLiveCount[i]) * w
 	}
 	// Keep cold-edge Phi fan-in and dead-pointer zero-init traffic bounded so
 	// hoisting OpCoroAllocFrame + header init + spills strictly shrinks __text.
