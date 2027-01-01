@@ -723,7 +723,8 @@ jobs:
           fi
           sudo timeout --kill-after=30s 5m apt-get update -qq
           sudo timeout --kill-after=30s 5m apt-get install -y --no-install-recommends \
-            qemu-system-misc qemu-system-arm nodejs llvm-23 gdb-multiarch lldb-23 python3-lldb-23 esptool
+            qemu-system-misc qemu-system-arm libsdl2-2.0-0 libslirp0 libpixman-1-0 libgcrypt20 \
+            nodejs llvm-23 gdb-multiarch lldb-23 python3-lldb-23 esptool
           # Keep LLDB offline so Ubuntu's /etc/lldb/lldbinit debuginfod does not stall sessions.
           lldb_wrapper="$RUNNER_TEMP/llgo-ci-lldb"
           cat > "$lldb_wrapper" <<'EOF'
