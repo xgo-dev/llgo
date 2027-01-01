@@ -21,11 +21,12 @@ const (
 	// runs first.
 	cpuWeightMask          int64 = (1 << 36) - 1
 	cpuAffinityMask        int64 = (1 << 12) - 1
-	cpuPrioExec            int64 = 9 << 48
-	cpuPrioLink            int64 = 8 << 48
-	cpuPrioFrontExport     int64 = 7 << 48
+	cpuPrioExec            int64 = 10 << 48
+	cpuPrioLink            int64 = 9 << 48
+	cpuPrioFrontExport     int64 = 8 << 48
 	cpuPrioFront           int64 = cpuPrioFrontExport
-	cpuPrioFrontGoIR       int64 = 6 << 48
+	cpuPrioFrontGoIR       int64 = 7 << 48
+	cpuPrioFrontPreParse   int64 = 6 << 48
 	cpuPrioCriticalCodegen int64 = 5 << 48
 	cpuPrioMidEnd          int64 = 4 << 48
 	cpuPrioHeavyCodegen    int64 = 3 << 48
