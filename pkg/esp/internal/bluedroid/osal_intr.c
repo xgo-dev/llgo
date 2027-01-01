@@ -334,6 +334,19 @@ __attribute__((used)) void llgo_osal_exc_report_full(uintptr_t sp, uint32_t fram
     }
     b[i++] = '\n';
     write(1, b, (size_t)i);
+    {
+        uint32_t hw = *(volatile uint16_t *)(mepc & ~1u);
+        uint32_t w = *(volatile uint32_t *)(mepc & ~3u);
+        i = 0;
+        const char *ip = "IN hw=";
+        while (*ip) b[i++] = *ip++;
+        for (int d = 3; d >= 0; d--) b[i++] = hex[(hw >> (4 * d)) & 0xf];
+        ip = " w=";
+        while (*ip) b[i++] = *ip++;
+        for (int d = 7; d >= 0; d--) b[i++] = hex[(w >> (4 * d)) & 0xf];
+        b[i++] = '\n';
+        write(1, b, (size_t)i);
+    }
     for (uint32_t k = 0; k < nregs; k++) {
         int idx = 0;
         const char *nm = regs[k].name;
