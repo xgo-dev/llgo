@@ -467,10 +467,13 @@ func extractDWARFPCLN(dw *dwarf.Data, funcs []*FuncRecord) {
 		}
 	}
 
+	type activeInlRange struct {
+		fn  *FuncRecord
+		idx int32
+	}
 	type activeInl struct {
-		depth     int
-		fn        *FuncRecord
-		rangeIdxs []int32
+		depth  int
+		ranges []activeInlRange
 	}
 	var cuFiles []*dwarf.LineFile
 	var stack []activeInl
@@ -562,16 +565,23 @@ func extractDWARFPCLN(dw *dwarf.Data, funcs []*FuncRecord) {
 					sOff := uint32(lo - fn.Addr)
 					eOff := uint32(hi - fn.Addr)
 					parentIdx := int32(-1)
-					if parentFrame != nil && parentFrame.fn == fn {
-						for _, pIdx := range parentFrame.rangeIdxs {
-							pr := fn.InlRanges[pIdx]
+					if parentFrame != nil {
+						firstMatch := int32(-1)
+						for _, ref := range parentFrame.ranges {
+							if ref.fn != fn || ref.idx < 0 || int(ref.idx) >= len(fn.InlRanges) {
+								continue
+							}
+							if firstMatch < 0 {
+								firstMatch = ref.idx
+							}
+							pr := fn.InlRanges[ref.idx]
 							if sOff >= pr.StartOff && eOff <= pr.EndOff {
-								parentIdx = pIdx
+								parentIdx = ref.idx
 								break
 							}
 						}
-						if parentIdx < 0 && len(parentFrame.rangeIdxs) > 0 {
-							parentIdx = parentFrame.rangeIdxs[0]
+						if parentIdx < 0 && firstMatch >= 0 {
+							parentIdx = firstMatch
 						}
 					}
 					nameIdx := fn.InternInlName(calleeName)
@@ -585,8 +595,7 @@ func extractDWARFPCLN(dw *dwarf.Data, funcs []*FuncRecord) {
 						CallLine:    callLine,
 						ParentIdx:   parentIdx,
 					})
-					frame.fn = fn
-					frame.rangeIdxs = append(frame.rangeIdxs, rIdx)
+					frame.ranges = append(frame.ranges, activeInlRange{fn: fn, idx: rIdx})
 				}
 			}
 			if e.Children {
