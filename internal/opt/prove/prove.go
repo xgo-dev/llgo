@@ -553,6 +553,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 					}
 				}
 
+			case goir.OpSliceCopy:
+				tryMarkUninitMakeCopy(pkg, fn, bid, b, vi, v, ft, slc, pls, addFlags)
+
 			case goir.OpBoundsCheck:
 				if v.NumArgs() >= 2 {
 					idx, length := pls.resolve(v.ArgID(0)), pls.resolve(v.ArgID(1))

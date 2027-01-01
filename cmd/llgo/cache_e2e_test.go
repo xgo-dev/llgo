@@ -213,7 +213,12 @@ func main() {
 	if !strings.Contains(sysErr, "sysroot_hits=") {
 		t.Fatalf("expected sysroot_hits= in -v telemetry, got:\n%s", sysErr)
 	}
-	if !strings.Contains(sysErr, "cgus_rebuilt=1 ") || strings.Contains(sysErr, "cgus_cache_hit=0 ") {
+	// Only package main should recompile Stage 2 (pkgs_stage2=1); main itself
+	// may split into main#s0 + main#spec when entry specialization isolates
+	// heavy .__llgo_spec_* helpers, while all stdlib CGUs hit the sysroot cache.
+	if !strings.Contains(sysErr, "pkgs_stage2=1 ") ||
+		(!strings.Contains(sysErr, "cgus_rebuilt=1 ") && !strings.Contains(sysErr, "cgus_rebuilt=2 ")) ||
+		strings.Contains(sysErr, "cgus_cache_hit=0 ") {
 		t.Fatalf("expected only main package rebuilt with precompiled sysroot cache, got:\n%s", sysErr)
 	}
 	gotOut, err := exec.Command(sysrootBin).CombinedOutput()

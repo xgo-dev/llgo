@@ -200,30 +200,7 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return nil
 
 	case goir.OpHeapAlloc:
-		allocT := fl.allocElemType(v)
-		if allocT.Size() == 0 {
-			lid := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.gcZeroBase")
-			fl.bindSingleOrTuple(v, lid)
-			return nil
-		}
-		szVal := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, max(allocT.Size(), 1), "")
-		var callID ssa.ValueID
-		if v.HasFlag(goir.FlagNoScan) || !allocT.HasPointers() {
-			callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAllocNoScan", szVal)
-		} else {
-			rttiSym := fl.pl.typeGCRTTISym(allocT)
-			rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, rttiSym)
-			callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.gcAlloc", szVal, rttiPtr)
-		}
-		fl.setValDebug(callID, v)
-		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-		fl.markSafepoint(callID, nil)
-		resTypes := fl.dataResultTypes(v)
-		if len(resTypes) > 0 {
-			fl.registerGCRoot(callID, resTypes[0].ID())
-		}
-		fl.bindSingleOrTuple(v, callID)
-		return nil
+		return fl.lowerHeapAlloc(v)
 
 	case goir.OpLoad:
 		resTypes := fl.dataResultTypes(v)

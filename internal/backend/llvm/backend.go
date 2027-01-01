@@ -441,12 +441,17 @@ func resolveClangProbeInfo(clangPath, cacheDir string) (string, clangStatIdentit
 		return rec.Version, id, true, cloneCC1Map(rec.CC1), validateCachedLLC(rec), rec.LLCStat
 	}
 
+	llcCh := make(chan []probedLLCCandidate, 1)
+	go func() {
+		llcCh <- probeSiblingLLCCandidates(clangPath, id.RealPath)
+	}()
 	ver := probeClangVersion(clangPath)
+	llcCands := <-llcCh
 	var llcPath string
 	var llcStat clangStatIdentity
 	if ver != "" && ver != "unknown" {
 		major, isApple := parseClangMajorVersion(ver)
-		if lp, ls, found := discoverSiblingLLC(clangPath, id.RealPath, major, isApple); found {
+		if lp, ls, found := selectSiblingLLCFromCandidates(llcCands, major, isApple); found {
 			llcPath = lp
 			llcStat = ls
 		}

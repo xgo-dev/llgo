@@ -12,8 +12,6 @@ const (
 	winMemRelease                   = 0x00008000
 	winMemReset                     = 0x00080000
 	winPageReadWrite                = 0x04
-	winStdOutputHandle              = ^uint32(10) // -11
-	winStdErrorHandle               = ^uint32(11) // -12
 	winBcryptSystemPref             = 0x00000002
 	winInfinite                     = uint32(0xFFFFFFFF)
 	winWorkerStackSize              = uintptr(2 << 20)
@@ -84,15 +82,6 @@ func winVirtualAlloc(addr unsafe.Pointer, size uintptr, allocType, protect uint3
 //go:linkname winVirtualFree stdcall.VirtualFree
 func winVirtualFree(addr unsafe.Pointer, size uintptr, freeType uint32) int32
 
-//llgo:nonblocking
-//go:linkname winGetStdHandle stdcall.GetStdHandle
-func winGetStdHandle(stdHandle uint32) uintptr
-
-//go:noescape
-//llgo:nonblocking
-//go:linkname winWriteFile stdcall.WriteFile
-func winWriteFile(h uintptr, buf unsafe.Pointer, n uint32, written *uint32, overlapped unsafe.Pointer) int32
-
 //go:noescape
 //llgo:nonblocking
 //go:linkname winQueryPerfCounter stdcall.QueryPerformanceCounter
@@ -115,10 +104,6 @@ func winSleep(ms uint32)
 //llgo:nonblocking
 //go:linkname winSwitchToThread stdcall.SwitchToThread
 func winSwitchToThread() int32
-
-//llgo:nonblocking
-//go:linkname winExitProcess stdcall.ExitProcess
-func winExitProcess(code uint32)
 
 //go:noescape
 //llgo:nonblocking
@@ -176,25 +161,6 @@ func winCloseHandle(h uintptr) int32
 //llgo:nonblocking
 //go:linkname winGetCurrentThreadStackLimits stdcall.GetCurrentThreadStackLimits
 func winGetCurrentThreadStackLimits(low, high *uintptr)
-
-//go:nosplit
-//go:norace
-func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
-	if n <= 0 || p == nil {
-		return 0
-	}
-	var h uintptr
-	if fd == 1 {
-		h = winGetStdHandle(winStdOutputHandle)
-	} else {
-		h = winGetStdHandle(winStdErrorHandle)
-	}
-	var written uint32
-	if winWriteFile(h, p, uint32(n), &written, nil) == 0 {
-		return -1
-	}
-	return int32(written)
-}
 
 //go:nosplit
 func osAllocPages(size uintptr) unsafe.Pointer {
@@ -339,7 +305,7 @@ func osExit(code int32) {
 			dsimFail("runtime exited with non-zero status", uint64(uint32(code)), 0)
 		}
 	}
-	winExitProcess(uint32(code))
+	osRawExit(code)
 }
 
 //go:nosplit

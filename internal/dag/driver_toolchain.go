@@ -63,6 +63,12 @@ func (d *Driver) resolveGoToolchain(cfg build.Config) (*toolchain.GoToolchain, e
 	return goTC, nil
 }
 
+type nativeTCFlight struct {
+	done chan struct{}
+	nt   *toolchain.NativeToolchain
+	err  error
+}
+
 func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cacheDir string) (*toolchain.NativeToolchain, error) {
 	var partialOverlay *toolchain.NativeToolchain
 	if cfg.Toolchain != nil && cfg.Toolchain.Native != nil {
@@ -101,7 +107,37 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 		d.tcMu.Unlock()
 		return mergeOverlay(nt), nil
 	}
+	if fl, ok := d.nativeInFlight[key]; ok {
+		d.tcMu.Unlock()
+		<-fl.done
+		return mergeOverlay(fl.nt), fl.err
+	}
+	fl := &nativeTCFlight{done: make(chan struct{})}
+	if d.nativeInFlight == nil {
+		d.nativeInFlight = make(map[string]*nativeTCFlight)
+	}
+	d.nativeInFlight[key] = fl
 	d.tcMu.Unlock()
+
+	var (
+		nt        *toolchain.NativeToolchain
+		err       error
+		cacheable bool
+	)
+	defer func() {
+		d.tcMu.Lock()
+		if err == nil && cacheable {
+			if d.nativeByID == nil {
+				d.nativeByID = make(map[string]*toolchain.NativeToolchain)
+			}
+			d.nativeByID[key] = nt
+		}
+		delete(d.nativeInFlight, key)
+		fl.nt = nt
+		fl.err = err
+		close(fl.done)
+		d.tcMu.Unlock()
+	}()
 
 	clangAnchor := d.clangPath
 	if clangAnchor == "" {
@@ -109,7 +145,7 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 			clangAnchor = strings.TrimSpace(cl.ClangPath())
 		}
 	}
-	nt, err := toolchain.ResolveNative(toolchain.NativeOptions{
+	nt, err = toolchain.ResolveNative(toolchain.NativeOptions{
 		Target:   spec,
 		Clang:    clangAnchor,
 		CacheDir: cleanCacheDir,
@@ -144,15 +180,14 @@ func (d *Driver) resolveNativeToolchain(cfg build.Config, spec *target.Spec, cac
 						fallback.Linker = lld
 					}
 				}
-				return mergeOverlay(fallback), nil
+				nt, err = fallback, nil
+				return mergeOverlay(nt), nil
 			}
 		}
 		return nil, err
 	}
 
-	d.tcMu.Lock()
-	d.nativeByID[key] = nt
-	d.tcMu.Unlock()
+	cacheable = true
 	return mergeOverlay(nt), nil
 }
 
@@ -600,4 +635,41 @@ func (h *testRunHost) CacheDir(cfg build.Config) string {
 		return h.d.diskCache.Dir()
 	}
 	return ""
+}
+
+type nativeTCProbeResult struct {
+	tc  *toolchain.NativeToolchain
+	err error
+}
+
+type nativeTCProbe struct {
+	spec *target.Spec
+	ch   chan nativeTCProbeResult
+}
+
+// startNativeToolchainProbe begins resolving the native linker/SDK toolchain
+// concurrently with Stage 0-6 frontend and codegen so cold-cache probes do not
+// sit on the serial link critical path.
+func (d *Driver) startNativeToolchainProbe(cfg build.Config, cacheDir string) *nativeTCProbe {
+	earlySpec, _ := d.resolveTarget(cfg.Target)
+	if earlySpec == nil {
+		return nil
+	}
+	p := &nativeTCProbe{
+		spec: earlySpec,
+		ch:   make(chan nativeTCProbeResult, 1),
+	}
+	go func() {
+		tc, err := d.resolveNativeToolchain(cfg, earlySpec, cacheDir)
+		p.ch <- nativeTCProbeResult{tc: tc, err: err}
+	}()
+	return p
+}
+
+func (p *nativeTCProbe) resolve(d *Driver, cfg build.Config, spec *target.Spec, cacheDir string) (*toolchain.NativeToolchain, error) {
+	if p != nil && p.spec.GOOS == spec.GOOS && p.spec.GOARCH == spec.GOARCH && p.spec.Triple == spec.Triple {
+		res := <-p.ch
+		return res.tc, res.err
+	}
+	return d.resolveNativeToolchain(cfg, spec, cacheDir)
 }

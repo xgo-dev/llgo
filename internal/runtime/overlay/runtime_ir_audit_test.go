@@ -147,6 +147,7 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 	t.Helper()
 	allocatorEntrypoints := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
+		"runtime.gcAllocFromPM": true, "runtime.gcAllocNoScanFromPM": true,
 		"runtime.gcAllocNoScanUninit": true,
 		"runtime.gcAllocNoScanRaw":    true,
 		"runtime.gcAllocObject":       true,
@@ -155,6 +156,7 @@ func auditGate1NoSplitLIR(t *testing.T, label string, idx *rtASTIndex, cgu *lir.
 	}
 	forbiddenNoSplit := map[string]bool{
 		"runtime.gcAlloc": true, "runtime.gcAllocNoScan": true,
+		"runtime.gcAllocFromPM": true, "runtime.gcAllocNoScanFromPM": true,
 		"runtime.gcAllocNoScanUninit": true,
 		"runtime.gcAllocNoScanRaw":    true,
 		"runtime.gcAllocObject":       true,

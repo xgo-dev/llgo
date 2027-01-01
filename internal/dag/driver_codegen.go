@@ -28,6 +28,7 @@ type pkgCodegenPlan struct {
 	sliceHash           [32]byte
 	pkgCfg              [32]byte
 	needsRuntimeStartup bool
+	runtimeReq          uint8
 	disableOpt          bool
 	goReady             []ArtifactRef
 	goShardPlan         *lir.ShardPlan
@@ -124,6 +125,8 @@ func (d *Driver) lowerPackageToCGU(
 	lowerOpts.Race = cfg.Race
 	lowerOpts.OptimizeSize = pkgOptSize
 	lowerOpts.MinSize = cfg.OptLevel == build.OptOz && !pkgGC.DisableOpt && pkgPath != "runtime"
+	lowerOpts.Sanitizer = cfg.SanitizerEnabled()
+	lowerOpts.DisableMemProfile = prep.memProfilePruned
 	lowerOpts.HideInternalSymbols = cfg.Mode == build.ModeExe || cfg.Mode == build.ModeCArchive
 	lowerOpts.InlineRuntimeHooks = !pkgOptO0 && !pkgGC.DisableInline && !rtHooksDisabled
 	lowerOpts.DisableSingleThreadCCallElision = cfg.Mode != build.ModeExe ||
@@ -461,6 +464,9 @@ func (d *Driver) probeCachedReachableCGUs(
 		pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 
 		goHit := tryLoadCachedPkgObjs(prep, diskCache, pPath, needPCLN, pl, counters)
+		if goHit {
+			prep.earlyRT.notePkg(pPath, pl.runtimeReq)
+		}
 		asmHit := !l2.hasAsm
 		if l2.hasAsm {
 			asmManifestKey, _, _, _, _ := computePkgAsmKeyAndLiveSyms(d.backend, prep, pPath, l2, baseCodegenCfg)
@@ -613,6 +619,7 @@ func (d *Driver) compileReachableCGUs(
 		if pl.needsRuntimeStartup {
 			prep.cguRequiresRuntime = true
 		}
+		prep.cguRuntimeReq |= pl.runtimeReq
 		l2 := prep.l2ByPkg[pl.pkgPath]
 
 		var objs []ArtifactRef

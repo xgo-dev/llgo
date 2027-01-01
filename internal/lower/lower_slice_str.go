@@ -45,14 +45,18 @@ func (fl *funcLowerer) lowerSliceMake(v goir.Value) error {
 				fl.emitMakeSliceTrapGuard(v, elemT, badLen, lenVal, capVal)
 			}
 			// Non-escaping slice with small constant capacity: zero-initialize stack backing array.
-			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, fl.lirFn.Value(slot).AuxInt, "")
-			zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, max(elemT.Align(), 1), "", slot, zeroB, sz)
+			if !(v.HasFlag(goir.FlagNoZero) && !elemT.HasPointers() && lenVal == capVal) {
+				sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, fl.lirFn.Value(slot).AuxInt, "")
+				zeroB := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.i8T, 0, "")
+				_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemset, fl.tl.voidT, max(elemT.Align(), 1), "", slot, zeroB, sz)
+			}
 			ptrVal = slot
 		} else if v.Arg(0).Op() == goir.OpConstInt && v.Arg(0).AuxInt() == 0 &&
 			(v.NumArgs() < 2 || (v.Arg(1).Op() == goir.OpConstInt && v.Arg(1).AuxInt() == 0)) {
 			// Zero-capacity make([]T, 0, 0): non-nil sentinel with zero runtime call.
 			ptrVal = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, "runtime.gcZeroBase")
+		} else if uninitPtr, ok := fl.tryLowerUninitSliceMake(v, elemT, lenVal, capVal); ok {
+			ptrVal = uninitPtr
 		} else {
 			rttiPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, fl.pl.typeGCRTTISym(elemT))
 			ptrVal = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.makeslice", rttiPtr, lenVal, capVal)
@@ -325,26 +329,6 @@ func (fl *funcLowerer) lowerSliceCopy(v goir.Value) error {
 	fl.curBlk = bDone
 	fl.bindSingleOrTuple(v, minLen)
 	return nil
-}
-
-func (fl *funcLowerer) emitGrowSliceCall(bGrow, bMerge ssa.BlockID, v goir.Value, growSym string, elemT goir.Type, oldPtr, oldLen, oldCap, addLen, elemSzVal, outCapPtr ssa.ValueID) (grownPtr, grownCap ssa.ValueID) {
-	growArg := elemSzVal
-	if growSym == "runtime.growslice" {
-		growArg = fl.lirFn.AddValue(bGrow, lir.OpSymAddr, fl.tl.ptrT, 0, fl.pl.typeGCRTTISym(elemT))
-	}
-	grownPtr = fl.lirFn.AddValue(bGrow, lir.OpCall, fl.tl.ptrT, 0, growSym, oldPtr, oldLen, oldCap, addLen, growArg, outCapPtr)
-	fl.setValDebug(grownPtr, v)
-	fl.markSafepoint(grownPtr, nil)
-	loadBlk := bGrow
-	if fl.hasDefer {
-		bNorm := fl.lirFn.AddBlock()
-		bLPad := fl.getSharedDeferLPad()
-		fl.lirFn.SetBlock(bGrow, lir.BlockInvoke, []ssa.ValueID{grownPtr}, []ssa.BlockID{bNorm, bLPad})
-		loadBlk = bNorm
-	}
-	grownCap = fl.lirFn.AddValue(loadBlk, lir.OpLoad, fl.tl.wordT, fl.tl.wordAlign, "", outCapPtr)
-	fl.lirFn.SetBlock(loadBlk, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
-	return grownPtr, grownCap
 }
 
 // lowerSliceClear lowers `clear(slice)` (GoIR OpMemZero on a TypeSlice value)

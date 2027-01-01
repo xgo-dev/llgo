@@ -232,10 +232,10 @@ func (fl *funcLowerer) lirSlotForGoIRPtr(ptrV goir.Value) ssa.ValueID {
 			return slot
 		}
 	case goir.OpHeapAlloc:
-		if lirPtr, ok := fl.valMap[ptrV.ID()]; ok && fl.lirFn.ValueBlock(lirPtr) == 0 {
+		if lirPtr, ok := fl.valMap[ptrV.ID()]; ok && fl.isEntryDomBlock(fl.lirFn.ValueBlock(lirPtr)) {
 			return lirPtr
 		}
-		if elems, ok := fl.tupleResults[allocV.ID()]; ok && len(elems) > 0 && fl.lirFn.ValueBlock(elems[0]) == 0 {
+		if elems, ok := fl.tupleResults[allocV.ID()]; ok && len(elems) > 0 && fl.isEntryDomBlock(fl.lirFn.ValueBlock(elems[0])) {
 			return elems[0]
 		}
 	}

@@ -63,6 +63,8 @@ type LowerOptions struct {
 	DisableInline                   bool
 	DisableOpt                      bool
 	MinSize                         bool
+	Sanitizer                       bool
+	DisableMemProfile               bool
 	DisableSingleThreadCCallElision bool
 	SaturatingFloatToInt            bool
 	DisableDStack                   bool
@@ -332,7 +334,8 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 		LineTablesOnly: o.LineTablesOnly, StringOverrides: o.StringOverrides,
 		HideInternalSymbols: o.HideInternalSymbols, InlineRuntimeHooks: o.InlineRuntimeHooks,
 		DisableInline: o.DisableInline, DisableOpt: o.DisableOpt,
-		OptimizeSize: o.OptimizeSize, MinSize: o.MinSize,
+		OptimizeSize: o.OptimizeSize, MinSize: o.MinSize, Sanitizer: o.Sanitizer,
+		DisableMemProfile:               o.DisableMemProfile,
 		SaturatingFloatToInt:            o.SaturatingFloatToInt,
 		DisableSingleThreadCCallElision: o.DisableSingleThreadCCallElision,
 	})

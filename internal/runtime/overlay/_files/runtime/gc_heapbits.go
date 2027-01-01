@@ -327,6 +327,8 @@ func gcSetSmallHeapBits(p unsafe.Pointer, size uintptr, rt *rtABIType) {
 //go:nosplit
 //go:nowritebarrierrec
 func gcAllocLargeWithTrigger(mp *mState, size uintptr, noscan bool, mode uintptr, elemType unsafe.Pointer) unsafe.Pointer {
+	extraSkip := int(mode >> 2)
+	mode &= 3
 	if mp == nil {
 		mp = rtCurrentM()
 	}
@@ -358,7 +360,7 @@ func gcAllocLargeWithTrigger(mp *mState, size uintptr, noscan bool, mode uintptr
 	}
 	if rate := gcMProfRate(); rate > 0 {
 		if profSize := gcMProfSize(size, spanBytes, noscan); gcMProfCharge(mp, profSize, rate, false) {
-			gcMProfSample(mp, p, profSize, rate)
+			gcMProfSample(mp, p, profSize, rate, extraSkip)
 		}
 	}
 	if mode == 2 && dirty {

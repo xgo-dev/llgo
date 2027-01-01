@@ -155,6 +155,7 @@ var packageLayerRules = map[string]layerRule{
 }
 
 var excludedTopLevelDirs = map[string]bool{
+	"bench":     true,
 	"benchmark": true,
 	"chore":     true,
 	"dev":       true,
