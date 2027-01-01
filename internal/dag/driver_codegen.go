@@ -311,10 +311,7 @@ func (d *Driver) buildCodegenActionsForIndices(
 		pendingPlansSem = newPrioritySem(pendingPlanCap(workerCap))
 	}
 	needPCLN := needsPerCGUPCLNUnits(backendOpts)
-	var relTracker *pkgReleaseTracker
-	if indices == nil {
-		relTracker = newPkgReleaseTracker(prep)
-	}
+	relTracker := newPkgReleaseTracker(prep, indices, plans)
 
 	addIndex := func(idx int) {
 		pPath := prep.reachableOrder[idx]
@@ -351,16 +348,22 @@ func (d *Driver) buildCodegenActionsForIndices(
 					pl.manifestKey = ObjectKey(d.backend, l2.l2Key, pl.sliceHash, shardManifestConfig(pl.pkgCfg, pkgShardOpts))
 				}
 
+				var midEndDoneOnce sync.Once
+				markMidEndDone := func() {
+					midEndDoneOnce.Do(func() {
+						relTracker.done(pPath)
+					})
+				}
 				if len(pl.goReady) == 0 && (cfg.ForceRebuild || !tryLoadCachedPkgObjs(prep, diskCache, pPath, needPCLN, pl, counters)) {
 					if err := d.startGoPkgWithFlight(
 						runCtx, cfg, prep, diskCache, pl, pPath, pkgShardOpts, needPCLN,
 						workerCap, pendingPlansSem, midGuard, cpuSem, gcProf, coroMode, backendOpts,
-						memEstBytes, goWorkCost, pkgAffinity, onAsyncErr, counters, trace,
+						memEstBytes, goWorkCost, pkgAffinity, onAsyncErr, markMidEndDone, counters, trace,
 					); err != nil {
 						return err
 					}
 				}
-				relTracker.done(pPath)
+				markMidEndDone()
 				return nil
 			},
 		})
@@ -572,6 +575,8 @@ func (d *Driver) compileReachableCGUs(
 				cfg, prep, diskCache, sched.maxWorkers, pendingPlansSem, midGuard, codegenSem, pkgAffinity, gcProf, coroMode,
 				baseCodegenCfg, backendOpts, onAsyncErr, &counters, trace, plans, missed,
 			)
+		} else {
+			releaseAllL2Pkgs(prep)
 		}
 	} else {
 		actions, plans = d.buildCodegenActionsForIndices(
@@ -583,8 +588,9 @@ func (d *Driver) compileReachableCGUs(
 	if len(actions) > 0 {
 		// Lowering is decoupled from shard emission and backpressured by
 		// pendingPlansSem, midGuard, and cpuSem so the outer DAG dispatcher
-		// never stalls new lowers behind long-running LLVM shards.
-		cgSched := NewScheduler(sched.budget, min(codegenDAGWorkers(sched.maxWorkers), len(actions)))
+		// never stalls new lowers behind long-running LLVM shards. Share the
+		// driver's workBudgetCoordinator across nested schedulers.
+		cgSched := newSchedulerWithCoordinator(sched.budget, min(codegenDAGWorkers(sched.maxWorkers), len(actions)), sched.coord)
 		_, runErr := cgSched.Run(cgCtx, actions)
 		// Record runErr before canceling cgCtx / aborting async flights so
 		// derived context.Canceled from unwinding shard workers never masks

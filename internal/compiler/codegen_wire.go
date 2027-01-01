@@ -2,9 +2,11 @@ package compiler
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"time"
 
@@ -16,8 +18,16 @@ import (
 
 type lowerInput struct {
 	Package, Facts []byte
+	FactsPath      string
+	FactsDigest    [sha256.Size]byte
 	Options        LowerOptions
 	Paths          []string
+}
+
+func (in *lowerInput) releasePayload() {
+	in.Package = nil
+	in.Facts = nil
+	in.FactsPath = ""
 }
 
 type lowerReply struct {
@@ -35,19 +45,32 @@ type emitInput struct {
 	Fingerprint [32]byte
 }
 
+func (in *emitInput) releasePayload() {
+	in.CGU = nil
+	in.IR = ""
+}
+
 func lowerPayload(req *CodegenRequest) (*lowerInput, error) {
 	pkg, err := goir.EncodePackage(req.Package)
 	if err != nil {
 		return nil, err
 	}
+	in := &lowerInput{Package: pkg, Options: req.Options}
+	if req.Bodies != nil {
+		in.Paths = req.Bodies.Paths
+	}
+	if path, digest, err := req.FactsFile(); err != nil {
+		return nil, err
+	} else if path != "" {
+		in.FactsPath = path
+		in.FactsDigest = digest
+		return in, nil
+	}
 	facts, err := req.EncodedFacts()
 	if err != nil {
 		return nil, err
 	}
-	in := &lowerInput{Package: pkg, Facts: facts, Options: req.Options}
-	if req.Bodies != nil {
-		in.Paths = req.Bodies.Paths
-	}
+	in.Facts = facts
 	return in, nil
 }
 
@@ -56,7 +79,18 @@ func (in *lowerInput) request(load func(string) (*goir.Package, error)) (*Codege
 	if err != nil {
 		return nil, err
 	}
-	facts, err := ipa.UnmarshalProgramFacts(in.Facts)
+	factsRaw := in.Facts
+	if len(factsRaw) == 0 && in.FactsPath != "" {
+		data, err := os.ReadFile(in.FactsPath)
+		if err != nil {
+			return nil, fmt.Errorf("compiler: read program facts: %w", err)
+		}
+		if sha256.Sum256(data) != in.FactsDigest {
+			return nil, errors.New("compiler: program facts checksum mismatch")
+		}
+		factsRaw = data
+	}
+	facts, err := ipa.UnmarshalProgramFacts(factsRaw)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +110,7 @@ func (e *Exec) GenerateCode(ctx context.Context, req *CodegenRequest) (*CodegenR
 		return nil, err
 	}
 	if v := req.Emit; v != nil {
-		in := emitInput{Config: v.Config, Options: v.Options, IR: v.IR, BackendID: v.BackendID, Fingerprint: v.Fingerprint}
+		in := &emitInput{Config: v.Config, Options: v.Options, IR: v.IR, BackendID: v.BackendID, Fingerprint: v.Fingerprint}
 		if v.CGU != nil {
 			data, err := lir.EncodeCGU(v.CGU)
 			if err != nil {
@@ -99,6 +133,7 @@ func (e *Exec) GenerateCode(ctx context.Context, req *CodegenRequest) (*CodegenR
 		return nil, err
 	}
 	cgu, err := lir.DecodeCGU(reply.CGU)
+	reply.CGU = nil
 	if err != nil {
 		return nil, err
 	}
@@ -131,6 +166,7 @@ func serveLower(ctx context.Context, msg *frame, dec io.Reader, enc io.Writer) e
 	if err := msg.decode(&in); err != nil {
 		return err
 	}
+	msg.close()
 	req, err := in.request(func(path string) (*goir.Package, error) {
 		if err := send(enc, "body", path); err != nil {
 			return nil, err
@@ -139,6 +175,7 @@ func serveLower(ctx context.Context, msg *frame, dec io.Reader, enc io.Writer) e
 		if err != nil {
 			return nil, err
 		}
+		defer resp.close()
 		if resp.Kind != "body.result" {
 			return nil, errors.New("compiler: missing imported body response")
 		}
@@ -153,14 +190,17 @@ func serveLower(ctx context.Context, msg *frame, dec io.Reader, enc io.Writer) e
 		}
 		return goir.DecodeImport(raw)
 	})
+	in.releasePayload()
 	if err != nil {
 		return err
 	}
 	r, err := new(Local).GenerateCode(ctx, req)
+	req = nil
 	if err != nil {
 		return err
 	}
 	data, err := lir.EncodeCGU(r.CGU)
+	r.CGU = nil
 	if err != nil {
 		return err
 	}
@@ -172,6 +212,7 @@ func serveEmit(ctx context.Context, msg *frame, enc io.Writer, open BackendFacto
 	if err := msg.decode(&in); err != nil {
 		return err
 	}
+	msg.close()
 	in.Options.Target.Finalize()
 	v := &EmitRequest{Options: in.Options, IR: in.IR, BackendID: in.BackendID, Fingerprint: in.Fingerprint}
 	if in.CGU != nil {
@@ -181,6 +222,7 @@ func serveEmit(ctx context.Context, msg *frame, enc io.Writer, open BackendFacto
 		}
 		v.CGU = unit
 	}
+	in.releasePayload()
 	if open == nil {
 		return errors.New("compiler: missing backend factory")
 	}
@@ -192,6 +234,7 @@ func serveEmit(ctx context.Context, msg *frame, enc io.Writer, open BackendFacto
 		defer be.Close()
 	}
 	res, err := (&Local{Backend: be}).GenerateCode(ctx, &CodegenRequest{Emit: v})
+	v = nil
 	if err != nil {
 		return err
 	}

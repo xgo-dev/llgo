@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,16 +135,28 @@ func (r *recordingCompiler) log(action, path string) {
 }
 
 func (r *recordingCompiler) CompilePackage(ctx context.Context, req *compiler.CompileRequest) (*compiler.CompileResult, error) {
-	if r.trace.WorkDir != "" {
-		// Save the same self-contained dependencies that an exec worker receives.
-		req = req.WithResolvedExports()
-		if err := r.record(manifest{Action: "package", Package: req.PkgPath}, req); err != nil {
-			return nil, err
-		}
-	} else {
+	if r.trace.WorkDir == "" {
 		r.log("compile", req.PkgPath)
+		return r.Compiler.CompilePackage(ctx, req)
 	}
-	return r.Compiler.CompilePackage(ctx, req)
+	var (
+		mu   sync.Mutex
+		used = make(map[string][]byte, len(req.DepExports))
+	)
+	maps.Copy(used, req.DepExports)
+	work := req.WithDepExportObserver(func(path string, data []byte) {
+		mu.Lock()
+		used[path] = data
+		mu.Unlock()
+	})
+	res, runErr := r.Compiler.CompilePackage(ctx, work)
+	snap := *req
+	snap.DepExports = used
+	snap.LazyDepPaths = nil
+	if err := r.record(manifest{Action: "package", Package: req.PkgPath}, &snap); err != nil {
+		return nil, errors.Join(runErr, err)
+	}
+	return res, runErr
 }
 
 func (r *recordingCompiler) AnalyzeProgram(ctx context.Context, req *compiler.AnalyzeRequest) (*compiler.AnalyzeResult, error) {

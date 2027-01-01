@@ -539,40 +539,67 @@ func loadDiskL2ExportIR(dc *DiskCache, l2Key [32]byte) (*goir.Package, bool) {
 	return pkg, true
 }
 
-func saveDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) bool {
+func encodeDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) (raw []byte, alreadyOnDisk bool) {
 	if dc == nil || pkg == nil {
-		return false
+		return nil, false
 	}
 	key := deriveDiskKey("llgo-disk-l2exp-v1", l2Key)
 	if dc.Has(key) {
-		return true
+		return nil, true
 	}
 	inlineSyms := pkg.SummaryInlineSyms(pkg.PkgPath() == "runtime")
 	raw, err := goir.EncodeExportedBodies(pkg, inlineSyms)
 	if err != nil || len(raw) == 0 {
-		return false
+		return nil, false
 	}
-	_, err = dc.PutBytes(key, raw)
-	return err == nil
+	return raw, false
+}
+
+func saveDiskL2ExportIRBytes(dc *DiskCache, l2Key [32]byte, raw []byte) (saved bool, diskReadable bool) {
+	if dc == nil || len(raw) == 0 {
+		return false, false
+	}
+	key := deriveDiskKey("llgo-disk-l2exp-v1", l2Key)
+	if dc.Has(key) {
+		return true, true
+	}
+	if _, err := dc.PutBytes(key, raw); err != nil {
+		return false, false
+	}
+	return true, dc.Has(key)
+}
+
+func saveDiskL2ExportIR(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) bool {
+	raw, already := encodeDiskL2ExportIR(dc, l2Key, pkg)
+	if already {
+		return true
+	}
+	saved, _ := saveDiskL2ExportIRBytes(dc, l2Key, raw)
+	return saved
 }
 
 func loadDiskPlan(dc *DiskCache, planKey [32]byte) (*ipa.ProgramFacts, bool) {
+	facts, _, ok := loadDiskPlanWithRef(dc, planKey)
+	return facts, ok
+}
+
+func loadDiskPlanWithRef(dc *DiskCache, planKey [32]byte) (*ipa.ProgramFacts, ArtifactRef, bool) {
 	if dc == nil {
-		return nil, false
+		return nil, ArtifactRef{}, false
 	}
 	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-plan-v2", planKey))
 	if err != nil || !hit {
-		return nil, false
+		return nil, ArtifactRef{}, false
 	}
 	raw, err := os.ReadFile(ref.Path)
 	if err != nil {
-		return nil, false
+		return nil, ArtifactRef{}, false
 	}
 	facts, err := ipa.UnmarshalProgramFactsLazy(raw)
 	if err != nil {
-		return nil, false
+		return nil, ArtifactRef{}, false
 	}
-	return facts, true
+	return facts, ref, true
 }
 
 func saveDiskPlan(dc *DiskCache, planKey [32]byte, result *compiler.AnalyzeResult) {

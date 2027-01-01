@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -79,11 +80,109 @@ type FactsEncoding struct {
 	encode     func() ([]byte, error)
 	digestOnce sync.Once
 	digest     [sha256.Size]byte
+
+	fileMu     sync.Mutex
+	filePath   string
+	fileDigest [sha256.Size]byte
+	fileOwned  bool
+	fileReady  bool
+	fileErr    error
 }
 
 // NewFactsEncoding defers serialization until the first transport or recording.
 func NewFactsEncoding(facts *ipa.ProgramFacts) *FactsEncoding {
 	return &FactsEncoding{source: facts, encode: sync.OnceValues(facts.MarshalBinary)}
+}
+
+// NewFactsEncodingWithFile binds an existing immutable on-disk plan artifact
+// (such as a DiskCache plan hit) so subprocess actions read the shared file
+// directly instead of re-encoding and piping ProgramFacts for every package.
+func NewFactsEncodingWithFile(facts *ipa.ProgramFacts, path string, digest [sha256.Size]byte) *FactsEncoding {
+	fe := &FactsEncoding{
+		source:     facts,
+		filePath:   path,
+		fileDigest: digest,
+		fileReady:  path != "",
+	}
+	fe.encode = sync.OnceValues(func() ([]byte, error) {
+		if path != "" {
+			if data, err := os.ReadFile(path); err == nil && sha256.Sum256(data) == digest {
+				return data, nil
+			}
+		}
+		return facts.MarshalBinary()
+	})
+	return fe
+}
+
+// Close removes any temporary shared facts file created by this build.
+// Borrowed cache files (from NewFactsEncodingWithFile) are never removed.
+func (f *FactsEncoding) Close() error {
+	if f == nil {
+		return nil
+	}
+	f.fileMu.Lock()
+	path := f.filePath
+	owned := f.fileOwned
+	if owned {
+		f.filePath = ""
+		f.fileOwned = false
+		f.fileReady = false
+	}
+	f.fileMu.Unlock()
+	if owned && path != "" {
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+// FactsFile materializes (at most once per build) a shared immutable file
+// containing the serialized ProgramFacts and returns its path and SHA-256
+// digest for zero-copy subprocess transport. Returns empty path when no shared
+// FactsEncoding is attached to r.
+func (r *CodegenRequest) FactsFile() (string, [sha256.Size]byte, error) {
+	c := r.FactsEncoding
+	if c == nil || c.source != r.Facts {
+		return "", [sha256.Size]byte{}, nil
+	}
+	c.fileMu.Lock()
+	defer c.fileMu.Unlock()
+	if c.fileReady {
+		return c.filePath, c.fileDigest, c.fileErr
+	}
+	data, digest, err := r.FactsSnapshot()
+	if err != nil {
+		c.fileErr = err
+		c.fileReady = true
+		return "", [sha256.Size]byte{}, err
+	}
+	f, err := os.CreateTemp("", "llgo-facts-*")
+	if err != nil {
+		c.fileErr = err
+		c.fileReady = true
+		return "", [sha256.Size]byte{}, err
+	}
+	path := f.Name()
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		c.fileErr = err
+		c.fileReady = true
+		return "", [sha256.Size]byte{}, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		c.fileErr = err
+		c.fileReady = true
+		return "", [sha256.Size]byte{}, err
+	}
+	c.filePath = path
+	c.fileDigest = digest
+	c.fileOwned = true
+	c.fileReady = true
+	return path, digest, nil
 }
 
 // EncodedFacts returns read-only plan bytes for transport or recording.
@@ -180,10 +279,15 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 		}
 	}
 	if err := opt.RunOn(work, r.Facts, opts); err != nil {
+		lookup.clear()
 		return nil, fmt.Errorf("stage 4 opt %s: %w", path, err)
 	}
-	if lookup.err != nil {
-		return nil, lookup.err
+	lookupErr := lookup.err
+	lookup.clear()
+	opts.ReadBody = nil
+	opts.ReadRuntimeBody = nil
+	if lookupErr != nil {
+		return nil, lookupErr
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -212,6 +316,7 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 		SaturatingFloatToInt:            o.SaturatingFloatToInt,
 		DisableSingleThreadCCallElision: o.DisableSingleThreadCCallElision,
 	})
+	work = nil
 	if err != nil {
 		return nil, fmt.Errorf("stage 6 lower %s: %w", path, err)
 	}
@@ -257,6 +362,14 @@ type bodyLookup struct {
 	mu      sync.Mutex
 	loaded  map[string]*goir.Package
 	err     error
+}
+
+func (b *bodyLookup) clear() {
+	b.mu.Lock()
+	b.loaded = nil
+	b.source = nil
+	b.blocked = nil
+	b.mu.Unlock()
 }
 
 func (b *bodyLookup) readRuntime(sym string) (goir.Func, bool) {

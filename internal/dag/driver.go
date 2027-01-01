@@ -101,6 +101,7 @@ type Driver struct {
 	externalCompiler [32]byte
 	backend          backend.Backend
 	memory           MemoryBudget
+	workBudget       *workBudgetCoordinator
 	diskCache        *DiskCache
 	statIndex        *StatIndex
 	l1Cache          *ByteCache[[32]byte, *l1Entry]
@@ -217,6 +218,7 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 		externalCompiler: external,
 		backend:          cfg.Backend,
 		memory:           mem,
+		workBudget:       driverWorkBudget(mem.WorkBytes),
 		diskCache:        dc,
 		statIndex:        NewStatIndex(DefaultStatTickMargin, nil),
 		l1Cache:          NewByteCache[[32]byte, *l1Entry](l1Budget),
@@ -326,7 +328,7 @@ func (d *Driver) newSessionScheduler(jobs int) *Scheduler {
 	if jobs <= 0 {
 		jobs = max(runtime.GOMAXPROCS(0), 1)
 	}
-	return NewScheduler(d.memory, jobs)
+	return newSchedulerWithCoordinator(d.memory, jobs, d.workBudget)
 }
 
 // BuildWithMetrics runs all 7 stages on a single bounded session Scheduler and
@@ -398,6 +400,9 @@ func (d *Driver) buildWithGraphAndDiag(
 	prepared, err := d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, preloaded, diskCache, diskWriter, sched, metrics, trace)
 	if err != nil {
 		return nil, metrics, err
+	}
+	if prepared.factsEncoding != nil {
+		defer prepared.factsEncoding.Close()
 	}
 	if prepared.pgoUnbind != nil {
 		defer prepared.pgoUnbind()
