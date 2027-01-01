@@ -3,6 +3,10 @@ package cgo
 import (
 	"context"
 	"go/token"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -251,4 +255,298 @@ func CallFromA(x int) int { return int(C.helper(C.int(x))) }
 			}
 		})
 	}
+}
+
+func compileCUnitsWithClang(t *testing.T, extraHeaders map[string]string, exportHeader []byte, units []GeneratedFile, extraC map[string]string) {
+	t.Helper()
+	clang, err := exec.LookPath("clang")
+	if err != nil {
+		return
+	}
+	dir := t.TempDir()
+	for name, body := range extraHeaders {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatalf("write header %s: %v", name, err)
+		}
+	}
+	if len(exportHeader) > 0 {
+		if err := os.WriteFile(filepath.Join(dir, "_cgo_export.h"), exportHeader, 0o644); err != nil {
+			t.Fatalf("write _cgo_export.h: %v", err)
+		}
+	}
+	checkFile := func(name string, content []byte) {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, content, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		cmd := exec.Command(clang, "-std=gnu99", "-fsyntax-only", "-Werror", "-I", dir, p)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("clang rejected %s: %v\n%s\n--- %s ---\n%s\n--- _cgo_export.h ---\n%s",
+				name, err, out, name, content, exportHeader)
+		}
+	}
+	for _, u := range units {
+		checkFile(u.Filename, u.Content)
+	}
+	for name, body := range extraC {
+		checkFile(name, []byte(body))
+	}
+}
+
+func TestMultiFilePreamble_ExportHeaderTypedefsAndIsolation(t *testing.T) {
+	spec, err := target.Resolve(runtime.GOOS, runtime.GOARCH, "")
+	if err != nil {
+		t.Fatalf("resolve target: %v", err)
+	}
+
+	t.Run("TypedefInExportingFile_UnrelatedAndCallerUnits", func(t *testing.T) {
+		srcs := map[string]string{
+			"a.go": `package multicb
+
+/*
+typedef struct my_ctx my_ctx;
+*/
+import "C"
+
+//export cb
+func cb(c *C.my_ctx) {
+	_ = c
+}
+`,
+			"b.go": `package multicb
+
+/*
+static int unrelated_helper(int x) { return x + 1; }
+*/
+import "C"
+
+func UseB(x int) int { return int(C.unrelated_helper(C.int(x))) }
+`,
+			"c.go": `package multicb
+
+/*
+static void invoke_cb(my_ctx *p) {
+	cb(p);
+}
+*/
+import "C"
+
+func UseC(p *C.my_ctx) { C.invoke_cb(p) }
+`,
+			"d.go": `package multicb
+
+/*
+typedef struct my_ctx my_ctx;
+void cb(my_ctx *p);
+static void invoke_cb_declared(my_ctx *p) {
+	cb(p);
+}
+*/
+import "C"
+
+func UseD(p *C.my_ctx) { C.invoke_cb_declared(p) }
+`,
+		}
+
+		fset, files, raw := parseCgoTestFiles(t, spec, srcs)
+		res, err := Process(context.Background(), files, Options{
+			PkgPath: "example.com/multicb",
+			PkgName: "multicb",
+			Target:  spec,
+			Fset:    fset,
+			Sources: raw,
+		})
+		if err != nil {
+			t.Fatalf("Process failed: %v", err)
+		}
+		for _, d := range res.Diagnostics {
+			if d.IsError() {
+				t.Fatalf("unexpected diagnostic: %s", d.Error())
+			}
+		}
+		if res.ExportHeader == nil {
+			t.Fatal("expected _cgo_export.h")
+		}
+		hdr := string(res.ExportHeader.Content)
+		for _, want := range []string{"typedef struct my_ctx my_ctx;", "extern void cb(my_ctx* c);"} {
+			if !strings.Contains(hdr, want) {
+				t.Fatalf("_cgo_export.h missing %q:\n%s", want, hdr)
+			}
+		}
+		if len(res.CompanionCSources) != 3 {
+			t.Fatalf("got %d companion C units, want 3 (b.go, c.go, d.go)", len(res.CompanionCSources))
+		}
+		unitB := string(res.CompanionCSources[0].Content)
+		unitC := string(res.CompanionCSources[1].Content)
+		unitD := string(res.CompanionCSources[2].Content)
+		if strings.Contains(unitB, `#include "_cgo_export.h"`) {
+			t.Fatalf("unrelated unit b.go should not include _cgo_export.h:\n%s", unitB)
+		}
+		if !strings.Contains(unitC, `#include "_cgo_export.h"`) {
+			t.Fatalf("caller unit c.go should include _cgo_export.h:\n%s", unitC)
+		}
+		if strings.Contains(unitD, `#include "_cgo_export.h"`) {
+			t.Fatalf("forward-declaring unit d.go should not include _cgo_export.h:\n%s", unitD)
+		}
+
+		compileCUnitsWithClang(t, nil, res.ExportHeader.Content, res.CompanionCSources, map[string]string{
+			"ext.c": "#include \"_cgo_export.h\"\nvoid ext_call(my_ctx *p) { cb(p); }\n",
+		})
+	})
+
+	t.Run("GuardedIncludeInExportingFile_SQLitePattern", func(t *testing.T) {
+		hdrDir := t.TempDir()
+		bindingHdr := "#ifndef LOCAL_SQLITE_H\n#define LOCAL_SQLITE_H\ntypedef struct sqlite3_context sqlite3_context;\ntypedef struct sqlite3_value sqlite3_value;\n#endif\n"
+		if err := os.WriteFile(filepath.Join(hdrDir, "local_sqlite.h"), []byte(bindingHdr), 0o644); err != nil {
+			t.Fatalf("write local_sqlite.h: %v", err)
+		}
+
+		srcs := map[string]string{
+			"callback.go": `package sqlitepat
+
+/*
+#ifndef USE_EXT_SQLITE
+#include "local_sqlite.h"
+#else
+#include <nonexistent_ext_sqlite.h>
+#endif
+void _res_text(sqlite3_context* ctx, const char* s);
+*/
+import "C"
+
+//export callbackTrampoline
+func callbackTrampoline(ctx *C.sqlite3_context, argc int, argv **C.sqlite3_value) {
+	_, _, _ = ctx, argc, argv
+}
+`,
+			"context.go": `package sqlitepat
+
+/*
+#ifndef USE_EXT_SQLITE
+#include "local_sqlite.h"
+#else
+#include <nonexistent_ext_sqlite.h>
+#endif
+static inline void my_result(sqlite3_context *ctx) { (void)ctx; }
+*/
+import "C"
+
+func SetResult(ctx *C.sqlite3_context) { C.my_result(ctx) }
+`,
+			"driver.go": `package sqlitepat
+
+/*
+#ifndef USE_EXT_SQLITE
+#include "local_sqlite.h"
+#else
+#include <nonexistent_ext_sqlite.h>
+#endif
+void _res_text(sqlite3_context* ctx, const char* s) { (void)ctx; (void)s; }
+void callbackTrampoline(sqlite3_context*, int, sqlite3_value**);
+static int noop_helper(void) { return 0; }
+*/
+import "C"
+
+func Noop() int { return int(C.noop_helper()) }
+`,
+		}
+
+		probe := &mockHeaderProbe{
+			fn: func(req HeaderProbeRequest) (*HeaderProbeResult, error) {
+				return &HeaderProbeResult{
+					PreprocessedSource: "typedef struct sqlite3_context sqlite3_context;\ntypedef struct sqlite3_value sqlite3_value;\n",
+				}, nil
+			},
+		}
+		fset, files, raw := parseCgoTestFiles(t, spec, srcs)
+		res, err := Process(context.Background(), files, Options{
+			PkgPath:     "example.com/sqlitepat",
+			PkgName:     "sqlitepat",
+			Target:      spec,
+			Fset:        fset,
+			Sources:     raw,
+			HeaderProbe: probe,
+		})
+		if err != nil {
+			t.Fatalf("Process failed: %v", err)
+		}
+		for _, d := range res.Diagnostics {
+			if d.IsError() {
+				t.Fatalf("unexpected diagnostic: %s", d.Error())
+			}
+		}
+		if res.ExportHeader == nil {
+			t.Fatal("expected _cgo_export.h")
+		}
+		hdr := string(res.ExportHeader.Content)
+		if !strings.Contains(hdr, "#ifndef USE_EXT_SQLITE") || !strings.Contains(hdr, `#include "local_sqlite.h"`) {
+			t.Fatalf("_cgo_export.h missing guarded include block from callback.go:\n%s", hdr)
+		}
+		if len(res.CompanionCSources) != 2 {
+			t.Fatalf("got %d companion C units, want 2 (context.go, driver.go)", len(res.CompanionCSources))
+		}
+		for _, u := range res.CompanionCSources {
+			if strings.Contains(string(u.Content), `#include "_cgo_export.h"`) {
+				t.Fatalf("companion unit %s unexpectedly included _cgo_export.h:\n%s", u.Filename, u.Content)
+			}
+		}
+
+		compileCUnitsWithClang(t, map[string]string{"local_sqlite.h": bindingHdr}, res.ExportHeader.Content, res.CompanionCSources, map[string]string{
+			"ext.c": "#include \"_cgo_export.h\"\nvoid ext_invoke(sqlite3_context *ctx, sqlite3_value **argv) { callbackTrampoline(ctx, 0, argv); }\n",
+		})
+	})
+
+	t.Run("ExportingFileWithNonTrivialCodeAndInlineTypedef", func(t *testing.T) {
+		srcs := map[string]string{
+			"a.go": `package mixedexp
+
+/*
+typedef struct my_ctx my_ctx;
+static int local_a(int x) { return x + 1; }
+*/
+import "C"
+
+//export cb
+func cb(c *C.my_ctx) { _ = c }
+
+func UseA(x int) int { return int(C.local_a(C.int(x))) }
+`,
+			"b.go": `package mixedexp
+
+/*
+static void call_cb(my_ctx *p) { cb(p); }
+*/
+import "C"
+
+func UseB(p *C.my_ctx) { C.call_cb(p) }
+`,
+		}
+
+		fset, files, raw := parseCgoTestFiles(t, spec, srcs)
+		res, err := Process(context.Background(), files, Options{
+			PkgPath: "example.com/mixedexp",
+			PkgName: "mixedexp",
+			Target:  spec,
+			Fset:    fset,
+			Sources: raw,
+		})
+		if err != nil {
+			t.Fatalf("Process failed: %v", err)
+		}
+		for _, d := range res.Diagnostics {
+			if d.IsError() {
+				t.Fatalf("unexpected diagnostic: %s", d.Error())
+			}
+		}
+		hdr := string(res.ExportHeader.Content)
+		if !strings.Contains(hdr, "typedef struct my_ctx my_ctx;") {
+			t.Fatalf("_cgo_export.h missing fallback typedef:\n%s", hdr)
+		}
+		if strings.Contains(hdr, "local_a") {
+			t.Fatalf("_cgo_export.h leaked static function from non-trivial preamble:\n%s", hdr)
+		}
+		compileCUnitsWithClang(t, nil, res.ExportHeader.Content, res.CompanionCSources, map[string]string{
+			"ext.c": "#include \"_cgo_export.h\"\nvoid ext_call(my_ctx *p) { cb(p); }\n",
+		})
+	})
 }

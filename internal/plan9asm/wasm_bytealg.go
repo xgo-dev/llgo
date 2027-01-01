@@ -90,6 +90,33 @@ func collectFileSigs(
 			}
 		}
 	}
+	// If a Plan 9 ABI0 forwarding wrapper (e.g. modernc.org/libc's dead
+	// Y__libc_sigaction calling hidden X__libc_sigaction) invokes a single
+	// unresolved direct CALL target(SB) with its own frame signature, provide
+	// the forwarded signature so translation succeeds and the linker can
+	// dead-strip unreferenced wrappers just like stock cmd/asm + cmd/link.
+	for _, fn := range parsed.Funcs {
+		callerSym := resolveSym(fn.Sym)
+		if !knownSigs[callerSym] || fn.FrameSize <= 0 {
+			continue
+		}
+		var soleCall string
+		callCount := 0
+		for _, ins := range fn.Instrs {
+			if rawTarget, isCall := directCallSBTarget(arch, ins); isCall {
+				callCount++
+				soleCall = resolveSym(rawTarget)
+			}
+		}
+		if callCount != 1 || soleCall == "" || aliasedTargets[soleCall] {
+			continue
+		}
+		if _, ok := fileSigs[soleCall]; !ok {
+			targetSig := fileSigs[callerSym]
+			targetSig.Name = soleCall
+			fileSigs[soleCall] = targetSig
+		}
+	}
 	return fileSigs, funcSyms
 }
 
