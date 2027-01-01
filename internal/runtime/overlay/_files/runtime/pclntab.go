@@ -197,6 +197,8 @@ const rtSkipLogicalFuncNames = "runtime.rtRuntimeErrorPanic\x00" +
 	"runtime.panicunsafestringlen\x00" +
 	"runtime.panicunsafestringnilptr\x00" +
 	"runtime.ehBacktrace\x00" +
+	"runtime.ehBacktraceWithFP\x00" +
+	"runtime.ehBacktraceUnwindWithFP\x00" +
 	"runtime.ehBacktraceCallback\x00" +
 	"runtime.ehRaisePanicVal\x00" +
 	"runtime.ehRaiseFaultVal\x00" +

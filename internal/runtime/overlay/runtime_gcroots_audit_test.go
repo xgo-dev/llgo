@@ -305,18 +305,18 @@ func TestRuntimeGCRootsNegativeControlMutants(t *testing.T) {
 
 	t.Run("MutantA2_DeletedGcShadeInsideHelper", func(t *testing.T) {
 		t.Parallel()
-		mut := cloneWith(t, "eh_dwarf.go",
+		mut := cloneWith(t, "eh_retflag_core.go",
 			`func ehScanPanicPtr(raw unsafe.Pointer) {
 	if !ehIsGoException(raw) {
 		return
 	}
-	for e := (*llgoUnwindException)(raw); e != nil; e = e.prevPanic {
+	for e := (*llgoException)(raw); e != nil; e = e.prevPanic {
 		gcShade(unsafe.Pointer(e))
 		if e.panicVal.data != nil {
 			gcShade(e.panicVal.data)
 		}
-		if e.trace != nil {
-			gcShade(unsafe.Pointer(e.trace))
+		if e.overflowTrace != nil {
+			gcShade(e.overflowTrace)
 		}
 	}
 }`,
@@ -327,8 +327,8 @@ func TestRuntimeGCRootsNegativeControlMutants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse mutant: %v", err)
 		}
-		err = prog.verifyExplicitScannerEntry("runtime.gInFlightPanic", reg["runtime.gInFlightPanic"])
-		if err == nil || !strings.Contains(err.Error(), "does not pass any pointer derived from gInFlightPanic into gcShade") {
+		err = prog.verifyExplicitScannerEntry("runtime.ehFallbackUnwind", reg["runtime.ehFallbackUnwind"])
+		if err == nil || !strings.Contains(err.Error(), "does not pass any pointer derived from ehFallbackUnwind into gcShade") {
 			t.Fatalf("MutantA2 was NOT caught: got err=%v", err)
 		}
 	})
@@ -405,7 +405,7 @@ func TestRuntimeGCRootsNegativeControlMutants(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse mutant: %v", err)
 		}
-		err = prog.verifyExplicitScannerEntry("runtime.gInFlightPanic", reg["runtime.gInFlightPanic"])
+		err = prog.verifyExplicitScannerEntry("runtime.ehFallbackUnwind", reg["runtime.ehFallbackUnwind"])
 		if err == nil || !strings.Contains(err.Error(), "NOT reachable from runtime.gcScanAllRoots") {
 			t.Fatalf("MutantB was NOT caught: got err=%v", err)
 		}

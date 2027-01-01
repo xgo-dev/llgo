@@ -270,8 +270,6 @@ func rtJSResume() {
 		prevActive := mp.activeLoop
 		prevCurG := t.curG
 		prevPanic, prevSlot := ehSaveAndClear()
-		prevUnwind := ehUnwindPtr
-		ehUnwindPtr = nil
 		jsEventG.m = mp
 		jsEventG.status = gRunning
 		jsEventG.role = gRoleMain
@@ -280,7 +278,6 @@ func rtJSResume() {
 		t.curG = unsafe.Pointer(&jsEventG)
 		_ = jsEventHandler()
 		ehCheckUncaught()
-		ehUnwindPtr = prevUnwind
 		ehRestore(prevPanic, prevSlot)
 		t.curG = prevCurG
 		mp.activeLoop = prevActive

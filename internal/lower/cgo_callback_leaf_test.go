@@ -194,7 +194,8 @@ func main() {
 		}
 	}
 
-	// 1b. Global-reading //export retains full cgocallbackEnter(0) + Exit + Unwind.
+	// 1b. Global-reading //export retains cgocallbackEnter(0) + Exit;
+	//     ExportReadsGlobal is proven !MayPanic so it elides dead cgocallbackUnwind.
 	ef := cgu.Func("ExportReadsGlobal")
 	if ef == nil {
 		t.Fatal("missing ExportReadsGlobal wrapper")
@@ -202,8 +203,9 @@ func main() {
 	if arg, ok := firstCGOCallbackEnterArg(t, ef); !ok || arg != 0 {
 		t.Fatalf("ExportReadsGlobal cgocallbackEnter arg = (%d, %v), want (0, true)", arg, ok)
 	}
-	if countCallSym(ef, "runtime.cgocallbackExit") != 1 || countCallSym(ef, "runtime.cgocallbackUnwind") != 1 {
-		t.Fatalf("ExportReadsGlobal missing Exit/Unwind guards")
+	if countCallSym(ef, "runtime.cgocallbackExit") != 1 || countCallSym(ef, "runtime.cgocallbackUnwind") != 0 {
+		t.Fatalf("ExportReadsGlobal (!MayPanic) expected Exit=1 Unwind=0, got %d/%d",
+			countCallSym(ef, "runtime.cgocallbackExit"), countCallSym(ef, "runtime.cgocallbackUnwind"))
 	}
 
 	// 2a. Strict panic-free pure-leaf callback calling pure-leaf helper:

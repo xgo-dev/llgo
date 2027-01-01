@@ -54,8 +54,8 @@ func TestWindowsFaultVEHOverlayRoutingAndLayout(t *testing.T) {
 		if got := slices.Contains(names, "fault_other.go"); got != tc.wantOther {
 			t.Fatalf("%s/%s fs=%v: fault_other.go present=%v, want %v", tc.goos, tc.goarch, tc.freestanding, got, tc.wantOther)
 		}
-		if got := slices.Contains(names, "eh_windows_amd64.go"); got != tc.wantWinEH {
-			t.Fatalf("%s/%s fs=%v: eh_windows_amd64.go present=%v, want %v", tc.goos, tc.goarch, tc.freestanding, got, tc.wantWinEH)
+		if got := slices.Contains(names, "eh_bridge_windows.go"); got != tc.wantWinEH {
+			t.Fatalf("%s/%s fs=%v: eh_bridge_windows.go present=%v, want %v", tc.goos, tc.goarch, tc.freestanding, got, tc.wantWinEH)
 		}
 	}
 
@@ -99,7 +99,7 @@ func TestWindowsFaultVEHOverlayRoutingAndLayout(t *testing.T) {
 	}
 
 	var decls []ast.Decl
-	decls = append(decls, extractDecls("eh_windows_amd64.go", map[string]bool{
+	decls = append(decls, extractDecls("eh_bridge_windows.go", map[string]bool{
 		"winM128A":   true,
 		"winContext": true,
 	})...)

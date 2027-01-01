@@ -233,7 +233,7 @@ func TestWindowsNetpollStructLayoutMatchesWin32ABI(t *testing.T) {
 	decls = append(decls, extractDecls("os_windows.go", map[string]bool{
 		"winFutexBucket": true,
 	})...)
-	decls = append(decls, extractDecls("eh_windows_amd64.go", map[string]bool{
+	decls = append(decls, extractDecls("eh_bridge_windows.go", map[string]bool{
 		"winRuntimeFunction": true,
 		"winM128A":           true,
 		"winContext":         true,

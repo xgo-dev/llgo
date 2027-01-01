@@ -8,7 +8,7 @@ bb0:
   br i1 %v1, label %bb1, label %bb2
 bb1:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
-  unreachable
+  br label %bb17
 bb2:
   %v2 = load <4 x i32>, ptr %arg0, align 4
   %v3 = icmp eq ptr %arg1, null
@@ -16,7 +16,7 @@ bb2:
   br i1 %v4, label %bb3, label %bb4
 bb3:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
-  unreachable
+  br label %bb17
 bb4:
   %v5 = load <4 x i32>, ptr %arg1, align 4
   %v6 = add <4 x i32> %v2, %v5
@@ -34,7 +34,7 @@ bb4:
   br i1 %v17, label %bb5, label %bb6
 bb5:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
-  unreachable
+  br label %bb17
 bb6:
   store <4 x i32> %v15, ptr %arg5, align 4
   %v18 = icmp eq ptr %arg2, null
@@ -42,7 +42,7 @@ bb6:
   br i1 %v19, label %bb7, label %bb8
 bb7:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
-  unreachable
+  br label %bb17
 bb8:
   %v20 = load <8 x i16>, ptr %arg2, align 2
   %v21 = icmp eq ptr %arg3, null
@@ -50,7 +50,7 @@ bb8:
   br i1 %v22, label %bb9, label %bb10
 bb9:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
-  unreachable
+  br label %bb17
 bb10:
   %v23 = load <8 x i16>, ptr %arg3, align 2
   %v24 = call <8 x i16> @"llvm.sadd.sat.v8i16"(<8 x i16> %v20, <8 x i16> %v23)
@@ -59,7 +59,7 @@ bb10:
   br i1 %v26, label %bb11, label %bb12
 bb11:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
-  unreachable
+  br label %bb17
 bb12:
   store <8 x i16> %v24, ptr %arg6, align 2
   %v27 = icmp eq ptr %arg4, null
@@ -67,7 +67,7 @@ bb12:
   br i1 %v28, label %bb13, label %bb14
 bb13:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
-  unreachable
+  br label %bb17
 bb14:
   %v29 = load <4 x float>, ptr %arg4, align 4
   %v30 = call <4 x float> @"llvm.sqrt.v4f32"(<4 x float> %v29)
@@ -76,9 +76,11 @@ bb14:
   br i1 %v32, label %bb15, label %bb16
 bb15:
   call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg8) cold
-  unreachable
+  br label %bb17
 bb16:
   store <4 x float> %v30, ptr %arg7, align 4
+  ret void
+bb17:
   ret void
 }
 
@@ -87,10 +89,10 @@ bb0:
   %v0 = call i1 @"(simd/archsimd.X86Features).AVX"(ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   br i1 %v0, label %bb1, label %bb2
 bb1:
-  tail call void @"main.ShowcaseSIMD5FormsAndFMV.__llgo_fmv_guard_avx"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  tail call void @"main.ShowcaseSIMD5FormsAndFMV.__llgo_fmv_guard_avx"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret void
 bb2:
-  tail call void @"main.ShowcaseSIMD5FormsAndFMV.__llgo_fmv_guard_base"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2, ptr swiftself nonnull dereferenceable(64) %arg3)
+  tail call void @"main.ShowcaseSIMD5FormsAndFMV.__llgo_fmv_guard_base"(ptr captures(none) %arg0, ptr captures(none) %arg1, ptr captures(none) %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret void
 }
 

@@ -78,18 +78,6 @@ func (e errorAddressString) Addr() uintptr {
 //go:linkname winAddVectoredExceptionHandler stdcall.AddVectoredExceptionHandler
 func winAddVectoredExceptionHandler(first uint32, handler unsafe.Pointer) unsafe.Pointer
 
-//go:noinline
-//go:nosplit
-func ehRaiseFaultVal(ef efaceWord) {
-	ex := (*llgoUnwindException)(rtAllocZeroed(unsafe.Sizeof(llgoUnwindException{})))
-	ex.exceptionClass = llgoExceptionClass
-	ex.panicVal = ef
-	ex.isFault = 1
-	ehLinkInFlight(ex)
-	rtCapturePanicStack(unsafe.Pointer(ex))
-	ehWinUnwind(ex)
-}
-
 var rtFaultNoTailGuard uint32
 
 // rtPanicFault is the Win64 CONTEXT redirection target for synchronous

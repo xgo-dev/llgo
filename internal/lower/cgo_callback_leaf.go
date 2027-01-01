@@ -7,6 +7,7 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -623,54 +624,35 @@ func (pl *pkgLowerer) ensureColdTrapThunk(trapSym string, callVal *lir.Value) (s
 		}
 	}
 
-	useEH := pl.opts.Target == nil || pl.opts.Target.UsesDwarfEH()
-	needShadow := pl.opts.GCCaps.NeedsShadowRoots
-
-	var exRootSlot ssa.ValueID
-	if needShadow && useEH {
-		exRootSlot = fn.AddValue(b0, lir.OpStackAlloc, pl.tl.ptrT, pl.tl.shadowHeaderSize()+pl.tl.wordSize, "ctrap_ex_root")
-		if pl.tl.wordSize > 1 {
-			fn.Value(exRootSlot).AddFlags(lir.EncodeAlignFlag(pl.tl.wordSize))
-		}
-	}
+	useEH := targetUsesNativeEH(pl.opts.Target)
 
 	expectInCVal := fn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, 1, "")
 	savedTok := fn.AddValue(b0, lir.OpCall, pl.tl.i32T, 0, "runtime.cgocallbackEnter", expectInCVal)
 	fn.Value(savedTok).AddFlags(lir.FlagNoUnwind)
 
-	var tlsVal, savedGCFrame ssa.ValueID
-	if exRootSlot != ssa.NoValue {
-		tlsVal = fn.AddValue(b0, lir.OpCall, pl.tl.ptrT, 0, "runtime.tlsPtr")
-		fn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
-		savedGCFrame = fn.AddValue(b0, lir.OpLoad, pl.tl.ptrT, pl.tl.addrSize, "", tlsVal)
-	}
-
 	trapCall := fn.AddValue(b0, lir.OpCall, pl.tl.voidT, int64(lir.CCGo), trapSym, trapArgs...)
-	fn.Value(trapCall).AddFlags(lir.FlagCold)
+	fn.Value(trapCall).AddFlags(lir.FlagCold | lir.FlagNoUnwind)
 
 	if useEH {
+		tlsLayout := gc.TLSLayoutForTarget(pl.tl.wordSize, pl.tl.addrSize)
+		ehPtr := fn.AddValue(b0, lir.OpSymAddr, pl.tl.ptrT, tlsLayout.EHPendingOffset, "runtime.gTLS")
+		ehFlag := fn.AddValue(b0, lir.OpLoad, pl.tl.i32T, 4, "", ehPtr)
+		zero32 := fn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, 0, "")
+		isUnw := fn.AddValue(b0, lir.OpICmp, pl.tl.i1T, lir.ICmpNE, "", ehFlag, zero32)
+		fn.Value(isUnw).AddFlags(lir.FlagLikely)
+
 		bNorm := fn.AddBlock()
 		bUnw := fn.AddBlock()
-		fn.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{trapCall}, []ssa.BlockID{bNorm, bUnw})
+		fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{isUnw}, []ssa.BlockID{bUnw, bNorm})
 
-		ex := fn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
-		fn.Value(ex).AddFlags(lir.FlagCleanup)
-		if savedGCFrame != ssa.NoValue {
-			_ = fn.AddValue(bUnw, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", tlsVal, savedGCFrame)
-		}
-		exData := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehPayloadData", ex)
-		fn.Value(exData).AddFlags(lir.FlagNoUnwind)
-		if exRootSlot != ssa.NoValue {
-			sp := fn.AddValue(bUnw, lir.OpFieldPtr, pl.tl.ptrT, pl.tl.shadowSlotOffset(0), "", exRootSlot)
-			_ = fn.AddValue(bUnw, lir.OpStore, pl.tl.voidT, pl.tl.wordSize, "", sp, exData)
-			pushEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.gcPush1", tlsVal, exRootSlot)
-			fn.Value(pushEx).AddFlags(lir.FlagNoUnwind)
-			popEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.gcPop", tlsVal, exRootSlot)
-			fn.Value(popEx).AddFlags(lir.FlagNoUnwind)
-		}
-		unwExit := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.cgocallbackUnwind", savedTok, exData)
+		ex := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehTakeUnwind")
+		fn.Value(ex).AddFlags(lir.FlagNoUnwind)
+		rawEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehBridgePrepareNative", ex)
+		fn.Value(rawEx).AddFlags(lir.FlagNoUnwind)
+		unwExit := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.cgocallbackUnwind", savedTok, rawEx)
 		fn.Value(unwExit).AddFlags(lir.FlagNoUnwind)
-		_ = fn.AddValue(bUnw, lir.OpResume, pl.tl.voidT, 0, "", ex)
+		raiseCall := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.ehBridgeRaiseNative", rawEx)
+		fn.Value(raiseCall).AddFlags(lir.FlagCold)
 		fn.SetBlock(bUnw, lir.BlockUnreachable, nil, nil)
 
 		exitCall := fn.AddValue(bNorm, lir.OpCall, pl.tl.voidT, 0, "runtime.cgocallbackExit", savedTok)

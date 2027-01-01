@@ -24,12 +24,6 @@ var (
 )
 
 //go:nosplit
-func ehSymbolCStr(pc uintptr) *byte {
-	_ = pc
-	return nil
-}
-
-//go:nosplit
 func rtLinuxFaultSigHandlerCodePtr() uintptr {
 	fn := rtLinuxFaultSigHandler
 	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))

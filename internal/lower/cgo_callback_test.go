@@ -120,11 +120,13 @@ func ExportLargeS72(v S72) S72 {
 		if countCallSym(w, "runtime.cgocallbackUnwind") != 1 {
 			t.Errorf("%s expected 1 runtime.cgocallbackUnwind, got %d", sym, countCallSym(w, "runtime.cgocallbackUnwind"))
 		}
-		if countCallSym(w, "runtime.ehPayloadData") != 1 {
-			t.Errorf("%s expected 1 runtime.ehPayloadData on unwind path, got %d", sym, countCallSym(w, "runtime.ehPayloadData"))
+		if countCallSym(w, "runtime.ehTakeUnwind") != 1 || countCallSym(w, "runtime.ehBridgePrepareNative") != 1 || countCallSym(w, "runtime.ehBridgeRaiseNative") != 1 {
+			t.Errorf("%s expected Tier-3 Return-Flag callback bridge (ehTakeUnwind=1, ehBridgePrepareNative=1, ehBridgeRaiseNative=1), got %d/%d/%d",
+				sym, countCallSym(w, "runtime.ehTakeUnwind"), countCallSym(w, "runtime.ehBridgePrepareNative"), countCallSym(w, "runtime.ehBridgeRaiseNative"))
 		}
-		if countOp(w, lir.OpLandingPad) != 1 || countOp(w, lir.OpResume) != 1 {
-			t.Errorf("%s expected 1 landingpad and 1 resume, got lpad=%d resume=%d", sym, countOp(w, lir.OpLandingPad), countOp(w, lir.OpResume))
+		if countOp(w, lir.OpLandingPad) != 0 || countOp(w, lir.OpResume) != 0 {
+			t.Errorf("%s expected 0 landingpad and 0 resume (Return-Flag check -> ehBridgeRaiseNative), got lpad=%d resume=%d",
+				sym, countOp(w, lir.OpLandingPad), countOp(w, lir.OpResume))
 		}
 	}
 	wPtr := cgu.Func("ExportWithPtr")

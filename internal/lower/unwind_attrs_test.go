@@ -154,34 +154,32 @@ func NoInlineTailCaller() {
 	foundDirectNoInline := false
 	for bi := range directCaller.NumBlocks() {
 		b := directCaller.Block(ssa.BlockID(bi))
-		if b.Kind() != lir.BlockInvoke || b.NumControls() == 0 {
-			continue
-		}
-		cv := directCaller.Value(b.Control(0))
-		if cv.Op == lir.OpCall && cv.AuxSym == "example.com/recattrs.directDeferTarget" {
-			if !cv.HasFlag(lir.FlagNoInline) {
-				t.Fatalf("deferred invoke to %s missing FlagNoInline", cv.AuxSym)
+		for vi := range b.NumValues() {
+			cv := b.Value(vi)
+			if cv.Op == lir.OpCall && cv.AuxSym == "example.com/recattrs.directDeferTarget" {
+				if !cv.HasFlag(lir.FlagNoInline) {
+					t.Fatalf("deferred call to %s missing FlagNoInline", cv.AuxSym)
+				}
+				foundDirectNoInline = true
 			}
-			foundDirectNoInline = true
 		}
 	}
 	if !foundDirectNoInline {
-		t.Fatal("did not find deferred invoke to example.com/recattrs.directDeferTarget")
+		t.Fatal("did not find deferred call to example.com/recattrs.directDeferTarget")
 	}
 
 	indirectCaller := findFunc("example.com/recattrs.WithIndirectDefer")
 	foundIndirectNoInline := false
 	for bi := range indirectCaller.NumBlocks() {
 		b := indirectCaller.Block(ssa.BlockID(bi))
-		if b.Kind() != lir.BlockInvoke || b.NumControls() == 0 {
-			continue
-		}
-		cv := indirectCaller.Value(b.Control(0))
-		if cv.Op == lir.OpCallIndirect {
-			if !cv.HasFlag(lir.FlagNoInline) {
-				t.Fatal("deferred OpCallIndirect missing FlagNoInline")
+		for vi := range b.NumValues() {
+			cv := b.Value(vi)
+			if cv.Op == lir.OpCallIndirect {
+				if !cv.HasFlag(lir.FlagNoInline) {
+					t.Fatal("deferred OpCallIndirect missing FlagNoInline")
+				}
+				foundIndirectNoInline = true
 			}
-			foundIndirectNoInline = true
 		}
 	}
 	if !foundIndirectNoInline {
@@ -501,21 +499,23 @@ func TestDualBodyDollarSBResumeUsesOwnerMayPanicAndRuntimeUWTableAsync(t *testin
 	if resLIR.Spec.OwnerSym != "main.F$sb" {
 		t.Fatalf("main.F$sb$resume OwnerSym = %q, want main.F$sb", resLIR.Spec.OwnerSym)
 	}
-	sawInvoke := false
+	sawUnwindChecked := false
 	for bi := range resLIR.NumBlocks() {
 		b := resLIR.Block(ssa.BlockID(bi))
-		if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
-			cv := resLIR.Value(b.Control(0))
+		for vi := range b.NumValues() {
+			cv := b.Value(vi)
 			if cv.Op == lir.OpCallIndirect {
 				if cv.HasFlag(lir.FlagNoUnwind) {
 					t.Fatal("main.F$sb$resume child-resume OpCallIndirect wrongly stamped FlagNoUnwind from main.F")
 				}
-				sawInvoke = true
+				if blockEndsWithRetFlagUnwind(resLIR, b) {
+					sawUnwindChecked = true
+				}
 			}
 		}
 	}
-	if !sawInvoke {
-		t.Fatal("main.F$sb$resume missing BlockInvoke on panicking child-resume OpCallIndirect")
+	if !sawUnwindChecked {
+		t.Fatal("main.F$sb$resume missing Return-Flag unwind check on panicking child-resume OpCallIndirect")
 	}
 
 	// 2. Runtime helpers (e.g. runtime.memequal) MUST also get AttrUWTableAsync

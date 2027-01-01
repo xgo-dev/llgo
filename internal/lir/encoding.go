@@ -31,6 +31,7 @@ const (
 	FlagCold                                   // Mark call/invoke site cold (bit 25)
 	FlagSingleThread                           // OpFence syncscope("singlethread") compiler barrier (bit 26)
 	FlagFuncSym                                // OpSymAddr targets a function code symbol, not a data global (bit 27)
+	FlagNativeEH                               // Preserve native Tier-3 BlockInvoke/OpLandingPad across Return-Flag lowering (bit 28)
 )
 
 // EncodeAlignFlag encodes a power-of-two alignment (1 .. 1<<62) into

@@ -565,10 +565,11 @@ func TestIRShowcaseFullSnapshot(t *testing.T) {
 		}
 		add("control_defer_iter:opt_verify_O2_all_modules", verifyErr == nil, fmt.Sprintf("%v", verifyErr))
 		add("control_defer_iter:zero_poison_and_noncoro_undef", len(poisonErrs) == 0, strings.Join(poisonErrs, "; "))
-		add("control_defer_iter:defer_recover_lpad_and_gorecover",
-			deferFn != nil && strings.Contains(deferFn.raw, "landingpad") &&
+		add("control_defer_iter:defer_recover_retflag_and_gorecover",
+			deferFn != nil && !strings.Contains(deferFn.raw, "landingpad") &&
+				strings.Contains(deferFn.raw, "runtime.ehTakeUnwind") &&
 				deferRecFn != nil && slices.Contains(deferRecFn.calls, "runtime.gorecover"),
-			"ShowcaseDeferRecover must emit landingpad and ShowcaseDeferRecover$func1 must call runtime.gorecover")
+			"ShowcaseDeferRecover must use Tier-2 Return-Flag (0 landingpad + ehTakeUnwind) and ShowcaseDeferRecover$func1 must call runtime.gorecover")
 		add("control_defer_iter:pure_closure_no_resume",
 			hasNoResume(mod, "main.ShowcaseClosures"),
 			"ShowcaseClosures must not split into $resume/$sb$resume")

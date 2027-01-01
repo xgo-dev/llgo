@@ -81,14 +81,20 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 	// and on Unix arm64 the DWARF-CFI rtArm64FaultTrampoline at frame (4),
 	// so pcs[0] starts cleanly at the faulting frame identically across PCLN,
 	// -pclntab=none, and stripped -s -w builds at both -O0 and -O2.
+	isFault := ehIsFaultException(ex)
 	skip := 3
-	if ehIsFaultException(ex) {
+	if isFault {
 		skip = 4
 		if (GOOS == "darwin" || GOOS == "linux") && GOARCH == "arm64" {
 			skip = 5
 		}
 	}
-	rawN := ehBacktraceWithFP(skip, pcsPtr, entPtr, inlineFPPtr, rtPanicInlineFrames, rtPanicInlineFrames)
+	var rawN int
+	if isFault {
+		rawN = ehBacktraceUnwindWithFP(skip, pcsPtr, entPtr, inlineFPPtr, rtPanicInlineFrames, rtPanicInlineFrames)
+	} else {
+		rawN = ehBacktraceWithFP(skip, pcsPtr, entPtr, inlineFPPtr, rtPanicInlineFrames, rtPanicInlineFrames)
+	}
 	n := rawN
 	if wantFPs && n > 0 {
 		n = ehFilterSingleBodyPCs(mp, pcsPtr, entPtr, inlineFPPtr, n)
@@ -116,7 +122,12 @@ func rtCapturePanicStack(ex unsafe.Pointer) {
 		if wantFPs {
 			ovFPPtr = (*uintptr)(unsafe.Pointer(&rtPanicOverflowFPs[ovIdx][0]))
 		}
-		ovN := ehBacktraceWithFP(skip, ovPCs, ovEnt, ovFPPtr, rtPanicMaxFrames, rtPanicMaxFrames)
+		var ovN int
+		if isFault {
+			ovN = ehBacktraceUnwindWithFP(skip, ovPCs, ovEnt, ovFPPtr, rtPanicMaxFrames, rtPanicMaxFrames)
+		} else {
+			ovN = ehBacktraceWithFP(skip, ovPCs, ovEnt, ovFPPtr, rtPanicMaxFrames, rtPanicMaxFrames)
+		}
 		if wantFPs && ovN > 0 {
 			ovN = ehFilterSingleBodyPCs(mp, ovPCs, ovEnt, ovFPPtr, ovN)
 		}
@@ -202,29 +213,42 @@ func rtSplicePanicStack(curPCs, curEntries, curFPs []uintptr) ([]uintptr, []uint
 	if ex == nil {
 		return curPCs, curEntries
 	}
-	pt := rtFindPanicTrace(ex)
-	if pt == nil {
-		return curPCs, curEntries
-	}
-	panPCs := pt.pcs[:]
-	panEntries := pt.entries[:]
-	panN := int(rtAtomicLoad32((*uint32)(unsafe.Pointer(&pt.n))))
-	if panN > rtPanicInlineFrames {
-		panN = rtPanicInlineFrames
-	}
-	if ovIdx := int(rtAtomicLoad32((*uint32)(unsafe.Pointer(&pt.ovIdx)))); ovIdx > 0 && ovIdx <= rtPanicOverflowSize {
-		ov := (*rtPanicOverflowTrace)(unsafe.Add(unsafe.Pointer(&rtPanicOverflowRing[0]), uintptr(ovIdx-1)*unsafe.Sizeof(rtPanicOverflowTrace{})))
-		if rtAtomicLoadPtr(&ov.ex) == ex {
-			ovN := int(rtAtomicLoad32((*uint32)(unsafe.Pointer(&ov.n))))
-			if ovN > rtPanicMaxFrames {
-				ovN = rtPanicMaxFrames
-			}
-			if ovN > 0 {
-				panPCs = ov.pcs[:]
-				panEntries = ov.entries[:]
-				panN = ovN
+	var panPCs []uintptr
+	var panEntries []uintptr
+	var panN int
+	if pt := rtFindPanicTrace(ex); pt != nil {
+		panPCs = pt.pcs[:]
+		panEntries = pt.entries[:]
+		panN = int(rtAtomicLoad32((*uint32)(unsafe.Pointer(&pt.n))))
+		if panN > rtPanicInlineFrames {
+			panN = rtPanicInlineFrames
+		}
+		if ovIdx := int(rtAtomicLoad32((*uint32)(unsafe.Pointer(&pt.ovIdx)))); ovIdx > 0 && ovIdx <= rtPanicOverflowSize {
+			ov := (*rtPanicOverflowTrace)(unsafe.Add(unsafe.Pointer(&rtPanicOverflowRing[0]), uintptr(ovIdx-1)*unsafe.Sizeof(rtPanicOverflowTrace{})))
+			if rtAtomicLoadPtr(&ov.ex) == ex {
+				ovN := int(rtAtomicLoad32((*uint32)(unsafe.Pointer(&ov.n))))
+				if ovN > rtPanicMaxFrames {
+					ovN = rtPanicMaxFrames
+				}
+				if ovN > 0 {
+					panPCs = ov.pcs[:]
+					panEntries = ov.entries[:]
+					panN = ovN
+				}
 			}
 		}
+	} else {
+		panPCs, panEntries = ehExceptionTracePCs(ex)
+		panN = len(panPCs)
+	}
+	if panN == 0 {
+		return curPCs, curEntries
+	}
+	panEntryAt := func(i int) uintptr {
+		if i < len(panEntries) {
+			return panEntries[i]
+		}
+		return 0
 	}
 	panN = rtTrimAfterMainEntry(panPCs[:panN])
 	if panN == 0 {
@@ -243,28 +267,22 @@ func rtSplicePanicStack(curPCs, curEntries, curFPs []uintptr) ([]uintptr, []uint
 	prefixEnd := -1
 	if ci >= 0 && pi >= 0 {
 		ce := rtFuncEntryForPC(curPCs[ci], curEntries[ci])
-		pe := rtFuncEntryForPC(panPCs[pi], panEntries[pi])
+		pe := rtFuncEntryForPC(panPCs[pi], panEntryAt(pi))
 		if ce != 0 && ce == pe {
 			prefixEnd = ci
 		}
 	}
 	if prefixEnd < 0 && ci < curN-1 && pi < panN-1 {
-		// Common suffix matched (e.g. coroutine rethrow resuming both frames
-		// through the same runtime.rtCallResume indirect callsite): splice
-		// immediately before the first shared caller.
 		prefixEnd = ci + 1
 	}
 	if prefixEnd < 0 {
-		// Fallback: scan from the innermost frame for the first frame whose
-		// function entry appears in the panic stack (handles rare bottom-frame
-		// mismatches without retaining scheduler frames before panPCs).
 		for i := 0; i < curN && prefixEnd < 0; i++ {
 			ce := rtFuncEntryForPC(curPCs[i], curEntries[i])
 			if ce == 0 {
 				continue
 			}
 			for j := 0; j < panN; j++ {
-				if rtFuncEntryForPC(panPCs[j], panEntries[j]) == ce {
+				if rtFuncEntryForPC(panPCs[j], panEntryAt(j)) == ce {
 					prefixEnd = i
 					break
 				}
@@ -275,10 +293,6 @@ func rtSplicePanicStack(curPCs, curEntries, curFPs []uintptr) ([]uintptr, []uint
 		return curPCs[:curN], curEntries[:curN]
 	}
 
-	// Strip immediately preceding $deferUnwind / $resumeUnwind helper frames
-	// and scheduler trampoline frames in O(N + M) total time so runtime.Stack
-	// does not truncate at a scheduler boundary before reaching the spliced
-	// panic origin.
 	mp := gTLS.m
 	var trimCur uint32
 	if mp != nil {
@@ -315,7 +329,7 @@ func rtSplicePanicStack(curPCs, curEntries, curFPs []uintptr) ([]uintptr, []uint
 	}
 	for i := 0; i < panN; i++ {
 		outPCs[prefixEnd+i] = panPCs[i]
-		outEntries[prefixEnd+i] = panEntries[i]
+		outEntries[prefixEnd+i] = panEntryAt(i)
 	}
 	return outPCs, outEntries
 }

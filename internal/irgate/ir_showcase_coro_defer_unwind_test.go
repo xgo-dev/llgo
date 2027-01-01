@@ -222,9 +222,10 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 	add("coro_defer_unwind:multi_defer_unwind_resume_dual_cold",
 		multiUnwRes != nil &&
 			!strings.Contains(multiUnwRes.raw, `@"main.MultiDeferSuspend$deferUnwind"(`) &&
-			strings.Contains(multiUnwRes.raw, "landingpad") &&
+			!strings.Contains(multiUnwRes.raw, "landingpad") &&
+			strings.Contains(multiUnwRes.raw, "runtime.ehTakeUnwind") &&
 			strings.Contains(multiUnwRes.raw, "MultiDeferSuspend$deferUnwind$resumeUnwind"),
-		"MultiDeferSuspend$deferUnwind$resume must be dual-body with landingpad calling $resumeUnwind")
+		"MultiDeferSuspend$deferUnwind$resume must be dual-body with Return-Flag EH (0 landingpad) calling $resumeUnwind")
 	add("coro_defer_unwind:multi_defer_unwind_resunwind_supersede_and_nil_guard",
 		multiUnwResUnw != nil &&
 			strings.Contains(multiUnwResUnwNorm, "runtime.ehSupersedePanicDeferChild") &&
@@ -247,20 +248,22 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 			mainMod.funcs["main.SelfLoopDeferSuspend$deferUnwind$resume"] != nil,
 		"SelfLoopDeferSuspend must desugar loop-resident self-defer and emit $deferUnwind$resume")
 
-	// 4. DeferSuspendRecover: landingpad + __llgo_eh_end_catch + runtime.gorecover + non-inlined defer calls.
+	// 4. DeferSuspendRecover: Tier-2 Return-Flag (0 landingpad) + __llgo_eh_end_catch + runtime.gorecover + non-inlined defer calls.
 	recFn := mainMod.funcs["main.DeferSuspendRecover"]
 	recUnw := mainMod.funcs["main.DeferSuspendRecover$deferUnwind"]
 	recUnwRes := mainMod.funcs["main.DeferSuspendRecover$deferUnwind$resume"]
 	recClos0 := mainMod.funcs["main.DeferSuspendRecover$func1"]
-	add("coro_defer_unwind:recover_preserves_lpad_endcatch_gorecover",
+	add("coro_defer_unwind:recover_preserves_retflag_endcatch_gorecover",
 		recFn != nil && recUnw != nil && recUnwRes != nil &&
-			strings.Contains(recFn.raw, "landingpad") &&
+			!strings.Contains(recFn.raw, "landingpad") &&
+			strings.Contains(recFn.raw, "runtime.ehTakeUnwind") &&
 			strings.Contains(recFn.raw, "__llgo_eh_end_catch") &&
-			strings.Contains(recUnwRes.raw, "landingpad") &&
+			!strings.Contains(recUnwRes.raw, "landingpad") &&
+			strings.Contains(recUnwRes.raw, "runtime.ehTakeUnwind") &&
 			strings.Contains(recUnwRes.raw, "__llgo_eh_end_catch") &&
 			recClos0 != nil && strings.Contains(recClos0.raw, "runtime.gorecover") &&
 			!strings.Contains(recUnwRes.raw, "runtime.gorecover"),
-		"DeferSuspendRecover must preserve landingpad, __llgo_eh_end_catch, and un-inlined gorecover defer")
+		"DeferSuspendRecover must preserve Tier-2 Return-Flag (0 landingpad + ehTakeUnwind), __llgo_eh_end_catch, and un-inlined gorecover defer")
 
 	// 5. TailDeferMayRecover vs TailDeferNoRecover: recover-capable tail callee MUST retain $resume;
 	//    non-recovering control MUST stay tail-elided (no $resume).
@@ -302,13 +305,14 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 			strings.Contains(rangeDwrap.raw, "runtime.gorecoverDefer") &&
 			!strings.Contains(rangeDwrap.raw, `@"runtime.gorecover"(`),
 		fmt.Sprintf("range-over-func $dwrap (%s) must call runtime.gorecoverDefer", rangeDwrapName))
-	add("coro_defer_unwind:defer_chain_resume_has_lpad_and_resumeUnwind",
+	add("coro_defer_unwind:defer_chain_resume_has_retflag_and_resumeUnwind",
 		chainFn != nil && chainRes != nil && chainResUnw != nil &&
-			strings.Contains(chainRes.raw, "landingpad") &&
+			!strings.Contains(chainRes.raw, "landingpad") &&
+			strings.Contains(chainRes.raw, "runtime.ehTakeUnwind") &&
 			strings.Contains(chainRes.raw, "main.$deferChain$resumeUnwind") &&
 			strings.Contains(chainResUnw.raw, "runtime.ehSupersedePanicDeferChild") &&
 			strings.Contains(chainResUnw.raw, "main.$deferChain"),
-		"main.$deferChain$resume must have landingpad calling $resumeUnwind with ehSupersedePanicDeferChild")
+		"main.$deferChain$resume must use Return-Flag EH (0 landingpad) calling $resumeUnwind with ehSupersedePanicDeferChild")
 
 	// 8. MultiDeferPure control: ZERO $resume/$sb$resume, ZERO $deferUnwind$resume, ZERO coroAllocFrame, ZERO gcAlloc.
 	pureFn := mainMod.funcs["main.MultiDeferPure"]
@@ -407,10 +411,11 @@ func runCoroDeferUnwindShowcase(t *testing.T, env *showcaseEnv) {
 			fmt.Sprintf("post-O2 MultiDeferSuspend$deferUnwind must eliminate dead eh_slot/mask allocas and keep 1 lazy gcAlloc (got gcAlloc=%d)", optMultiAlloc))
 		add("coro_defer_unwind:post_opt_O2_maypanic_defer_unwind_single_lazy_alloc",
 			optRecUnw != nil &&
-				strings.Contains(optRecUnw.raw, "landingpad") &&
+				!strings.Contains(optRecUnw.raw, "landingpad") &&
+				strings.Contains(optRecUnw.raw, "runtime.ehTakeUnwind") &&
 				strings.Contains(optRecUnw.raw, "runtime.ehSupersedePanicDeferNative") &&
 				optRecAlloc == 1,
-			fmt.Sprintf("post-O2 DeferSuspendRecover$deferUnwind must keep landingpad+supersede and 1 lazy gcAlloc (got gcAlloc=%d)", optRecAlloc))
+			fmt.Sprintf("post-O2 DeferSuspendRecover$deferUnwind must use Return-Flag (0 landingpad + ehTakeUnwind) + supersede and 1 lazy gcAlloc (got gcAlloc=%d)", optRecAlloc))
 	}
 
 	snap := buildFullIRSnapshot(mainMod, []string{
@@ -557,15 +562,16 @@ func init() {
 	rtIR, mainIR := arts["runtime"].IR, arts["main"].IR
 	for _, sym := range []string{
 		"__llgo_eh_end_catch",
+		"runtime.ehTakeUnwind",
+		"runtime.ehSetUnwind",
 		"runtime.ehWrapSuspendedPanicDefer",
 		"runtime.ehClearDeferChainWrapHost",
 		"runtime.ehSupersedePanicDeferChild",
 		"runtime.ehSupersedePanicDeferNative",
-		"runtime.ehDirectHostMatchesOwnerFP",
 		"runtime.panicDeferResume",
 		"runtime.goexitDeferResume",
 		"runtime.ehDrivePanicDeferChild",
-		"runtime.ehWinRecoverDirect",
+		"runtime.ehRecoverDirect",
 		"runtime.gorecoverDefer",
 		"runtime.gcPinEnsureCapacityLocked",
 		"runtime.gcPinFreeBufs",

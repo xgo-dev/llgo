@@ -388,7 +388,7 @@ func (fl *funcLowerer) emitEHWrapLeaves() {
 
 func isRuntimeRecoverFrameSym(sym string) bool {
 	switch sym {
-	case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect", "runtime.ehWinRecoverDirect",
+	case "runtime.gorecover", "runtime.gorecoverDefer", "runtime.ehRecoverDirect",
 		"runtime.reflectcall", "runtime.reflectcall$resume",
 		"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
 		"runtime.rtReflectCallDispatchWide", "runtime.rtReflectCallDispatchWide$resume",

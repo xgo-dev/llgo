@@ -199,7 +199,7 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 // file across all 3 overlaid packages, all target OS/arch pairs, and Go 1.24-1.27:
 //  1. Passes directive.ParseFile with ZERO diagnostics (catching invalid llgo.* targets).
 //  2. Uses ZERO libc C.* calls on Linux (direct llgointernal.syscall only, except explicit
-//     platform ABI hooks for plugin dlopen/dlsym/dlerror and runtime/eh_dwarf.go
+//     platform ABI hooks for plugin dlopen/dlsym/dlerror and runtime/eh_bridge_unix.go
 //     Itanium _Unwind_*), Windows (stdcall.* only), and Wasm (//go:wasmimport only).
 //  3. On macOS (darwin), uses ONLY real Apple libSystem.B.dylib C symbols.
 func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
@@ -225,6 +225,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 	dwarfUnwindAllowedC := map[string]bool{
 		"_Unwind_RaiseException":          true,
 		"_Unwind_ForcedUnwind":            true,
+		"_Unwind_Resume":                  true,
 		"_Unwind_Backtrace":               true,
 		"_Unwind_GetLanguageSpecificData": true,
 		"_Unwind_GetGR":                   true,
@@ -325,9 +326,9 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 									}
 									continue
 								}
-								if pkgPath == "runtime" && sf.Name == "eh_dwarf.go" && (tc.goos == "linux" || tc.goos == "darwin") {
+								if pkgPath == "runtime" && sf.Name == "eh_bridge_unix.go" && (tc.goos == "linux" || tc.goos == "darwin") {
 									if !dwarfUnwindAllowedC[d.LinkTarget] {
-										t.Fatalf("runtime/eh_dwarf.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+										t.Fatalf("runtime/eh_bridge_unix.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
 									}
 									continue
 								}

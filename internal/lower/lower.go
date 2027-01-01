@@ -209,7 +209,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 		return nil, fmt.Errorf("lower coro descs: %w", err)
 	}
 	pl.emitCoroEnsureFrameHelper()
-	lowerFreestandingEH(cgu, pkg, facts, opts, pl.mayRecover)
+	lowerReturnFlagEH(cgu, pkg, facts, opts, pl.mayRecover, pl.cCallbackWrappers)
 	attachRuntimeDeclAttrs(cgu, pl)
 
 	// Attach alwaysinline runtime GC/TLS hooks before freezing CGU (ShardCGU
@@ -240,7 +240,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 
 	// Route cold runtime helpers through preserve_mostcc thunks in optimized builds.
 	if opts.InlineRuntimeHooks && !opts.DisableOpt {
-		applyPreserveMostSlowPaths(cgu, opts.Target)
+		applyPreserveMostSlowPaths(cgu, opts.Target, facts != nil && facts.HasPanicOnFault())
 	}
 
 	// Honor per-package -gcflags=-N and -gcflags=-l through LLVM optimization/LTO.

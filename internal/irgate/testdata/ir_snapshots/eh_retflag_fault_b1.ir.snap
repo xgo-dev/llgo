@@ -1,0 +1,271 @@
+; LLGo Canonical Normalized LLVM IR Snapshot (target: linux/amd64, -O2)
+; Regenerate intentionally with: go test ./internal/irgate -run TestEHRetFlagSnapshots -update-ir-snapshots
+
+; --- Module A: !HasPanicOnFault (0 uwtable(async) / 0 fault LP) ---
+
+; attrs(main.DeferNoFault): "frame-pointer"="non-leaf" noinline nounwind
+define hidden i64 @"main.DeferNoFault"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = alloca [8 x i8], align 8
+  %v2 = alloca [64 x i8], align 8
+  %v3 = alloca [8 x i8], align 8
+  %v4 = alloca [32 x i8], align 8
+  %v5 = getelementptr i8, ptr %arg2, i64 16
+  %v6 = load ptr, ptr %v5, align 8
+  %v7 = getelementptr i8, ptr %v6, i64 16
+  %v8 = load i32, ptr %v7, align 4
+  %v9 = add i32 %v8, 1
+  store i32 %v9, ptr %v7, align 4
+  %v10 = getelementptr i8, ptr %v4, i64 8
+  store i32 0, ptr %v10, align 4
+  %v11 = getelementptr i8, ptr %v4, i64 12
+  store i32 1, ptr %v11, align 4
+  %v12 = getelementptr i8, ptr %v4, i64 16
+  store ptr %v3, ptr %v12, align 8
+  %v13 = getelementptr i8, ptr %v4, i64 24
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v13, align 8
+  call void @"runtime.gcPushN"(ptr %arg2, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  store volatile i64 0, ptr %v1, align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
+  store i64 0, ptr %v0, align 8
+  store ptr %v0, ptr %v3, align 8
+  %v14 = load volatile i64, ptr %v1, align 8
+  %v15 = or i64 %v14, 1
+  store volatile i64 %v15, ptr %v1, align 8
+  %v16 = icmp eq ptr %arg0, null
+  %v17 = call i1 @"llvm.expect.i1"(i1 %v16, i1 false)
+  br i1 %v17, label %bb2, label %bb3
+bb1:
+  %v18 = load i64, ptr %v0, align 8
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v19 = getelementptr i8, ptr %arg2, i64 16
+  %v20 = load ptr, ptr %v19, align 8
+  %v21 = getelementptr i8, ptr %v20, i64 16
+  %v22 = load i32, ptr %v21, align 4
+  %v23 = sub i32 %v22, 1
+  store i32 %v23, ptr %v21, align 4
+  ret i64 %v18
+bb2:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  br label %bb5
+bb3:
+  %v24 = load i64, ptr %arg0, align 8
+  %v25 = call i64 @"main.mayPanicNoFault"(i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v26 = getelementptr i8, ptr %arg2, i64 60
+  %v27 = load i32, ptr %v26, align 4
+  %v28 = icmp ne i32 %v27, 0
+  %v29 = call i1 @"llvm.expect.i1"(i1 %v28, i1 false)
+  br i1 %v29, label %bb5, label %bb7
+bb4:
+  unreachable
+bb5:
+  %v30 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  store ptr %v4, ptr %arg2, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v30, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb6
+bb6:
+  %v31 = phi ptr [ %v30, %bb5 ]
+  %v32 = load volatile i64, ptr %v1, align 8
+  %v33 = and i64 %v32, 1
+  %v34 = icmp ne i64 %v33, 0
+  br i1 %v34, label %bb8, label %bb9
+bb7:
+  %v35 = add i64 %v24, %v25
+  store i64 %v35, ptr %v0, align 8
+  br label %bb1
+bb8:
+  %v36 = and i64 %v32, -2
+  store volatile i64 %v36, ptr %v1, align 8
+  %v37 = load ptr, ptr %v3, align 8
+  %v38 = getelementptr i8, ptr %v4, i64 16
+  store ptr %v3, ptr %v38, align 8
+  call void @"main.DeferNoFault$func1"(ptr captures(none) %v37, ptr swiftself nonnull dereferenceable(64) %arg2) noinline
+  %v39 = getelementptr i8, ptr %arg2, i64 60
+  %v40 = load i32, ptr %v39, align 4
+  %v41 = icmp ne i32 %v40, 0
+  %v42 = call i1 @"llvm.expect.i1"(i1 %v41, i1 false)
+  br i1 %v42, label %bb10, label %bb9
+bb9:
+  %v43 = phi ptr [ %v31, %bb6 ], [ %v31, %bb8 ], [ %v44, %bb10 ]
+  %v45 = call i1 @__llgo_eh_end_catch(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br i1 %v45, label %bb11, label %bb12
+bb10:
+  %v44 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  store ptr %v4, ptr %arg2, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v44, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb9
+bb11:
+  %v46 = load i64, ptr %v0, align 8
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v47 = getelementptr i8, ptr %arg2, i64 16
+  %v48 = load ptr, ptr %v47, align 8
+  %v49 = getelementptr i8, ptr %v48, i64 16
+  %v50 = load i32, ptr %v49, align 4
+  %v51 = sub i32 %v50, 1
+  store i32 %v51, ptr %v49, align 4
+  ret i64 %v46
+bb12:
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v52 = getelementptr i8, ptr %arg2, i64 16
+  %v53 = load ptr, ptr %v52, align 8
+  %v54 = getelementptr i8, ptr %v53, i64 16
+  %v55 = load i32, ptr %v54, align 4
+  %v56 = sub i32 %v55, 1
+  store i32 %v56, ptr %v54, align 4
+  call void @"runtime.ehSetUnwind"(ptr %v43, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  ret i64 0
+}
+
+; --- Module B: HasPanicOnFault (Decision B1: uwtable(async) + single fault-only LP, 0 setjmp) ---
+
+; attrs(main.LeafReadFault): "frame-pointer"="non-leaf" noinline uwtable(async)
+define hidden i64 @"main.LeafReadFault"(ptr captures(none) readonly %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = icmp eq ptr %arg0, null
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  call void @"runtime.checkNil"(ptr null, ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  br label %bb3
+bb2:
+  %v2 = load i64, ptr %arg0, align 8
+  %v3 = add i64 %v2, 1
+  ret i64 %v3
+bb3:
+  ret i64 0
+}
+
+; attrs(main.DeferWithFault): "frame-pointer"="non-leaf" noinline uwtable(async)
+define hidden i64 @"main.DeferWithFault"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) personality ptr @__llgo_eh_personality {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = alloca [8 x i8], align 8
+  %v2 = alloca [64 x i8], align 8
+  %v3 = alloca [8 x i8], align 8
+  %v4 = alloca [32 x i8], align 8
+  %v5 = getelementptr i8, ptr %arg2, i64 16
+  %v6 = load ptr, ptr %v5, align 8
+  %v7 = getelementptr i8, ptr %v6, i64 16
+  %v8 = load i32, ptr %v7, align 4
+  %v9 = add i32 %v8, 1
+  store i32 %v9, ptr %v7, align 4
+  %v10 = getelementptr i8, ptr %v4, i64 8
+  store i32 0, ptr %v10, align 4
+  %v11 = getelementptr i8, ptr %v4, i64 12
+  store i32 1, ptr %v11, align 4
+  %v12 = getelementptr i8, ptr %v4, i64 16
+  store ptr %v3, ptr %v12, align 8
+  %v13 = getelementptr i8, ptr %v4, i64 24
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v13, align 8
+  call void @"runtime.gcPushN"(ptr %arg2, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  store volatile i64 0, ptr %v1, align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 true)
+  store volatile i64 0, ptr %v0, align 8
+  store volatile ptr %v0, ptr %v3, align 8
+  %v14 = load volatile i64, ptr %v1, align 8
+  %v15 = or i64 %v14, 1
+  store volatile i64 %v15, ptr %v1, align 8
+  %v16 = load volatile i32, ptr @"runtime.ehFaultAnchorFlag", align 4
+  %v17 = icmp ne i32 %v16, 0
+  %v18 = call i1 @"llvm.expect.i1"(i1 %v17, i1 false)
+  br i1 %v18, label %bb13, label %bb14
+bb1:
+  %v19 = load volatile i64, ptr %v0, align 8
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v20 = getelementptr i8, ptr %arg2, i64 16
+  %v21 = load ptr, ptr %v20, align 8
+  %v22 = getelementptr i8, ptr %v21, i64 16
+  %v23 = load i32, ptr %v22, align 4
+  %v24 = sub i32 %v23, 1
+  store i32 %v24, ptr %v22, align 4
+  ret i64 %v19
+bb2:
+  %v25 = call i64 @"main.mayPanicFault"(i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v26 = getelementptr i8, ptr %arg2, i64 60
+  %v27 = load i32, ptr %v26, align 4
+  %v28 = icmp ne i32 %v27, 0
+  %v29 = call i1 @"llvm.expect.i1"(i1 %v28, i1 false)
+  br i1 %v29, label %bb11, label %bb5
+bb3:
+  %v30 = phi ptr [ %v31, %bb11 ], [ %v32, %bb12 ]
+  store ptr %v4, ptr %arg2, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v30, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb4
+bb4:
+  %v33 = phi ptr [ %v30, %bb3 ]
+  %v34 = load volatile i64, ptr %v1, align 8
+  %v35 = and i64 %v34, 1
+  %v36 = icmp ne i64 %v35, 0
+  br i1 %v36, label %bb6, label %bb7
+bb5:
+  %v37 = add i64 %v38, %v25
+  store volatile i64 %v37, ptr %v0, align 8
+  br label %bb1
+bb6:
+  %v39 = and i64 %v34, -2
+  store volatile i64 %v39, ptr %v1, align 8
+  %v40 = load volatile ptr, ptr %v3, align 8
+  %v41 = getelementptr i8, ptr %v4, i64 16
+  store ptr %v3, ptr %v41, align 8
+  call void @"main.DeferWithFault$func1"(ptr captures(none) %v40, ptr swiftself nonnull dereferenceable(64) %arg2) noinline
+  %v42 = getelementptr i8, ptr %arg2, i64 60
+  %v43 = load i32, ptr %v42, align 4
+  %v44 = icmp ne i32 %v43, 0
+  %v45 = call i1 @"llvm.expect.i1"(i1 %v44, i1 false)
+  br i1 %v45, label %bb8, label %bb7
+bb7:
+  %v46 = phi ptr [ %v33, %bb4 ], [ %v33, %bb6 ], [ %v47, %bb8 ]
+  %v48 = call i1 @__llgo_eh_end_catch(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br i1 %v48, label %bb9, label %bb10
+bb8:
+  %v47 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  store ptr %v4, ptr %arg2, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v47, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb7
+bb9:
+  %v49 = load volatile i64, ptr %v0, align 8
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v50 = getelementptr i8, ptr %arg2, i64 16
+  %v51 = load ptr, ptr %v50, align 8
+  %v52 = getelementptr i8, ptr %v51, i64 16
+  %v53 = load i32, ptr %v52, align 4
+  %v54 = sub i32 %v53, 1
+  store i32 %v54, ptr %v52, align 4
+  ret i64 %v49
+bb10:
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  %v55 = getelementptr i8, ptr %arg2, i64 16
+  %v56 = load ptr, ptr %v55, align 8
+  %v57 = getelementptr i8, ptr %v56, i64 16
+  %v58 = load i32, ptr %v57, align 4
+  %v59 = sub i32 %v58, 1
+  store i32 %v59, ptr %v57, align 4
+  call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v46, ptr swiftself nonnull dereferenceable(64) %arg2)
+  ret i64 0
+bb11:
+  %v31 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb3
+bb12:
+  %v60 = landingpad { ptr, i32 }
+          cleanup
+          catch ptr null
+  %v61 = extractvalue { ptr, i32 } %v60, 0
+  %v62 = getelementptr i8, ptr %arg2, i64 16
+  %v63 = load ptr, ptr %v62, align 8
+  %v64 = getelementptr i8, ptr %v63, i64 16
+  store i32 %v9, ptr %v64, align 4
+  %v32 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v61, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  br label %bb3
+bb13:
+  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg2) cold noinline
+          to label %bb14 unwind label %bb12
+bb14:
+  %v38 = call i64 @"main.LeafReadFault"(ptr captures(none) readonly %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v65 = getelementptr i8, ptr %arg2, i64 60
+  %v66 = load i32, ptr %v65, align 4
+  %v67 = icmp ne i32 %v66, 0
+  %v68 = call i1 @"llvm.expect.i1"(i1 %v67, i1 false)
+  br i1 %v68, label %bb11, label %bb2
+}
+

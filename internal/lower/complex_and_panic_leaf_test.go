@@ -243,18 +243,20 @@ func CallerWithDefer(b []byte, p *int, bp *byte, n int, ch chan int) (recovered 
 		t.Fatal("missing CallerWithDefer")
 	}
 
-	invokedSyms := make(map[string]int)
+	checkedSyms := make(map[string]int)
 	noUnwindSyms := make(map[string]int)
 	for bi := range caller.NumBlocks() {
 		b := caller.BlockAt(bi)
-		if b.Kind() == lir.BlockInvoke && b.NumControls() == 1 {
-			cv := caller.Value(b.Control(0))
-			invokedSyms[cv.AuxSym]++
-		}
+		hasRetFlag := blockEndsWithRetFlagUnwind(caller, b)
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
-			if v.Op == lir.OpCall && v.HasFlag(lir.FlagNoUnwind) {
+			if v.Op != lir.OpCall {
+				continue
+			}
+			if v.HasFlag(lir.FlagNoUnwind) {
 				noUnwindSyms[v.AuxSym]++
+			} else if hasRetFlag {
+				checkedSyms[v.AuxSym]++
 			}
 		}
 	}
@@ -262,11 +264,11 @@ func CallerWithDefer(b []byte, p *int, bp *byte, n int, ch chan int) (recovered 
 	if noUnwindSyms["example.com/deferleaf.PureAdd"] != 1 {
 		t.Fatalf("PureAdd call should keep FlagNoUnwind, got %d", noUnwindSyms["example.com/deferleaf.PureAdd"])
 	}
-	if invokedSyms["example.com/deferleaf.PureAdd"] != 0 {
-		t.Fatalf("PureAdd call should not need BlockInvoke, got %d", invokedSyms["example.com/deferleaf.PureAdd"])
+	if checkedSyms["example.com/deferleaf.PureAdd"] != 0 {
+		t.Fatalf("PureAdd call should not need unwind check, got %d", checkedSyms["example.com/deferleaf.PureAdd"])
 	}
 
-	mustInvoke := []string{
+	mustCheck := []string{
 		"example.com/deferleaf.LeafBounds",
 		"example.com/deferleaf.LeafDiv",
 		"example.com/deferleaf.LeafShift",
@@ -280,12 +282,12 @@ func CallerWithDefer(b []byte, p *int, bp *byte, n int, ch chan int) (recovered 
 		"runtime.panicunsafeslicenilptr",
 		"runtime.closechan",
 	}
-	for _, sym := range mustInvoke {
+	for _, sym := range mustCheck {
 		if noUnwindSyms[sym] != 0 {
 			t.Fatalf("%s call inside defer-bearing function must NOT carry FlagNoUnwind", sym)
 		}
-		if invokedSyms[sym] == 0 {
-			t.Fatalf("%s call inside defer-bearing function must use BlockInvoke, invokedSyms=%v", sym, invokedSyms)
+		if checkedSyms[sym] == 0 {
+			t.Fatalf("%s call inside defer-bearing function must emit Return-Flag unwind check, checkedSyms=%v", sym, checkedSyms)
 		}
 	}
 

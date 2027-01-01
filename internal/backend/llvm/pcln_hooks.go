@@ -247,7 +247,8 @@ func (e *emitter) emitPanicTraceBeforeUnwindCall(fs *funcState, v *lir.Value) {
 		fs.fn.Spec.Sym == "runtime.ehRaiseGoexit" ||
 		fs.fn.Spec.Sym == "runtime.goexitDeferResume" ||
 		fs.fn.Spec.Sym == "runtime.ehRethrow" ||
-		fs.fn.Spec.Sym == "runtime.ehUnwindResume" {
+		fs.fn.Spec.Sym == "runtime.ehUnwindResume" ||
+		fs.fn.Spec.Sym == "runtime.ehBridgeResumeFault" {
 		return
 	}
 	const hook = "__llgo_rt_capture_panic_stack"

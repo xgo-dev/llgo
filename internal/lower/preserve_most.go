@@ -16,7 +16,7 @@ func runtimeDeclAttrs(sym string, spec *target.Spec) (lir.FuncAttr, bool) {
 	switch {
 	case a.Has(rtcontract.AttrNoReturn):
 		attr = lir.AttrCold
-		if targetHasNoReturnTrap(spec) {
+		if targetHasNoReturnTrap(spec) && isFatalAbortSym(sym) {
 			attr |= lir.AttrNoReturn
 		}
 	case a.Has(rtcontract.AttrCold):
@@ -160,7 +160,7 @@ func preserveMostTargetForColdCall(v *lir.Value) (preserveMostTarget, bool) {
 //     (-Os/-Oz/cold/$resume/defer) route to __llgo.pm.gcWriteBarrier[Range]Check
 //     thunks that check runtime.gcPhase == 1 before saving preserve_mostcc
 //     registers so gcPhase == 0 returns with zero spills.
-func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
+func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec, hasPanicOnFault bool) {
 	if cgu == nil || !TargetSupportsPreserveMostCC(spec) {
 		return
 	}
@@ -257,7 +257,7 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 
 	for _, pt := range toEmit {
 		attr := lir.AttrCold | lir.AttrNoInline
-		if pt.target.noUnwind {
+		if pt.target.noUnwind || !hasPanicOnFault {
 			attr |= lir.AttrNoUnwind
 		}
 		if len(pt.pmSig.Results) == 1 && cgu.Type(pt.pmSig.Results[0]).Kind() == lir.PhysPtr &&
@@ -305,7 +305,7 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 			retT = pt.pmSig.Results[0]
 		}
 		call := thunk.AddValue(b0, lir.OpCall, retT, 0, pt.target.targetSym, args...)
-		if pt.target.noUnwind {
+		if pt.target.noUnwind || !hasPanicOnFault {
 			thunk.Value(call).AddFlags(lir.FlagNoUnwind)
 		}
 		thunk.SetCallSig(call, pt.goSig)

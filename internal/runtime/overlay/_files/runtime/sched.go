@@ -25,39 +25,28 @@ const (
 
 // mState holds per-OS-thread runtime state (cState MUST remain at offset 0).
 type mState struct {
-	_                 rtNotInHeap
-	cState            int32
-	id                int32
-	isMain            bool
-	spinning          bool
-	activeLoop        bool
-	inWorkerLoop      bool
-	cSlow             uint32
-	lockedThread      int32
-	locks             int32
-	forkDepth         uint32
-	forkHeapLocked    uint32
-	exitAfterG        uint32
-	preemptStepDepth  int32
-	tls               *tlsState
-	p                 unsafe.Pointer // *pState (atomic)
-	oldP              unsafe.Pointer // *pState (affinity hint)
-	allNext           *mState
-	parkFutex         uint32
-	schedPollTicks    uint32
-	syscallTick       uint32
-	sysmonSyscallTick uint32
-	retakePending     uint32
-	inSyscallDetached uint32
-	sysmonInCSince    int64
-	preemptRunSeq     uint32
-	preemptState      uint32
-	preemptInStepG    uint32
-	preemptLastSeq    uint32
-	preemptSinceNs    int64
-	randState         uint64
-	goidCache         uint64
-	goidCacheEnd      uint64
+	_                                                           rtNotInHeap
+	cState                                                      int32
+	id                                                          int32
+	isMain                                                      bool
+	spinning                                                    bool
+	activeLoop                                                  bool
+	inWorkerLoop                                                bool
+	cSlow                                                       uint32
+	ehCallDepth                                                 uint32
+	lockedThread, locks                                         int32
+	forkDepth, forkHeapLocked, exitAfterG                       uint32
+	preemptStepDepth                                            int32
+	ehFreeExCnt                                                 uint32
+	tls                                                         *tlsState
+	p, oldP                                                     unsafe.Pointer // *pState (atomic / affinity hint)
+	allNext                                                     *mState
+	parkFutex, schedPollTicks, syscallTick, sysmonSyscallTick   uint32
+	retakePending, inSyscallDetached                            uint32
+	sysmonInCSince                                              int64
+	preemptRunSeq, preemptState, preemptInStepG, preemptLastSeq uint32
+	preemptSinceNs                                              int64
+	randState, goidCache, goidCacheEnd                          uint64
 
 	// Per-M lock-free GC TLAB bins, mcache spans, batched counters, and MemProfile cursor.
 	tlab            [48][2]unsafe.Pointer
@@ -94,7 +83,7 @@ type mState struct {
 	scratchResumeStatus     int32
 	scratchResumeIsRoot     bool
 	scratchDirectNoRetFrame unsafe.Pointer
-	scratchWorkerFn         func(unsafe.Pointer) unsafe.Pointer
+	schedResumeFP           uintptr
 	scratchEv               [2][4]uint64
 	scratchOut              [2][4]uint64
 
@@ -104,16 +93,11 @@ type mState struct {
 	coroRetBuf       [8]uint64
 	pendingUnwindEx  unsafe.Pointer
 
-	// Published EH active-panic, C-callback unwind, main-wait, and active-timer roots scanned by STW GC.
-	ehPanic      unsafe.Pointer
-	ehSlot       unsafe.Pointer
-	activePanic  unsafe.Pointer
-	cbUnwindRoot unsafe.Pointer
-	mainWaitRoot unsafe.Pointer
-	firingTimer  unsafe.Pointer
+	// Published EH active-panic, Return-Flag unwind, auxiliary save/freelist, C-callback, and timer roots scanned by STW GC.
+	ehPanic, ehSlot, activePanic, ehUnwind, ehAux unsafe.Pointer
+	cbUnwindRoot, mainWaitRoot, firingTimer       unsafe.Pointer
 
-	// External thread, GC WB/mark, STW FP, EH wrap (56 B), P-waiter links (16 B),
-	// and Linux vDSO getrandom state (8 B) (mState == 1960 B).
+	// External thread, GC WB/mark, STW FP, EH wrap, P-waiter links, and Linux vDSO state.
 	extNode      unsafe.Pointer
 	cbStack      unsafe.Pointer
 	wbBuf        unsafe.Pointer
@@ -121,7 +105,7 @@ type mState struct {
 	gcAssistDebt int64
 	stwFP        uintptr
 	ehWrap       struct {
-		inline             [4]uintptr
+		inline             [1]uintptr
 		overflow           uintptr
 		n, cap, base, _pad uint32
 	}
@@ -132,8 +116,12 @@ type mState struct {
 
 const _ uintptr = 0 - unsafe.Offsetof(mState{}.cState)
 
-// tlsState matches internal/runtime/gc.TLSLayoutForTarget (64B on 64-bit, 36B
-// on 32-bit), pinned in LLVM swiftself (ARM64 x20, AMD64 r13).
+// tlsState matches internal/runtime/gc.TLSLayoutForTarget (single 64-byte cache
+// line on 64-bit targets, 36 bytes on 32-bit), pinned in LLVM swiftself
+// (ARM64 x20, AMD64 r13) across Go and runtime functions:
+//
+//	gcFrame @0, suspFrame @ws, m @2*ws, curG @3*ws, closureCtx @4*ws,
+//	p @5*ws, mcache @6*ws, preemptFlag @7*ws, ehPending @7*ws+4.
 type tlsState struct {
 	gcFrame     *shadowFrame
 	suspFrame   unsafe.Pointer
@@ -143,7 +131,7 @@ type tlsState struct {
 	p           unsafe.Pointer
 	mcache      unsafe.Pointer
 	preemptFlag uint32
-	_pad        uint32
+	ehPending   uint32
 }
 
 //llgointernal:tls

@@ -24,13 +24,6 @@ type darwinFaultSigactionT struct {
 	flags   int32
 }
 
-type darwinFaultDlInfo struct {
-	fname *byte
-	fbase unsafe.Pointer
-	sname *byte
-	saddr unsafe.Pointer
-}
-
 var (
 	rtFaultInstalled uint32
 	rtFaultPrevSEGV  darwinFaultSigactionT
@@ -50,23 +43,6 @@ func darwinFaultPthreadSigmask(how int32, set, oset *uint32) int32
 //llgo:nonblocking
 //go:linkname darwinFaultRaise C.raise
 func darwinFaultRaise(sig int32) int32
-
-//go:noescape
-//llgo:nonblocking
-//go:linkname darwinFaultDladdr C.dladdr
-func darwinFaultDladdr(addr unsafe.Pointer, info *darwinFaultDlInfo) int32
-
-//go:nosplit
-func ehSymbolCStr(pc uintptr) *byte {
-	if pc == 0 {
-		return nil
-	}
-	var info darwinFaultDlInfo
-	if darwinFaultDladdr(unsafe.Pointer(pc), &info) == 0 || info.sname == nil {
-		return nil
-	}
-	return info.sname
-}
 
 //go:nosplit
 func rtFaultSigHandlerCodePtr() uintptr {

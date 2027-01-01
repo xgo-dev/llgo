@@ -136,7 +136,13 @@ func rtWalkSTWMStack(mp *mState, dst *uintptr, flags *byte, maxN int, dropMarked
 			}
 		} else if nextFP != 0 {
 			hasPrevOutline = false
+			if nextFP == mp.schedResumeFP {
+				break
+			}
 			wk := ehWrapCursorKind(mp, &wrapCur, nextFP)
+			if wk == ehWrapKindCoroStop {
+				break
+			}
 			if wk == ehWrapKindSingleBody || wk == ehWrapKindDeferUnwind {
 				if dropMarked || fbase == nil {
 					skipFrame = true

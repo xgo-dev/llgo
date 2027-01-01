@@ -204,8 +204,8 @@ func ExportCB(x int32) int32 {
 	}{
 		{"linux_amd64_resolved", mustResolve(t, "linux", "amd64"), true},
 		{"darwin_arm64_unfinalized", &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, true},
-		{"windows_amd64_resolved", mustResolve(t, "windows", "amd64"), false},
-		{"windows_amd64_unfinalized", &target.Spec{GOOS: "windows", GOARCH: "amd64"}, false},
+		{"windows_amd64_resolved", mustResolve(t, "windows", "amd64"), true},
+		{"windows_amd64_unfinalized", &target.Spec{GOOS: "windows", GOARCH: "amd64"}, true},
 		{"wasip1_wasm_unfinalized", &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}, false},
 	}
 	for _, tc := range cases {
@@ -222,9 +222,9 @@ func ExportCB(x int32) int32 {
 			if w == nil {
 				t.Fatal("missing ExportCB wrapper")
 			}
-			gotEH := countOp(w, lir.OpLandingPad) > 0
+			gotEH := countCallSym(w, "runtime.ehBridgeRaiseNative") > 0
 			if gotEH != tc.wantEH {
-				t.Fatalf("%s: wrapper has landingpad=%v, want %v", tc.name, gotEH, tc.wantEH)
+				t.Fatalf("%s: wrapper has ehBridgeRaiseNative=%v, want %v", tc.name, gotEH, tc.wantEH)
 			}
 		})
 	}

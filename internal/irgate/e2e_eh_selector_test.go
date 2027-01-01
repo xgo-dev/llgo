@@ -174,11 +174,11 @@ func main() {
 	if mainArt == nil || mainArt.IR == "" {
 		t.Fatal("missing main package IR")
 	}
-	if spec.GOARCH == "arm64" {
-		if !strings.Contains(mainArt.IR, "extractvalue { ptr, i32 } ") ||
-			!strings.Contains(mainArt.IR, `call void asm sideeffect "", "r"(i32 `) {
-			t.Fatalf("expected AArch64 -O0 landingpad selector extraction and sideeffect sink in main IR:\n%s", mainArt.IR)
-		}
+	if strings.Contains(mainArt.IR, "landingpad") || strings.Contains(mainArt.IR, "invoke ") {
+		t.Fatalf("expected pure-Go -O0 defer/recover functions to use Tier-2 Return-Flag EH (0 landingpad/invoke):\n%s", mainArt.IR)
+	}
+	if !strings.Contains(mainArt.IR, `"runtime.ehTakeUnwind"`) {
+		t.Fatalf("expected Tier-2 Return-Flag unwind consumer runtime.ehTakeUnwind in main IR:\n%s", mainArt.IR)
 	}
 	for _, sym := range []string{
 		"runtime.concatstrings",

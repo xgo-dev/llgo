@@ -448,6 +448,7 @@ func gcScanOneM(mp *mState) {
 			gcShade(t.closureCtx)
 		}
 	}
+	ehScanM(mp)
 	if mp.activePanic != nil {
 		ehScanPanicPtr(mp.activePanic)
 	}

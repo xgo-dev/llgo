@@ -387,18 +387,19 @@ func AssignWithDefer(m map[string]string, k, v string) (recovered bool) {
 	if got := countCallSym(fn, "runtime.gcWriteBarrierRange"); got != 0 {
 		t.Fatalf("expected 0 runtime.gcWriteBarrierRange for single-pointer-leaf string map value, got %d", got)
 	}
-	// runtime.mapassign_faststr inside deferring function MUST use BlockInvoke so recover() catches nil-map panic.
-	foundInvoke := false
+	// runtime.mapassign_faststr inside deferring function MUST emit a Return-Flag unwind branch so recover() catches nil-map panic.
+	foundUnwindCheck := false
 	for bi := range fn.NumBlocks() {
 		b := fn.Block(ssa.BlockID(bi))
-		if b.Kind() == lir.BlockInvoke && b.NumControls() == 1 {
-			if c := fn.Value(b.Control(0)); c.AuxSym == "runtime.mapassign_faststr" {
-				foundInvoke = true
+		for vi := range b.NumValues() {
+			c := b.Value(vi)
+			if c.Op == lir.OpCall && c.AuxSym == "runtime.mapassign_faststr" && !c.HasFlag(lir.FlagNoUnwind) && blockEndsWithRetFlagUnwind(fn, b) {
+				foundUnwindCheck = true
 			}
 		}
 	}
-	if !foundInvoke {
-		t.Fatal("expected runtime.mapassign_faststr inside deferring function to lower as BlockInvoke")
+	if !foundUnwindCheck {
+		t.Fatal("expected runtime.mapassign_faststr inside deferring function to emit Return-Flag unwind check")
 	}
 	if err := verifyLIRShadowFrameBalance(fn, map[string]bool{"runtime.mapassign_faststr": true}); err != nil {
 		t.Fatalf("AssignWithDefer shadow frame balance failed: %v", err)

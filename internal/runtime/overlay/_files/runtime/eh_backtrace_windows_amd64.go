@@ -143,6 +143,12 @@ func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int
 	return ehBacktraceWithFP(skip+1, pcs, entries, nil, maxFrames, maxEntries)
 }
 
+//go:noinline
+//go:nosplit
+func ehBacktraceUnwindWithFP(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntries int) int {
+	return ehBacktraceWithFP(skip+1, pcs, entries, fps, maxFrames, maxEntries)
+}
+
 // ehBacktraceWithFP captures up to maxFrames return addresses, function entry
 // addresses, and (when fps != nil) canonical Win64 EstablisherFrames.
 //

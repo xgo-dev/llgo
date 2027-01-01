@@ -12,11 +12,10 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-// targetHasNoReturnTrap reports whether the runtime overlay's osExit/panic
-// path on spec is guaranteed never to return normally. Targets using
-// return-flag unwinding (Wasm, bare-metal, non-amd64 Windows) return normally
-// from panic traps with runtime.ehUnwindPtr set, so they must not mark trap
-// decls noreturn.
+// targetHasNoReturnTrap reports whether the runtime overlay's fatal abort
+// path (osExit) on spec is guaranteed never to return normally. Targets using
+// pure return-flag unwinding (Wasm, bare-metal, non-amd64 Windows) omit
+// noreturn on trap declarations so portable runtime stubs remain safe.
 func targetHasNoReturnTrap(spec *target.Spec) bool {
 	if spec == nil || spec.UsesReturnFlagEH() {
 		return false

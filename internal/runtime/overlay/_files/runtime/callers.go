@@ -491,7 +491,7 @@ func Callers(skip int, pc []uintptr) int {
 		}
 	}
 	triedSmall := false
-	wantFPs := ehWrapMaxFP(mp) != 0
+	wantFPs := ehWrapMaxFP(mp) != 0 || (mp != nil && mp.schedResumeFP != 0)
 
 	for {
 		var physPCs, physEntries, physFPs []uintptr
@@ -640,21 +640,24 @@ func Callers(skip int, pc []uintptr) int {
 			if rtIsFaultTrampolinePC(retPC, entry) {
 				continue
 			}
-			// Fallback when PCLN is absent (-pclntab=none): rtCoroRunInitial and
-			// rtCoroRunResume invoke the producer directly (zero bridge frame) and
-			// carry defer ehCatchGoexit() LSDAs (unique unwind entries that never
-			// merge with frameless trampolines like rtCallRawFn1), so matching their
-			// exact entry PC is layout-independent and boundary-exact at all depths.
+			// Fallback when PCLN is absent (-pclntab=none): stop at coro/sched boundary.
 			if rtStopAtCoroOrSchedResume(entry, 0, pc, &remSkip, &written) {
 				hitStop = true
 				break
 			}
-			// Skip active physical single-body $sb$resume trampolines and
-			// compiler-synthesized defer-unwind/.$deferChain frames via their
-			// exact recorded stack FP in O(N + M) total time (works without PCLN
-			// or symbols on Darwin, Linux, and Windows, including stripped -s -w).
+			// Match recorded stack FPs (schedResumeFP, ehWrapKindCoroStop, single-body/deferUnwind).
 			if i < len(physFPs) {
-				wk := ehWrapCursorKind(mp, &wrapCur, physFPs[i])
+				fp := physFPs[i]
+				if mp != nil && fp != 0 && fp == mp.schedResumeFP {
+					rtAppendResumedGoroutineTail(pc, &remSkip, &written)
+					hitStop = true
+					break
+				}
+				wk := ehWrapCursorKind(mp, &wrapCur, fp)
+				if wk == ehWrapKindCoroStop {
+					hitStop = true
+					break
+				}
 				if wk == ehWrapKindSingleBody || wk == ehWrapKindDeferUnwind {
 					continue
 				}

@@ -22,24 +22,23 @@ func isGenericInstSym(sym string) bool {
 }
 
 type pkgLowerer struct {
-	pkg                      *goir.Package
-	cgu                      *lir.CGU
-	facts                    *ipa.ProgramFacts
-	opts                     Options
-	tl                       *typeLowerer
-	seenGlobals              map[string]bool
-	seenFuncs                map[string]bool
-	strLitSyms, constBoxSyms map[string]string
-	funcValSyms              map[string]string
-	trampolineSyms           map[string]string
-	pendingTrampolines       []pendingCCallbackTrampoline
-	srcFileMap               map[uint32]uint32
-	debugTypeMap             map[goir.TypeID]lir.DebugTypeID
-	synthDebugTypes          map[string]lir.DebugTypeID
-	mayRecover               map[string]bool
-	cfenceSiteCount          int
-	needEnsureCoroFrame      bool
-	coroDescs                *coroDescTable
+	pkg                                       *goir.Package
+	cgu                                       *lir.CGU
+	facts                                     *ipa.ProgramFacts
+	opts                                      Options
+	tl                                        *typeLowerer
+	seenGlobals, seenFuncs, cCallbackWrappers map[string]bool
+	strLitSyms, constBoxSyms                  map[string]string
+	funcValSyms                               map[string]string
+	trampolineSyms                            map[string]string
+	pendingTrampolines                        []pendingCCallbackTrampoline
+	srcFileMap                                map[uint32]uint32
+	debugTypeMap                              map[goir.TypeID]lir.DebugTypeID
+	synthDebugTypes                           map[string]lir.DebugTypeID
+	mayRecover                                map[string]bool
+	cfenceSiteCount                           int
+	needEnsureCoroFrame                       bool
+	coroDescs                                 *coroDescTable
 }
 
 func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opts Options, tl *typeLowerer) *pkgLowerer {
@@ -52,19 +51,20 @@ func newPkgLowerer(pkg *goir.Package, cgu *lir.CGU, facts *ipa.ProgramFacts, opt
 		sf[f.Spec.Sym] = true
 	}
 	return &pkgLowerer{
-		pkg:             pkg,
-		cgu:             cgu,
-		facts:           facts,
-		opts:            opts,
-		tl:              tl,
-		seenGlobals:     sg,
-		seenFuncs:       sf,
-		strLitSyms:      make(map[string]string),
-		funcValSyms:     make(map[string]string),
-		trampolineSyms:  make(map[string]string),
-		srcFileMap:      make(map[uint32]uint32),
-		debugTypeMap:    make(map[goir.TypeID]lir.DebugTypeID),
-		synthDebugTypes: make(map[string]lir.DebugTypeID),
+		pkg:               pkg,
+		cgu:               cgu,
+		facts:             facts,
+		opts:              opts,
+		tl:                tl,
+		seenGlobals:       sg,
+		seenFuncs:         sf,
+		cCallbackWrappers: make(map[string]bool),
+		strLitSyms:        make(map[string]string),
+		funcValSyms:       make(map[string]string),
+		trampolineSyms:    make(map[string]string),
+		srcFileMap:        make(map[uint32]uint32),
+		debugTypeMap:      make(map[goir.TypeID]lir.DebugTypeID),
+		synthDebugTypes:   make(map[string]lir.DebugTypeID),
 	}
 }
 

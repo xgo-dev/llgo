@@ -556,8 +556,11 @@ func main() {
 		"example.com/synthrtinit/dep.$registerGCRoots",
 		"main.$registerGCRoots",
 		"example.com/synthrtinit/dep.init",
+		"runtime.ehCheckUncaught",
 		"main.init",
+		"runtime.ehCheckUncaught",
 		"main.main",
+		"runtime.ehCheckUncaught",
 	}
 	if strings.Join(calls2, ",") != strings.Join(wantCalls2, ",") {
 		t.Fatalf("warm-runtime entry main call order = %v, want %v", calls2, wantCalls2)

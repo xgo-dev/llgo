@@ -16,12 +16,49 @@ type darwinDlInfo struct {
 //go:linkname darwinDladdr C.dladdr
 func darwinDladdr(addr unsafe.Pointer, info *darwinDlInfo) int32
 
+var (
+	darwinLocalSymChecked uint32
+	darwinHasLocalSyms    uint32
+	darwinMainFBase       uintptr
+)
+
+func darwinCheckLocalSyms() (hasLocal bool, mainFBase uintptr) {
+	if rtAtomicLoadRelaxed32(&darwinLocalSymChecked) != 0 {
+		return rtAtomicLoadRelaxed32(&darwinHasLocalSyms) != 0, uintptr(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&darwinMainFBase))))
+	}
+	probeAddr := rtLocalSymProbeAddr()
+	var info darwinDlInfo
+	var has uint32
+	var fbase uintptr
+	if probeAddr != 0 && darwinDladdr(unsafe.Pointer(probeAddr), &info) != 0 {
+		fbase = uintptr(info.fbase)
+		if uintptr(info.saddr) == probeAddr && info.sname != nil {
+			n := 0
+			for *(*byte)(unsafe.Add(unsafe.Pointer(info.sname), n)) != 0 {
+				n++
+			}
+			const want = "runtime.rtLocalSymProbeAnchor"
+			if n == len(want) && unsafe.String(info.sname, n) == want {
+				has = 1
+			}
+		}
+	}
+	rtAtomicStorePtr((*unsafe.Pointer)(unsafe.Pointer(&darwinMainFBase)), unsafe.Pointer(fbase))
+	rtAtomicStoreRelaxed32(&darwinHasLocalSyms, has)
+	rtAtomicStoreRelaxed32(&darwinLocalSymChecked, 1)
+	return has != 0, fbase
+}
+
 func osSymbolForPC(pc uintptr) (name string, entry uintptr) {
 	if pc == 0 {
 		return "", 0
 	}
+	hasLocal, mainFBase := darwinCheckLocalSyms()
 	var info darwinDlInfo
 	if darwinDladdr(unsafe.Pointer(pc), &info) == 0 {
+		return "", 0
+	}
+	if !hasLocal && mainFBase != 0 && uintptr(info.fbase) == mainFBase && uintptr(info.saddr) != pc {
 		return "", 0
 	}
 	if info.sname != nil {

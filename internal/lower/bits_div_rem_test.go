@@ -94,8 +94,8 @@ func TestLowerMathBitsDivRemAMD64AndARM64(t *testing.T) {
 			}
 
 			allFn := cgu.Func("example.com/bitsdiv.All")
-			if allFn.Spec.HasAttr(lir.AttrNoUnwind) {
-				t.Fatalf("All calls panicking math/bits Div/Rem and must NOT have AttrNoUnwind")
+			if !allFn.Spec.HasAttr(lir.AttrNoUnwind) {
+				t.Fatalf("All must carry AttrNoUnwind under pure-Go Tier-2 Return-Flag EH")
 			}
 
 			if tc.wantDiv64 {
@@ -156,23 +156,26 @@ func TestLowerMathBitsDiv64DeferRecoverUsesInvoke(t *testing.T) {
 	if fn == nil {
 		t.Fatal("missing SafeDiv64")
 	}
-	if fn.Spec.HasAttr(lir.AttrNoUnwind) {
-		t.Fatal("SafeDiv64 with defer/recover must NOT have AttrNoUnwind")
+	if !fn.Spec.HasAttr(lir.AttrNoUnwind) {
+		t.Fatal("SafeDiv64 must carry AttrNoUnwind under pure-Go Tier-2 Return-Flag EH")
 	}
-	var invDivide, invOverflow bool
+	var unwDivide, unwOverflow bool
 	for bi := range fn.NumBlocks() {
 		b := fn.BlockAt(bi)
-		if b.Kind() == lir.BlockInvoke && b.NumControls() > 0 {
-			cv := fn.Value(b.Control(0))
-			if cv.Op == lir.OpCall && cv.AuxSym == "runtime.panicdivide" {
-				invDivide = true
+		if !blockEndsWithRetFlagUnwind(fn, b) {
+			continue
+		}
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op == lir.OpCall && v.AuxSym == "runtime.panicdivide" {
+				unwDivide = true
 			}
-			if cv.Op == lir.OpCall && cv.AuxSym == "runtime.panicoverflow" {
-				invOverflow = true
+			if v.Op == lir.OpCall && v.AuxSym == "runtime.panicoverflow" {
+				unwOverflow = true
 			}
 		}
 	}
-	if !invDivide || !invOverflow {
-		t.Fatalf("SafeDiv64 must invoke runtime.panicdivide (%v) and runtime.panicoverflow (%v) to wire landingpad", invDivide, invOverflow)
+	if !unwDivide || !unwOverflow {
+		t.Fatalf("SafeDiv64 must route runtime.panicdivide (%v) and runtime.panicoverflow (%v) to Return-Flag defer unwind", unwDivide, unwOverflow)
 	}
 }
