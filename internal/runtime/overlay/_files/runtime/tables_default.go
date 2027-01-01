@@ -3,6 +3,6 @@
 package runtime
 
 const (
-	itabCacheSize    = 1024 // power of two
+	itabCacheSize    = 2048 // power of two
 	syncTableBuckets = 64   // power of two
 )

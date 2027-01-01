@@ -53,7 +53,9 @@ func isSwiftSelfReloadEntrySym(sym string) bool {
 			"rtWinVEHHandler",
 			"rtPanicFault",
 			"rtReflectMakeFuncCall",
-			"gcAfterCOWForkInChild":
+			"gcAfterCOWForkInChild",
+			"memmove",
+			"memclrNoHeapPointers":
 			return true
 		}
 	}

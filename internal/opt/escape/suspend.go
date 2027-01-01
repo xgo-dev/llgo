@@ -26,38 +26,39 @@ func markCrossSuspendAllocs(
 	visitGen *int32,
 	bfsQueue []ssa.ValueID,
 ) ([]bool, []bool) {
-	if facts == nil {
-		return nil, nil
-	}
 	if pkg != nil && pkg.PkgPath() == "runtime" && fn.IsNoSplit() {
 		// Mirror coro/lower.go: //go:nosplit runtime primitives are
 		// never coroutine-split, so their stack locals never cross a coroutine
 		// frame suspension.
 		return nil, nil
 	}
-	if !lookupFuncFacts(pkg, facts, specFacts, fn.Sym()).MaySuspend() {
+	if facts != nil && !lookupFuncFacts(pkg, facts, specFacts, fn.Sym()).MaySuspend() {
 		return nil, nil
 	}
 
 	anyDeferMaySuspend := false
-	for _, bid := range rpo {
-		b := fn.Block(bid)
-		for vi := range b.NumValues() {
-			v := fn.Value(b.ValueID(vi))
-			if v.Op() == goir.OpDeferPush {
-				sym := v.SymName()
-				if sym == "" || lookupFuncFacts(pkg, facts, specFacts, sym).MaySuspend() {
-					anyDeferMaySuspend = true
-					break
+	if facts != nil {
+		for _, bid := range rpo {
+			b := fn.Block(bid)
+			for vi := range b.NumValues() {
+				v := fn.Value(b.ValueID(vi))
+				if v.Op() == goir.OpDeferPush {
+					sym := v.SymName()
+					if sym == "" || lookupFuncFacts(pkg, facts, specFacts, sym).MaySuspend() {
+						anyDeferMaySuspend = true
+						break
+					}
 				}
 			}
-		}
-		if anyDeferMaySuspend {
-			break
+			if anyDeferMaySuspend {
+				break
+			}
 		}
 	}
 
-	// Collect suspend sites per reachable block.
+	// Collect suspend sites per reachable block. When facts == nil, only
+	// locally-known blocking OpChanSelect sites are tracked so blocking select
+	// descriptors stay FlagCrossSuspend instead of demoting to native stack.
 	nVals := fn.NumValues()
 	isSuspend := make([]bool, nVals)
 	var suspendBlocks []ssa.BlockID
@@ -66,7 +67,14 @@ func markCrossSuspendAllocs(
 		blkHasSuspend := false
 		for vi := range b.NumValues() {
 			vid := b.ValueID(vi)
-			if isSuspendSite(pkg, fn, fn.Value(vid), facts, specFacts, anyDeferMaySuspend) {
+			v := fn.Value(vid)
+			susp := false
+			if facts == nil {
+				susp = v.Op() == goir.OpChanSelect && !v.HasFlag(goir.FlagNonBlock)
+			} else {
+				susp = isSuspendSite(pkg, fn, v, facts, specFacts, anyDeferMaySuspend)
+			}
+			if susp {
 				isSuspend[vid] = true
 				blkHasSuspend = true
 			}

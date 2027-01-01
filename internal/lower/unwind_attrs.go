@@ -8,6 +8,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/ssa"
+	"github.com/xgo-dev/llgo/target"
 )
 
 const maxSlotDeriveDepth = 8
@@ -698,14 +699,15 @@ func applyDeferRecoverCallAttrs(pkg *goir.Package, fn *lir.Func, goFn goir.Func,
 
 // applyFuncNoUnwindAttr marks fn with lir.AttrNoUnwind when it has no defers
 // and every call in its finalized LIR is proven non-unwinding. When
-// facts.HasPanicOnFault() is true, all defined functions receive AttrUWTableAsync
-// and non-runtime functions omit AttrNoUnwind so calls remain unwindable.
-func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts) {
+// facts.HasPanicOnFault() is true, all defined functions receive the target's
+// fault unwind-table attribute and non-runtime functions omit AttrNoUnwind so
+// calls remain unwindable.
+func applyFuncNoUnwindAttr(pkg *goir.Package, fn *lir.Func, goFn goir.Func, meta *funcLowerMeta, facts *ipa.ProgramFacts, targetSpec *target.Spec) {
 	if fn == nil || fn.NumBlocks() == 0 {
 		return
 	}
 	if facts != nil && facts.HasPanicOnFault() {
-		fn.Spec.Attr |= lir.AttrUWTableAsync
+		fn.Spec.Attr |= faultUWTableAttr(targetSpec)
 		if pkg == nil || !pkg.Policy().IsRuntimePkg() {
 			return
 		}
