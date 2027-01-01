@@ -16,7 +16,7 @@ const (
 )
 
 func ehSlotSizeForTarget(spec *target.Spec, wordSize, addrSize int64) int64 {
-	if spec != nil && spec.IsFreestanding() && wordSize <= 4 {
+	if spec != nil && spec.UsesReturnFlagEH() && wordSize <= 4 {
 		if addrSize == 2 {
 			return 16
 		}
@@ -41,7 +41,7 @@ func lowerFreestandingEH(
 	opts Options,
 	mayRecover map[string]bool,
 ) {
-	if cgu == nil || opts.Target == nil || !opts.Target.IsFreestanding() {
+	if cgu == nil || opts.Target == nil || !opts.Target.UsesReturnFlagEH() {
 		return
 	}
 	types := ensureFreestandingEHTypes(cgu)

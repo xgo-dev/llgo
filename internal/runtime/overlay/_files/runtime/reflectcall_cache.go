@@ -143,6 +143,9 @@ func rtChooseReflectRetShape(info rtReflectSigInfo, stackRetBytes uint32, regArg
 	if stackRetBytes > 64 || (info.retKnown && info.retTotalBytes > 64) {
 		return rtRetShapeSRet
 	}
+	if info.ftyp != nil && rtFuncUsesExplicitSRet(info.ftyp) {
+		return rtRetShapeSRet
+	}
 	if GOARCH == "amd64" {
 		if info.retKnown {
 			if info.retIntWords > 8 || info.retFloatWords > 8 {
@@ -201,6 +204,46 @@ func rtChooseReflectRetShape(info rtReflectSigInfo, stackRetBytes uint32, regArg
 			return rtRetShapeFloat8
 		}
 		return rtRetShapeDefault
+	}
+	if GOARCH == "386" {
+		// LLVM RetCC_X86_32_C returns <=3 integer words (eax, edx, ecx) and <=2
+		// x87 floats (st0, st1) directly in registers; >3 int words or >2 floats
+		// demote to hidden sret at [esp+0] (ret $4 on SysV Linux, ret on MSVC).
+		if info.retKnown {
+			if info.retIntWords > 3 || info.retFloatWords > 2 {
+				return rtRetShapeSRet
+			}
+		} else if info.retIntWords > 3 || info.retFloatWords > 2 || (info.retFloatWords == 0 && stackRetBytes > 12) {
+			return rtRetShapeSRet
+		}
+		switch info.retFloatWords {
+		case 1:
+			return rtRetShapeFloat1
+		case 2:
+			return rtRetShapeFloat2
+		default:
+			return rtRetShapeDefault
+		}
+	}
+	if GOARCH == "arm" {
+		// LLVM RetCC_ARM_AAPCS_VFP returns <=4 integer words (r0..r3) and <=8
+		// VFP floats directly in registers; >4 int words or >8 floats use hidden
+		// sret in r0.
+		if info.retKnown {
+			if info.retIntWords > 4 || info.retFloatWords > 8 {
+				return rtRetShapeSRet
+			}
+		} else if info.retIntWords > 4 || info.retFloatWords > 8 || (info.retFloatWords == 0 && stackRetBytes > 16) {
+			return rtRetShapeSRet
+		}
+		switch info.retFloatWords {
+		case 1:
+			return rtRetShapeFloat1
+		case 2:
+			return rtRetShapeFloat2
+		default:
+			return rtRetShapeDefault
+		}
 	}
 	return rtRetShapeDefault
 }

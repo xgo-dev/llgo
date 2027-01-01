@@ -60,6 +60,7 @@ func (c *CGU) isFrozenIntact() bool {
 	}
 	return c.ID == c.frozenID &&
 		c.AddrSize == c.frozenAddrSize &&
+		c.LLVMI64Align == c.frozenLLVMI64Align &&
 		c.Hash == c.frozenHash &&
 		len(c.types) == c.frozenNumTypes &&
 		len(c.Globals) == c.frozenNumGlobals &&
@@ -74,6 +75,7 @@ func (c *CGU) freezeVerified(hash [32]byte) {
 	c.Hash = hash
 	c.frozenID = c.ID
 	c.frozenAddrSize = c.AddrSize
+	c.frozenLLVMI64Align = c.LLVMI64Align
 	c.frozenHash = hash
 	c.frozenNumTypes = len(c.types)
 	c.frozenNumGlobals = len(c.Globals)
@@ -170,6 +172,7 @@ type FrozenCGU struct {
 func (fc FrozenCGU) Valid() bool                { return fc.cgu != nil }
 func (fc FrozenCGU) ID() string                 { return fc.cgu.ID }
 func (fc FrozenCGU) AddrSize() int64            { return fc.cgu.AddrSize }
+func (fc FrozenCGU) LLVMI64Align() int64        { return fc.cgu.LLVMI64Align }
 func (fc FrozenCGU) Hash() [32]byte             { return fc.cgu.Hash }
 func (fc FrozenCGU) IsFrozen() bool             { return fc.cgu.IsFrozen() }
 func (fc FrozenCGU) NumTypes() int              { return len(fc.cgu.types) }

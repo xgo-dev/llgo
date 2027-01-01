@@ -19,6 +19,8 @@ const (
 	rtRetShapeSRet    uint8 = 3 // Explicit >64B or mixed-hidden sret aggregate return
 	rtRetShapeFloat3  uint8 = 4 // amd64 LLVM RetCC_X86_64_C <=3i+3f return (rax, rdx, rcx, xmm0, xmm1, st0; no sret)
 	rtRetShapeFloat4  uint8 = 5 // amd64 LLVM RetCC_X86_64_C <=3i+4f return (rax, rdx, rcx, xmm0, xmm1, st0, st1; no sret)
+	rtRetShapeFloat1  uint8 = 6 // 386/arm register return with 1 float (386: eax, edx, ecx, st0)
+	rtRetShapeFloat2  uint8 = 7 // 386/arm register return with 2 floats (386: eax, edx, ecx, st0, st1)
 )
 
 type rtReflectSigInfo struct {

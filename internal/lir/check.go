@@ -18,6 +18,9 @@ func (c *CGU) verifyTypes() error {
 	if c.AddrSize != 2 && c.AddrSize != 4 && c.AddrSize != 8 {
 		return fmt.Errorf("lir: invalid CGU AddrSize %d (expected 2, 4, or 8)", c.AddrSize)
 	}
+	if c.LLVMI64Align != 0 && c.LLVMI64Align != 1 && c.LLVMI64Align != 2 && c.LLVMI64Align != 4 && c.LLVMI64Align != 8 {
+		return fmt.Errorf("lir: invalid CGU LLVMI64Align %d", c.LLVMI64Align)
+	}
 	for i := range c.types {
 		r := &c.types[i]
 		if r.id != TypeID(i) {
