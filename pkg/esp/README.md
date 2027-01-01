@@ -36,6 +36,7 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `internal/mbedtls` | C3, S3, S31 (archives) | Prebuilt mbedTLS 4.1.1 archives and headers (`_lib` RV32IMC, `_lib-f` RV32F, `_lib-s3` Xtensa) with reproducible build scripts and MANIFEST |
 | `bmperf` | C3, S3, S31 | Bare-metal cycle counter and spin helpers |
 | `internal/flash` | C3, S3, S31 | Cache-safe SPI flash read/write/erase (ROM primitives in sibling C) and ESP-IDF partition table lookup |
+| `ota` | C3 flash, S31 flash | OTA application update: partition/otadata handling, streaming image validation (chip, flash mode, checksum, SHA-256) and HTTP(S) download via `pkg/esp/net`/`tls`; host-testable fake flash and connections |
 | `nvs` | C3, S3, S31 | NVS v2 key-value store on a flash partition (pure-Go store engine, fixed default offsets when no partition table entry names an NVS partition) |
 | `fs` | C3, S3, S31 | Copy-on-write flash filesystem: Format/Mount on a partition or explicit offset, Open/Read/Write/Seek/Stat/Remove/Rename/Mkdir/ReadDir |
 | `sdcard` | C3, S3, S31 | SD/SDHC/SDXC card over SPI (CMD17/CMD24, CMD6 high-speed for 40 MHz); `*Card` is a `fs` Device |
@@ -54,10 +55,11 @@ machine, trusted hardware entropy source and STA association are available;
 `lwip` provides the C3 bare-metal netif/DHCP stack and registers its hooks
 through the radio package; `tls` layers the mbedTLS 4.1.1 client on that
 socket ABI using the radio package's fail-closed hardware entropy and the
-wall-clock anchor. The remaining higher-level packages from the old branch
-(`ota`, Bluetooth and the full radio stacks) are not ported yet: they still
-need stdlib or runtime support that the bare-metal runtime does not provide
-yet.
+wall-clock anchor. `ota` builds on `internal/flash` for partition/otadata and
+image validation and uses `net`/`tls` for downloads. The remaining higher-level
+packages from the old branch (Bluetooth and the full radio stacks) are not
+ported yet: they still need stdlib or runtime support that the bare-metal
+runtime does not provide yet.
 
 `sleep` and `pm` carry the register tables, the sleep flow and the policy
 layer (host-testable with fake register windows). The old runtime hooks that

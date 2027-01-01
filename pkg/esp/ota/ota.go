@@ -1,0 +1,262 @@
+// Package ota implements ESP32 over-the-air firmware updates for llgo
+// bare-metal targets that boot through the ESP-IDF second-stage bootloader
+// (esp32c3-flash and esp32s31-flash).
+//
+// An update streams an application image (the llgo -obin output) from an
+// HTTP or HTTPS URL directly into the inactive OTA partition, validating the
+// image header, segments, app descriptor, XOR checksum and appended SHA-256
+// as the bytes arrive. Only after the partition is written and read back
+// successfully does it write a new entry to the otadata partition selecting
+// the new slot; Restart reboots into it. A failed download or a corrupted
+// image leaves both the inactive partition and the boot selection untouched.
+//
+// esp32s3 has no second-stage bootloader (the ROM jumps straight to the app
+// at 0x0), so it has no partition table or OTA slots and is not supported.
+package ota
+
+import (
+	"sync"
+
+	"github.com/xgo-dev/llgo/pkg/esp/esperr"
+	"github.com/xgo-dev/llgo/pkg/esp/internal/flash"
+)
+
+// updateMu serialises Update: the update target and otadata selection are
+// single shared resources.
+var updateMu sync.Mutex
+
+// Device is the flash device an update reads from and programs. It is the
+// same device interface pkg/esp/fs and pkg/esp/internal/flash use, so
+// DefaultDevice returns the chip's real SPI flash and host tests supply a
+// fake.
+type Device = flash.Device
+
+// DefaultDevice returns the flash device of the running chip.
+func DefaultDevice() (Device, error) {
+	dev := flash.Default()
+	if dev == nil {
+		return nil, esperr.Wrap("esp/ota: flash device", ErrUnsupported)
+	}
+	return dev, nil
+}
+
+// Error sentinels. Every error returned by this package wraps one of these
+// or an error from the flash/network layer, so errors.Is classifies them.
+var (
+	ErrInvalidArg        = esperr.New("esp/ota: invalid argument")
+	ErrUnsupported       = esperr.New("esp/ota: unsupported on this target")
+	ErrInvalidPartition  = esperr.New("esp/ota: invalid partition")
+	ErrNoOTAData         = esperr.New("esp/ota: no otadata partition")
+	ErrNoOTAApp          = esperr.New("esp/ota: no OTA app partition")
+	ErrNoInactiveSlot    = esperr.New("esp/ota: no inactive OTA slot")
+	ErrNoOTASelection    = esperr.New("esp/ota: no active OTA selection")
+	ErrBadImage          = esperr.New("esp/ota: invalid application image")
+	ErrImageTooLarge     = esperr.New("esp/ota: image exceeds partition")
+	ErrChipMismatch      = esperr.New("esp/ota: image chip mismatch")
+	ErrFlashModeMismatch = esperr.New("esp/ota: image flash mode mismatch")
+	ErrShortRead         = esperr.New("esp/ota: short read")
+	ErrTrailingData      = esperr.New("esp/ota: trailing data after image")
+	ErrVerifyFailed      = esperr.New("esp/ota: read-back verification failed")
+	ErrInvalidURL        = esperr.New("esp/ota: invalid URL")
+	ErrHTTPStatus        = esperr.New("esp/ota: unexpected HTTP status")
+	ErrHTTPProtocol      = esperr.New("esp/ota: malformed HTTP response")
+	ErrTooManyRedirects  = esperr.New("esp/ota: too many redirects")
+)
+
+// isErr reports whether err is target or unwraps to it, without importing
+// the stdlib errors package.
+func isErr(err, target error) bool {
+	for err != nil {
+		if err == target {
+			return true
+		}
+		u, ok := err.(interface{ Unwrap() error })
+		if !ok {
+			return false
+		}
+		err = u.Unwrap()
+	}
+	return false
+}
+
+// Config configures one Update. The zero value uses 10 second dial and I/O
+// timeouts; HTTPS requires either TLS.RootCAs or TLS.InsecureSkipVerify.
+type Config struct {
+	// TimeoutMs bounds name resolution and TCP/TLS connect for each request.
+	TimeoutMs int32
+	// IOTimeoutMs bounds each flash write and connection read/write.
+	IOTimeoutMs int32
+	// TLS configures HTTPS: server name, root CAs, verification mode and
+	// minimum protocol version. It is unused for http:// URLs.
+	TLS *TLSConfig
+}
+
+// Result reports what Update wrote and selected.
+type Result struct {
+	// Running is the partition the bootloader booted this firmware from.
+	Running Partition
+	// Target is the inactive OTA partition the new image was written to.
+	Target Partition
+	// Image is the validated new image.
+	Image ImageInfo
+	// BootSeq is the otadata sequence number written to select Target.
+	BootSeq uint32
+}
+
+// Status describes the current OTA state for diagnostics.
+type Status struct {
+	// Running is the partition the bootloader booted this firmware from.
+	Running Partition
+	// RunningDesc is the app descriptor in Running, when HasRunningDesc.
+	RunningDesc    AppDesc
+	HasRunningDesc bool
+	// Layout holds the OTA partitions found in the partition table.
+	Layout *Layout
+	// ActiveOTAData is the otadata sector index (0 or 1) of the valid
+	// selection entry, or -1 when no entry is valid.
+	ActiveOTAData int
+	// OTASeq and OTAState are from the active entry when ActiveOTAData >= 0.
+	OTASeq   uint32
+	OTAState uint32
+	// Target is the inactive slot the next Update would write, when
+	// HasTarget.
+	Target    Partition
+	HasTarget bool
+}
+
+// GetStatus returns the current running partition, its app descriptor, the
+// active otadata selection and the inactive update target.
+func GetStatus(dev Device) (*Status, error) {
+	if dev == nil {
+		return nil, ErrInvalidArg
+	}
+	lay, err := FindLayout(dev)
+	if err != nil {
+		return nil, err
+	}
+	running, err := lay.running(dev)
+	if err != nil {
+		return nil, err
+	}
+	st := &Status{Running: running, Layout: lay, ActiveOTAData: -1}
+	desc, ok, err := readAppDesc(dev, running)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		st.RunningDesc = desc
+		st.HasRunningDesc = true
+	}
+	if lay.HasOTAData {
+		od, err := readOTAData(dev, lay.OTAData)
+		if err != nil {
+			return nil, err
+		}
+		if idx := selectOtaEntry(&od.entries); idx >= 0 {
+			st.ActiveOTAData = idx
+			st.OTASeq = od.entries[idx].otaSeq
+			st.OTAState = od.entries[idx].otaState
+		}
+	}
+	if target, err := lay.nextUpdate(running); err == nil {
+		st.Target = target
+		st.HasTarget = true
+	}
+	return st, nil
+}
+
+// Update downloads the application image at url into the inactive OTA
+// partition, validates it, reads it back and switches the boot selection to
+// it. It does not reboot; call Restart (or UpdateAndRestart) afterwards.
+//
+// The image must match the running image's chip id and SPI flash mode (when
+// those are known) and must carry an appended SHA-256 digest. Any failure
+// before the boot selection is written leaves otadata untouched, so the
+// board keeps booting its previous firmware.
+func Update(dev Device, url string, cfg *Config) (*Result, error) {
+	if dev == nil {
+		return nil, ErrInvalidArg
+	}
+	// OTA writes the one inactive partition and the one otadata pair: two
+	// concurrent updates would interleave flash writes, so they are
+	// serialised package-wide.
+	updateMu.Lock()
+	defer updateMu.Unlock()
+	lay, err := FindLayout(dev)
+	if err != nil {
+		return nil, err
+	}
+	running, err := lay.running(dev)
+	if err != nil {
+		return nil, err
+	}
+	target, err := lay.nextUpdate(running)
+	if err != nil {
+		return nil, err
+	}
+	sink, err := newFlashSink(dev, target)
+	if err != nil {
+		return nil, err
+	}
+
+	opts := imageOpts{
+		partitionOffset: target.Offset,
+		partitionSize:   target.Size,
+		sink:            sink,
+	}
+	chipID, hdrSPIMode, ok, err := readImageHeader(dev, running)
+	if err != nil {
+		return nil, err
+	}
+	if ok {
+		opts.checkChip, opts.chipID = true, chipID
+		opts.checkHeaderSPIMode, opts.headerSPIMode = true, hdrSPIMode
+	} else if defaultChipID != 0 {
+		opts.checkChip, opts.chipID = true, defaultChipID
+	}
+	if desc, ok, err := readAppDesc(dev, running); err != nil {
+		return nil, err
+	} else if ok && desc.SPIFlashMode != 0 {
+		opts.checkSPIMode, opts.spiMode = true, desc.SPIFlashMode
+	}
+
+	info, err := fetchAndParse(url, cfg, &opts)
+	if err != nil {
+		return nil, err
+	}
+
+	// Read the written partition back and validate it end to end before
+	// touching otadata: a flash write failure must never switch the boot
+	// slot.
+	back := &flashReader{dev: dev, base: target.Offset, size: info.Length}
+	binfo, err := parseImage(back, &imageOpts{
+		partitionOffset: target.Offset,
+		partitionSize:   target.Size,
+	})
+	if err != nil {
+		return nil, esperr.Wrap("esp/ota: read-back verification", err)
+	}
+	if binfo.Length != info.Length || binfo.SHA256 != info.SHA256 || binfo.ChipID != info.ChipID {
+		return nil, ErrVerifyFailed
+	}
+
+	seq, err := setBootSlot(dev, lay, target.Slot)
+	if err != nil {
+		return nil, err
+	}
+	return &Result{
+		Running: running,
+		Target:  target,
+		Image:   *info,
+		BootSeq: seq,
+	}, nil
+}
+
+// UpdateAndRestart performs Update and, on success, reboots the chip into
+// the new firmware.
+func UpdateAndRestart(dev Device, url string, cfg *Config) error {
+	if _, err := Update(dev, url, cfg); err != nil {
+		return err
+	}
+	return Restart()
+}
