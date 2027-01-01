@@ -414,7 +414,6 @@ func (d *Driver) buildWithGraphAndDiag(
 
 	gcProf, gcName := prepared.rtCap.GCProfile, prepared.rtCap.GCName
 	coroMode := coroModeFromCapability(prepared.rtCap)
-	prepared.coroMode = coroMode
 	ltoEnabled, err := parseLTOMode(cfg.LTO)
 	if err != nil {
 		return nil, metrics, err
@@ -537,7 +536,6 @@ func (d *Driver) buildWithGraphAndDiag(
 	synthRuntimeHasInit := false
 	if rtCh != nil {
 		synthRuntimeHasInit = rtRes.hasInit
-		prepared.synthRuntimeHasCoroDescs = rtRes.hasCoroDescs
 		for _, ref := range rtRes.refs {
 			inputs = append(inputs, linker.Input{Path: ref.Path, Kind: artifactKind})
 			inputDigests = append(inputDigests, ref.Digest)

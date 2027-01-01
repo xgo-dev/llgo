@@ -354,18 +354,6 @@ func collectInitSyms(prepared *preparedBuild, gcProf gc.Profile, synthRuntimeHas
 				initSyms = append(initSyms, compiler.GCRootRegisterSym(pkgPath))
 			}
 		}
-		if prepared.coroMode.NeedsSplitting() {
-			var coroDescInits []string
-			for _, pkgPath := range prepared.reachableOrder {
-				if l2 := prepared.l2ByPkg[pkgPath]; l2 != nil && pkgHasCoroDescs(prepared, pkgPath, l2) {
-					coroDescInits = append(coroDescInits, compiler.CoroDescRegisterSym(pkgPath))
-				}
-			}
-			if needsSynthRuntimeCoroDescs(prepared, false, len(coroDescInits) > 0) {
-				initSyms = append(initSyms, compiler.CoroDescRegisterSym("runtime"))
-			}
-			initSyms = append(initSyms, coroDescInits...)
-		}
 	}
 	// Register compiled RTTI descriptors with runtime typelinks only when
 	// IPA proves typelinks are queried (e.g. PointerTo/SliceOf/StructOf/

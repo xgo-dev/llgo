@@ -91,9 +91,6 @@ func main() {
 	}
 	rawSum := gpkg.Summary()
 	facts := ipa.Analyze([]*goir.RawSummary{rawSum}, ipa.PlanOptions{EntryID: "main"})
-	if !lower.PkgMayHaveCoroDescs(rawSum, facts) {
-		t.Fatal("expected PkgMayHaveCoroDescs == true for package with suspending Wait")
-	}
 	work := gpkg.Derive()
 	if err := coro.LowerInto(work, facts, coro.Options{Mode: coro.ModeStackless}); err != nil {
 		t.Fatalf("coro.LowerInto: %v", err)
@@ -108,42 +105,26 @@ func main() {
 	if err != nil {
 		t.Fatalf("lower.Run: %v", err)
 	}
-	regSym := lower.CoroDescRegisterSym("main")
-	regFn := cgu.Func(regSym)
-	if regFn == nil || regFn.NumBlocks() == 0 {
-		t.Fatalf("missing %s function", regSym)
+	if cgu.Func("main.$registerCoroDescs") != nil {
+		t.Fatal("unexpected startup main.$registerCoroDescs helper; descriptors must self-register via coroAllocFrameDesc")
 	}
 	bitmaps := findGlobal(cgu, "main.$gcCoroBitmaps")
 	if bitmaps == nil {
 		t.Fatal("missing main.$gcCoroBitmaps global")
 	}
-	var regHelpers int
-	for _, fn := range cgu.Funcs {
-		if fn == nil || !strings.HasSuffix(fn.Spec.Sym, "$gcCoroReg") {
+	var descNodes int
+	for i := range cgu.Globals {
+		g := &cgu.Globals[i]
+		if !strings.HasSuffix(g.Sym, "$gcCoroNode") {
 			continue
 		}
-		regHelpers++
-		if !strings.HasPrefix(fn.Spec.Sym, "main.$") {
-			t.Fatalf("%s must be package-qualified with main.$ prefix to prevent LinkOnceODR cross-package collisions", fn.Spec.Sym)
-		}
-		resumeSym := fn.Spec.OwnerSym
-		if !strings.HasSuffix(resumeSym, "$resume") || fn.Spec.Linkage != lir.LinkInternal {
-			t.Fatalf("%s spec = (OwnerSym=%q, Linkage=%v), want (*$resume, LinkInternal)", fn.Spec.Sym, fn.Spec.OwnerSym, fn.Spec.Linkage)
-		}
-		if countCallSym(fn, "runtime.gcRegisterCoroDescNode") != 1 {
-			t.Fatalf("%s did not call runtime.gcRegisterCoroDescNode", fn.Spec.Sym)
-		}
-		if countCallSym(regFn, fn.Spec.Sym) != 1 {
-			t.Fatalf("%s did not call %s", regSym, fn.Spec.Sym)
-		}
-		nodeSym := strings.TrimSuffix(fn.Spec.Sym, "$gcCoroReg") + "$gcCoroNode"
-		node := findGlobal(cgu, nodeSym)
-		if node == nil || node.Linkage != lir.LinkInternal {
-			t.Fatalf("missing LinkInternal %s", nodeSym)
+		descNodes++
+		if !strings.HasPrefix(g.Sym, "main.$") || g.Linkage != lir.LinkInternal {
+			t.Fatalf("%s must be package-qualified LinkInternal (got linkage=%v)", g.Sym, g.Linkage)
 		}
 		sawResume, sawBitmap := false, false
-		for _, rel := range node.Relocs {
-			if rel.Sym == resumeSym && rel.Kind == lir.RelocAbsFuncPtr {
+		for _, rel := range g.Relocs {
+			if strings.HasSuffix(rel.Sym, "$resume") && rel.Kind == lir.RelocAbsFuncPtr {
 				sawResume = true
 			}
 			if rel.Sym == "main.$gcCoroBitmaps" {
@@ -151,13 +132,27 @@ func main() {
 			}
 		}
 		if !sawResume || !sawBitmap {
-			t.Fatalf("%s relocs missing resume/bitmap: %+v", node.Sym, node.Relocs)
+			t.Fatalf("%s relocs missing resume/bitmap: %+v", g.Sym, g.Relocs)
 		}
 	}
-	if regHelpers == 0 {
-		t.Fatal("expected at least one $gcCoroReg helper")
+	if descNodes < 2 {
+		t.Fatalf("expected >= 2 $gcCoroNode descriptors (Wait + WaitMethod), got %d", descNodes)
 	}
-	// Sharding MUST keep every $resume symbol LinkInternal (zero cross-shard promotion).
+	var descCalls int
+	for _, fn := range cgu.Funcs {
+		if fn == nil || fn.NumBlocks() == 0 {
+			continue
+		}
+		if strings.HasSuffix(fn.Spec.Sym, "$gcCoroReg") {
+			t.Fatalf("unexpected $gcCoroReg startup helper: %s", fn.Spec.Sym)
+		}
+		descCalls += countCallSym(fn, "runtime.coroAllocFrameDesc")
+		descCalls += countCallSym(fn, "__llgo.coro.ensureFrame")
+	}
+	if descCalls == 0 {
+		t.Fatal("expected coroutine allocation calls referencing coroAllocFrameDesc / ensureFrame")
+	}
+	// Sharding MUST keep every $resume AND every $gcCoroNode LinkInternal (zero cross-shard promotion).
 	shards, err := lir.ShardCGU(cgu, lir.ShardOptions{MinFuncsToShard: 1, FixedBuckets: 2, TargetShardWeight: 1})
 	if err != nil {
 		t.Fatalf("ShardCGU: %v", err)
@@ -168,8 +163,14 @@ func main() {
 				t.Fatalf("sharded %s promoted to %v, want LinkInternal", fn.Spec.Sym, fn.Spec.Linkage)
 			}
 		}
+		for i := range sc.Globals {
+			g := &sc.Globals[i]
+			if strings.HasSuffix(g.Sym, "$gcCoroNode") && g.Linkage != lir.LinkInternal {
+				t.Fatalf("sharded %s promoted to %v, want LinkInternal", g.Sym, g.Linkage)
+			}
+		}
 	}
-	// Under ProfileNoGC, no coroutine descriptor registration is emitted.
+	// Under ProfileNoGC, zero coroutine descriptors are emitted.
 	cguNoGC, err := lower.Run(work, facts, lower.Options{
 		Target: spec,
 		GCCaps: gc.ProfileNoGC.Caps(),
@@ -177,8 +178,8 @@ func main() {
 	if err != nil {
 		t.Fatalf("lower.Run(NoGC): %v", err)
 	}
-	if cguNoGC.Func(regSym) != nil {
-		t.Fatalf("unexpected %s under ProfileNoGC", regSym)
+	if findGlobal(cguNoGC, "main.$gcCoroBitmaps") != nil {
+		t.Fatal("unexpected main.$gcCoroBitmaps under ProfileNoGC")
 	}
 
 	// Verify Wasm32 (ws=8, as=4) emits valid LLVM IR with zero duplicate decls.

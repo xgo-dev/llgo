@@ -383,7 +383,6 @@ var rtGCSyms = []string{
 	"runtime.gcWriteBarrier",
 	"runtime.gcWriteBarrierRange",
 	"runtime.gcRegisterRootTable",
-	"runtime.gcRegisterCoroDescNode",
 	"runtime.dstackPush",
 	"runtime.dstackPushOff",
 	"runtime.dstackPushSlow",
@@ -483,6 +482,7 @@ var rtChanSelectSyms = []string{
 
 var rtCoroSyms = []string{
 	"runtime.coroAllocFrame",
+	"runtime.coroAllocFrameDesc",
 	"runtime.coroFreeFrame",
 	"runtime.coroSuspend",
 	"runtime.rtFreeCoroChain",

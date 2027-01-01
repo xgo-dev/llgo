@@ -205,7 +205,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) (*lir.CGU, er
 	if err := emitGlobalGCRoots(pkg, cgu, pl, tl, opts.GCCaps, prunedGlobals); err != nil {
 		return nil, fmt.Errorf("lower gcroots: %w", err)
 	}
-	if err := emitCoroFrameDescs(pkg, cgu, pl, tl, opts.GCCaps, facts); err != nil {
+	if err := emitCoroFrameDescs(pkg, cgu, pl, tl, opts.GCCaps); err != nil {
 		return nil, fmt.Errorf("lower coro descs: %w", err)
 	}
 	pl.emitCoroEnsureFrameHelper()

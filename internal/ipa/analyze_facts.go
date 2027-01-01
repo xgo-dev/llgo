@@ -365,23 +365,6 @@ func (a *analyzeState) publishInlineCandidates() {
 	}
 }
 
-func (p *ProgramFacts) computePkgMaySuspend(s *goir.RawSummary) bool {
-	if s == nil {
-		return false
-	}
-	isRuntime := s.PkgPath == "runtime"
-	for i := range s.Funcs {
-		fs := &s.Funcs[i]
-		if fs.IsDecl || fs.Sym == "" || (isRuntime && fs.IsNoSplit) {
-			continue
-		}
-		if ff, ok := p.funcs[fs.Sym]; ok && ff.Reachable() && ff.MaySuspend() {
-			return true
-		}
-	}
-	return false
-}
-
 func (a *analyzeState) finalizePackagesAndCaps() {
 	anyReachableInit := false
 	for _, pkgPath := range a.sortedPkgPaths {
@@ -436,7 +419,6 @@ func (a *analyzeState) finalizePackagesAndCaps() {
 			ReachableInit:   reachInit,
 			InitPure:        initPure,
 			KeepAllSafeStd:  isShared,
-			MaySuspend:      reach && a.pf.computePkgMaySuspend(s),
 			PrunedInitStmts: pruned,
 			InitCalls:       initCalls,
 		}

@@ -34,7 +34,7 @@ func isPkgOwnSym(sym, pkgPath string) bool {
 
 func isDiscardableRTTIFunc(fn *lir.Func, cguID string) bool {
 	sym := fn.Spec.Sym
-	if strings.HasSuffix(sym, ".$registerTypelinks") || strings.HasSuffix(sym, ".$registerGCRoots") || strings.HasSuffix(sym, ".$registerCoroDescs") || strings.HasSuffix(sym, "$gcCoroReg") {
+	if strings.HasSuffix(sym, ".$registerTypelinks") || strings.HasSuffix(sym, ".$registerGCRoots") {
 		return true
 	}
 	if fn.Spec.Linkage != lir.LinkOnceODR || isPkgOwnSym(sym, cguID) {

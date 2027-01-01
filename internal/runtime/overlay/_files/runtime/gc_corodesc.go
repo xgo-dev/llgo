@@ -27,12 +27,13 @@ type gcCoroFrameDesc struct {
 }
 
 // gcCoroDescNode links one compiler-emitted static coroutine frame descriptor
-// co-located in the same shard as its resume function so resume symbols stay
-// LinkInternal across CGU sharding. Layout MUST match internal/lower/gc_roots.go
-// (6 Go words).
+// co-located in the same shard as its owner and resume function so resume
+// symbols stay LinkInternal across CGU sharding and dead coroutines remain
+// strippable by linker GC-sections. Layout MUST match internal/lower/gc_roots.go
+// (6 Go words; desc starts at offset 2*ws on 32-bit, 64-bit, and Wasm32).
 type gcCoroDescNode struct {
 	next       *gcCoroDescNode
-	registered uintptr
+	registered uint32
 	desc       gcCoroFrameDesc
 }
 
@@ -43,9 +44,10 @@ type gcCoroHashSlot struct {
 
 var (
 	// Static compiler-registered coroutine frame descriptor node list.
-	gcCoroDescNodes     *gcCoroDescNode
-	gcCoroDescTotal     uintptr
-	gcCoroDescHashDirty uint32
+	gcCoroDescNodes      *gcCoroDescNode
+	gcCoroDescHashedHead *gcCoroDescNode
+	gcCoroDescTotal      uintptr
+	gcCoroDescHashDirty  uint32
 
 	// Dynamic registration array (used by runtime unit tests or dynamic hooks).
 	gcCoroDescsBoot [gcCoroDescsBootCap]gcCoroFrameDesc
@@ -87,6 +89,20 @@ func gcCoroHashPC(pc uintptr) uintptr {
 	return uintptr(x)
 }
 
+// coroAllocFrameDesc lazily registers descNode on first suspend of its owner
+// coroutine before allocating the coroutine frame. Referencing descNode solely
+// from the cold allocation site preserves full linker --gc-sections stripping
+// of dead coroutines while keeping coroFrameHeader and cframeHeader unchanged.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func coroAllocFrameDesc(size uintptr, descNode unsafe.Pointer) unsafe.Pointer {
+	if descNode != nil && rtAtomicLoad32(&(*gcCoroDescNode)(descNode).registered) == 0 {
+		gcRegisterCoroDescNode(descNode)
+	}
+	return coroAllocFrame(size)
+}
+
 // gcRegisterCoroDescNode links one compiler-emitted static coroutine frame
 // descriptor node into the GC registry in O(1) with zero allocation.
 //
@@ -96,17 +112,20 @@ func gcRegisterCoroDescNode(nodeRaw unsafe.Pointer) {
 	if nodeRaw == nil {
 		return
 	}
-	gcRootRegLock.lock()
 	node := (*gcCoroDescNode)(nodeRaw)
-	if node.registered != 0 || node.desc.resumePC == 0 {
+	if rtAtomicLoad32(&node.registered) != 0 {
+		return
+	}
+	gcRootRegLock.lock()
+	if rtAtomicLoad32(&node.registered) != 0 || node.desc.resumePC == 0 {
 		gcRootRegLock.unlock()
 		return
 	}
-	node.registered = 1
 	node.next = gcCoroDescNodes
 	gcCoroDescNodes = node
 	gcCoroDescTotal++
 	rtAtomicStore32(&gcCoroDescHashDirty, 1)
+	rtAtomicStore32(&node.registered, 1)
 	gcRootRegLock.unlock()
 }
 
@@ -248,7 +267,8 @@ func gcCoroDescEnsureHash() {
 		}
 
 		mask := wantCap - 1
-		for node := gcCoroDescNodes; node != nil; node = node.next {
+		head := gcCoroDescNodes
+		for node := head; node != nil; node = node.next {
 			gcCoroHashInsert(newPtr, mask, &node.desc)
 		}
 		if gcCoroDescsPtr != nil {
@@ -261,6 +281,7 @@ func gcCoroDescEnsureHash() {
 		gcCoroHashCap = wantCap
 		gcCoroHashMask = mask
 		gcCoroHashOSB = newOSB
+		gcCoroDescHashedHead = head
 		rtAtomicStore32(&gcCoroDescHashDirty, 0)
 		gcRootRegLock.unlock()
 
@@ -272,7 +293,9 @@ func gcCoroDescEnsureHash() {
 }
 
 // gcLookupCoroFrameDesc resolves resumePC to its exact pointer-bitmap descriptor
-// in O(1) time via the unmanaged open-addressing hash table.
+// in O(1) time via the unmanaged open-addressing hash table, checking any
+// newly registered unhashed prefix nodes if a coroutine first suspended after
+// the last pre-STW hash refresh.
 //
 //go:nosplit
 func gcLookupCoroFrameDesc(resumePC uintptr) *gcCoroFrameDesc {
@@ -289,9 +312,22 @@ func gcLookupCoroFrameDesc(resumePC uintptr) *gcCoroFrameDesc {
 				return s.desc
 			}
 			if s.resumePC == 0 {
-				return nil
+				break
 			}
 			idx = (idx + 1) & mask
+		}
+		if rtAtomicLoadRelaxed32(&gcCoroDescHashDirty) != 0 {
+			for node := gcCoroDescNodes; node != nil && node != gcCoroDescHashedHead; node = node.next {
+				if node.desc.resumePC == resumePC {
+					return &node.desc
+				}
+			}
+		}
+		return nil
+	}
+	for node := gcCoroDescNodes; node != nil; node = node.next {
+		if node.desc.resumePC == resumePC {
+			return &node.desc
 		}
 	}
 	if gcCoroDescsPtr != nil {

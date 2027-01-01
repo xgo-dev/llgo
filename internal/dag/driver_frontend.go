@@ -83,40 +83,38 @@ func (e *l2Entry) asmSigsSnapshot() map[string]plan9asm.FuncSig {
 }
 
 type preparedBuild struct {
-	spec                     *target.Spec
-	rtCap                    rtcontract.RuntimeCapability
-	goTC                     *toolchain.GoToolchain
-	userOverlay              map[string][]byte
-	effectiveOverlay         map[string][]byte
-	overlayIndex             *overlayIndex
-	graph                    *packages.Graph
-	entryNode                *packages.GraphNode
-	entryPkgPath             string
-	coroMode                 compiler.CoroMode
-	synthRuntimeHasCoroDescs bool
-	topo                     []*packages.GraphNode
-	pkgPathByID              map[string]string
-	nodeByPkg                map[string]*packages.GraphNode
-	l1ByPkg                  map[string]*l1Entry
-	l2ByPkg                  map[string]*l2Entry
-	transDepsByPkg           map[string][]string
-	disableDStack            bool
-	planOpts                 ipa.PlanOptions
-	facts                    *ipa.ProgramFacts
-	factsEncoding            *compiler.FactsEncoding
-	reachableOrder           []string
-	ldSpec                   build.LDFlagsSpec
-	pkgOverrides             map[string]map[string]string
-	pgoProfile               *pgo.Profile
-	pgoDigest                [32]byte
-	pgoUnbind                func()
-	optLevel                 build.OptLevel
-	diags                    []diag.Diagnostic
-	cguRequiresRuntime       bool
-	diskWriter               *asyncDiskWriter
-	gcDepIdxOnce             sync.Once
-	gcDepIdx                 *gcFlagsDepIndex
-	traceState               *buildTraceState
+	spec               *target.Spec
+	rtCap              rtcontract.RuntimeCapability
+	goTC               *toolchain.GoToolchain
+	userOverlay        map[string][]byte
+	effectiveOverlay   map[string][]byte
+	overlayIndex       *overlayIndex
+	graph              *packages.Graph
+	entryNode          *packages.GraphNode
+	entryPkgPath       string
+	topo               []*packages.GraphNode
+	pkgPathByID        map[string]string
+	nodeByPkg          map[string]*packages.GraphNode
+	l1ByPkg            map[string]*l1Entry
+	l2ByPkg            map[string]*l2Entry
+	transDepsByPkg     map[string][]string
+	disableDStack      bool
+	planOpts           ipa.PlanOptions
+	facts              *ipa.ProgramFacts
+	factsEncoding      *compiler.FactsEncoding
+	reachableOrder     []string
+	ldSpec             build.LDFlagsSpec
+	pkgOverrides       map[string]map[string]string
+	pgoProfile         *pgo.Profile
+	pgoDigest          [32]byte
+	pgoUnbind          func()
+	optLevel           build.OptLevel
+	diags              []diag.Diagnostic
+	cguRequiresRuntime bool
+	diskWriter         *asyncDiskWriter
+	gcDepIdxOnce       sync.Once
+	gcDepIdx           *gcFlagsDepIndex
+	traceState         *buildTraceState
 }
 
 func (p *preparedBuild) depExportLookupFor(pkgPath string) depExportLookup {

@@ -205,6 +205,13 @@ func coroAllocFrame(size uintptr) unsafe.Pointer {
 
 //go:nosplit
 //go:nowritebarrierrec
+func coroAllocFrameDesc(size uintptr, descNode unsafe.Pointer) unsafe.Pointer {
+	_ = descNode
+	return coroAllocFrame(size)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func coroFreeFrame(frame unsafe.Pointer) { _ = frame }
 
 //go:nosplit

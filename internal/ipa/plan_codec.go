@@ -18,7 +18,7 @@ var (
 	errCorruptPlan  = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 33
+const planCodecVersion uint32 = 32
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a two-envelope binary format: a compact summary envelope (header flags,
@@ -66,7 +66,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	for _, k := range pkgKeys {
 		pf := p.packages[k]
 		sw.WriteInternedString(k)
-		sw.WriteUint8(bincodec.PackBits8(pf.Reachable, pf.ReachableInit, pf.InitPure, pf.KeepAllSafeStd, pf.MaySuspend))
+		sw.WriteUint8(bincodec.PackBits8(pf.Reachable, pf.ReachableInit, pf.InitPure, pf.KeepAllSafeStd))
 		sw.WriteCount(len(pf.PrunedInitStmts))
 		for _, idx := range pf.PrunedInitStmts {
 			sw.WriteUvarint(uint64(idx))
@@ -283,7 +283,7 @@ func UnmarshalProgramFactsLazy(data []byte) (*ProgramFacts, error) {
 		for range nPkgs {
 			k := r.ReadInternedString()
 			pfFlags := r.ReadUint8()
-			if r.Err() == nil && pfFlags & ^uint8(0x1f) != 0 {
+			if r.Err() == nil && pfFlags & ^uint8(0x0f) != 0 {
 				r.Failf("invalid PkgFacts flags 0x%x", pfFlags)
 			}
 			pf := PkgFacts{
@@ -291,7 +291,6 @@ func UnmarshalProgramFactsLazy(data []byte) (*ProgramFacts, error) {
 				ReachableInit:  pfFlags&(1<<1) != 0,
 				InitPure:       pfFlags&(1<<2) != 0,
 				KeepAllSafeStd: pfFlags&(1<<3) != 0,
-				MaySuspend:     pfFlags&(1<<4) != 0,
 			}
 			if nStmts := r.ReadCountMin(1); r.Err() == nil && nStmts > 0 {
 				pf.PrunedInitStmts = make([]uint32, nStmts)

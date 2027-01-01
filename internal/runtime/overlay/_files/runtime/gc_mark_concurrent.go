@@ -604,6 +604,7 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 		}
 	}
 
+	gcCoroDescEnsureHash()
 	stw2Start := osNanotime()
 	prevPanic := self.activePanic
 	self.activePanic = ehActivePanicPtr()

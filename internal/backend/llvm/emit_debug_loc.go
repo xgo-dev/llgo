@@ -160,7 +160,7 @@ func isNonStackRuntimeGlueSym(sym string) bool {
 		"runtime.gcPush3", "runtime.gcPush4", "runtime.gcPushN", "runtime.gcPop",
 		"runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange",
 		"runtime.dstackPush", "runtime.dstackPushOff", "runtime.dstackPop",
-		"runtime.coroAllocFrame", "runtime.coroFreeFrame", "runtime.coroSuspend",
+		"runtime.coroAllocFrame", "runtime.coroAllocFrameDesc", "runtime.coroFreeFrame", "runtime.coroSuspend",
 		"runtime.ehEnterWrap", "runtime.ehLeaveWrap", "runtime.keepAlive":
 		return true
 	}

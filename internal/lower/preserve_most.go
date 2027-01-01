@@ -92,6 +92,12 @@ func preserveMostTargetForColdCall(v *lir.Value) (preserveMostTarget, bool) {
 			thunkSym:  "__llgo.pm.coroAllocFrame",
 			noUnwind:  true,
 		}, true
+	case "runtime.coroAllocFrameDesc":
+		return preserveMostTarget{
+			targetSym: "runtime.coroAllocFrameDesc",
+			thunkSym:  "__llgo.pm.coroAllocFrameDesc",
+			noUnwind:  true,
+		}, true
 	case "runtime.assertI2TCheck":
 		return preserveMostTarget{
 			targetSym: "runtime.assertI2TCheck",

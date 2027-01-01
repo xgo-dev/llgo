@@ -255,7 +255,7 @@ bb20:
   %v128 = phi i32 [ 1, %bb21 ], [ 2, %bb22 ], [ 3, %bb23 ]
   %v129 = phi ptr [ %v0, %bb21 ], [ %v71, %bb22 ], [ %v95, %bb23 ]
   %v130 = phi i64 [ 0, %bb21 ], [ %v72, %bb22 ], [ %v96, %bb23 ]
-  %v131 = call ptr @"__llgo.coro.ensureFrame"(ptr %v24, i64 72, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v131 = call ptr @"__llgo.coro.ensureFrame"(ptr %v24, i64 72, ptr @"main.$1$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v132 = getelementptr inbounds i8, ptr %v131, i64 64
   store i64 %v130, ptr %v132, align 8
   %v133 = getelementptr inbounds i8, ptr %v131, i64 0
@@ -472,7 +472,7 @@ bb4:
   call void @"runtime.ehLeaveWrap"(i32 %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   ret void
 bb5:
-  %v36 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v36 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$10$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v37 = getelementptr inbounds i8, ptr %v36, i64 0
   store ptr %v20, ptr %v37, align 8
   %v38 = ptrtoint ptr @"main.MultiDeferSuspend$deferUnwind$resume" to i64
@@ -495,7 +495,7 @@ bb5:
 bb6:
   br label %bb2
 bb7:
-  %v45 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v45 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$10$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v46 = getelementptr inbounds i8, ptr %v45, i64 0
   store ptr %v33, ptr %v46, align 8
   %v47 = ptrtoint ptr @"main.MultiDeferSuspend$deferUnwind$resume" to i64
@@ -892,7 +892,7 @@ bb4:
   call void @"runtime.ehLeaveWrap"(i32 %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   ret void
 bb5:
-  %v36 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v36 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$11$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v37 = getelementptr inbounds i8, ptr %v36, i64 0
   store ptr %v20, ptr %v37, align 8
   %v38 = ptrtoint ptr @"main.PanicOnlyMultiDeferSuspend$deferUnwind$resume" to i64
@@ -915,7 +915,7 @@ bb5:
 bb6:
   br label %bb2
 bb7:
-  %v45 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v45 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$11$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v46 = getelementptr inbounds i8, ptr %v45, i64 0
   store ptr %v33, ptr %v46, align 8
   %v47 = ptrtoint ptr @"main.PanicOnlyMultiDeferSuspend$deferUnwind$resume" to i64
@@ -1210,7 +1210,7 @@ bb6:
   store ptr null, ptr %v44, align 8
   %v45 = getelementptr i8, ptr %v5, i64 40
   store ptr null, ptr %v45, align 8
-  %v46 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 40, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v46 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 40, ptr @"main.$2$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v47 = getelementptr inbounds i8, ptr %v46, i64 0
   store ptr %v48, ptr %v47, align 8
   %v49 = ptrtoint ptr @"main.SelfLoopDeferSuspend$resume" to i64
@@ -1360,7 +1360,7 @@ bb5:
 bb6:
   %v26 = getelementptr i8, ptr %v3, i64 32
   store ptr null, ptr %v26, align 8
-  %v27 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v27 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$12$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v28 = getelementptr inbounds i8, ptr %v27, i64 0
   store ptr %v29, ptr %v28, align 8
   %v30 = ptrtoint ptr @"main.SelfLoopDeferSuspend$deferUnwind$resume" to i64
@@ -1804,7 +1804,7 @@ bb4:
 bb5:
   %v37 = getelementptr i8, ptr %v3, i64 32
   store ptr null, ptr %v37, align 8
-  %v38 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v38 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$13$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v39 = getelementptr inbounds i8, ptr %v38, i64 0
   store ptr %v40, ptr %v39, align 8
   %v41 = ptrtoint ptr @"main.DeferSuspendRecover$deferUnwind$resume" to i64
@@ -1827,7 +1827,7 @@ bb5:
 bb6:
   br label %bb2
 bb7:
-  %v49 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v49 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$13$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v50 = getelementptr inbounds i8, ptr %v49, i64 0
   store ptr %v34, ptr %v50, align 8
   %v51 = ptrtoint ptr @"main.DeferSuspendRecover$deferUnwind$resume" to i64
@@ -2093,7 +2093,7 @@ bb0:
   %v3 = call i1 @"llvm.expect.i1"(i1 %v2, i1 false)
   br i1 %v3, label %bb1, label %bb2
 bb1:
-  %v4 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v4 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 24, ptr @"main.$6$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v5 = getelementptr inbounds i8, ptr %v4, i64 0
   store ptr %v1, ptr %v5, align 8
   %v6 = ptrtoint ptr @"main.tailMayRecover$resume" to i64
@@ -2200,7 +2200,7 @@ bb3:
 bb4:
   %v23 = getelementptr i8, ptr %v3, i64 32
   store ptr null, ptr %v23, align 8
-  %v24 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrame"(i64 32, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v24 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$8$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v25 = getelementptr inbounds i8, ptr %v24, i64 0
   store ptr %v26, ptr %v25, align 8
   %v27 = ptrtoint ptr @"main.$deferChain$resume" to i64

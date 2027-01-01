@@ -1,66 +1,20 @@
 package lower
 
 import (
-	"cmp"
 	"encoding/binary"
-	"slices"
+	"fmt"
 	"strconv"
 
 	"github.com/xgo-dev/llgo/internal/goir"
-	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 // GCRootRegisterSym returns the canonical symbol name of the package global GC
 // root registration helper emitted by lowering when HasGlobalGCRoots(pkg) holds.
 func GCRootRegisterSym(pkgPath string) string {
 	return pkgPath + ".$registerGCRoots"
-}
-
-// CoroDescRegisterSym returns the canonical symbol name of the package coroutine
-// frame pointer-bitmap descriptor registration helper.
-func CoroDescRegisterSym(pkgPath string) string {
-	return pkgPath + ".$registerCoroDescs"
-}
-
-// PkgMayHaveCoroDescs reports whether rawSum contains at least one reachable
-// defined function that may suspend and therefore may emit lowered coroutine
-// frame pointer-bitmap descriptors.
-func PkgMayHaveCoroDescs(rawSum *goir.RawSummary, facts *ipa.ProgramFacts) bool {
-	if rawSum == nil || facts == nil {
-		return false
-	}
-	isRuntime := rawSum.PkgPath == "runtime"
-	for i := range rawSum.Funcs {
-		fs := &rawSum.Funcs[i]
-		if fs.IsDecl || fs.Sym == "" || (isRuntime && fs.IsNoSplit) {
-			continue
-		}
-		ff := facts.Func(fs.Sym)
-		if ff.Reachable() && ff.MaySuspend() {
-			return true
-		}
-	}
-	return false
-}
-
-func pkgMayHaveCoroDescsFromPkg(pkg *goir.Package, facts *ipa.ProgramFacts) bool {
-	if pkg == nil || facts == nil {
-		return false
-	}
-	isRuntime := pkg.PkgPath() == "runtime"
-	for i := range pkg.NumFuncs() {
-		fn := pkg.FuncAt(i)
-		if !fn.Valid() || !fn.IsDefined() || (isRuntime && fn.IsNoSplit()) {
-			continue
-		}
-		ff := facts.Func(fn.Sym())
-		if ff.Reachable() && ff.MaySuspend() {
-			return true
-		}
-	}
-	return false
 }
 
 func isGCTrackedGlobal(pkg *goir.Package, g goir.Global) bool {
@@ -378,73 +332,81 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 	return nil
 }
 
-// emitCoroFrameDescs emits a shared packed bitmap blob (`<pkg>.$gcCoroBitmaps`),
-// a package-qualified shard-co-located 6-word intrusive descriptor node
-// (`<pkg>.$<idx>$gcCoroNode`) and companion helper (`<pkg>.$<idx>$gcCoroReg`
-// with OwnerSym=<resumeSym>) for each lowered coroutine resume function, and a
-// package startup helper `<pkg>.$registerCoroDescs()` calling each helper.
-// Package-qualifying the helper and node symbols prevents cross-package linker
-// collisions when LinkOnceODR generics or promoted wrappers emit identical
-// `$resume` names in multiple packages, while OwnerSym co-location keeps every
-// `$resume` symbol LinkInternal across CGU sharding.
-func emitCoroFrameDescs(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typeLowerer, caps gc.GCModeCaps, facts *ipa.ProgramFacts) error {
-	if !caps.NeedsShadowRoots || pkg == nil {
+type coroDescEmit struct {
+	nodeSym string
+	meta    goir.CoroFrameMeta
+}
+
+type coroDescTable struct {
+	byOrig map[string]string
+	items  []coroDescEmit
+}
+
+// coroDescNodeFor lazily assigns a package-qualified LinkInternal descriptor
+// node symbol (`<pkg>.$<idx>$gcCoroNode`) for origSym when origSym has a
+// lowered coroutine frame bitmap descriptor. Because the node is referenced
+// only by origSym's cold frame-allocation call (coroAllocFrameDesc /
+// __llgo.coro.ensureFrame), dead coroutines and their $resume bodies remain
+// 100% strippable by linker --gc-sections / -dead_strip / /OPT:REF.
+func (pl *pkgLowerer) coroDescNodeFor(origSym string) string {
+	if !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg == nil || origSym == "" {
+		return ""
+	}
+	if pl.coroDescs != nil {
+		if sym, ok := pl.coroDescs.byOrig[origSym]; ok {
+			return sym
+		}
+	}
+	meta, ok := pl.pkg.CoroFrameMeta(origSym)
+	if !ok || meta.ResumeSym == "" || meta.PtrData <= 0 || len(meta.PtrBitmap) == 0 {
+		return ""
+	}
+	resFn := pl.pkg.Func(meta.ResumeSym)
+	if !resFn.Valid() || !resFn.IsDefined() {
+		return ""
+	}
+	if pl.coroDescs == nil {
+		pl.coroDescs = &coroDescTable{byOrig: make(map[string]string)}
+	}
+	nodeSym := pl.pkg.PkgPath() + ".$" + strconv.Itoa(len(pl.coroDescs.items)) + "$gcCoroNode"
+	pl.seenGlobals[nodeSym] = true
+	pl.coroDescs.byOrig[origSym] = nodeSym
+	pl.coroDescs.items = append(pl.coroDescs.items, coroDescEmit{
+		nodeSym: nodeSym,
+		meta:    meta,
+	})
+	return nodeSym
+}
+
+func (fl *funcLowerer) emitCoroAllocCall(szVal ssa.ValueID) ssa.ValueID {
+	if nodeSym := fl.pl.coroDescNodeFor(fl.goFn.Sym()); nodeSym != "" {
+		nodePtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, nodeSym)
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrameDesc", szVal, nodePtr)
+	}
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrame", szVal)
+}
+
+// emitCoroFrameDescs materializes the packed bitmap blob (`<pkg>.$gcCoroBitmaps`)
+// and per-coroutine 6-word intrusive descriptor nodes (`<pkg>.$<idx>$gcCoroNode`)
+// requested by live lowered coroutine allocation sites. Each node is LinkInternal
+// and referenced strictly by its owner coroutine so lir.ShardCGU co-locates the
+// owner, node, and LinkInternal $resume in one shard while preserving full linker
+// dead-stripping.
+func emitCoroFrameDescs(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typeLowerer, caps gc.GCModeCaps) error {
+	if !caps.NeedsShadowRoots || pkg == nil || pl.coroDescs == nil || len(pl.coroDescs.items) == 0 {
 		return nil
 	}
 
-	type descItem struct {
-		resumeSym string
-		ptrData   int64
-		bitmapOff int64
-		bitmapLen int64
-	}
-	var items []descItem
+	items := pl.coroDescs.items
+	bitmapOffs := make([]int64, len(items))
 	var bitmapBlob []byte
-	seenResume := make(map[string]bool)
-
-	for _, origSym := range pkg.CoroFrameSyms() {
-		meta, ok := pkg.CoroFrameMeta(origSym)
-		if !ok || meta.ResumeSym == "" || meta.PtrData <= 0 || len(meta.PtrBitmap) == 0 {
-			continue
-		}
-		if seenResume[meta.ResumeSym] {
-			continue
-		}
-		rf := cgu.Func(meta.ResumeSym)
+	for i, it := range items {
+		rf := cgu.Func(it.meta.ResumeSym)
 		if rf == nil || rf.NumBlocks() == 0 {
-			continue
+			return fmt.Errorf("coro desc %s: missing lowered resume func %s", it.nodeSym, it.meta.ResumeSym)
 		}
-		seenResume[meta.ResumeSym] = true
-		off := int64(len(bitmapBlob))
-		bitmapBlob = append(bitmapBlob, meta.PtrBitmap...)
-		items = append(items, descItem{
-			resumeSym: meta.ResumeSym,
-			ptrData:   meta.PtrData,
-			bitmapOff: off,
-			bitmapLen: int64(len(meta.PtrBitmap)),
-		})
-	}
-
-	regFnSym := CoroDescRegisterSym(pkg.PkgPath())
-	if len(items) == 0 {
-		if pkgMayHaveCoroDescsFromPkg(pkg, facts) && !pl.seenFuncs[regFnSym] {
-			pl.seenFuncs[regFnSym] = true
-			vis := lir.VisDefault
-			if pl.opts.HideInternalSymbols {
-				vis = lir.VisHidden
-			}
-			fn := cgu.AddFunc(lir.FuncSpec{
-				Sym:     regFnSym,
-				Sig:     lir.FuncSig{CallConv: lir.CCGo},
-				Linkage: lir.LinkExternal,
-				Vis:     vis,
-				Attr:    lir.AttrNoUnwind | lir.AttrCold,
-				Section: lir.SectionAttr{Kind: 1},
-			})
-			b0 := fn.AddBlock()
-			fn.SetBlock(b0, lir.BlockRet, nil, nil)
-		}
-		return nil
+		bitmapOffs[i] = int64(len(bitmapBlob))
+		bitmapBlob = append(bitmapBlob, it.meta.PtrBitmap...)
 	}
 
 	ws := pkg.WordSize()
@@ -472,39 +434,18 @@ func emitCoroFrameDescs(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typ
 		Data:    bitmapBlob,
 	})
 
-	const regRtSym = "runtime.gcRegisterCoroDescNode"
-	if !pl.seenFuncs[regRtSym] {
-		pl.seenFuncs[regRtSym] = true
-		cgu.AddFunc(lir.FuncSpec{
-			Sym: regRtSym,
-			Sig: lir.FuncSig{
-				CallConv: lir.CCGo,
-				Params:   []lir.ParamSpec{{TypeID: tl.ptrT}},
-			},
-			Linkage: lir.LinkExternal,
-		})
-	}
-
-	slices.SortFunc(items, func(a, b descItem) int {
-		return cmp.Compare(a.resumeSym, b.resumeSym)
-	})
 	// runtime.gcCoroDescNode = struct {
-	//   next *gcCoroDescNode; registered uintptr;
+	//   next *gcCoroDescNode; registered uint32 (+pad);
 	//   resumePC uintptr; ptrData uintptr; ptrBitmap *byte; bitmapLen uintptr
 	// }
 	nodeSize := 6 * ws
 	nodeT := cgu.AddStructType(nodeSize, goPtrAlign, false, goPtrMemT, tl.wordT, goPtrMemT, tl.wordT, goPtrMemT, tl.wordT)
-	helperSyms := make([]string, 0, len(items))
-	pkgPrefix := pkg.PkgPath() + ".$"
-	for idx, it := range items {
-		idStr := strconv.Itoa(idx)
-		nodeSym := pkgPrefix + idStr + "$gcCoroNode"
-		pl.seenGlobals[nodeSym] = true
+	for i, it := range items {
 		nodeData := make([]byte, nodeSize)
-		putWord(nodeData[3*ws:4*ws], uint64(it.ptrData))
-		putWord(nodeData[5*ws:6*ws], uint64(it.bitmapLen))
+		putWord(nodeData[3*ws:4*ws], uint64(it.meta.PtrData))
+		putWord(nodeData[5*ws:6*ws], uint64(len(it.meta.PtrBitmap)))
 		cgu.Globals = append(cgu.Globals, lir.Global{
-			Sym:     nodeSym,
+			Sym:     it.nodeSym,
 			TypeID:  nodeT,
 			Linkage: lir.LinkInternal,
 			Vis:     lir.VisHidden,
@@ -514,59 +455,17 @@ func emitCoroFrameDescs(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typ
 			Relocs: []lir.Reloc{
 				{
 					Offset: 2 * ws,
-					Sym:    it.resumeSym,
+					Sym:    it.meta.ResumeSym,
 					Kind:   lir.RelocAbsFuncPtr,
 				},
 				{
 					Offset: 4 * ws,
 					Sym:    bitmapsSym,
-					Addend: it.bitmapOff,
+					Addend: bitmapOffs[i],
 					Kind:   lir.RelocAbsPtr,
 				},
 			},
 		})
-
-		helperSym := pkgPrefix + idStr + "$gcCoroReg"
-		if !pl.seenFuncs[helperSym] {
-			pl.seenFuncs[helperSym] = true
-			hfn := cgu.AddFunc(lir.FuncSpec{
-				Sym:      helperSym,
-				OwnerSym: it.resumeSym,
-				Sig:      lir.FuncSig{CallConv: lir.CCGo},
-				Linkage:  lir.LinkInternal,
-				Vis:      lir.VisHidden,
-				Attr:     lir.AttrNoUnwind | lir.AttrCold,
-				Section:  lir.SectionAttr{Kind: 1},
-			})
-			hb := hfn.AddBlock()
-			nodePtr := hfn.AddValue(hb, lir.OpSymAddr, tl.ptrT, 0, nodeSym)
-			callID := hfn.AddValue(hb, lir.OpCall, tl.voidT, int64(lir.CCGo), regRtSym, nodePtr)
-			hfn.Value(callID).AddFlags(lir.FlagNoUnwind)
-			hfn.SetBlock(hb, lir.BlockRet, nil, nil)
-		}
-		helperSyms = append(helperSyms, helperSym)
-	}
-
-	if !pl.seenFuncs[regFnSym] {
-		pl.seenFuncs[regFnSym] = true
-		vis := lir.VisDefault
-		if pl.opts.HideInternalSymbols {
-			vis = lir.VisHidden
-		}
-		fn := cgu.AddFunc(lir.FuncSpec{
-			Sym:     regFnSym,
-			Sig:     lir.FuncSig{CallConv: lir.CCGo},
-			Linkage: lir.LinkExternal,
-			Vis:     vis,
-			Attr:    lir.AttrNoUnwind | lir.AttrCold,
-			Section: lir.SectionAttr{Kind: 1},
-		})
-		b0 := fn.AddBlock()
-		for _, helperSym := range helperSyms {
-			callID := fn.AddValue(b0, lir.OpCall, tl.voidT, int64(lir.CCGo), helperSym)
-			fn.Value(callID).AddFlags(lir.FlagNoUnwind)
-		}
-		fn.SetBlock(b0, lir.BlockRet, nil, nil)
 	}
 	return nil
 }
