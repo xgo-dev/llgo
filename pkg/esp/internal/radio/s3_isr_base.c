@@ -1,5 +1,7 @@
 //go:build llgo && baremetal && esp32s3
 
+#if defined(__XTENSA__)
+
 #include <stdint.h>
 #include <stdio.h>
 #include "espradio.h"
@@ -51,3 +53,5 @@ void espradio_wifi_unmask(void) {
 
 void espradio_lower_intlevel(void) {
 }
+
+#endif /* __XTENSA__ */

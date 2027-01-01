@@ -1,5 +1,7 @@
 //go:build llgo && baremetal && esp32s3
 
+#if defined(__XTENSA__)
+
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -262,3 +264,5 @@ uint32_t est_PHY_RESP_FTM_COMP_40_40U_MHZ     = 88;
 uint32_t est_PHY_RESP_FTM_COMP_40_40U_MHZ_DIS = 89;
 uint32_t est_PHY_RESP_FTM_COMP_40_40D_MHZ     = 84;
 uint32_t est_PHY_RESP_FTM_COMP_40_40D_MHZ_DIS = 82;
+
+#endif /* __XTENSA__ */

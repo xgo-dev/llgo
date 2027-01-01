@@ -1,5 +1,7 @@
 //go:build llgo && baremetal && esp32s3
 
+#if defined(__XTENSA__)
+
 #include <stdint.h>
 #include <stdio.h>
 #include "espradio.h"
@@ -55,3 +57,5 @@ void espradio_c3_register_irq_handler(uint32_t inum, void (*fn)(void *), void *a
 void espradio_c3_unregister_irq_handler(uint32_t inum) {
     (void)inum;
 }
+
+#endif /* __XTENSA__ */

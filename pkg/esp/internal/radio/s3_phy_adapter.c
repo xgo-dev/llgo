@@ -1,5 +1,7 @@
 //go:build llgo && baremetal && esp32s3
 
+#if defined(__XTENSA__)
+
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -426,3 +428,4 @@ void esp_phy_disable(esp_phy_modem_t modem) {
     espradio_phy_unlock();
 }
 
+#endif /* __XTENSA__ */
