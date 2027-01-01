@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3flash || esp32s31)
+//go:build llgo && baremetal && (esp32c3flash || esp32s31 || esp32s3)
 
 /* net_glue.c - the llgo_net_* C ABI behind pkg/esp/net, bare-metal lwIP
  * edition. Same ABI, same error conventions, same bounded-quantum model as

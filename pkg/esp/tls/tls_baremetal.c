@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3flash || esp32s31)
+//go:build llgo && baremetal && (esp32c3flash || esp32s31 || esp32s3)
 
 #if defined(LLGO_TLS_MBEDTLS)
 /* Bare-metal Mbed TLS 4.1.1 adapter for pkg/esp/tls.

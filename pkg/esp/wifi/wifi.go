@@ -1,14 +1,15 @@
-// Package wifi provides an experimental ESP32-C3 flash Wi-Fi binding.
-// Station association requires a trusted hardware entropy source: on ESP32-C3
-// the RF-active hardware RNG and exclusive SAR window feed esp_random and
-// esp_fill_random, which fail closed outside those windows. AP/APSTA mode is
-// still rejected until its authentication path has the same guarantee. Go
-// crypto/rand is not wired to this source yet. This port does not provide an
-// IP stack.
+// Package wifi provides an experimental ESP32-C3/S3/S31 Wi-Fi binding.
+// Station association requires a trusted hardware entropy source (C3: RF-active
+// hardware RNG and exclusive SAR window; S31: LP TRNG). ESP32-S3 first adds
+// emulated STA support (scan, WPA2 association, lwIP/IPv4); its AP/APSTA path
+// is rejected until it has a verified authentication/entropy path. On C3 AP
+// mode is likewise rejected without the same guarantee. Go crypto/rand is not
+// wired to this source yet. This port does not provide an IP stack itself;
+// pkg/esp/lwip provides one.
 //
-// The hardware backend is selected by llgo, baremetal and esp32c3flash.
-// Other builds use host stubs. Consume events with either Subscribe or Poll,
-// not both: they share one mailbox.
+// The hardware backend is selected by llgo, baremetal and the chip tags
+// (esp32c3flash, esp32s3, esp32s31). Other builds use host stubs. Consume
+// events with either Subscribe or Poll, not both: they share one mailbox.
 package wifi
 
 import (

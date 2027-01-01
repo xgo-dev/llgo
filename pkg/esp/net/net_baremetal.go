@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3flash || esp32s31)
+//go:build llgo && baremetal && (esp32c3flash || esp32s31 || esp32s3)
 
 // Bare-metal build: the bodyless llgo_net_* externs are resolved by the
 // sibling C glue in pkg/esp/lwip on the C3 flash and S31 targets. The package keeps

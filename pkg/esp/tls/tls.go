@@ -4,14 +4,14 @@
 // Dial connects, handshakes and verifies the peer (Config), then the
 // connection exchanges plaintext through Read and Write while mbedtls
 // encrypts and authenticates every byte. The bare-metal backend is shared by
-// ESP32-C3 flash and ESP32-S31 (hard-float).
+// ESP32-C3 flash, ESP32-S3 (emulated), and ESP32-S31 (hard-float).
 //
 // # Layout
 //
 //	tls.go             public API, no build tag
-//	tls_baremetal.go   //go:build llgo && baremetal && (esp32c3flash || esp32s31)
-//	tls_baremetal.c    C3/S31 mbedtls adapter compiled as a sibling C file
-//	tls_stub.go        host/non-C3/S31 function-value stubs for go vet and tests
+//	tls_baremetal.go   //go:build llgo && baremetal && (esp32c3flash || esp32s31 || esp32s3)
+//	tls_baremetal.c    C3/S31/S3 mbedtls adapter compiled as a sibling C file
+//	tls_stub.go        host/non-ESP function-value stubs for go vet and tests
 //	netconn.go         optional stdlib net.Conn adapter (host-only until stdlib net is ported)
 //
 // The API layer is dependency-free apart from pkg/esp/esperr. The TCP

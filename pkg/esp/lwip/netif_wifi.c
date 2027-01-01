@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && (esp32c3flash || esp32s31)
+//go:build llgo && baremetal && (esp32c3flash || esp32s31 || esp32s3)
 
 /* netif_wifi.c - Ethernet netif bridging bare-metal espradio to lwIP 2.2.0
  * with native lwIP DHCP (RFC 2131 lease + T1/T2 renewal + automatic DNS).
