@@ -674,3 +674,60 @@ func scanInterestingProveOps(fn goir.Func, rpo []ssa.BlockID) (interesting, hasC
 	}
 	return interesting, false
 }
+
+// hasSignedRelConflict reports whether tightening v to [newMin, newMax]
+// contradicts any recorded signed relational edge incident on v (such as
+// len(s) <= cap(s) on a dead branch `if len(s) >= 10 { if cap(s) <= 5 {} }`).
+func (ft *factsTable) hasSignedRelConflict(v ssa.ValueID, newMin, newMax int64) bool {
+	for _, idx := range ft.outRels[v] {
+		e := ft.rels[idx]
+		if e.unsigned {
+			continue
+		}
+		if rb, ok := ft.getRange(e.b); ok && rb.min <= rb.max {
+			if (e.strict && newMin >= rb.max) || (!e.strict && newMin > rb.max) {
+				return true
+			}
+		}
+	}
+	for _, idx := range ft.inRels[v] {
+		e := ft.rels[idx]
+		if e.unsigned {
+			continue
+		}
+		if ra, ok := ft.getRange(e.a); ok && ra.min <= ra.max {
+			if (e.strict && ra.min >= newMax) || (!e.strict && ra.min > newMax) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hasUintRelConflict reports whether tightening v to unsigned [newMin, newMax]
+// contradicts any recorded unsigned relational edge incident on v.
+func (ft *factsTable) hasUintRelConflict(v ssa.ValueID, newMin, newMax uint64) bool {
+	for _, idx := range ft.outRels[v] {
+		e := ft.rels[idx]
+		if !e.unsigned {
+			continue
+		}
+		if ub, ok := ft.getUintRange(e.b); ok && ub.min <= ub.max {
+			if (e.strict && newMin >= ub.max) || (!e.strict && newMin > ub.max) {
+				return true
+			}
+		}
+	}
+	for _, idx := range ft.inRels[v] {
+		e := ft.rels[idx]
+		if !e.unsigned {
+			continue
+		}
+		if ua, ok := ft.getUintRange(e.a); ok && ua.min <= ua.max {
+			if (e.strict && ua.min >= newMax) || (!e.strict && ua.min > newMax) {
+				return true
+			}
+		}
+	}
+	return false
+}

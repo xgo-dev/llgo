@@ -107,8 +107,38 @@ func verifyNoScanFlag(pkg *goir.Package, fn goir.Func, v goir.Value) error {
 	return nil
 }
 
-func verifyLocalStoreTarget(fn goir.Func, vid, dst, val ssa.ValueID, isNonEscRoot []bool) error {
-	roots, sinkEsc := resolveStoreRoots(fn, dst)
+type cachedStoreRoots struct {
+	roots   []ssa.ValueID
+	sinkEsc bool
+	cached  bool
+}
+
+type storeRootsCache struct {
+	fn      goir.Func
+	entries []cachedStoreRoots
+}
+
+func newStoreRootsCache(fn goir.Func) *storeRootsCache {
+	return &storeRootsCache{
+		fn:      fn,
+		entries: make([]cachedStoreRoots, fn.NumValues()),
+	}
+}
+
+func (c *storeRootsCache) get(id ssa.ValueID) ([]ssa.ValueID, bool) {
+	if id == ssa.NoValue || int(id) >= len(c.entries) {
+		return nil, true
+	}
+	e := &c.entries[id]
+	if !e.cached {
+		e.roots, e.sinkEsc = resolveStoreRoots(c.fn, id)
+		e.cached = true
+	}
+	return e.roots, e.sinkEsc
+}
+
+func verifyLocalStoreTarget(fn goir.Func, vid, dst, val ssa.ValueID, isNonEscRoot []bool, rootsCache *storeRootsCache) error {
+	roots, sinkEsc := rootsCache.get(dst)
 	if sinkEsc {
 		return fmt.Errorf("escape verify: %s %s stores non-escaping stack/dstack pointer %s into escaping target %s",
 			fn.Sym(), vid, val, dst)
@@ -296,6 +326,7 @@ func verifyFuncReadOnlyMask(
 	fn goir.Func,
 	rpo []ssa.BlockID,
 	roMask uint64,
+	rootsCache *storeRootsCache,
 	facts *ipa.ProgramFacts,
 	specFacts map[string]ipa.FuncFacts,
 ) error {
@@ -305,6 +336,9 @@ func verifyFuncReadOnlyMask(
 	if fn.HasUintptrEscapes() {
 		return fmt.Errorf("escape verify: //go:uintptrescapes %s claims non-zero ReadOnlyParamMask 0x%x on pointer params",
 			fn.Sym(), roMask)
+	}
+	if rootsCache == nil {
+		rootsCache = newStoreRootsCache(fn)
 	}
 	nVals := fn.NumValues()
 	directRO := make([]uint64, nVals)
@@ -376,9 +410,11 @@ func verifyFuncReadOnlyMask(
 						if v.Type().HasPointers() && src.NumArgs() > 0 {
 							ptr := src.ArgID(0)
 							orDeref(vid, directRO[ptr]|derefRO[ptr])
-							roots, _ := resolveStoreRoots(fn, ptr)
-							for _, r := range roots {
-								orDeref(vid, rootStoredRO[r])
+							if len(rootStoredRO) > 0 {
+								roots, _ := rootsCache.get(ptr)
+								for _, r := range roots {
+									orDeref(vid, rootStoredRO[r])
+								}
 							}
 						}
 					case goir.OpMakeTuple:
@@ -398,9 +434,11 @@ func verifyFuncReadOnlyMask(
 					if !v.Type().IsTuple() && !v.IsMemory() && v.Type().HasPointers() && v.NumArgs() > 0 {
 						ptr := v.ArgID(0)
 						orDeref(vid, directRO[ptr]|derefRO[ptr])
-						roots, _ := resolveStoreRoots(fn, ptr)
-						for _, r := range roots {
-							orDeref(vid, rootStoredRO[r])
+						if len(rootStoredRO) > 0 {
+							roots, _ := rootsCache.get(ptr)
+							for _, r := range roots {
+								orDeref(vid, rootStoredRO[r])
+							}
 						}
 					}
 
@@ -471,7 +509,7 @@ func verifyFuncReadOnlyMask(
 				case goir.OpStore:
 					if v.NumArgs() >= 2 {
 						if vm := directRO[v.ArgID(1)] | derefRO[v.ArgID(1)]; vm != 0 {
-							roots, _ := resolveStoreRoots(fn, v.ArgID(0))
+							roots, _ := rootsCache.get(v.ArgID(0))
 							for _, r := range roots {
 								orRoot(r, vm)
 							}
@@ -523,7 +561,10 @@ func verifyFuncReadOnlyMask(
 	mutMaskOf := func(id ssa.ValueID) uint64 { return directRO[id] | derefRO[id] }
 	callMutMaskOf := func(id ssa.ValueID) uint64 {
 		m := directRO[id] | derefRO[id]
-		roots, _ := resolveStoreRoots(fn, id)
+		if len(rootStoredRO) == 0 {
+			return m
+		}
+		roots, _ := rootsCache.get(id)
 		for _, r := range roots {
 			m |= rootStoredRO[r]
 		}
@@ -543,7 +584,7 @@ func verifyFuncReadOnlyMask(
 							fn.Sym(), vid, firstParamIdx(m))
 					}
 					if m := callMutMaskOf(v.ArgID(1)); m != 0 {
-						if _, sinkEsc := resolveStoreRoots(fn, v.ArgID(0)); sinkEsc {
+						if _, sinkEsc := rootsCache.get(v.ArgID(0)); sinkEsc {
 							return fmt.Errorf("escape verify: %s %s stores ReadOnlyParamMask param %d into escaping memory",
 								fn.Sym(), vid, firstParamIdx(m))
 						}

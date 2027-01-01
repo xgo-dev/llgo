@@ -701,3 +701,31 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 	rebuildFuncWithoutChecks(pkg, fn, dt, eliminate, replaceTupleData, addFlags)
 	return pv.verifyPost(pkg, fn.Sym())
 }
+
+func isNonNegLengthOp(op goir.Op) bool {
+	switch op {
+	case goir.OpSliceLen, goir.OpSliceCap, goir.OpStringLen,
+		goir.OpMapLen, goir.OpChanLen, goir.OpChanCap:
+		return true
+	}
+	return false
+}
+
+func invertCmp(op goir.Op) goir.Op {
+	switch op {
+	case goir.OpCmpEQ:
+		return goir.OpCmpNE
+	case goir.OpCmpNE:
+		return goir.OpCmpEQ
+	case goir.OpCmpLT:
+		return goir.OpCmpGE
+	case goir.OpCmpLE:
+		return goir.OpCmpGT
+	case goir.OpCmpGT:
+		return goir.OpCmpLE
+	case goir.OpCmpGE:
+		return goir.OpCmpLT
+	default:
+		return op
+	}
+}

@@ -53,22 +53,27 @@ type scopeMark struct {
 }
 
 type factsTable struct {
-	fn            goir.Func
-	resolve       func(ssa.ValueID) ssa.ValueID
-	contradictory bool
-	nonNil        map[ssa.ValueID]bool
-	bounds        map[ssa.ValueID]intRange
-	ubounds       map[ssa.ValueID]uintRange
-	rels          []relEdge
-	outRels       map[ssa.ValueID][]int // ValueID -> indices in rels with e.a == v
-	inRels        map[ssa.ValueID][]int // ValueID -> indices in rels with e.b == v
-	undoNonNil    []ssa.ValueID
-	undoBounds    []boundUndo
-	undoUBounds   []uBoundUndo
-	undoLenMap    []mapValUndo
-	undoCapMap    []mapValUndo
-	sliceLenOf    map[ssa.ValueID]ssa.ValueID // slice/string value -> OpSliceLen/OpStringLen value
-	sliceCapOf    map[ssa.ValueID]ssa.ValueID // slice value -> OpSliceCap value
+	fn              goir.Func
+	resolve         func(ssa.ValueID) ssa.ValueID
+	contradictory   bool
+	nonNil          map[ssa.ValueID]bool
+	bounds          map[ssa.ValueID]intRange
+	ubounds         map[ssa.ValueID]uintRange
+	rels            []relEdge
+	outRels         map[ssa.ValueID][]int // ValueID -> indices in rels with e.a == v
+	inRels          map[ssa.ValueID][]int // ValueID -> indices in rels with e.b == v
+	undoNonNil      []ssa.ValueID
+	undoBounds      []boundUndo
+	undoUBounds     []uBoundUndo
+	undoLenMap      []mapValUndo
+	undoCapMap      []mapValUndo
+	sliceLenOf      map[ssa.ValueID]ssa.ValueID // slice/string value -> OpSliceLen/OpStringLen value
+	sliceCapOf      map[ssa.ValueID]ssa.ValueID // slice value -> OpSliceCap value
+	verifiedBounds  int
+	verifiedUBounds int
+	verifiedRels    int
+	verifiedLenMap  int
+	verifiedCapMap  int
 }
 
 func newFactsTable(fn goir.Func) *factsTable {
@@ -150,6 +155,11 @@ func (ft *factsTable) pop(m scopeMark) {
 		ft.inRels[e.b] = in[:len(in)-1]
 	}
 	ft.rels = ft.rels[:m.relLen]
+	ft.verifiedBounds = min(ft.verifiedBounds, m.boundLen)
+	ft.verifiedUBounds = min(ft.verifiedUBounds, m.uBoundLen)
+	ft.verifiedRels = min(ft.verifiedRels, m.relLen)
+	ft.verifiedLenMap = min(ft.verifiedLenMap, m.lenMapLen)
+	ft.verifiedCapMap = min(ft.verifiedCapMap, m.capMapLen)
 }
 
 func (ft *factsTable) setSliceLen(s, lenVal ssa.ValueID) {
@@ -264,7 +274,7 @@ func (ft *factsTable) tightenRange(v ssa.ValueID, newMin, newMax int64) {
 	if newMax > cur.max {
 		newMax = cur.max
 	}
-	if newMin > newMax {
+	if newMin > newMax || ft.hasSignedRelConflict(v, newMin, newMax) {
 		ft.contradictory = true
 		return
 	}
@@ -295,7 +305,7 @@ func (ft *factsTable) tightenUintRange(v ssa.ValueID, newMin, newMax uint64) {
 	if newMax > cur.max {
 		newMax = cur.max
 	}
-	if newMin > newMax {
+	if newMin > newMax || ft.hasUintRelConflict(v, newMin, newMax) {
 		ft.contradictory = true
 		return
 	}

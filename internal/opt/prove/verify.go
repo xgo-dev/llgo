@@ -385,63 +385,53 @@ func verifyPostProveDominanceJustification(fn goir.Func, dt *ssa.DomTree, rpo []
 	return nil
 }
 
-// verifyFactsAndWitnessInScope validates that the active factsTable state and
-// an individual elimination/flag decision at (bid, pos) satisfy SSA dominance,
-// Go type range soundness, non-negative length invariants, and independent
-// proof consistency.
-func verifyFactsAndWitnessInScope(
-	fn goir.Func,
-	dt *ssa.DomTree,
-	posOf []int,
-	ft *factsTable,
-	w CheckWitness,
-) error {
-	// 1. Validate active factsTable dominance and type/length invariants.
-	for vid, r := range ft.bounds {
-		if !valueDominatesBlock(fn, dt, vid, w.Block) {
-			return fmt.Errorf("prove verify: %s non-dominating signed bound on %s at %s", fn.Sym(), vid, w.Block)
-		}
-		v := fn.Value(vid)
-		if tr, ok := typeIntRange(v.Type()); ok {
-			if r.min < tr.min || r.max > tr.max {
-				return fmt.Errorf("prove verify: %s bound [%d,%d] on %s exceeds type %s range [%d,%d]",
-					fn.Sym(), r.min, r.max, vid, v.Type(), tr.min, tr.max)
-			}
-		}
-		if isNonNegLengthOp(v.Op()) && r.min < 0 {
-			return fmt.Errorf("prove verify: %s length op %s (%s) has negative lower bound %d",
-				fn.Sym(), vid, v.Op(), r.min)
+func verifySignedBoundEntry(fn goir.Func, dt *ssa.DomTree, blk ssa.BlockID, vid ssa.ValueID, r intRange) error {
+	if !valueDominatesBlock(fn, dt, vid, blk) {
+		return fmt.Errorf("prove verify: %s non-dominating signed bound on %s at %s", fn.Sym(), vid, blk)
+	}
+	v := fn.Value(vid)
+	if tr, ok := typeIntRange(v.Type()); ok {
+		if r.min < tr.min || r.max > tr.max {
+			return fmt.Errorf("prove verify: %s bound [%d,%d] on %s exceeds type %s range [%d,%d]",
+				fn.Sym(), r.min, r.max, vid, v.Type(), tr.min, tr.max)
 		}
 	}
-	for vid, ur := range ft.ubounds {
-		if !valueDominatesBlock(fn, dt, vid, w.Block) {
-			return fmt.Errorf("prove verify: %s non-dominating unsigned bound on %s at %s", fn.Sym(), vid, w.Block)
-		}
-		v := fn.Value(vid)
-		if utr, ok := typeUintRange(v.Type()); ok {
-			if ur.max > utr.max {
-				return fmt.Errorf("prove verify: %s unsigned bound [%d,%d] on %s exceeds type %s max %d",
-					fn.Sym(), ur.min, ur.max, vid, v.Type(), utr.max)
-			}
+	if isNonNegLengthOp(v.Op()) && r.min < 0 {
+		return fmt.Errorf("prove verify: %s length op %s (%s) has negative lower bound %d",
+			fn.Sym(), vid, v.Op(), r.min)
+	}
+	return nil
+}
+
+func verifyUintBoundEntry(fn goir.Func, dt *ssa.DomTree, blk ssa.BlockID, vid ssa.ValueID, ur uintRange) error {
+	if !valueDominatesBlock(fn, dt, vid, blk) {
+		return fmt.Errorf("prove verify: %s non-dominating unsigned bound on %s at %s", fn.Sym(), vid, blk)
+	}
+	v := fn.Value(vid)
+	if utr, ok := typeUintRange(v.Type()); ok {
+		if ur.max > utr.max {
+			return fmt.Errorf("prove verify: %s unsigned bound [%d,%d] on %s exceeds type %s max %d",
+				fn.Sym(), ur.min, ur.max, vid, v.Type(), utr.max)
 		}
 	}
-	for _, e := range ft.rels {
-		if !valueDominatesBlock(fn, dt, e.a, w.Block) || !valueDominatesBlock(fn, dt, e.b, w.Block) {
-			return fmt.Errorf("prove verify: %s non-dominating relational fact (%s, %s) at %s",
-				fn.Sym(), e.a, e.b, w.Block)
-		}
-	}
-	for s, lenV := range ft.sliceLenOf {
-		if !valueDominatesBlock(fn, dt, lenV, w.Block) {
-			return fmt.Errorf("prove verify: %s non-dominating sliceLen %s for %s at %s", fn.Sym(), lenV, s, w.Block)
+	return nil
+}
+
+func verifySliceLenCapEntry(fn goir.Func, dt *ssa.DomTree, ft *factsTable, blk ssa.BlockID, s ssa.ValueID) error {
+	lenV, hasLen := ft.sliceLenOf[s]
+	if hasLen {
+		if !valueDominatesBlock(fn, dt, lenV, blk) {
+			return fmt.Errorf("prove verify: %s non-dominating sliceLen %s for %s at %s", fn.Sym(), lenV, s, blk)
 		}
 		if r, ok := ft.getRange(lenV); ok && r.min < 0 {
 			return fmt.Errorf("prove verify: %s sliceLen %s has negative lower bound %d", fn.Sym(), lenV, r.min)
 		}
-		if capV, hasCap := ft.sliceCapOf[s]; hasCap {
-			if !valueDominatesBlock(fn, dt, capV, w.Block) {
-				return fmt.Errorf("prove verify: %s non-dominating sliceCap %s for %s at %s", fn.Sym(), capV, s, w.Block)
-			}
+	}
+	if capV, hasCap := ft.sliceCapOf[s]; hasCap {
+		if !valueDominatesBlock(fn, dt, capV, blk) {
+			return fmt.Errorf("prove verify: %s non-dominating sliceCap %s for %s at %s", fn.Sym(), capV, s, blk)
+		}
+		if hasLen && !ft.contradictory {
 			rLen, okL := ft.getRange(lenV)
 			rCap, okC := ft.getRange(capV)
 			if okL && okC && rLen.min <= rLen.max && rCap.min <= rCap.max && rLen.min > rCap.max {
@@ -450,8 +440,100 @@ func verifyFactsAndWitnessInScope(
 			}
 		}
 	}
+	return nil
+}
 
-	// 2. Validate witness operands and check-specific soundness.
+// verifyNewFactsInScope incrementally validates only facts pushed onto ft's
+// scoped undo stacks since the last verification watermark, avoiding O(N*|facts|)
+// rescans across witnesses along long dominator paths. Watermarks are clamped
+// in ft.pop so sibling branches always re-verify newly pushed facts.
+func verifyNewFactsInScope(fn goir.Func, dt *ssa.DomTree, ft *factsTable, blk ssa.BlockID) error {
+	for i := ft.verifiedBounds; i < len(ft.undoBounds); i++ {
+		vid := ft.undoBounds[i].v
+		if r, ok := ft.bounds[vid]; ok {
+			if err := verifySignedBoundEntry(fn, dt, blk, vid, r); err != nil {
+				return err
+			}
+		}
+	}
+	ft.verifiedBounds = len(ft.undoBounds)
+
+	for i := ft.verifiedUBounds; i < len(ft.undoUBounds); i++ {
+		vid := ft.undoUBounds[i].v
+		if ur, ok := ft.ubounds[vid]; ok {
+			if err := verifyUintBoundEntry(fn, dt, blk, vid, ur); err != nil {
+				return err
+			}
+		}
+	}
+	ft.verifiedUBounds = len(ft.undoUBounds)
+
+	for i := ft.verifiedRels; i < len(ft.rels); i++ {
+		e := ft.rels[i]
+		if !valueDominatesBlock(fn, dt, e.a, blk) || !valueDominatesBlock(fn, dt, e.b, blk) {
+			return fmt.Errorf("prove verify: %s non-dominating relational fact (%s, %s) at %s",
+				fn.Sym(), e.a, e.b, blk)
+		}
+	}
+	ft.verifiedRels = len(ft.rels)
+
+	for i := ft.verifiedLenMap; i < len(ft.undoLenMap); i++ {
+		if err := verifySliceLenCapEntry(fn, dt, ft, blk, ft.undoLenMap[i].key); err != nil {
+			return err
+		}
+	}
+	ft.verifiedLenMap = len(ft.undoLenMap)
+
+	for i := ft.verifiedCapMap; i < len(ft.undoCapMap); i++ {
+		if err := verifySliceLenCapEntry(fn, dt, ft, blk, ft.undoCapMap[i].key); err != nil {
+			return err
+		}
+	}
+	ft.verifiedCapMap = len(ft.undoCapMap)
+	return nil
+}
+
+// verifyFactsAndWitnessInScope validates the full active factsTable state and
+// an individual elimination/flag decision at (bid, pos) (used directly by unit
+// tests that inject synthetic factsTable corruptions).
+func verifyFactsAndWitnessInScope(
+	fn goir.Func,
+	dt *ssa.DomTree,
+	posOf []int,
+	ft *factsTable,
+	w CheckWitness,
+) error {
+	for vid, r := range ft.bounds {
+		if err := verifySignedBoundEntry(fn, dt, w.Block, vid, r); err != nil {
+			return err
+		}
+	}
+	for vid, ur := range ft.ubounds {
+		if err := verifyUintBoundEntry(fn, dt, w.Block, vid, ur); err != nil {
+			return err
+		}
+	}
+	for _, e := range ft.rels {
+		if !valueDominatesBlock(fn, dt, e.a, w.Block) || !valueDominatesBlock(fn, dt, e.b, w.Block) {
+			return fmt.Errorf("prove verify: %s non-dominating relational fact (%s, %s) at %s",
+				fn.Sym(), e.a, e.b, w.Block)
+		}
+	}
+	for s := range ft.sliceLenOf {
+		if err := verifySliceLenCapEntry(fn, dt, ft, w.Block, s); err != nil {
+			return err
+		}
+	}
+	return verifyWitnessOperands(fn, dt, posOf, ft, w)
+}
+
+func verifyWitnessOperands(
+	fn goir.Func,
+	dt *ssa.DomTree,
+	posOf []int,
+	ft *factsTable,
+	w CheckWitness,
+) error {
 	checkDom := func(id ssa.ValueID, role string) error {
 		if id == ssa.NoValue {
 			return fmt.Errorf("prove verify: %s %s missing %s operand", fn.Sym(), w.Site, role)
@@ -543,15 +625,6 @@ func verifyFactsAndWitnessInScope(
 	return nil
 }
 
-func isNonNegLengthOp(op goir.Op) bool {
-	switch op {
-	case goir.OpSliceLen, goir.OpSliceCap, goir.OpStringLen,
-		goir.OpMapLen, goir.OpChanLen, goir.OpChanCap:
-		return true
-	}
-	return false
-}
-
 // verifyIndVarFacts validates that every derived loop induction variable fact
 // attaches to an actual natural loop header OpPhi with dominating bounds.
 func verifyIndVarFacts(fn goir.Func, dt *ssa.DomTree, loops []*ssa.Loop, ivFacts map[ssa.BlockID][]indVarFact) error {
@@ -638,7 +711,11 @@ func (pv *proveVerifier) check(ft *factsTable, kind CheckWitnessKind, bid ssa.Bl
 	if pv == nil || pv.err != nil {
 		return
 	}
-	pv.err = verifyFactsAndWitnessInScope(pv.fn, pv.dt, pv.posOf, ft, CheckWitness{
+	if err := verifyNewFactsInScope(pv.fn, pv.dt, ft, bid); err != nil {
+		pv.err = err
+		return
+	}
+	pv.err = verifyWitnessOperands(pv.fn, pv.dt, pv.posOf, ft, CheckWitness{
 		Kind:  kind,
 		Block: bid,
 		Pos:   pos,
@@ -654,23 +731,4 @@ func (pv *proveVerifier) verifyPost(pkg *goir.Package, sym string) error {
 		return nil
 	}
 	return VerifyFunc(pkg.Func(sym))
-}
-
-func invertCmp(op goir.Op) goir.Op {
-	switch op {
-	case goir.OpCmpEQ:
-		return goir.OpCmpNE
-	case goir.OpCmpNE:
-		return goir.OpCmpEQ
-	case goir.OpCmpLT:
-		return goir.OpCmpGE
-	case goir.OpCmpLE:
-		return goir.OpCmpGT
-	case goir.OpCmpGT:
-		return goir.OpCmpLE
-	case goir.OpCmpGE:
-		return goir.OpCmpLT
-	default:
-		return op
-	}
 }

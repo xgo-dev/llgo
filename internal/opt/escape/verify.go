@@ -55,13 +55,14 @@ func VerifyFuncSoundness(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFact
 	if len(rpo) == 0 {
 		return nil
 	}
+	rootsCache := newStoreRootsCache(fn)
 	if needAllocCheck {
-		if err := verifyFuncAllocEscape(pkg, fn, rpo, facts, specFacts); err != nil {
+		if err := verifyFuncAllocEscape(pkg, fn, rpo, rootsCache, facts, specFacts); err != nil {
 			return err
 		}
 	}
 	if roMask != 0 {
-		if err := verifyFuncReadOnlyMask(pkg, fn, rpo, roMask, facts, specFacts); err != nil {
+		if err := verifyFuncReadOnlyMask(pkg, fn, rpo, roMask, rootsCache, facts, specFacts); err != nil {
 			return err
 		}
 	}
@@ -84,7 +85,7 @@ func VerifyFuncReadOnlyParamMask(
 	if len(rpo) == 0 {
 		return nil
 	}
-	return verifyFuncReadOnlyMask(pkg, fn, rpo, roMask, facts, specFacts)
+	return verifyFuncReadOnlyMask(pkg, fn, rpo, roMask, newStoreRootsCache(fn), facts, specFacts)
 }
 
 type allocVerifyState struct {
@@ -93,7 +94,9 @@ type allocVerifyState struct {
 	roBytesTaint      []bool
 	rootHoldsTaint    []bool
 	rootHoldsExtTaint []bool
+	hasAnyRootTaint   bool
 	hasROBytes        bool
+	rootsCache        *storeRootsCache
 	callProjs         map[ssa.ValueID][]slotProj
 	lazyUsers         [][]ssa.ValueID
 }
@@ -109,6 +112,7 @@ func verifyFuncAllocEscape(
 	pkg *goir.Package,
 	fn goir.Func,
 	rpo []ssa.BlockID,
+	rootsCache *storeRootsCache,
 	facts *ipa.ProgramFacts,
 	specFacts map[string]ipa.FuncFacts,
 ) error {
@@ -119,6 +123,7 @@ func verifyFuncAllocEscape(
 		roBytesTaint:      make([]bool, nVals),
 		rootHoldsTaint:    make([]bool, nVals),
 		rootHoldsExtTaint: make([]bool, nVals),
+		rootsCache:        rootsCache,
 		callProjs:         make(map[ssa.ValueID][]slotProj),
 	}
 
@@ -185,6 +190,7 @@ func propagateAllocTaint(
 		markRootHolds := func(r ssa.ValueID) {
 			if r != ssa.NoValue && !st.rootHoldsTaint[r] {
 				st.rootHoldsTaint[r] = true
+				st.hasAnyRootTaint = true
 				changed = true
 			}
 		}
@@ -210,8 +216,8 @@ func propagateAllocTaint(
 					case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect,
 						goir.OpForeignCall, goir.OpChanRecv:
 					case goir.OpLoad, goir.OpMapLookup, goir.OpMapIterNext, goir.OpAtomic:
-						if v.Type().HasPointers() && src.NumArgs() > 0 {
-							roots, _ := resolveStoreRoots(fn, src.ArgID(0))
+						if st.hasAnyRootTaint && v.Type().HasPointers() && src.NumArgs() > 0 {
+							roots, _ := st.rootsCache.get(src.ArgID(0))
 							for _, r := range roots {
 								if st.rootHoldsTaint[r] {
 									markTaint(vid, true)
@@ -232,8 +238,8 @@ func propagateAllocTaint(
 					}
 
 				case goir.OpLoad, goir.OpMapLookup:
-					if !v.Type().IsTuple() && !v.IsMemory() && v.Type().HasPointers() && v.NumArgs() > 0 {
-						roots, _ := resolveStoreRoots(fn, v.ArgID(0))
+					if st.hasAnyRootTaint && !v.Type().IsTuple() && !v.IsMemory() && v.Type().HasPointers() && v.NumArgs() > 0 {
+						roots, _ := st.rootsCache.get(v.ArgID(0))
 						for _, r := range roots {
 							if st.rootHoldsTaint[r] {
 								markTaint(vid, true)
@@ -314,22 +320,24 @@ func propagateAllocTaint(
 						elemHasPtrs := dstT.Kind() != goir.TypeSlice || dstT.Elem().HasPointers()
 						if elemHasPtrs {
 							if v.AuxInt() != 0 && v.NumArgs() >= 2 {
-								srcRoots, _ := resolveStoreRoots(fn, v.ArgID(1))
-								for _, sr := range srcRoots {
-									if st.rootHoldsTaint[sr] {
-										markRootHolds(vid)
-										dstRoots, _ := resolveStoreRoots(fn, v.ArgID(0))
-										for _, dr := range dstRoots {
-											markRootHolds(dr)
+								if st.hasAnyRootTaint {
+									srcRoots, _ := st.rootsCache.get(v.ArgID(1))
+									for _, sr := range srcRoots {
+										if st.rootHoldsTaint[sr] {
+											markRootHolds(vid)
+											dstRoots, _ := st.rootsCache.get(v.ArgID(0))
+											for _, dr := range dstRoots {
+												markRootHolds(dr)
+											}
+											break
 										}
-										break
 									}
 								}
 							} else {
 								for ai := 1; ai < v.NumArgs(); ai++ {
 									if st.taint[v.ArgID(ai)] {
 										markRootHolds(vid)
-										roots, _ := resolveStoreRoots(fn, v.ArgID(0))
+										roots, _ := st.rootsCache.get(v.ArgID(0))
 										for _, r := range roots {
 											markRootHolds(r)
 										}
@@ -347,8 +355,8 @@ func propagateAllocTaint(
 
 				case goir.OpStore:
 					if v.NumArgs() >= 2 && st.taint[v.ArgID(1)] {
-						dstRoots, _ := resolveStoreRoots(fn, v.ArgID(0))
-						valRoots, valSink := resolveStoreRoots(fn, v.ArgID(1))
+						dstRoots, _ := st.rootsCache.get(v.ArgID(0))
+						valRoots, valSink := st.rootsCache.get(v.ArgID(1))
 						for _, r := range dstRoots {
 							markRootHolds(r)
 							if valSink || len(valRoots) == 0 {
@@ -365,11 +373,11 @@ func propagateAllocTaint(
 					}
 
 				case goir.OpMemCopy, goir.OpSliceCopy:
-					if v.NumArgs() >= 2 && copyMayTransferPointers(v) {
-						srcRoots, _ := resolveStoreRoots(fn, v.ArgID(1))
+					if st.hasAnyRootTaint && v.NumArgs() >= 2 && copyMayTransferPointers(v) {
+						srcRoots, _ := st.rootsCache.get(v.ArgID(1))
 						for _, sr := range srcRoots {
 							if st.rootHoldsTaint[sr] {
-								dstRoots, _ := resolveStoreRoots(fn, v.ArgID(0))
+								dstRoots, _ := st.rootsCache.get(v.ArgID(0))
 								for _, dr := range dstRoots {
 									markRootHolds(dr)
 									if sr != dr || st.rootHoldsExtTaint[sr] {
@@ -440,7 +448,7 @@ func checkAllocSinks(
 						return fmt.Errorf("escape verify: %s %s mutates zero-copy read-only []byte(s) via OpStore", fn.Sym(), vid)
 					}
 					if st.taint[val] {
-						if err := verifyLocalStoreTarget(fn, vid, dst, val, st.isNonEscRoot); err != nil {
+						if err := verifyLocalStoreTarget(fn, vid, dst, val, st.isNonEscRoot, st.rootsCache); err != nil {
 							return err
 						}
 					}
@@ -452,11 +460,11 @@ func checkAllocSinks(
 					if st.hasROBytes && st.roBytesTaint[dst] {
 						return fmt.Errorf("escape verify: %s %s mutates zero-copy read-only []byte(s) via %s", fn.Sym(), vid, v.Op())
 					}
-					if copyMayTransferPointers(v) {
-						srcRoots, _ := resolveStoreRoots(fn, src)
+					if st.hasAnyRootTaint && copyMayTransferPointers(v) {
+						srcRoots, _ := st.rootsCache.get(src)
 						for _, sr := range srcRoots {
 							if st.rootHoldsTaint[sr] {
-								if err := verifyLocalStoreTarget(fn, vid, dst, src, st.isNonEscRoot); err != nil {
+								if err := verifyLocalStoreTarget(fn, vid, dst, src, st.isNonEscRoot, st.rootsCache); err != nil {
 									return err
 								}
 								break
@@ -472,7 +480,7 @@ func checkAllocSinks(
 
 			case goir.OpMapAssign:
 				if v.NumArgs() >= 3 && (st.taint[v.ArgID(1)] || st.taint[v.ArgID(2)]) {
-					if err := verifyLocalStoreTarget(fn, vid, v.ArgID(0), v.ArgID(2), st.isNonEscRoot); err != nil {
+					if err := verifyLocalStoreTarget(fn, vid, v.ArgID(0), v.ArgID(2), st.isNonEscRoot, st.rootsCache); err != nil {
 						return err
 					}
 				}
@@ -500,7 +508,7 @@ func checkAllocSinks(
 					if !st.taint[arg] {
 						continue
 					}
-					roots, sinkEsc := resolveStoreRoots(fn, arg)
+					roots, sinkEsc := st.rootsCache.get(arg)
 					if sinkEsc {
 						return fmt.Errorf("escape verify: %s %s passes non-escaping pointer %s with unresolved root to OpChanSelect",
 							fn.Sym(), vid, arg)
@@ -532,7 +540,7 @@ func checkAllocSinks(
 				}
 				for ai := 1; ai < v.NumArgs(); ai++ {
 					if v.Arg(ai).Type().HasPointers() && st.taint[v.ArgID(ai)] {
-						if err := verifyLocalStoreTarget(fn, vid, v.ArgID(0), v.ArgID(ai), st.isNonEscRoot); err != nil {
+						if err := verifyLocalStoreTarget(fn, vid, v.ArgID(0), v.ArgID(ai), st.isNonEscRoot, st.rootsCache); err != nil {
 							return err
 						}
 					}

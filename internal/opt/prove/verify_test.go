@@ -308,4 +308,105 @@ func TestFormalProveVerifySoundnessAndBugInjection(t *testing.T) {
 			t.Fatalf("BoundsCheck(-1, 16) in dead branch must NOT be eliminated:\n%s", fn1.String())
 		}
 	})
+
+	t.Run("DeadNestedSliceLenGtCapBranchRegression", func(t *testing.T) {
+		t.Parallel()
+		// Regression for valid Go code with an infeasible dead nested branch:
+		//   l, c := len(s), cap(s)
+		//   if l >= 10 { if c <= 5 { return s[0] } }
+		// and reverse order:
+		//   if c <= 5 { if l >= 10 { return s[0] } }
+		// Both must compile cleanly under prove.Run + verifier without spurious
+		// "inconsistent slice len > cap" errors.
+		buildCase := func(pkg *goir.Package, name string, lenFirst bool) {
+			iInt := pkg.AddBasicType(goir.TypeInt)
+			boolT := pkg.AddBasicType(goir.TypeBool)
+			pInt := pkg.AddPointerType(iInt)
+			slT := pkg.AddSliceType(iInt)
+			sig := pkg.AddFuncType([]goir.TypeID{slT}, []goir.TypeID{iInt}, directive.CallConvGo, false)
+
+			fb := pkg.NewFuncBuilder(name, sig)
+			b0 := fb.NewBlock()
+			b1 := fb.NewBlock()
+			b2 := fb.NewBlock()
+			bExit := fb.NewBlock()
+			m0 := fb.InitMem()
+			s := fb.Param(0)
+			slen := b0.AddOp(goir.OpSliceLen, iInt, ssa.NoValue, 0, 0, 0, s)
+			scap := b0.AddOp(goir.OpSliceCap, iInt, ssa.NoValue, 0, 0, 0, s)
+			c0 := b0.AddConstInt(iInt, 0)
+			c5 := b0.AddConstInt(iInt, 5)
+			c10 := b0.AddConstInt(iInt, 10)
+			if lenFirst {
+				cmp1 := b0.AddOp(goir.OpCmpGE, boolT, ssa.NoValue, 0, 0, 0, slen.ID(), c10.ID())
+				b0.Set(goir.If(cmp1.ID(), b1.BlockID(), bExit.BlockID()))
+				cmp2 := b1.AddOp(goir.OpCmpLE, boolT, ssa.NoValue, 0, 0, 0, scap.ID(), c5.ID())
+				b1.Set(goir.If(cmp2.ID(), b2.BlockID(), bExit.BlockID()))
+			} else {
+				cmp1 := b0.AddOp(goir.OpCmpLE, boolT, ssa.NoValue, 0, 0, 0, scap.ID(), c5.ID())
+				b0.Set(goir.If(cmp1.ID(), b1.BlockID(), bExit.BlockID()))
+				cmp2 := b1.AddOp(goir.OpCmpGE, boolT, ssa.NoValue, 0, 0, 0, slen.ID(), c10.ID())
+				b1.Set(goir.If(cmp2.ID(), b2.BlockID(), bExit.BlockID()))
+			}
+			_, mBC := b2.AddMemOp(goir.OpBoundsCheck, m0, 0, 0, 0, nil, c0.ID(), slen.ID())
+			ep := b2.AddOp(goir.OpIndexAddr, pInt, ssa.NoValue, 0, 0, 0, s, c0.ID())
+			ld, _ := b2.AddMemOp(goir.OpLoad, mBC.ID(), 0, 0, 0, []goir.TypeID{iInt}, ep.ID())
+			b2.Set(goir.Ret(ld[0].ID()))
+			bExit.Set(goir.Ret(c0.ID()))
+			pkg.AddFunc(fb)
+		}
+
+		pkg := goir.NewPackage("example.com/provelencap", 8, 8)
+		buildCase(pkg, "example.com/provelencap.LenThenCap", true)
+		buildCase(pkg, "example.com/provelencap.CapThenLen", false)
+
+		if err := Run(pkg, Options{}); err != nil {
+			t.Fatalf("prove.Run failed on dead nested len>cap branches: %v", err)
+		}
+		if err := VerifyPackage(pkg); err != nil {
+			t.Fatalf("VerifyPackage failed on dead nested len>cap branches: %v", err)
+		}
+
+		// Also verify incremental watermark + ft.pop clamping across sibling branches:
+		// a non-dominating fact pushed onto a sibling branch after pop MUST be caught.
+		pkg2 := goir.NewPackage("example.com/proveinc", 8, 8)
+		iInt := pkg2.AddBasicType(goir.TypeInt)
+		boolT := pkg2.AddBasicType(goir.TypeBool)
+		slT := pkg2.AddSliceType(iInt)
+		sig := pkg2.AddFuncType([]goir.TypeID{boolT, slT, iInt}, []goir.TypeID{iInt}, directive.CallConvGo, false)
+		fb := pkg2.NewFuncBuilder("example.com/proveinc.Siblings", sig)
+		b0 := fb.NewBlock()
+		bA := fb.NewBlock()
+		bB := fb.NewBlock()
+		cond, s, idx := fb.Param(0), fb.Param(1), fb.Param(2)
+		slen := b0.AddOp(goir.OpSliceLen, iInt, ssa.NoValue, 0, 0, 0, s)
+		b0.Set(goir.If(cond, bA.BlockID(), bB.BlockID()))
+		c1 := bA.AddConstInt(iInt, 1)
+		aVal := bA.AddOp(goir.OpAdd, iInt, ssa.NoValue, 0, 0, 0, idx, c1.ID())
+		bA.Set(goir.Ret(aVal.ID()))
+		_, mBC := bB.AddMemOp(goir.OpBoundsCheck, fb.InitMem(), 0, 0, 0, nil, idx, slen.ID())
+		bB.Set(goir.Ret(idx))
+		fn := pkg2.AddFunc(fb)
+
+		dt := fn.DomTree()
+		ft := newFactsTable(fn)
+		ft.tightenRange(slen.ID(), 0, 100)
+		ft.tightenRange(idx, 0, 5)
+		ft.addRel(idx, slen.ID(), true, false)
+
+		// Verify in bA (watermark advances across aVal's bound), then pop and leak aVal into bB.
+		mA := ft.push()
+		ft.tightenRange(aVal.ID(), 0, 10)
+		if err := verifyNewFactsInScope(fn, dt, ft, bA.BlockID()); err != nil {
+			t.Fatalf("valid bA fact failed incremental verify: %v", err)
+		}
+		ft.pop(mA)
+		mB := ft.push()
+		ft.tightenRange(aVal.ID(), 0, 10) // same undoBounds index, now non-dominating in bB!
+		if err := verifyNewFactsInScope(fn, dt, ft, bB.BlockID()); err == nil || !strings.Contains(err.Error(), "non-dominating signed bound") {
+			t.Fatalf("expected sibling-popped incremental verify to catch non-dominating bound, got: %v", err)
+		}
+		ft.pop(mB)
+		_ = mBC
+	})
 }
