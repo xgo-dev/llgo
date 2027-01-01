@@ -28,15 +28,15 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `chipinfo` | C3, S3, S31 | eFuse model/revision/MAC and SPI flash JEDEC ID via RDID |
 | `wallclock` | C3, S3, S31 | Settable bare-metal wall clock anchored via `runtime.SetWallTime` (SNTP/TLS) |
 | `dac` | S3, S31 | 8-bit DAC API (S3 RTC DAC on GPIO17/18; S31 LP_DAC) |
-| `wifi` | C3 flash | Experimental Wi-Fi radio binding, trusted hardware entropy and STA association (C `internal/radio` glue + ESP-IDF C3 blobs) |
-| `lwip` | C3 flash | Bare-metal lwIP 2.2.0 netif/DHCP stack; shares the C3 radio arena and registers station netif hooks |
-| `net` | C3 flash | Bounded-quantum TCP/UDP sockets over the C3 lwIP stack, with `esperr` transport sentinels and relative-ms deadlines |
-| `tls` | C3 flash | mbedTLS 4.1.1 client over the lwIP non-blocking socket ABI; fail-closed C3 hardware entropy, wall-clock certificate dates, TLS 1.2/1.3, `Dial`/`Read`/`Write`/`Close`/`State` (host-only `net.Conn` adapter) |
-| `ws` | all (host tests); C3 flash on device | Pure-Go RFC 6455 WebSocket client over the transport `Conn` interface; SHA-1/base64 in-package, automatic ping/pong and close handshake |
-| `sntp` | C3 flash | SNTP client over `pkg/esp/net` UDP; anchors `pkg/esp/wallclock` / `runtime.SetWallTime` |
+| `wifi` | C3 flash, S31 flash | Wi-Fi radio binding, trusted hardware entropy and STA association (C3: SAR/RNG + C3 blobs; S31: LP TRNG + shared S31 radio/Bluetooth OSAL) |
+| `lwip` | C3 flash, S31 flash | Bare-metal lwIP 2.2.0 netif/DHCP stack; shares the radio arena and registers station netif hooks (S31 build/link support) |
+| `net` | C3 flash, S31 flash | Bounded-quantum TCP/UDP sockets over lwIP, with `esperr` transport sentinels and relative-ms deadlines (S31 build/link support) |
+| `tls` | C3 flash, S31 flash | mbedTLS 4.1.1 client over the lwIP non-blocking socket ABI; fail-closed hardware entropy, wall-clock certificate dates, TLS 1.2/1.3, `Dial`/`Read`/`Write`/`Close`/`State` (S31 build/link support; host-only `net.Conn` adapter) |
+| `ws` | all (host tests); C3 flash, S31 flash on device | Pure-Go RFC 6455 WebSocket client over the transport `Conn` interface; SHA-1/base64 in-package, automatic ping/pong and close handshake (S31 build/link support) |
+| `sntp` | C3 flash, S31 flash | SNTP client over `pkg/esp/net` UDP; anchors `pkg/esp/wallclock` / `runtime.SetWallTime` (S31 build/link support) |
 | `internal/mbedtls` | C3, S3, S31 (archives) | Prebuilt mbedTLS 4.1.1 archives and headers (`_lib` RV32IMC, `_lib-f` RV32F, `_lib-s3` Xtensa) with reproducible build scripts and MANIFEST |
 | `opus` | C3, S3, S31 | Fixed-point Opus codec binding (encode/decode S16 PCM, packet-loss concealment, bitrate/complexity/frame-size ctls); prebuilt archives via `internal/opus` |
-| `internal/opus` | C3, S3, S31 (archives) | Prebuilt fixed-point Opus archives and headers (`_lib` C3/S31, `_lib-s3` Xtensa) with MANIFEST |
+| `internal/opus` | C3, S3, S31 (archives) | Prebuilt fixed-point Opus archives and headers (`_lib` C3/S31 soft-float, `_lib-f` S31 hard-float, `_lib-s3` Xtensa) with MANIFEST |
 | `wakenet` | S31 f-flash, S3 psram/flash | ESP-SR WakeNet wake-word engine over the prebuilt `internal/espsr` archives; loads the flash `model`/`srmodels` container and feeds 16 kHz S16 chunks (S31 runs the engine on core 1, S3 on core 0) |
 | `internal/espsr` | S31 f-flash, S3 (archives) | Prebuilt esp-sr/wakenet/esp-dl archives, headers, build scripts and MANIFEST; dev weak shims and `_sbrk` pool keep allocations off the Go heap |
 | `bmperf` | C3, S3, S31 | Bare-metal cycle counter and spin helpers |
@@ -49,7 +49,9 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `bt/a2dpsrc` | S31 (`esp32s31-f-flash`) | A2DP source profile over `bt` (PSRAM PCM ring, SBC streaming); host-testable state machine |
 | `bt/avrc` | S31 (`esp32s31-f-flash`) | AVRCP controller profile over `bt`; host-testable state machine |
 | `bt/hfpclient` | S31 (`esp32s31-f-flash`) | HFP hands-free client profile over `bt` (HCI SCO audio); host-testable state machine |
-| `internal/nimble` | C3 flash (sources/headers) | Vendored ESP-IDF v6.1.1 NimBLE host, tinycrypt and C3 BTDM controller/VHCI/NPL glue; links `libbtdm_app_flash.a`/`libbtbb.a` |
+| `internal/nimble` | C3 flash, S3 (sources/headers) | Vendored ESP-IDF v6.1.1 NimBLE host, tinycrypt and C3/S3 BTDM controller/VHCI/NPL glue; links `libbtdm_app_flash.a`/`libbtbb.a` |
+| `internal/bluedroid` | S31 (`esp32s31-f-flash`) | Shared S31 BTDM/Bluedroid OSAL, CLIC/coex/arena glue, BLE and classic-BT adapters |
+| `internal/radio` | C3 flash, S31 flash, S3 (BLE) | Wi-Fi/Bluetooth radio OSAL and driver glue over the vendored blobs |
 | `nvs` | C3, S3, S31 | NVS v2 key-value store on a flash partition (pure-Go store engine, fixed default offsets when no partition table entry names an NVS partition) |
 | `fs` | C3, S3, S31 | Copy-on-write flash filesystem: Format/Mount on a partition or explicit offset, Open/Read/Write/Seek/Stat/Remove/Rename/Mkdir/ReadDir |
 | `sdcard` | C3, S3, S31 | SD/SDHC/SDXC card over SPI (CMD17/CMD24, CMD6 high-speed for 40 MHz); `*Card` is a `fs` Device |
@@ -63,24 +65,23 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `lpcore` | S3, S31 | LP core (ULP-RISC-V on S3, LP core on S31) image load, run, stop and wakeup sources |
 | `core1` | S3, S31 | Second HP core boot and one-job work slot; hardware side only (the runtime has no core-1 worker binding yet) |
 
-`wifi` is an experimental C3 flash binding: the radio bring-up state
-machine, trusted hardware entropy source and STA association are available;
-`lwip` provides the C3 bare-metal netif/DHCP stack and registers its hooks
-through the radio package; `tls` layers the mbedTLS 4.1.1 client on that
-socket ABI using the radio package's fail-closed hardware entropy and the
-wall-clock anchor. `ota` builds on `internal/flash` for partition/otadata and
-image validation and uses `net`/`tls` for downloads. The remaining higher-level
-packages from the old branch (Bluetooth and the full radio stacks) are not
-ported yet: they still need stdlib or runtime support that the bare-metal
-runtime does not provide yet.
+`wifi` provides the radio bring-up state machine, trusted hardware entropy
+(C3 SAR/RNG with a fail-closed gate; S31 LP TRNG), and STA association for C3
+and S31. `lwip` provides the bare-metal netif/DHCP stack and registers its
+hooks through the radio package; `net`, `tls`, `sntp`, and `ws` layer on that
+socket ABI and the wall-clock anchor. C3 has end-to-end TCP/UDP/TLS/SNTP/WS
+hardware validation; S31 has build/link support and a network probe demo,
+with full S31 end-to-end network validation pending. `ota` builds on
+`internal/flash` for partition/otadata and image validation and uses
+`net`/`tls` for downloads. Bluetooth is ported for C3 (NimBLE), S31
+(Bluedroid BLE and classic BT profiles), and S3 (NimBLE BLE).
 
 `sleep` and `pm` carry the register tables, the sleep flow and the policy
-layer (host-testable with fake register windows). The old runtime hooks that
-compensate the monotonic clock after a CPU clock switch or a light sleep
-(`llgo_s31_set_idle_light_sleep_hook`, `llgo_s31_clock_add_ticks`,
-`llgoS3SetTicksPerUs`) have no counterpart in the dev runtime yet: `pm`'s
-`hwSetIdleLightSleep` is a no-op and the S3/S31 clock switch updates only
-the ROM tick variable, so the runtime clock stays at its boot rate.
+layer (host-testable with fake register windows). The bare-metal runtime
+wires the idle light-sleep hook and monotonic clock compensation
+(`llgo_baremetal_nanotime`/`llgoTimeTicksPerUs` and the S31/S3 clock-tick
+hooks) so `time.Sleep` and the wall clock stay coherent across light sleep
+and dynamic CPU frequency changes.
 `wdt` drops the `sync.Mutex` (the bare-metal scheduler is cooperative and
 the driver sequences contain no scheduling point; `sync/atomic` is
 available), and `twai` takes timeout budgets in milliseconds instead of
@@ -151,7 +152,9 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   sdcard/usbhost/lcd/camera/sleep/pm)
   are built with `llgo build -force-esp-clang` for
   `esp32c3-basic`, `esp32c3-emu`, `esp32c3-flash-basic`, `esp32c3-flash`,
-  `esp32s3`, `esp32s3-psram`, `esp32s31-flash` and `esp32s31-basic`.
+  `esp32s3`, `esp32s3-psram`, `esp32s31-flash` and `esp32s31-basic`. The full
+  gate additionally builds the TLS/net/opus/wakenet/audio/voice-loop/ble-s3
+  probes across their targets (35 build combinations total).
 - Emulator smoke: `llgo run -force-esp-clang -target=esp32c3-emu
   -emulator` on `_demo/esp-hello-dev` must print `hello esp baremetal`.
   `esp32c3-emu` is `esp32c3-basic` plus the UART0 console hook in
