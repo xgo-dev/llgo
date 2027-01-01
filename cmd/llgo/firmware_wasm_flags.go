@@ -534,11 +534,23 @@ func validateRunTarget(spec *target.Spec, fl *runCLIFlags, hostGOOS, hostGOARCH 
 		return fmt.Errorf("cannot execute bare-metal target %q on %s/%s host without an emulator or flash method (pass -exec <runner> or use \"llgo build\")",
 			name, hostGOOS, hostGOARCH)
 	}
-	if (spec.GOOS != "" && spec.GOOS != hostGOOS) || (spec.GOARCH != "" && spec.GOARCH != hostGOARCH) {
+	if spec.GOOS != "" && spec.GOOS != hostGOOS {
 		return fmt.Errorf("cannot execute cross-compiled target %s/%s on %s/%s host without -exec or a configured emulator (use \"llgo build\" to cross-compile, or pass -exec <runner>)",
 			spec.GOOS, spec.GOARCH, hostGOOS, hostGOARCH)
 	}
 	return nil
+}
+
+func formatRunExecError(spec *target.Spec, execProg, binPath string, err error, hostGOOS, hostGOARCH string) string {
+	if strings.TrimSpace(execProg) == "" && spec != nil && spec.GOARCH != "" && spec.GOARCH != hostGOARCH {
+		goos := spec.GOOS
+		if goos == "" {
+			goos = hostGOOS
+		}
+		return fmt.Sprintf("llgo run: cannot execute %s/%s binary on %s/%s host (%v); use \"llgo build\" or pass -exec <runner>",
+			goos, spec.GOARCH, hostGOOS, hostGOARCH, err)
+	}
+	return fmt.Sprintf("llgo run: exec %s: %v", binPath, err)
 }
 
 func runBinaryFileName(spec *target.Spec) string {
@@ -636,7 +648,7 @@ func executeRunTarget(
 		if errors.As(err, &exitErr) {
 			return exitErr.ExitCode()
 		}
-		fmt.Fprintf(stderr, "llgo run: exec %s: %v\n", binPath, err)
+		fmt.Fprintln(stderr, formatRunExecError(spec, fl.execProg, binPath, err, runtime.GOOS, runtime.GOARCH))
 		return 1
 	}
 	return 0

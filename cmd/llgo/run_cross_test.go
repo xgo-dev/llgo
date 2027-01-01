@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,7 +12,7 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-func TestValidateRunTarget(t *testing.T) {
+func TestRunCrossValidateTarget(t *testing.T) {
 	mustResolve := func(goos, goarch string) *target.Spec {
 		t.Helper()
 		spec, err := target.Resolve(goos, goarch, "")
@@ -60,11 +61,28 @@ func TestValidateRunTarget(t *testing.T) {
 			wantErr:  `cannot execute cross-compiled target linux/amd64 on darwin/arm64 host`,
 		},
 		{
-			name:     "cross_arch_rejected",
+			name:     "same_os_darwin_amd64_on_arm64_allowed_for_rosetta",
 			spec:     mustResolve("darwin", "amd64"),
 			hostOS:   "darwin",
 			hostArch: "arm64",
-			wantErr:  `cannot execute cross-compiled target darwin/amd64 on darwin/arm64 host`,
+		},
+		{
+			name:     "same_os_linux_386_on_amd64_allowed",
+			spec:     mustResolve("linux", "386"),
+			hostOS:   "linux",
+			hostArch: "amd64",
+		},
+		{
+			name:     "same_os_linux_arm64_on_amd64_allowed_for_binfmt",
+			spec:     mustResolve("linux", "arm64"),
+			hostOS:   "linux",
+			hostArch: "amd64",
+		},
+		{
+			name:     "same_os_windows_amd64_on_arm64_allowed",
+			spec:     mustResolve("windows", "amd64"),
+			hostOS:   "windows",
+			hostArch: "arm64",
 		},
 		{
 			name:     "cross_os_with_exec_allowed",
@@ -152,6 +170,39 @@ func TestValidateRunTarget(t *testing.T) {
 	}
 }
 
+func TestRunCrossExecErrorAnnotation(t *testing.T) {
+	amd64Spec, err := target.Resolve("darwin", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	arm64Spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	execErr := errors.New("fork/exec /tmp/app: bad CPU type in executable")
+
+	gotForeign := formatRunExecError(amd64Spec, "", "/tmp/app", execErr, "darwin", "arm64")
+	for _, want := range []string{
+		"cannot execute darwin/amd64 binary on darwin/arm64 host",
+		"bad CPU type in executable",
+		`use "llgo build" or pass -exec <runner>`,
+	} {
+		if !strings.Contains(gotForeign, want) {
+			t.Fatalf("foreign-arch exec error %q missing %q", gotForeign, want)
+		}
+	}
+
+	gotNative := formatRunExecError(arm64Spec, "", "/tmp/app", execErr, "darwin", "arm64")
+	if gotNative != "llgo run: exec /tmp/app: "+execErr.Error() {
+		t.Fatalf("native exec error = %q", gotNative)
+	}
+
+	gotWithExec := formatRunExecError(amd64Spec, "rosetta", "/tmp/app", execErr, "darwin", "arm64")
+	if gotWithExec != "llgo run: exec /tmp/app: "+execErr.Error() {
+		t.Fatalf("-exec error = %q", gotWithExec)
+	}
+}
+
 func TestCLIRunCrossTargetFailsFastBeforeLink(t *testing.T) {
 	t.Setenv("LLGOENV", "off")
 	modDir := t.TempDir()
@@ -163,7 +214,7 @@ func TestCLIRunCrossTargetFailsFastBeforeLink(t *testing.T) {
 	}
 
 	crossGOOS, crossGOARCH := "linux", "amd64"
-	if runtime.GOOS == "linux" && runtime.GOARCH == "amd64" {
+	if runtime.GOOS == "linux" {
 		crossGOOS, crossGOARCH = "darwin", "arm64"
 	}
 	t.Setenv("GOOS", crossGOOS)
