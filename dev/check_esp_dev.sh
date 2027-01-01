@@ -370,6 +370,19 @@ if [[ "$quick" != 1 ]]; then
 		fi
 
 		echo
+		echo "== emulator GC root probe ($emu_target)"
+		probe_log="$tmp/emu-gc-root-probe.log"
+		probe_rc=0
+		(cd "$root/_demo/esp-gc-root-probe" && env LLGO_ROOT="$root" "$llgo_bin" run -force-esp-clang -target="$emu_target" -emulator .) >"$probe_log" 2>&1 || probe_rc=$?
+		if [[ "$probe_rc" != 0 ]] || ! grep -q "probe: OK" "$probe_log"; then
+			echo "FAIL emu GC root probe (rc=$probe_rc)"
+			tail -n 20 "$probe_log" | sed 's/^/  /'
+			fail=1
+		else
+			echo "PASS emu GC root probe ($emu_target)"
+		fi
+
+		echo
 		echo "== ESP32-S31 emulator main-return regression"
 		if [[ -z "$s31_idf_build" ]]; then
 			echo "SKIP S31 emu: set ESP_S31_EMU_IDF_BUILD to an S31 factory boot fixture"
