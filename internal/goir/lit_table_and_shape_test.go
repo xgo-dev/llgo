@@ -392,6 +392,15 @@ func RangeAssignAny[T any](s []T) any {
 }
 
 //go:noinline
+func TypeSwitchCase[T any](i any) bool {
+	switch i.(type) {
+	case T:
+		return true
+	}
+	return false
+}
+
+//go:noinline
 func pair[T any](x T) (T, int) { return x, 1 }
 
 //go:noinline
@@ -426,6 +435,8 @@ func UseAll(a *A, b *B, as []*A, bs []*B) {
 	_ = FuncLitRetAny(b)
 	_ = RangeAssignAny(as)
 	_ = RangeAssignAny(bs)
+	_ = TypeSwitchCase[*A](a)
+	_ = TypeSwitchCase[*B](b)
 	_, _ = RetTupleAny(a)
 	_, _ = RetTupleAny(b)
 	_ = mutB(a, 1)
@@ -442,6 +453,7 @@ func UseAll(a *A, b *B, as []*A, bs []*B) {
 		"StructLitAny",
 		"FuncLitRetAny",
 		"RangeAssignAny",
+		"TypeSwitchCase",
 		"RetTupleAny",
 		"mutB",
 	} {

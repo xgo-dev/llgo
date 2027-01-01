@@ -410,6 +410,15 @@ func (b *pkgBuilder) computeGenericShapeInfo(orig *gotypes.Func, visiting map[st
 					return true
 				})
 			}
+			if x.Body != nil {
+				for _, stmt := range x.Body.List {
+					if cc, ok := stmt.(*ast.CaseClause); ok {
+						for _, ce := range cc.List {
+							forbidMask(typeMentions(exprType(ce)))
+						}
+					}
+				}
+			}
 		case *ast.StarExpr:
 			// Pointer dereference *p (not a pointer type expression *T).
 			if tv, ok := info.Types[x]; ok && !tv.IsType() {
