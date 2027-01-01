@@ -88,6 +88,7 @@ func main() {
 		return
 	}
 	var ev ble.Event
+	subscribed := false
 	for {
 		if err := sub.NextInto(&ev, 5000); err != nil {
 			println("pair-periph: adv wait failed:", err.Error())
@@ -115,7 +116,8 @@ func main() {
 				}
 			case ble.EvSubscribed:
 				println("pair-periph: SUBSCRIBED handle=", ev.AttHandle, "cccd=", ev.Status)
-				if ev.AttHandle == hval && ev.Status&1 != 0 {
+				subscribed = ev.AttHandle == hval && ev.Status&1 != 0
+				if subscribed {
 					if err := ble.Notify(ev.ConnID, hval, []byte("notify-from-s3")); err != nil {
 						println("pair-periph: Notify failed:", err.Error())
 					} else {
@@ -124,8 +126,20 @@ func main() {
 				}
 			case ble.EvCharWrite:
 				println("pair-periph: WRITE handle=", ev.AttHandle, "len=", ev.DataLen, "data=", string(ev.DataBytes()))
+				// A bonded peer may already have CCCD=1 restored at connect, so
+				// its SubscribeChar write may not emit EvSubscribed. Trigger a
+				// notification on a write to the notifying characteristic so the
+				// central can verify the notify path deterministically.
+				if ev.AttHandle == hval && subscribed {
+					if err := ble.Notify(ev.ConnID, hval, []byte("notify-from-s3")); err != nil {
+						println("pair-periph: Notify failed:", err.Error())
+					} else {
+						println("pair-periph: notify sent")
+					}
+				}
 			case ble.EvPeriphDisconnect:
 				println("pair-periph: DISCONNECT reason=", ble.DisconnectReasonName(ev.Status))
+				subscribed = false
 				printBonds("disconnect")
 				if _, err := ble.StartAdvertising(ble.AdvParams{Name: "llgo-s3-pair", IntervalMs: 60}); err != nil {
 					println("pair-periph: re-advertise failed:", err.Error())

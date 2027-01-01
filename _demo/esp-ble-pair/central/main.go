@@ -178,6 +178,12 @@ func main() {
 		println("pair-central: SubscribeChar failed:", err.Error())
 		return
 	}
+	// A bonded peripheral may have CCCD=1 restored already, so its
+	// SubscribeChar write need not emit EvSubscribed. Write the notifying
+	// characteristic once to trigger a deterministic notification.
+	if err := ble.Write(conn, val, []byte("notify-trigger")); err != nil {
+		println("pair-central: notify trigger write failed:", err.Error())
+	}
 	if err := nsub.NextInto(&ev, 5000); err != nil {
 		println("pair-central: notify wait failed:", err.Error())
 	} else {
