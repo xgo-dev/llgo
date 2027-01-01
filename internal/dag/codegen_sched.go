@@ -81,6 +81,16 @@ func (s *prioritySem) Cap() int {
 	return s.cap
 }
 
+func (s *prioritySem) InUse() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	n := s.inUse
+	s.mu.Unlock()
+	return n
+}
+
 func (s *prioritySem) Acquire(ctx context.Context, weight int64) (func(), error) {
 	return s.AcquireSlots(ctx, weight, 1)
 }
@@ -155,8 +165,9 @@ func (s *prioritySem) releaseSlots(slots int) {
 }
 
 type weightedCodegenTask struct {
-	weight int64
-	run    func(context.Context) error
+	weight       int64
+	linearWeight int64
+	run          func(context.Context) error
 }
 
 func sortWeightedTasks(tasks []weightedCodegenTask) []func(context.Context) error {
@@ -224,7 +235,61 @@ func estimateSourceWorkBytesFast(node *packages.GraphNode, ovIdx *overlayIndex, 
 	return max(total, 16<<10)
 }
 
-// estimatePkgCodegenWorkBytes computes an unclamped LPT priority weight for
+// estimateGoPkgCodegenWorkCost computes an LPT scheduling cost for Go package
+// lowering and codegen, including a superlinear single-function term so
+// packages with oversized solo functions start immediately.
+func estimateGoPkgCodegenWorkCost(node *packages.GraphNode, l2 *l2Entry, overlay map[string][]byte) int64 {
+	if l2 != nil {
+		if l2.codegenWorkCost > 0 {
+			return max(l2.codegenWorkCost, 4096)
+		}
+		if pkg := l2.pkgSnapshot(); pkg != nil {
+			return max(estimateGoIRCodegenCost(pkg), 4096)
+		}
+	}
+	var total, maxFile int64
+	if node != nil {
+		for _, gf := range node.GoFiles {
+			sz := fileByteSize(gf, node, overlay)
+			total += sz * 16
+			if sz > maxFile {
+				maxFile = sz
+			}
+		}
+	}
+	if total == 0 && l2 != nil && l2.srcBytes > 0 {
+		total = l2.srcBytes * 16
+	}
+	if maxFile > 16<<10 {
+		v := min(maxFile, 8<<20)
+		total += (v * v) / 1024
+	}
+	return max(total, 4096)
+}
+
+// estimatePkgAsmWorkBytes computes an LPT scheduling weight for independent
+// Plan 9 assembly compilation so heavy .s files (e.g. p256_asm_arm64.s) start
+// immediately without waiting behind Go shards.
+func estimatePkgAsmWorkBytes(node *packages.GraphNode, overlay map[string][]byte) int64 {
+	if node == nil || len(node.AsmFiles) == 0 {
+		return 4096
+	}
+	var total, maxFile int64
+	for _, af := range node.AsmFiles {
+		sz := fileByteSize(af, node, overlay)
+		total += sz * 64
+		if sz > maxFile {
+			maxFile = sz
+		}
+	}
+	if maxFile > 8<<10 {
+		v := min(maxFile, 8<<20)
+		total += (v * v) / 256
+	}
+	return max(total, 4096)
+}
+
+// estimatePkgCodegenWorkBytes computes a linear memory/work estimate for
 // midend+codegen combining GoIR size and Plan 9 assembly weight.
 func estimatePkgCodegenWorkBytes(node *packages.GraphNode, l2 *l2Entry, overlay map[string][]byte) int64 {
 	var total int64
@@ -385,8 +450,12 @@ func maybeReclaimBoundedShardMemory(weight int64) {
 func maxWeightedTaskWeight(tasks []weightedCodegenTask) int64 {
 	var maxWeight int64
 	for _, t := range tasks {
-		if t.weight > maxWeight {
-			maxWeight = t.weight
+		w := t.linearWeight
+		if w <= 0 {
+			w = t.weight
+		}
+		if w > maxWeight {
+			maxWeight = w
 		}
 	}
 	return maxWeight
@@ -454,6 +523,42 @@ func codegenSchedulerWorkers(maxWorkers int) int {
 	w := max(maxWorkers, 1)
 	extra := min(max(w/2, 1), 4)
 	return max(w+extra, 2)
+}
+
+// codegenDAGWorkers sizes the outer codegen DAG dispatcher once lowering is
+// decoupled from shard emission and backpressured by pendingPlansSem.
+func codegenDAGWorkers(maxWorkers int) int {
+	w := max(maxWorkers, 1)
+	return max(codegenSchedulerWorkers(w), w*2)
+}
+
+// pendingPlanCap bounds how many lowered packages may hold unmaterialized
+// ShardPlans concurrently waiting for cpuSem, keeping LPT lookahead deep
+// without allowing unbounded lowered LIR to spike Go heap RSS.
+func pendingPlanCap(workerCap int) int {
+	return pendingPlanCapForLimit(workerCap, effectiveNativeCodegenMemLimit())
+}
+
+func pendingPlanCapForLimit(workerCap int, memLimit int64) int {
+	w := max(workerCap, 1)
+	if memLimit > 0 && memLimit <= giantShardLowMemLimit {
+		return max(min(w, 4), 2)
+	}
+	return max(min(w/2, 8), 4)
+}
+
+func pendingPlanSlots(cap int, memEstBytes int64) int {
+	if cap <= 1 {
+		return 1
+	}
+	switch {
+	case memEstBytes >= 16<<20:
+		return min(max(cap/2, 2), cap)
+	case memEstBytes >= 4<<20:
+		return min(max(cap/4, 2), cap)
+	default:
+		return 1
+	}
 }
 
 // midendWorkerCap bounds concurrent opt+coro+lower goroutines so parallel

@@ -313,34 +313,29 @@ func resolveConfigFilePath(dir, p string) string {
 	return filepath.Clean(p)
 }
 
+// mixBuildOptionsDigest folds module-resolution build flags into a package
+// source digest. Per-package overlay files are already hashed individually in
+// computeNodeSourceDigestWithIndex, so -overlay never invalidates untouched
+// packages globally.
 func mixBuildOptionsDigest(base [32]byte, cfg build.Config) ([32]byte, error) {
 	modMode := strings.TrimSpace(cfg.ModMode)
 	modFile := strings.TrimSpace(cfg.ModFile)
-	overlayFile := strings.TrimSpace(cfg.OverlayFile)
-	if modMode == "" && modFile == "" && !cfg.ModCacheRW && overlayFile == "" {
+	if modMode == "" && modFile == "" && !cfg.ModCacheRW {
 		return base, nil
 	}
 	h := sha256.New()
-	writeLenStr(h, "llgo-build-opts-v1")
+	writeLenStr(h, "llgo-build-opts-v2")
 	h.Write(base[:])
 	writeLenStr(h, modMode)
 	h.Write([]byte{boolByte(cfg.ModCacheRW)})
-	for _, item := range []struct {
-		tag  string
-		path string
-	}{
-		{"modfile", modFile},
-		{"overlay", overlayFile},
-	} {
-		writeLenStr(h, item.tag)
-		if item.path == "" {
-			h.Write([]byte{0})
-			continue
-		}
-		abs := resolveConfigFilePath(cfg.Dir, item.path)
+	writeLenStr(h, "modfile")
+	if modFile == "" {
+		h.Write([]byte{0})
+	} else {
+		abs := resolveConfigFilePath(cfg.Dir, modFile)
 		raw, err := os.ReadFile(abs)
 		if err != nil {
-			return [32]byte{}, fmt.Errorf("dag: digest %s %q: %w", item.tag, item.path, err)
+			return [32]byte{}, fmt.Errorf("dag: digest modfile %q: %w", modFile, err)
 		}
 		h.Write([]byte{1})
 		writeLenStr(h, abs)
