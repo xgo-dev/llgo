@@ -156,6 +156,15 @@ var platformOverlays = []platformOverlay{
 		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
 	},
 	{
+		// The certified SP 800-90B timing-noise scratch buffer is 32 MiB;
+		// bare-metal images replace the source with a 1 KiB buffer and the
+		// matching index mask. This adaptation is not FIPS entropy credit.
+		ImportPath: "crypto/internal/entropy/v1.0.0",
+		Delete:     []string{"entropy.go"},
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+		MinGoMinor: 27,
+	},
+	{
 		// arith_decl.go declares the vector arithmetic helpers without bodies
 		// (arith_$GOARCH.s); riscv32 and xtensa have no assembly file, so the
 		// overlay routes them to the pure-Go *_g implementations in arith.go.
@@ -198,7 +207,7 @@ func platformOverlayFor(pkgPath string) (platformOverlay, bool) {
 	return platformOverlay{}, false
 }
 
-//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go _files/internal/runtime/maps/*.go _files/internal/strconv/*.go _files/syscall/*.go _files/internal/filepathlite/*.go _files/time/*.go _files/internal/poll/*.go _files/os/*.go _files/encoding/binary/*.go _files/crypto/internal/sysrand/*.go _files/math/big/*.go
+//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go _files/internal/runtime/maps/*.go _files/internal/strconv/*.go _files/syscall/*.go _files/internal/filepathlite/*.go _files/time/*.go _files/internal/poll/*.go _files/os/*.go _files/encoding/binary/*.go _files/crypto/internal/sysrand/*.go _files/crypto/internal/entropy/v1.0.0/*.go _files/math/big/*.go
 var embeddedFS embed.FS
 
 // IsOverlaid reports whether pkgPath is one of the three overlaid stdlib packages.

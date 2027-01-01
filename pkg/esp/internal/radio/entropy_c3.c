@@ -263,3 +263,12 @@ int espradio_entropy_fill(void *buf, size_t len) {
 }
 
 #endif
+
+/* Bare-metal crypto/rand provider hook. The runtime weak fallback returns
+ * failure; linking the C3 radio gives crypto/rand a trusted source only while
+ * the RF or exclusive SAR entropy window is active. */
+int32_t llgo_baremetal_rand_fill(void *buf, uint32_t len) {
+    if (len == 0) return 0;
+    if (buf == NULL) return -1;
+    return espradio_entropy_fill(buf, (size_t)len) == 0 ? 0 : -1;
+}
