@@ -36,6 +36,8 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `internal/mbedtls` | C3, S3, S31 (archives) | Prebuilt mbedTLS 4.1.1 archives and headers (`_lib` RV32IMC, `_lib-f` RV32F, `_lib-s3` Xtensa) with reproducible build scripts and MANIFEST |
 | `opus` | C3, S3, S31 | Fixed-point Opus codec binding (encode/decode S16 PCM, packet-loss concealment, bitrate/complexity/frame-size ctls); prebuilt archives via `internal/opus` |
 | `internal/opus` | C3, S3, S31 (archives) | Prebuilt fixed-point Opus archives and headers (`_lib` C3/S31, `_lib-s3` Xtensa) with MANIFEST |
+| `wakenet` | S31 f-flash, S3 psram | ESP-SR WakeNet wake-word engine over the prebuilt `internal/espsr` archives; loads the flash `model`/`srmodels` container and feeds 16 kHz S16 chunks (S31 runs the engine on core 1, S3 on core 0) |
+| `internal/espsr` | S31 f-flash, S3 (archives) | Prebuilt esp-sr/wakenet/esp-dl archives, headers, build scripts and MANIFEST; dev weak shims and `_sbrk` pool keep allocations off the Go heap |
 | `bmperf` | C3, S3, S31 | Bare-metal cycle counter and spin helpers |
 | `internal/flash` | C3, S3, S31 | Cache-safe SPI flash read/write/erase (ROM primitives in sibling C) and ESP-IDF partition table lookup |
 | `ota` | C3 flash, S31 flash | OTA application update: partition/otadata handling, streaming image validation (chip, flash mode, checksum, SHA-256) and HTTP(S) download via `pkg/esp/net`/`tls`; host-testable fake flash and connections |
