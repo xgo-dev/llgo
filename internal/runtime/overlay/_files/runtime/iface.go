@@ -229,6 +229,7 @@ func rtTypeName(t *rtABIType) string {
 	return s
 }
 
+//go:nosplit
 func rtTypeUncommon(t *rtABIType) *rtABIUncommonType {
 	if t == nil || (t.tflag&abiTFlagUncommon) == 0 {
 		return nil
@@ -665,3 +666,11 @@ type PanicNilError struct{ _ [0]*PanicNilError }
 
 func (*PanicNilError) Error() string { return panicNilErrorMsg }
 func (*PanicNilError) RuntimeError() {}
+
+// ehPanicNilError materializes a boxed *PanicNilError for devirtualized local
+// panic(nil) sites without invoking DWARF unwinding (matching gopanic(nil)).
+//
+//go:nosplit
+func ehPanicNilError() any {
+	return new(PanicNilError)
+}

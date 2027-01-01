@@ -52,6 +52,54 @@ func ShardWeight(cgu *CGU) int {
 	return total
 }
 
+// funcSuperlinearCost models superlinear single-function optimization cost in
+// native codegen (O(V^2) for large functions) while staying linear for small
+// functions (w <= 1024). Clamped before squaring to prevent int64 overflow.
+func funcSuperlinearCost(w int) int64 {
+	if w <= 1024 {
+		return int64(max(w, 0))
+	}
+	v := min(int64(w), 1<<24)
+	return v + (v*v)/1024
+}
+
+func bypassScheduleWeight(cgu *CGU) int64 {
+	if cgu == nil {
+		return 0
+	}
+	var total int64
+	for _, f := range cgu.Funcs {
+		total += funcSuperlinearCost(FuncWeight(f))
+	}
+	for i := range cgu.Globals {
+		total += int64(1 + len(cgu.Globals[i].Data)/64)
+	}
+	return total
+}
+
+func computePlannedShardScheduleWeight(fc FrozenCGU, entry *ShardPlanEntry, funcWeight func(int) int) int64 {
+	var total int64
+	for _, fi := range entry.funcIndices {
+		total += funcSuperlinearCost(funcWeight(fi))
+	}
+	for _, fi := range entry.helperIndices {
+		total += funcSuperlinearCost(funcWeight(fi))
+	}
+	for _, gi := range entry.globalIndices {
+		total += int64(1 + fc.Global(gi).DataLen()/64)
+	}
+	for _, gi := range entry.repGlobalIndices {
+		total += int64(1 + fc.Global(gi).DataLen()/64)
+	}
+	total += int64(len(entry.extGlobalIndices))
+	if entry.Kind == ShardSolo {
+		// Dedicated solo shards are irreducible single-core tails; boost them
+		// ahead of multi-function bucket shards with similar summed cost.
+		total *= 2
+	}
+	return total
+}
+
 // chooseBucketCount picks a bucket count K that depends strictly on coarse
 // power-of-2 tiers of non-RTTI unit count (never on instruction counts) so
 // editing function bodies never changes K or reshuffles hash buckets.

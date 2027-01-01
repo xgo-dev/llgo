@@ -201,44 +201,11 @@ func thinWrapperCallTarget(caller goir.Func, liveBlks []bool) (ssa.ValueID, bool
 	return callID, true
 }
 
-func callForwardsParam(fn goir.Func, callVal goir.Value) bool {
-	if callVal.NumArgs() == 0 {
-		return false
-	}
-	// Walk backward through single-block value arguments (bounded by the tiny
-	// wrapper size) to verify at least one caller OpParam flows into the call.
-	visited := make([]bool, fn.NumValues())
-	stack := make([]ssa.ValueID, 0, callVal.NumArgs()+thinWrapperMaxOps)
-	for i := range callVal.NumArgs() {
-		aid := callVal.ArgID(i)
-		if int(aid) >= 0 && int(aid) < len(visited) && !visited[aid] {
-			visited[aid] = true
-			stack = append(stack, aid)
-		}
-	}
-	for len(stack) > 0 {
-		id := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		v := fn.Value(id)
-		if v.Op() == goir.OpParam {
-			return true
-		}
-		for i := range v.NumArgs() {
-			aid := v.ArgID(i)
-			if int(aid) >= 0 && int(aid) < len(visited) && !visited[aid] {
-				visited[aid] = true
-				stack = append(stack, aid)
-			}
-		}
-	}
-	return false
-}
-
 // bottomUpFuncOrder returns defined function indices in pkg ordered callees
 // before callers (postorder DFS over intra-package direct call edges) so
 // transitive local inlining completes in a single forward pass, together with
-// the intra-package direct call-site count for each local callee symbol.
-func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
+// intra-package direct call counts and address-taken symbols.
+func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int, map[string]bool) {
 	n := pkg.NumFuncs()
 	idxBySym := make(map[string]int, n)
 	for i := range n {
@@ -249,6 +216,15 @@ func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 	}
 	adj := make([][]int, n)
 	localCalls := make(map[string]int, n)
+	localAddrTaken := make(map[string]bool)
+	for gi := range pkg.NumGlobals() {
+		g := pkg.Global(gi)
+		for ri := range g.RelocsLen() {
+			if sym := g.Reloc(ri).Sym; sym != "" {
+				localAddrTaken[sym] = true
+			}
+		}
+	}
 	for i := range n {
 		f := pkg.FuncAt(i)
 		if !f.IsDefined() {
@@ -282,6 +258,10 @@ func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 								adj[i] = append(adj[i], targetIdx)
 							}
 						}
+					}
+				case goir.OpFuncAddr, goir.OpMakeClosure:
+					if sym := v.SymName(); sym != "" {
+						localAddrTaken[sym] = true
 					}
 				}
 			}
@@ -317,7 +297,7 @@ func bottomUpFuncOrder(pkg *goir.Package) ([]int, map[string]int) {
 			stack = stack[:tos]
 		}
 	}
-	return order, localCalls
+	return order, localCalls, localAddrTaken
 }
 
 // Run performs single-pass intra- and cross-package inlining (supporting both
@@ -341,7 +321,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	}
 
 	typeIdx := goir.NewTypeMapper(pkg)
-	order, localCallCount := bottomUpFuncOrder(pkg)
+	order, localCallCount, localAddrTaken := bottomUpFuncOrder(pkg)
 
 	type crossPkgEntry struct {
 		fn                  goir.Func
@@ -462,7 +442,8 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		return ent.fn, ent.cost, ent.sizeInfo, true, ent.suppressLoopPreempt, ent.runtimeHelper, false, ent.eligible
 	}
 
-	budgetForSite := func(callerSym string, callLine int64, calleeSym string, loopDepth int, crossPkg, isThinWrapperCall bool) int32 {
+	budgetForSite := func(callerSym string, callLine int64, callee goir.Func, loopDepth int, crossPkg, isThinWrapperCall bool) int32 {
+		calleeSym := callee.Sym()
 		budget := lim.maxCost
 		if loopDepth > 0 && lim.loopDepthBonusStep > 0 {
 			bonus := min(int32(loopDepth)*lim.loopDepthBonusStep, lim.maxLoopDepthBonus)
@@ -475,7 +456,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				budget = wrapperBudget
 			}
 		}
-		return budget
+		return singleUseLoopHelperBudget(callee, crossPkg, localCallCount[calleeSym], localAddrTaken[calleeSym], loopDepth, lim, budget, facts)
 	}
 
 	pkgSuppressLoopPreempt := pkg.Policy().SuppressLoopPreempt()
@@ -511,9 +492,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			return false
 		}
 		callLine := int64(callVal.Loc().Line)
-		budget := budgetForSite(caller.Sym(), callLine, callee.Sym(), loopDepth, crossPkg, isThinWrapperCall)
+		budget := budgetForSite(caller.Sym(), callLine, callee, loopDepth, crossPkg, isThinWrapperCall)
 		if opts.OptimizeSize {
-			budget = sizeInlineSiteBudget(caller, callVal, callee, sizeInfo, crossPkg, localCallCount[callee.Sym()], loopDepth, budget, facts)
+			budget = sizeInlineSiteBudget(caller, callVal, argOffset, callee, sizeInfo, crossPkg, localCallCount[callee.Sym()], loopDepth, budget, facts)
 		}
 		if cost < 0 || cost > budget {
 			return false

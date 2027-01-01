@@ -9,12 +9,16 @@ import (
 )
 
 func collectPESize(path string, pkgs []Package, level string) (*Report, error) {
+	return collectPESizeWithDetails(path, pkgs, level, false)
+}
+
+func collectPESizeWithDetails(path string, pkgs []Package, level string, includeDetails bool) (*Report, error) {
 	f, err := pe.Open(path)
 	if err != nil {
 		return nil, fmt.Errorf("reading PE size: %w", err)
 	}
 	defer f.Close()
-	report := buildPESizeReport(path, f, pkgs, level)
+	report := buildPESizeReportWithDetails(path, f, pkgs, level, includeDetails)
 	if report == nil || len(report.Modules) == 0 {
 		return nil, fmt.Errorf("size report: no allocatable sections found in %s", path)
 	}
@@ -51,20 +55,40 @@ func peSectionSizes(sec *pe.Section) (stored, memory uint64) {
 // Reuse the native address-range estimates, with section characteristics for
 // classification. Raw alignment padding is excluded; virtual zero-fill is BSS.
 func buildPESizeReport(path string, f *pe.File, pkgs []Package, level string) *Report {
+	return buildPESizeReportWithDetails(path, f, pkgs, level, false)
+}
+
+func buildPESizeReportWithDetails(path string, f *pe.File, pkgs []Package, level string, includeDetails bool) *Report {
 	data := &readelfData{sections: make(map[int]*sectionInfo), symbols: make(map[int][]symbolInfo)}
 	sizes := make([]struct{ stored, memory uint64 }, len(f.Sections))
+	var allSecs []Section
 	for i, sec := range f.Sections {
 		kind := peSectionKind(sec)
+		stored, memory := peSectionSizes(sec)
+		if includeDetails {
+			secSize := memory
+			if secSize == 0 {
+				secSize = uint64(sec.Size)
+			}
+			if secSize > 0 {
+				allSecs = append(allSecs, Section{
+					Name:     sec.Name,
+					Category: classifySectionCategory(sec.Name, "", kind, false),
+					Size:     secSize,
+					Alloc:    kind != sectionUnknown,
+				})
+			}
+		}
 		if kind == sectionUnknown {
 			continue
 		}
-		stored, memory := peSectionSizes(sec)
 		sizes[i].stored, sizes[i].memory = stored, memory
 		base := uint64(sec.VirtualAddress)
-		data.sections[i] = &sectionInfo{Name: sec.Name, Address: base, Size: stored, Kind: kind}
+		cat := classifySectionCategory(sec.Name, "", kind, false)
+		data.sections[i] = &sectionInfo{Name: sec.Name, Category: cat, Address: base, Size: stored, Kind: kind}
 		if memory > stored {
 			data.sections[i+len(f.Sections)] = &sectionInfo{
-				Name: sec.Name, Address: base + stored, Size: memory - stored, Kind: sectionBSS,
+				Name: sec.Name, Category: CatBSS, Address: base + stored, Size: memory - stored, Kind: sectionBSS,
 			}
 		}
 	}
@@ -85,5 +109,9 @@ func buildPESizeReport(path string, f *pe.File, pkgs []Package, level string) *R
 		base := uint64(f.Sections[section].VirtualAddress)
 		data.symbols[i] = append(data.symbols[i], symbolInfo{Name: sym.Name, Address: base + uint64(sym.Value)})
 	}
-	return buildSizeReport(path, data, pkgs, level)
+	report := buildSizeReportWithDetails(path, data, pkgs, level, includeDetails)
+	if report != nil && includeDetails {
+		report.Sections = sortSections(allSecs)
+	}
+	return report
 }

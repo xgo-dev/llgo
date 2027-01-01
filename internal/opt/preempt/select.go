@@ -120,12 +120,23 @@ const (
 )
 
 type stridedPollPlan struct {
-	kind         stridedPollKind
-	ivPhi        ssa.ValueID
-	ivTID        goir.TypeID
-	inLoop       map[ssa.BlockID]bool
-	synthPhi     ssa.ValueID
-	synthNextCnt ssa.ValueID
+	kind          stridedPollKind
+	mode          pollMode
+	header        ssa.BlockID
+	latch         ssa.BlockID
+	latchSuccIdx  int
+	latchPredIdx  int
+	latchBackEdge bool
+	ivPhi         ssa.ValueID
+	ivNext        ssa.ValueID
+	ivTID         goir.TypeID
+	inLoop        map[ssa.BlockID]bool
+	synthPhi      ssa.ValueID
+	synthNextCnt  ssa.ValueID
+	latchChkBlk   ssa.BlockID
+	flagChkBlk    ssa.BlockID
+	preemptBlk    ssa.BlockID
+	latchJoinBlk  ssa.BlockID
 }
 
 func loopHasCall(fn goir.Func, L *ssa.Loop) bool {
@@ -199,6 +210,16 @@ func selectStridedPolls(
 	if len(loops) == 0 || len(polled) == 0 {
 		return nil
 	}
+	var inStripLoop map[ssa.BlockID]bool
+	if len(stripPlans) > 0 {
+		inStripLoop = make(map[ssa.BlockID]bool)
+		for _, sp := range stripPlans {
+			for bid := range sp.inLoop {
+				inStripLoop[bid] = true
+			}
+		}
+	}
+	usedLatch := make(map[ssa.BlockID]bool)
 	var plans map[ssa.BlockID]*stridedPollPlan
 	for _, L := range loops {
 		h := L.Header
@@ -218,15 +239,26 @@ func selectStridedPolls(
 			continue
 		}
 		if len(L.Latches) == 1 {
-			if ivID, ivTID, ok := findUnitStrideHeaderIV(pkg, fn, L); ok {
+			if ivID, ivNext, ivTID, latchPredIdx, ok := findUnitStrideHeaderIV(pkg, fn, L); ok {
 				if plans == nil {
 					plans = make(map[ssa.BlockID]*stridedPollPlan)
 				}
-				plans[h] = &stridedPollPlan{
-					kind:  stridedPollIV,
-					ivPhi: ivID,
-					ivTID: ivTID,
+				sp := &stridedPollPlan{
+					kind:         stridedPollIV,
+					mode:         polled[h],
+					header:       h,
+					latch:        L.Latches[0],
+					latchPredIdx: latchPredIdx,
+					ivPhi:        ivID,
+					ivNext:       ivNext,
+					ivTID:        ivTID,
 				}
+				if succIdx, canLatch := canPlaceStridedPollOnLatch(fn, L.Latches[0], h, inStripLoop, usedLatch); canLatch {
+					sp.latchBackEdge = true
+					sp.latchSuccIdx = succIdx
+					usedLatch[L.Latches[0]] = true
+				}
+				plans[h] = sp
 				continue
 			}
 		}
@@ -244,7 +276,33 @@ func selectStridedPolls(
 	return plans
 }
 
-func findUnitStrideHeaderIV(pkg *goir.Package, fn goir.Func, L *ssa.Loop) (ssa.ValueID, goir.TypeID, bool) {
+func canPlaceStridedPollOnLatch(
+	fn goir.Func,
+	latch, header ssa.BlockID,
+	inStripLoop, usedLatch map[ssa.BlockID]bool,
+) (int, bool) {
+	if inStripLoop[latch] || usedLatch[latch] {
+		return -1, false
+	}
+	lb := fn.Block(latch)
+	if lb.Kind() != goir.BlockPlain && lb.Kind() != goir.BlockIf {
+		return -1, false
+	}
+	succIdx := -1
+	hits := 0
+	for si := range lb.NumSuccs() {
+		if lb.Succ(si) == header {
+			succIdx = si
+			hits++
+		}
+	}
+	if hits != 1 {
+		return -1, false
+	}
+	return succIdx, true
+}
+
+func findUnitStrideHeaderIV(pkg *goir.Package, fn goir.Func, L *ssa.Loop) (ssa.ValueID, ssa.ValueID, goir.TypeID, int, bool) {
 	h := L.Header
 	latch := L.Latches[0]
 	hBlk := fn.Block(h)
@@ -256,7 +314,7 @@ func findUnitStrideHeaderIV(pkg *goir.Package, fn goir.Func, L *ssa.Loop) (ssa.V
 		}
 	}
 	if latchPredIdx < 0 {
-		return ssa.NoValue, 0, false
+		return ssa.NoValue, ssa.NoValue, 0, -1, false
 	}
 	for vi := range hBlk.NumValues() {
 		v := hBlk.Value(vi)
@@ -267,12 +325,13 @@ func findUnitStrideHeaderIV(pkg *goir.Package, fn goir.Func, L *ssa.Loop) (ssa.V
 		if !isInt || bits < 32 {
 			continue
 		}
-		st, ok := goir.ExtractConstStep(v.Arg(latchPredIdx), v.ID(), bits)
+		ivNext := v.Arg(latchPredIdx)
+		st, ok := goir.ExtractConstStep(ivNext, v.ID(), bits)
 		if ok && (st == 1 || st == -1) {
-			return v.ID(), v.TypeID(), true
+			return v.ID(), ivNext.ID(), v.TypeID(), latchPredIdx, true
 		}
 	}
-	return ssa.NoValue, 0, false
+	return ssa.NoValue, ssa.NoValue, 0, -1, false
 }
 
 // selectPollTargets returns the set of reachable block IDs in fn that need a
@@ -447,6 +506,18 @@ func loopAlreadyPolled(fn goir.Func, dt *ssa.DomTree, L *ssa.Loop) bool {
 		for ssi := range sb.NumSuccs() {
 			ss := sb.Succ(ssi)
 			if L.Contains(ss) && headerAlreadyPolled(fn, ss) {
+				return true
+			}
+		}
+	}
+	for _, latch := range L.Latches {
+		if headerAlreadyPolled(fn, latch) {
+			return true
+		}
+		lb := fn.Block(latch)
+		for pi := range lb.NumPreds() {
+			p := lb.Pred(pi)
+			if L.Contains(p) && headerAlreadyPolled(fn, p) {
 				return true
 			}
 		}

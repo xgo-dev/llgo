@@ -357,9 +357,6 @@ func (e *emitter) emitMemTransfer(fs *funcState, v *lir.Value, name string) erro
 	if err != nil {
 		return err
 	}
-	sym := fmt.Sprintf("llvm.%s.p0.p0.%s", name, lenSuf)
-	e.registerIntrinsic(sym, "void", []string{"ptr", "ptr", lenTy, "i1"}, []bool{false, false, false, true})
-
 	volStr := "false"
 	if v.NumArgs() == 4 {
 		volStr = fs.valExpr[int(v.Arg(3).ID)]
@@ -368,6 +365,12 @@ func (e *emitter) emitMemTransfer(fs *funcState, v *lir.Value, name string) erro
 	}
 
 	align := validOptionalAlign(v.AuxInt, DecodeAlignFlag(v.Flags))
+	if e.isNoRaceMemSafe(fs) {
+		e.emitNoRaceMemTransfer(fs, name, dst, src, n, lenTy, lenSuf, volStr, align)
+		return nil
+	}
+	sym := fmt.Sprintf("llvm.%s.p0.p0.%s", name, lenSuf)
+	e.registerIntrinsic(sym, "void", []string{"ptr", "ptr", lenTy, "i1"}, []bool{false, false, false, true})
 	e.out.WriteString("  call void ")
 	e.out.WriteString(quoteSym(sym))
 	e.out.WriteString("(ptr ")
@@ -413,9 +416,6 @@ func (e *emitter) emitMemset(fs *funcState, v *lir.Value) error {
 	if err != nil {
 		return err
 	}
-	sym := fmt.Sprintf("llvm.memset.p0.%s", lenSuf)
-	e.registerIntrinsic(sym, "void", []string{"ptr", valTy, lenTy, "i1"}, []bool{false, false, false, true})
-
 	volStr := "false"
 	if v.NumArgs() == 4 {
 		volStr = fs.valExpr[int(v.Arg(3).ID)]
@@ -424,6 +424,12 @@ func (e *emitter) emitMemset(fs *funcState, v *lir.Value) error {
 	}
 
 	align := validOptionalAlign(v.AuxInt, DecodeAlignFlag(v.Flags))
+	if e.isNoRaceMemSafe(fs) {
+		e.emitNoRaceMemset(fs, dst, val, n, valTy, lenTy, lenSuf, volStr, align)
+		return nil
+	}
+	sym := fmt.Sprintf("llvm.memset.p0.%s", lenSuf)
+	e.registerIntrinsic(sym, "void", []string{"ptr", valTy, lenTy, "i1"}, []bool{false, false, false, true})
 	e.out.WriteString("  call void ")
 	e.out.WriteString(quoteSym(sym))
 	e.out.WriteString("(ptr ")

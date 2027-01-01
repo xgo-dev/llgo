@@ -346,6 +346,10 @@ go install -v ./chore/...
 go install -C ./chore/check_std_symbols .
 ```
 
+This also installs LLGo's standalone `llgo-compile` action runner in `GOBIN`.
+It speaks a private protocol with the LLGo driver. Go's own compiler is
+still available through `go tool compile`.
+
 ## Key modules
 
 The compiler pipeline is `internal/build` → `cl` → `ssa` → LLVM.

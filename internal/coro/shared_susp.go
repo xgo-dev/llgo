@@ -241,10 +241,13 @@ func (m *coldSuspendMergeState) addFullMergeEdge(
 				v = b.AddOp(goir.OpConvert, tid, ssa.NoValue, 0, 0, tid, v).ID()
 			}
 			m.slotInVals[slotIdx] = append(m.slotInVals[slotIdx], v)
-		} else if fl.Slots[slotIdx].hasPtr {
-			m.slotInVals[slotIdx] = append(m.slotInVals[slotIdx], emitTypedZero(h.pkg, fb, bEdge, tid))
 		} else {
-			m.slotInVals[slotIdx] = append(m.slotInVals[slotIdx], fb.AddUndef(bEdge, tid))
+			// Emit typed zero for EVERY dead slot (pointers, sunk dstack
+			// anchors, and scalars) so OpUndef never overwrites zero-initialized
+			// coroutine frame slots with uninitialized stack/register garbage
+			// that breaks rtUnwindCoroFrameDStackIf or conservatively pins heap
+			// objects during coroutine frame scanning.
+			m.slotInVals[slotIdx] = append(m.slotInVals[slotIdx], emitTypedZero(h.pkg, fb, bEdge, tid))
 		}
 	}
 

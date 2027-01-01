@@ -1,7 +1,9 @@
 package reflectmethod
 
 import (
+	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/xgo-dev/llgo/test/go/reflectmethod/embeddep"
@@ -140,5 +142,61 @@ func TestReflectImplementsUnexportedMethodInterface(t *testing.T) {
 	it := reflect.TypeOf((*secretIface)(nil)).Elem()
 	if !st.Implements(it) {
 		t.Fatal("secretImpl must implement secretIface via reflect.Type.Implements")
+	}
+}
+
+func TestForeignOverriddenEmbeddedIfaceMethod(t *testing.T) {
+	var c embeddep.Coder = embeddep.PrefixCoder{
+		Prefix: "v1",
+		Coder:  embeddep.RawCoder{},
+	}
+	if got := c.Encode("pod"); got != "v1:raw:pod" {
+		t.Fatalf("PrefixCoder.Encode = %q, want %q", got, "v1:raw:pod")
+	}
+}
+
+type shadowInner struct {
+	Secret string
+}
+
+func (s shadowInner) String() string   { return "inner-string" }
+func (s shadowInner) GoString() string { return "inner-gostring" }
+
+type shadowOuter struct {
+	Host string
+	shadowInner
+}
+
+func (o *shadowOuter) String() string   { return "outer-string:" + o.Host }
+func (o *shadowOuter) GoString() string { return "outer-gostring:" + o.Host }
+
+func TestPointerReceiverShadowsEmbeddedValueStringer(t *testing.T) {
+	if got := reflect.TypeOf(shadowOuter{}).NumMethod(); got != 0 {
+		t.Fatalf("shadowOuter.NumMethod() = %d, want 0", got)
+	}
+	val := shadowOuter{Host: "localhost", shadowInner: shadowInner{Secret: "ok"}}
+	if got := fmt.Sprintf("%#v", val); !strings.Contains(got, "shadowOuter") || strings.Contains(got, "inner-gostring") {
+		t.Fatalf("fmt.Sprintf(%%#v, shadowOuter) = %q, want struct syntax without inner-gostring", got)
+	}
+	if got := fmt.Sprintf("%v", val); strings.Contains(got, "inner-string") {
+		t.Fatalf("fmt.Sprintf(%%v, shadowOuter) = %q, must not invoke shadowed inner String()", got)
+	}
+	if got := fmt.Sprintf("%v", &val); got != "outer-string:localhost" {
+		t.Fatalf("fmt.Sprintf(%%v, &shadowOuter) = %q, want outer-string:localhost", got)
+	}
+	if got := fmt.Sprintf("%#v", &val); got != "outer-gostring:localhost" {
+		t.Fatalf("fmt.Sprintf(%%#v, &shadowOuter) = %q, want outer-gostring:localhost", got)
+	}
+
+	// Cross-package foreign struct with pointer-receiver shadowing embedded value methods.
+	if got := reflect.TypeOf((**embeddep.ShadowConfig)(nil)).Elem().Elem().NumMethod(); got != 0 {
+		t.Fatalf("embeddep.ShadowConfig.NumMethod() = %d, want 0", got)
+	}
+	fcfg := embeddep.ShadowConfig{Host: "api", ShadowTLS: embeddep.ShadowTLS{Token: "ok"}}
+	if got, want := fmt.Sprintf("%#v", fcfg), `embeddep.ShadowConfig{Host:"api", ShadowTLS:tls-gostring}`; got != want {
+		t.Fatalf("fmt.Sprintf(%%#v, embeddep.ShadowConfig) = %q, want %q", got, want)
+	}
+	if got, want := fmt.Sprintf("%v", fcfg), `{api tls-string}`; got != want {
+		t.Fatalf("fmt.Sprintf(%%v, embeddep.ShadowConfig) = %q, want %q", got, want)
 	}
 }

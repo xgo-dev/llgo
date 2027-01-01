@@ -39,6 +39,7 @@ type S72 struct {
 var extPtr *int64
 
 var localPtr *int64
+var noSplitBias int8 = 1
 
 //go:noinline
 func triggerSafepoint() {
@@ -54,7 +55,7 @@ func ExportWithPtr(p *int64) *int64 {
 //go:nosplit
 //export ExportNoSplit
 func ExportNoSplit(x int8) uint8 {
-	return uint8(x + 1)
+	return uint8(x + noSplitBias)
 }
 
 //export ExportLargeS72

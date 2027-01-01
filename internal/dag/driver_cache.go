@@ -13,7 +13,7 @@ import (
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
-	"github.com/xgo-dev/llgo/internal/coro"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
@@ -177,7 +177,7 @@ func (d *Driver) computeNodeSourceDigestWithIndex(
 
 	var out [32]byte
 	h.Sum(out[:0])
-	return out, goBytes, nil
+	return d.compilerKey(out), goBytes, nil
 }
 
 func isSiblingNativeExt(name string) bool {
@@ -324,15 +324,15 @@ func computePlanConfigSalt(spec *target.Spec, mode build.BuildMode) [32]byte {
 	return out
 }
 
-func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode) [32]byte {
-	return computeCodegenConfigDigestWithPGO(spec, cfg, gcName, coroMode, [32]byte{})
+func computeCodegenConfigDigest(spec *target.Spec, cfg build.Config, gcName string, coroMode compiler.CoroMode) [32]byte {
+	return computeCodegenConfigDigestWithPGO(spec, cfg, gcName, coroMode, [32]byte{}, disableDStackForBuild(spec, coroMode))
 }
 
-func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcName string, coroMode coro.Mode, pgoDigest [32]byte) [32]byte {
+func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcName string, coroMode compiler.CoroMode, pgoDigest [32]byte, disableDStack bool) [32]byte {
 	ldSpec, _ := build.ParseLDFlags(cfg.LDFlags)
 	effDbg := effectiveBuildDebugInfoWithArtifact(spec, cfg, ldSpec, false)
 	h := sha256.New()
-	writeLenStr(h, "llgo-codegen-cfg-v10")
+	writeLenStr(h, "llgo-codegen-cfg-v12")
 	writeCompilerRevision(h)
 	writeLenStr(h, spec.Triple)
 	writeLenStr(h, spec.GOOS)
@@ -341,6 +341,7 @@ func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcNa
 	writeLenStr(h, spec.Features)
 	writeLenStr(h, spec.TargetABI)
 	writeLenStr(h, effectiveRelocationModel(spec, cfg.Mode))
+	writeLenStr(h, strings.TrimSpace(spec.CodeModel))
 	writeLenStr(h, gcName)
 	writeLenStr(h, coroMode.String())
 	writeLenStr(h, strings.ToLower(strings.TrimSpace(cfg.LTO)))
@@ -357,6 +358,7 @@ func computeCodegenConfigDigestWithPGO(spec *target.Spec, cfg build.Config, gcNa
 		boolByte(cfg.MSan),
 		boolByte(spec.IsBareMetal()),
 		boolByte(cfg.SaturatingFloatToInt),
+		boolByte(disableDStack),
 	})
 	var out [32]byte
 	h.Sum(out[:0])
@@ -373,6 +375,37 @@ func estimateGoIRBytes(p *goir.Package) int64 {
 		n += 256 + int64(fn.NumBlocks())*64 + int64(fn.NumValues())*48
 	}
 	return n
+}
+
+// estimateGoIRCodegenCost estimates native optimization cost for LPT package
+// ranking, adding a superlinear O(V^2) single-function term so packages with
+// oversized solo functions start immediately at codegen start.
+func estimateGoIRCodegenCost(p *goir.Package) int64 {
+	if p == nil {
+		return 0
+	}
+	var lin int64 = 1024 + int64(p.NumTypes())*96 + int64(p.NumGlobals())*128 + int64(p.NumSymbols())*32
+	var totalSuper, maxSuper int64
+	for fi := range p.NumFuncs() {
+		fn := p.FuncAt(fi)
+		if !fn.IsDefined() {
+			continue
+		}
+		nb, nv := int64(fn.NumBlocks()), int64(fn.NumValues())
+		lin += 256 + nb*64 + nv*48
+		fv := nv + nb*4
+		if fv > 512 {
+			v := min(fv, 1<<20)
+			s := (v * v) / 4
+			totalSuper += s
+			if s > maxSuper {
+				maxSuper = s
+			}
+		}
+	}
+	// Weight the single heaviest function strongly because an oversized solo
+	// unit cannot be parallelized across shards.
+	return lin + totalSuper + maxSuper*16
 }
 
 type diskCgoMeta struct {
@@ -542,11 +575,8 @@ func loadDiskPlan(dc *DiskCache, planKey [32]byte) (*ipa.ProgramFacts, bool) {
 	return facts, true
 }
 
-func saveDiskPlan(dc *DiskCache, planKey [32]byte, facts *ipa.ProgramFacts) {
-	if dc == nil || facts == nil {
-		return
-	}
-	raw, err := facts.MarshalBinary()
+func saveDiskPlan(dc *DiskCache, planKey [32]byte, result *compiler.AnalyzeResult) {
+	raw, err := result.EncodedFacts()
 	if err != nil {
 		return
 	}

@@ -335,16 +335,27 @@ func TestPerPackageConverthashCacheKeyAndScoping(t *testing.T) {
 		t.Fatalf("empty Config.Dir failed to match os.Getwd() for '.': got=%v err=%v", got, err)
 	}
 
+	// Per-callee flags travel with a codegen action, including an action
+	// executed in another process which does not resolve package names.
+	for _, flag := range []string{"-l", "-N", "-d=converthash=qy"} {
+		blocked := blockedInlinePackages(build.Config{GCFlags: []string{"example.com/lib=" + flag}}, prep, "main", build.GCFlagsPkgOptions{})
+		if !blocked["example.com/lib"] || blocked["main"] {
+			t.Fatalf("unexpected inline restrictions for %s: %v", flag, blocked)
+		}
+	}
+	if blocked := blockedInlinePackages(cfgPlain, prep, "main", build.GCFlagsPkgOptions{}); len(blocked) != 0 {
+		t.Fatalf("blocked default inlining: %v", blocked)
+	}
+
 	// ReadRuntimeBody gate must block runtime inline helpers when runtime has -l or mismatched converthash.
-	dummyRead := func(string) (goir.Func, bool) { return goir.Func{}, false }
-	if fn := wrapRuntimeBodyReader(build.Config{GCFlags: []string{"runtime=-l"}}, prep, build.GCFlagsPkgOptions{}, dummyRead); fn != nil {
-		t.Fatal("wrapRuntimeBodyReader must return nil when runtime has -l")
+	if allowRuntimeBody(build.Config{GCFlags: []string{"runtime=-l"}}, prep, build.GCFlagsPkgOptions{}) {
+		t.Fatal("allowRuntimeBody must reject runtime helpers when runtime has -l")
 	}
-	if fn := wrapRuntimeBodyReader(build.Config{GCFlags: []string{"runtime=-d=converthash=qy"}}, prep, build.GCFlagsPkgOptions{}, dummyRead); fn != nil {
-		t.Fatal("wrapRuntimeBodyReader must return nil when runtime converthash differs from caller")
+	if allowRuntimeBody(build.Config{GCFlags: []string{"runtime=-d=converthash=qy"}}, prep, build.GCFlagsPkgOptions{}) {
+		t.Fatal("allowRuntimeBody must reject runtime helpers when runtime converthash differs from caller")
 	}
-	if fn := wrapRuntimeBodyReader(build.Config{GCFlags: []string{"all=-d=converthash=qy"}}, prep, build.GCFlagsPkgOptions{SaturatingFloatToInt: true}, dummyRead); fn == nil {
-		t.Fatal("wrapRuntimeBodyReader must allow runtime helpers when caller and runtime match")
+	if !allowRuntimeBody(build.Config{GCFlags: []string{"all=-d=converthash=qy"}}, prep, build.GCFlagsPkgOptions{SaturatingFloatToInt: true}) {
+		t.Fatal("allowRuntimeBody must allow runtime helpers when caller and runtime match")
 	}
 
 	// Synthesized runtime unit rejects effective selective converthash.

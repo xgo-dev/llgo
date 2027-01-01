@@ -72,6 +72,8 @@ func (m *multiStringFlag) Set(v string) error {
 }
 
 type cliFlags struct {
+	work, printActions  bool
+	compilerMode        compilerMode
 	dir                 string
 	output              string
 	forceRebuild        bool
@@ -243,6 +245,14 @@ func (f *cliFlags) bindWithOutput(fs *flag.FlagSet, allowOutput bool) {
 }
 
 func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool) {
+	if fs.Name() == "build" {
+		fs.BoolVar(&f.work, "work", false, "save compiler inputs for replay and print WORK")
+		fs.BoolVar(&f.printActions, "x", false, "print executed compiler actions or replay commands with -work")
+	}
+	switch fs.Name() {
+	case "build", "run", "install", "ir", "test":
+		f.compilerMode.bind(fs)
+	}
 	fs.StringVar(&f.dir, "C", "", "change to dir before running the command (must be first flag)")
 	if allowOutput {
 		fs.StringVar(&f.output, "o", "", "output file path")
@@ -282,8 +292,12 @@ func (f *cliFlags) bindFlags(fs *flag.FlagSet, allowOutput, includeVerbose bool)
 	fs.BoolVar(&f.verify, "verify", false, "enable internal compiler IR verification passes")
 	fs.StringVar(&f.targetName, "target", "", "named target preset or target JSON path")
 	fs.StringVar(&f.triple, "triple", "", "override LLVM target triple")
-	fs.StringVar(&f.cpu, "cpu", "", "override target CPU")
-	fs.StringVar(&f.mcpu, "mcpu", "", "override target CPU (alias for -cpu)")
+	if includeVerbose {
+		fs.StringVar(&f.cpu, "cpu", "", "override target CPU")
+		fs.StringVar(&f.mcpu, "mcpu", "", "override target CPU (alias for -cpu)")
+	} else {
+		fs.StringVar(&f.mcpu, "mcpu", "", "override target CPU")
+	}
 	fs.StringVar(&f.features, "features", "", "override target CPU features")
 	fs.StringVar(&f.mattr, "mattr", "", "override target CPU features (alias for -features)")
 	fs.StringVar(&f.linkerScript, "T", "", "linker script path for embedded/bare-metal targets (forwarded to ld.lld)")

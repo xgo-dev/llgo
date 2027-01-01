@@ -118,9 +118,12 @@ func buildLLCArgs(rt resolvedTarget, opts backend.Options, cc1 cc1Template, outP
 		triple = extractCC1ValueFlag(cc1.Args, "-triple")
 	}
 	if triple == "" {
-		if rt.isMachO {
-			// Mach-O requires clang's resolved macOS SDK version triple
-			// (e.g. arm64-apple-macosx27.0.0) so LC_BUILD_VERSION matches.
+		if rt.isMachO || rt.isELF {
+			// Mach-O requires clang's resolved SDK version triple (e.g.
+			// arm64-apple-macosx27.0.0) and ELF requires clang's probed
+			// default relocation model (e.g. -mrelocation-model pic on
+			// PIE-by-default distros) so direct llc never silently falls
+			// back to static relocation codegen.
 			return nil, false
 		}
 		triple = rt.triple
@@ -147,6 +150,9 @@ func buildLLCArgs(rt resolvedTarget, opts backend.Options, cc1 cc1Template, outP
 		case "static":
 			reloc = "static"
 		}
+	}
+	if rt.isELF && reloc == "" {
+		return nil, false
 	}
 	switch reloc {
 	case "pic", "static", "dynamic-no-pic", "ropi", "rwpi", "ropi-rwpi":

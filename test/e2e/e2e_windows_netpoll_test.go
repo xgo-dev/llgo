@@ -216,93 +216,6 @@ func loadWS2() *ws2API {
 	return &api
 }
 
-func testMultiMFutexAndThreads() {
-	println("step:multim:start")
-	runtime.GOMAXPROCS(4)
-
-	const workers = 8
-	const iters = 2000
-	var mu sync.Mutex
-	var shared int
-	var wg sync.WaitGroup
-	var startBarrier atomic.Int32
-	tids := make([]uint32, workers*2)
-
-	for i := range workers {
-		wg.Add(1)
-		idx := i
-		go func() {
-			defer wg.Done()
-			startBarrier.Add(1)
-			for startBarrier.Load() < workers {
-				runtime.Gosched()
-			}
-			tids[idx*2] = winGetCurrentThreadId()
-			// Burn brief CPU work while recording OS thread IDs across parallel Ms.
-			var spin uint64 = uint64(idx + 1)
-			for k := 0; k < 600000; k++ {
-				spin = spin*1664525 + 1013904223
-			}
-			tids[idx*2+1] = winGetCurrentThreadId()
-			for range iters {
-				mu.Lock()
-				shared++
-				mu.Unlock()
-			}
-			if spin == 0 {
-				mu.Lock()
-				shared += 0
-				mu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-
-	if shared != workers*iters {
-		failCode("mutex counter mismatch", shared, workers*iters, 0)
-	}
-	distinct := make(map[uint32]bool)
-	for _, tid := range tids {
-		if tid == 0 {
-			failCode("zero Win32 thread id", 0, 0, int(winGetLastError()))
-		}
-		distinct[tid] = true
-	}
-	if runtime.NumCPU() >= 2 && len(distinct) < 2 {
-		failCode("expected >= 2 distinct Win32 OS threads", len(distinct), runtime.NumCPU(), 0)
-	}
-	println("step:multim:threads-ok")
-
-	// Verify sync.Cond + STW GC storm exercising osFutexWait/Wake.
-	var condMu sync.Mutex
-	cond := sync.NewCond(&condMu)
-	ready := false
-	var condDone atomic.Int32
-	for range 4 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			condMu.Lock()
-			for !ready {
-				cond.Wait()
-			}
-			condMu.Unlock()
-			condDone.Add(1)
-		}()
-	}
-	winSleepMs(5)
-	runtime.GC()
-	condMu.Lock()
-	ready = true
-	cond.Broadcast()
-	condMu.Unlock()
-	wg.Wait()
-	if condDone.Load() != 4 {
-		failCode("cond broadcast wake mismatch", int(condDone.Load()), 4, 0)
-	}
-	println("step:multim:cond-gc-ok")
-}
-
 var (
 	keptCanceledMu  sync.Mutex
 	keptCanceledOps []*wsaPollOp
@@ -618,11 +531,13 @@ func TestE2E_WindowsNetpollAndThreadingCrossTargetIR(t *testing.T) {
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/winiocp\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", windowsIOCPAndMultiMSource)
+	writeTestFile(t, modDir, "multim.go", windowsMultiMSource)
 
 	targets := []struct {
-		arch     string
-		triple   string
-		wantRTIR []string
+		arch       string
+		triple     string
+		wantRTIR   []string
+		wantMainIR []string
 	}{
 		{
 			arch:   "amd64",
@@ -639,6 +554,10 @@ func TestE2E_WindowsNetpollAndThreadingCrossTargetIR(t *testing.T) {
 				`declare i32 @CloseHandle(`,
 				`declare void @GetCurrentThreadStackLimits(`,
 			},
+			wantMainIR: []string{
+				`declare i32 @GetCurrentThreadId(`,
+				`declare i64 @GetTickCount64(`,
+			},
 		},
 		{
 			arch:   "arm64",
@@ -650,6 +569,10 @@ func TestE2E_WindowsNetpollAndThreadingCrossTargetIR(t *testing.T) {
 				`declare i32 @SleepConditionVariableSRW(`,
 				`declare i64 @CreateThread(`,
 			},
+			wantMainIR: []string{
+				`declare i32 @GetCurrentThreadId(`,
+				`declare i64 @GetTickCount64(`,
+			},
 		},
 		{
 			arch:   "386",
@@ -659,6 +582,10 @@ func TestE2E_WindowsNetpollAndThreadingCrossTargetIR(t *testing.T) {
 				`declare x86_stdcallcc i32 @GetQueuedCompletionStatusEx(`,
 				`declare x86_stdcallcc i32 @PostQueuedCompletionStatus(`,
 				`declare x86_stdcallcc i32 @SleepConditionVariableSRW(`,
+			},
+			wantMainIR: []string{
+				`declare x86_stdcallcc i32 @GetCurrentThreadId(`,
+				`declare x86_stdcallcc i64 @GetTickCount64(`,
 			},
 		},
 	}
@@ -683,6 +610,15 @@ func TestE2E_WindowsNetpollAndThreadingCrossTargetIR(t *testing.T) {
 					t.Fatalf("windows/%s runtime IR missing %q", tc.arch, want)
 				}
 			}
+			mainIR := extractPackageIR(irDump, "main")
+			if mainIR == "" {
+				t.Fatalf("failed to extract main package IR for windows/%s", tc.arch)
+			}
+			for _, want := range tc.wantMainIR {
+				if !strings.Contains(mainIR, want) {
+					t.Fatalf("windows/%s main IR missing %q", tc.arch, want)
+				}
+			}
 		})
 	}
 }
@@ -697,6 +633,7 @@ func TestE2E_WindowsNativeMultiMAndIOCPLoopback(t *testing.T) {
 	modDir := t.TempDir()
 	writeTestFile(t, modDir, "go.mod", "module example.com/winiocp\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", windowsIOCPAndMultiMSource)
+	writeTestFile(t, modDir, "multim.go", windowsMultiMSource)
 
 	binPath, _ := llgoBuild(t, buildOpts{
 		Dir:  modDir,

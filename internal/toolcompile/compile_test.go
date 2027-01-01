@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/xgo-dev/llgo/target"
+	"github.com/xgo-dev/llgo/toolchain"
 )
 
 var toolCompileSharedCacheDir string
@@ -675,5 +676,72 @@ func main() {
 		if !strings.Contains(joined, "as rune value") || !strings.Contains(joined, "as byte value") {
 			t.Fatalf("pass %d: expected byte/rune alias diagnostics, got:\n%s", pass, joined)
 		}
+	}
+}
+
+func TestToolCompileVendoredStdlibL1CachePkgIdentity(t *testing.T) {
+	dir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+
+	// Seed the L1 disk cache with crypto/ecdsa + net/http so vendored GOROOT
+	// export blobs (vendor/golang.org/x/crypto/cryptobyte, .../asn1, .../bidi,
+	// .../bidirule) exist on disk.
+	seedFile := filepath.Join(dir, "seed.go")
+	seedSrc := "package p\nimport (\n\t_ \"crypto/ecdsa\"\n\t_ \"net/http\"\n)\n"
+	if err := os.WriteFile(seedFile, []byte(seedSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := Compile(context.Background(), Options{
+		Dir:           dir,
+		Files:         []string{seedFile},
+		UnlimitedErrs: true,
+		CacheDir:      cacheDir,
+	})
+	if err != nil || res.Failed {
+		t.Fatalf("seed compile failed: res=%+v err=%v", res, err)
+	}
+
+	// Deterministic pointer-identity check: loading a vendored GOROOT package
+	// first via its canonical "vendor/..." path (as export blobs do) and then
+	// importing the unprefixed "golang.org/x/..." path must return the exact
+	// same *go/types.Package instance.
+	spec, err := target.Resolve("", "", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	goTC, err := toolchain.ResolveGo(toolchain.GoOptions{})
+	if err != nil {
+		t.Fatalf("toolchain.ResolveGo: %v", err)
+	}
+	imp, err := newImporter(dir, Options{Dir: dir, CacheDir: cacheDir}, spec, goTC, cacheDir, true, "", "")
+	if err != nil {
+		t.Fatalf("newImporter: %v", err)
+	}
+	pVendor, err := imp.ImportFrom("vendor/golang.org/x/crypto/cryptobyte/asn1", "", 0)
+	if err != nil {
+		t.Fatalf("ImportFrom vendor path: %v", err)
+	}
+	pUnprefixed, err := imp.ImportFrom("golang.org/x/crypto/cryptobyte/asn1", "", 0)
+	if err != nil {
+		t.Fatalf("ImportFrom unprefixed path: %v", err)
+	}
+	if pVendor != pUnprefixed {
+		t.Fatalf("vendored package identity split: %p != %p", pVendor, pUnprefixed)
+	}
+
+	// Also verify warm Compile on crypto/x509 + net/http succeeds cleanly.
+	checkFile := filepath.Join(dir, "check.go")
+	checkSrc := "package p\nimport (\n\t_ \"crypto/x509\"\n\t_ \"net/http\"\n)\n"
+	if err := os.WriteFile(checkFile, []byte(checkSrc), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = Compile(context.Background(), Options{
+		Dir:           dir,
+		Files:         []string{checkFile},
+		UnlimitedErrs: true,
+		CacheDir:      cacheDir,
+	})
+	if err != nil || res.Failed {
+		t.Fatalf("warm vendored-stdlib compile failed: res=%+v err=%v", res, err)
 	}
 }

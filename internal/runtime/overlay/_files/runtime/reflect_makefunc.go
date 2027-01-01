@@ -221,6 +221,7 @@ func rtReflectMakeFuncResume(tls, frame, retOut unsafe.Pointer) int32 {
 	return coroDone
 }
 
+//go:noinline
 //go:nosplit
 func rtCallRawFn2(fnAddr, a0, a1 unsafe.Pointer) {
 	if fnAddr == nil {

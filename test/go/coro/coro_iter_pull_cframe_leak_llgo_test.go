@@ -24,6 +24,34 @@ func readCFrameUsage() (inUse, osBytes uint64) {
 	return inUse, osBytes
 }
 
+// waitOtherGoroutinesParked waits until goroutine count drops to baseG and
+// every other goroutine (including enclosing testing.(*T).Run parents waiting
+// to park on <-t.signal) is parked, so baseline cframe counts include all
+// ancestor suspend frames before measurement starts.
+func waitOtherGoroutinesParked(baseG int, timeout time.Duration) {
+	var buf [32768]byte
+	deadline := time.Now().Add(timeout)
+	for i := 0; ; i++ {
+		if runtime.NumGoroutine() <= baseG {
+			n := runtime.Stack(buf[:], true)
+			st := string(buf[:n])
+			if strings.Count(st, "[running]:") == 1 &&
+				!strings.Contains(st, "[runnable]:") &&
+				!strings.Contains(st, "[syscall]:") {
+				return
+			}
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		if i < 64 {
+			runtime.Gosched()
+		} else {
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
+
 func runPullLeakCase(seq iter.Seq[int]) {
 	done := make(chan struct{})
 	go func() {
@@ -147,21 +175,14 @@ func TestCoroResumeUnwindCFrameZeroLeak(t *testing.T) {
 		for i := 0; i < 2; i++ {
 			runPass()
 		}
-		deadline := time.Now().Add(2 * time.Second)
-		for i := 0; runtime.NumGoroutine() > baseG && time.Now().Before(deadline); i++ {
-			if i < 64 {
-				runtime.Gosched()
-			} else {
-				time.Sleep(time.Millisecond)
-			}
-		}
+		waitOtherGoroutinesParked(baseG, 2*time.Second)
 		inUseBefore, osBytesBefore := readCFrameUsage()
 
 		for i := 0; i < 8; i++ {
 			runPass()
 		}
 		var inUseAfter, osBytesAfter uint64
-		deadline = time.Now().Add(2 * time.Second)
+		deadline := time.Now().Add(2 * time.Second)
 		for i := 0; ; i++ {
 			inUseAfter, osBytesAfter = readCFrameUsage()
 			if (inUseAfter <= inUseBefore && runtime.NumGoroutine() <= baseG) || !time.Now().Before(deadline) {
@@ -215,21 +236,14 @@ func TestCoroResumeUnwindCFrameZeroLeak(t *testing.T) {
 		for i := 0; i < 2; i++ {
 			runPass()
 		}
-		deadline := time.Now().Add(2 * time.Second)
-		for i := 0; runtime.NumGoroutine() > baseG && time.Now().Before(deadline); i++ {
-			if i < 64 {
-				runtime.Gosched()
-			} else {
-				time.Sleep(time.Millisecond)
-			}
-		}
+		waitOtherGoroutinesParked(baseG, 2*time.Second)
 		inUseBefore, osBytesBefore := readCFrameUsage()
 
 		for i := 0; i < 40; i++ {
 			runPass()
 		}
 		var inUseAfter, osBytesAfter uint64
-		deadline = time.Now().Add(2 * time.Second)
+		deadline := time.Now().Add(2 * time.Second)
 		for i := 0; ; i++ {
 			inUseAfter, osBytesAfter = readCFrameUsage()
 			if (inUseAfter <= inUseBefore && runtime.NumGoroutine() <= baseG) || !time.Now().Before(deadline) {

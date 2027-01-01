@@ -77,6 +77,15 @@ func waitAckC() {}
 //go:linkname tlsPtr runtime.tlsPtr
 func tlsPtr() unsafe.Pointer
 
+//go:linkname rtCurrentM runtime.rtCurrentM
+func rtCurrentM() unsafe.Pointer
+
+//go:linkname rtAcquirePForForeignPin runtime.rtAcquirePForForeignPin
+func rtAcquirePForForeignPin(mp unsafe.Pointer) unsafe.Pointer
+
+//go:linkname rtReleasePIdle runtime.rtReleasePIdle
+func rtReleasePIdle(mp unsafe.Pointer)
+
 //go:linkname rtDetachedMs runtime.rtDetachedMs
 var rtDetachedMs uint32
 
@@ -201,6 +210,9 @@ func runG1() {
 }
 
 func foreignStepCB() {
+	mp := rtCurrentM()
+	_ = rtAcquirePForForeignPin(mp)
+	defer rtReleasePIdle(mp)
 	go runG1()
 	for g1DoneFlag.Load() == 0 {
 		runtime.Gosched()

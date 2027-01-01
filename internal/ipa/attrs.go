@@ -117,12 +117,14 @@ type FuncAttrReport struct {
 	NoPanic        bool
 	NoSafepoint    bool
 	PureLeaf       bool
+	MayRecover     bool
 	ParamCount     int
 	EscapingParams []int
 	SuspendChain   []string
 	AllocChain     []string
 	SafepointChain []string
 	PanicChain     []string
+	RecoverChain   []string
 }
 
 // Has reports whether r satisfies attribute a.
@@ -241,7 +243,12 @@ type AttrReport struct {
 func ExplainFuncAttrs(summaries []*goir.RawSummary, opts PlanOptions) *AttrReport {
 	suspTrace := newMaySuspendTrace()
 	at := &attrTraceSet{}
-	facts := runAnalyzeFull(summaries, opts, suspTrace, at)
+	a := runAnalyzeState(summaries, opts, suspTrace, at, nil)
+	return buildAttrReport(a, summaries, suspTrace, at)
+}
+
+func buildAttrReport(a *analyzeState, summaries []*goir.RawSummary, suspTrace *maySuspendTrace, at *attrTraceSet) *AttrReport {
+	facts := a.pf
 	suspRep := &MaySuspendReport{
 		Facts:      facts,
 		funcReason: suspTrace.funcReason,
@@ -254,6 +261,11 @@ func ExplainFuncAttrs(summaries []*goir.RawSummary, opts PlanOptions) *AttrRepor
 	}
 
 	pkgBySym := make(map[string]string, len(facts.funcs))
+	for sym, rec := range a.funcBySym {
+		if rec.pkgPath != "" {
+			pkgBySym[sym] = rec.pkgPath
+		}
+	}
 	for _, s := range summaries {
 		if s == nil {
 			continue
@@ -284,6 +296,7 @@ func ExplainFuncAttrs(summaries []*goir.RawSummary, opts PlanOptions) *AttrRepor
 			NoPanic:        ff.Reachable() && !ff.MayPanic(),
 			NoSafepoint:    ff.Reachable() && !ff.MaySafepoint(),
 			PureLeaf:       ff.Reachable() && ff.IsPureLeaf() && !ff.MaySuspend() && !ff.MaySafepoint() && !ff.MayAlloc(),
+			MayRecover:     ff.Reachable() && ff.MayRecover(),
 			ParamCount:     ff.ParamCount(),
 			EscapingParams: escParams,
 		}
@@ -303,6 +316,9 @@ func ExplainFuncAttrs(summaries []*goir.RawSummary, opts PlanOptions) *AttrRepor
 			}
 			if ff.MayPanic() {
 				fr.PanicChain = at.panic.chain(sym)
+			}
+			if ff.MayRecover() {
+				fr.RecoverChain = at.recover.chain(sym)
 			}
 		}
 		rep.Funcs[sym] = fr
@@ -492,6 +508,7 @@ type attrTraceSet struct {
 	alloc     *attrProvenance
 	safepoint *attrProvenance
 	panic     *attrProvenance
+	recover   *attrProvenance
 }
 
 func formatAttrReason(tag, detail string) string {
@@ -522,10 +539,10 @@ func (a *analyzeState) recordAttrProvenance(
 		detail string
 	}
 	rev := make([][]traceEdge, total)
-	traceBits := [3]uint8{spBitAlloc, spBitSafepoint, spBitPanic}
-	var seedReason [3][]string
-	var queues [3][]int
-	for k := range 3 {
+	traceBits := [4]uint8{spBitAlloc, spBitSafepoint, spBitPanic, spBitRecover}
+	var seedReason [4][]string
+	var queues [4][]int
+	for k := range 4 {
 		seedReason[k] = make([]string, total)
 	}
 
@@ -589,4 +606,5 @@ func (a *analyzeState) recordAttrProvenance(
 	a.attrTrace.alloc = buildProv(0)
 	a.attrTrace.safepoint = buildProv(1)
 	a.attrTrace.panic = buildProv(2)
+	a.attrTrace.recover = buildProv(3)
 }

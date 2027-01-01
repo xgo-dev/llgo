@@ -459,6 +459,9 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 			if v.Op == OpInvalid {
 				return fmt.Errorf("lir: %s %s %s has OpInvalid", f.Spec.Sym, bid, vid)
 			}
+			if v.Op >= numOps {
+				return fmt.Errorf("lir: %s %s %s has unknown opcode %d", f.Spec.Sym, bid, vid, v.Op)
+			}
 			if !c.ValidTypeID(v.TypeID) {
 				return fmt.Errorf("lir: %s %s %s references invalid TypeID %d", f.Spec.Sym, bid, vid, v.TypeID)
 			}
