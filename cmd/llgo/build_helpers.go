@@ -12,6 +12,37 @@ import (
 	"github.com/xgo-dev/llgo/internal/dag"
 )
 
+func executeBuildSession(
+	ctx context.Context,
+	drv *dag.Driver,
+	sess *build.Session,
+	cfg build.Config,
+	fl *cliFlags,
+	patterns []string,
+	stdout, stderr io.Writer,
+) int {
+	if handled, exitCode := tryBuildNonMainPackages(ctx, drv, cfg, fl, patterns, stderr); handled {
+		return exitCode
+	}
+	res, err := sess.Build(ctx, patterns...)
+	if err != nil {
+		fmt.Fprintf(stderr, "llgo build: %v\n", err)
+		return 1
+	}
+	if err := writeCExportHeaderIfNeeded(ctx, drv, cfg, res.OutputPath, patterns); err != nil {
+		fmt.Fprintf(stderr, "llgo build: write C export header: %v\n", err)
+		return 1
+	}
+	if fl.verbose {
+		printMetrics(stderr, drv.LastMetrics())
+	}
+	if _, err := finalizePostLinkArtifacts(res.OutputPath, cfg.Target, cfg, fl, stderr, stdout, true); err != nil {
+		fmt.Fprintf(stderr, "llgo build: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
 // tryBuildNonMainPackages handles `llgo build` on non-main library packages
 // (matching `go build ./libpkg` and `go build -o out.a file.go`) without
 // attempting to link a main executable.

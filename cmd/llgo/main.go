@@ -521,26 +521,7 @@ func runBuild(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer sess.Close()
-	if handled, exitCode := tryBuildNonMainPackages(context.Background(), drv, cfg, &fl, patterns, stderr); handled {
-		return exitCode
-	}
-	res, err := sess.Build(context.Background(), patterns...)
-	if err != nil {
-		fmt.Fprintf(stderr, "llgo build: %v\n", err)
-		return 1
-	}
-	if err := writeCExportHeaderIfNeeded(context.Background(), drv, cfg, res.OutputPath, patterns); err != nil {
-		fmt.Fprintf(stderr, "llgo build: write C export header: %v\n", err)
-		return 1
-	}
-	if fl.verbose {
-		printMetrics(stderr, drv.LastMetrics())
-	}
-	if _, err := finalizePostLinkArtifacts(res.OutputPath, cfg.Target, cfg, &fl, stderr, stdout, true); err != nil {
-		fmt.Fprintf(stderr, "llgo build: %v\n", err)
-		return 1
-	}
-	return 0
+	return executeBuildSession(context.Background(), drv, sess, cfg, &fl, patterns, stdout, stderr)
 }
 
 func buildRunExecCommand(execProg, binPath string, progArgs []string) (*exec.Cmd, error) {
