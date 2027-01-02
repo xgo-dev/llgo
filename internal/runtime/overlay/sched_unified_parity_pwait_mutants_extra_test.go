@@ -263,5 +263,16 @@ func pwaitParityExtraMutants(
 			},
 			wantMatch: "rtSysmonRetakeOne must release retaken Ps strictly via rtReleasePSysmonRetake",
 		},
+		{
+			name: "Mutant_FairYieldDropsRetiredPRelease",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\tif pp.id >= rtNumProcs() {\n\t\tif rtReleasePDeferWake(mp, pp) {\n\t\t\trtWakeP()\n\t\t}\n\t\treturn false\n\t}",
+					"\tif pp.id >= rtNumProcs() {\n\t\treturn false\n\t}")
+				return model, f
+			},
+			wantMatch: "rtReleasePFairYield must drain and release retired Ps (pp.id >= rtNumProcs()) via if rtReleasePDeferWake(mp, pp) { rtWakeP() }",
+		},
 	}
 }

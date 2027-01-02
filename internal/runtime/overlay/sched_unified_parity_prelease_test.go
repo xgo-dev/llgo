@@ -109,15 +109,29 @@ func allCallsGuardedByPositiveIdent(body *ast.BlockStmt, callee, guardIdent stri
 
 func isRetiredPEarlyReturnStmt(st ast.Stmt) bool {
 	ifs, ok := st.(*ast.IfStmt)
-	if !ok || ifs.Init != nil || ifs.Else != nil || ifs.Body == nil || len(ifs.Body.List) == 0 {
+	if !ok || ifs.Init != nil || ifs.Else != nil || ifs.Body == nil || len(ifs.Body.List) != 2 {
 		return false
 	}
 	be, ok := unwrapParen(ifs.Cond).(*ast.BinaryExpr)
 	if !ok || be.Op != token.GEQ || !isSelector(be.X, "pp", "id") || !exprRequiresCallNoArg(be.Y, "rtNumProcs") {
 		return false
 	}
-	last := ifs.Body.List[len(ifs.Body.List)-1]
-	rs, ok := last.(*ast.ReturnStmt)
+	if astHasCall(ifs.Body, "rtWakeOnePWaiter") {
+		return false
+	}
+	sub, ok := ifs.Body.List[0].(*ast.IfStmt)
+	if !ok || sub.Init != nil || sub.Else != nil || sub.Body == nil || len(sub.Body.List) != 1 {
+		return false
+	}
+	ce, ok := unwrapParen(sub.Cond).(*ast.CallExpr)
+	if !ok || !isIdent(ce.Fun, "rtReleasePDeferWake") || len(ce.Args) != 2 ||
+		!isIdent(ce.Args[0], "mp") || !isIdent(ce.Args[1], "pp") {
+		return false
+	}
+	if !isDirectCallStmtWithIdents(sub.Body.List[0], "rtWakeP") {
+		return false
+	}
+	rs, ok := ifs.Body.List[1].(*ast.ReturnStmt)
 	return ok && len(rs.Results) == 1 && isIdent(rs.Results[0], "false")
 }
 
@@ -136,6 +150,7 @@ func auditFairYieldOrdering(fn *ast.FuncDecl, addErr func(string)) {
 
 	idxHandoffIf := -1
 	var handoffIf *ast.IfStmt
+	hasRetiredBranch := false
 	earlyReleaseBeforePublish := false
 	for i, st := range fn.Body.List {
 		if ifs, ok := st.(*ast.IfStmt); ok && exprRequiresPositiveCall(ifs.Cond, "rtPWaitBeginWorkerHandoff", "mp") {
@@ -146,9 +161,16 @@ func auditFairYieldOrdering(fn *ast.FuncDecl, addErr func(string)) {
 			handoffIf = ifs
 			break
 		}
-		if astHasCall(st, "rtReleasePDeferWake") && !isRetiredPEarlyReturnStmt(st) {
+		if isRetiredPEarlyReturnStmt(st) {
+			hasRetiredBranch = true
+			continue
+		}
+		if astHasCall(st, "rtReleasePDeferWake") {
 			earlyReleaseBeforePublish = true
 		}
+	}
+	if !hasRetiredBranch {
+		addErr("rtReleasePFairYield must drain and release retired Ps (pp.id >= rtNumProcs()) via if rtReleasePDeferWake(mp, pp) { rtWakeP() } before worker-handoff admission")
 	}
 	if idxHandoffIf < 0 || earlyReleaseBeforePublish || handoffIf == nil || handoffIf.Body == nil {
 		addErr("rtReleasePFairYield must publish worker handoff via rtPWaitBeginWorkerHandoff strictly before calling rtReleasePDeferWake")

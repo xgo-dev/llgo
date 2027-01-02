@@ -354,8 +354,8 @@ func main() {
 			releaseRealP(ppX)
 			panic("rtAcquireIdlePUncontended stole idle P from kernel-blocked grantee A")
 		}
-		// Re-occupy ppTemp, then release WITH wakePWaiters=true and verify mA
-		// wakes promptly (< 500ms vs 5s timeout) and claims the released P!
+		// Re-occupy ppTemp, then release via rtReleasePToIdle (which wakes FIFO
+		// waiters) and verify mA wakes promptly (< 500ms vs 5s timeout) and claims P!
 		ppTemp = rtAcquireIdleP(ppTemp)
 		if ppTemp == nil {
 			panic("expected to re-occupy ppTemp before waking grantee A")

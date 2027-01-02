@@ -6,10 +6,15 @@ import "unsafe"
 
 // Single-core P-release ownership mutation and named policy entrypoints.
 //
-// All P-release paths execute through ONE state-mutation core (rtReleasePCore)
-// via explicit policy entrypoints instead of multi-boolean flag calls:
+// All policy-driven P releases execute through ONE state-mutation core
+// (rtReleasePCore) via explicit policy entrypoints instead of multi-boolean
+// flag calls (the only separate P-detach path is STW-only shrink in
+// sched_procs.go:rtShrinkDetachRetiredPsSTW). Policy flags below govern
+// non-retired Ps (pid < GOMAXPROCS); when pid >= GOMAXPROCS, rtReleasePCore
+// always drains the local runqueue, clears pp.directHandoffs, and skips FIFO
+// waiter wakeup (guarded by pid < np):
 //   - rtReleasePToIdle       : idle release / retired-P claim rollback
-//                              (keep handoffs, no work wake, wake FIFO waiter)
+//                              (non-retired: keep handoffs, no work wake, wake FIFO waiter)
 //   - rtReleasePIdle         : detach mp.p and release via rtReleasePToIdle
 //   - rtReleasePDetach       : M detach / park / exit / unpin
 //                              (clear handoffs, wake work, wake FIFO waiter)
@@ -18,13 +23,15 @@ import "unsafe"
 //   - rtReleasePDeferWake    : caller-controlled fair yield release
 //                              (clear handoffs, no auto-wake, returns needWake)
 //   - rtReleasePQuiet        : quiet P release for deterministic P-waiter replay
-//                              (keep handoffs, no wakes; test-only via linkname)
+//                              (non-retired: keep handoffs, no wakes; test-only via linkname)
 
-// rtReleasePCore is the sole P-release state-mutation core: detaches pp.m,
-// drains retired Ps (id >= GOMAXPROCS) to the global runqueue, updates
-// rtActivePMask, clears rtRunningPMask via rtReleaseRunningBitWithGrantRefresh,
-// and applies the caller's handoff/wake policy flags. Only the named policy
-// entrypoints in this file may call rtReleasePCore.
+// rtReleasePCore is the sole policy-driven P-release state-mutation core
+// (STW-only shrink detaches retired Ps separately in
+// sched_procs.go:rtShrinkDetachRetiredPsSTW): detaches pp.m, drains retired
+// Ps (id >= GOMAXPROCS) to the global runqueue, updates rtActivePMask, clears
+// rtRunningPMask via rtReleaseRunningBitWithGrantRefresh, and applies the
+// caller's handoff/wake policy flags. Only the named policy entrypoints in
+// this file may call rtReleasePCore.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -80,8 +87,10 @@ func rtReleasePCore(mp *mState, pp *pState, clearHandoffs, wakeOnWork, wakePWait
 	return needWake
 }
 
-// rtReleasePToIdle releases pp to idle without clearing direct handoffs or
-// waking workers for queued work, while waking any queued FIFO P-waiter.
+// rtReleasePToIdle releases pp to idle with non-retired policy flags
+// (clearHandoffs=false, wakeOnWork=false, wakePWaiters=true). For retired Ps
+// (pp.id >= GOMAXPROCS), rtReleasePCore's retired-P branch still drains the
+// local runqueue, clears pp.directHandoffs, and skips FIFO waiter wakeup.
 // Used by rtReleasePIdle and retired-P claim rollbacks.
 //
 //go:nosplit
