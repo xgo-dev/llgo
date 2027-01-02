@@ -121,7 +121,18 @@ static inline __attribute__((always_inline)) u32 llgo_divnorm(u32 u1, u32 u0, u3
  * quotient of a 64-bit dividend by a divisor >= 2^32 always fits 32 bits,
  * so the leading digit steps yield zero) and stores the un-shifted
  * remainder in *rp. */
-static u32 llgo_divbig(u32 e, u64 nsh, u64 dv, u32 s, u64 *rp)
+/* On riscv32, force-inline the 64/64 path so the exported wrappers become
+ * leaf functions: without the cold call, LLVM drops their stack frame and
+ * callee-saved register spills, saving ~3% on the div64 benchmark. Xtensa's
+ * windowed ABI already avoids that prologue cost, while inlining the large
+ * base-2^16 correction loop bloats every wrapper and regresses div64, so keep
+ * the helper out of line there. */
+#if defined(__riscv)
+#define LLGO_DIVBIG_LINKAGE static inline __attribute__((always_inline))
+#else
+#define LLGO_DIVBIG_LINKAGE static
+#endif
+LLGO_DIVBIG_LINKAGE u32 llgo_divbig(u32 e, u64 nsh, u64 dv, u32 s, u64 *rp)
 {
     u32 m[7]; /* half-digits, little-endian; m[6] is the zero pad */
     u32 d[4];
