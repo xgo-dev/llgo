@@ -747,4 +747,53 @@ func TestPlanExeEntryMain_RunMainCoro(t *testing.T) {
 	if _, o := planExeEntryMain(makePrep(wasmSpec, concSum, true), nil, build.Config{CoroMode: "stackless"}, gc.ProfilePrecise, true, false); o.runMainSym != "" {
 		t.Fatalf("wasm plan runMainSym = %q, want empty", o.runMainSym)
 	}
+
+	// Bare-metal cooperative targets (esp32c3) also dispatch main.main through
+	// runtime.rtRunMain: mainG becomes a stackless coroutine, so a sleeping
+	// main goroutine can be resumed by nested C->Go callback steps while
+	// another goroutine spins without suspending.
+	c3Spec, err := target.ResolveWithTargetsDir("", "", "esp32c3", filepath.Join("..", "..", "targets"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3Cap, err := resolveRuntimeCapability(c3Spec, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepC3 := makePrep(c3Spec, concSum, true)
+	prepC3.rtCap = c3Cap
+	_, c3Opts := planExeEntryMain(prepC3, nil, build.Config{CoroMode: "cooperative"}, gc.ProfileTiny, false, false)
+	if c3Opts.runMainSym != "runtime.rtRunMain" {
+		t.Fatalf("bare-metal cooperative plan runMainSym = %q, want runtime.rtRunMain", c3Opts.runMainSym)
+	}
+	c3CGU, err := buildEntryMainCGUWithOpts(c3Spec, nil, "main.main", c3Opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3IR, err := llvm.EmitIR(c3CGU, backend.Options{Target: c3Spec, EmitIR: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(c3IR, `call void @"runtime.rtRunMain"`) || strings.Contains(c3IR, `call void @"main.main"(`) {
+		t.Fatalf("bare-metal cooperative entry must dispatch via runtime.rtRunMain:\n%s", c3IR)
+	}
+
+	// A bare-metal main that cannot suspend and uses no concurrency keeps
+	// the direct main.main call: no coroutine entry frame for trivial images.
+	prepC3Min := makePrep(c3Spec, minSum, true)
+	prepC3Min.rtCap = c3Cap
+	if _, o := planExeEntryMain(prepC3Min, nil, build.Config{CoroMode: "cooperative"}, gc.ProfileTiny, false, false); o.runMainSym != "" {
+		t.Fatalf("bare-metal direct-main plan runMainSym = %q, want empty", o.runMainSym)
+	}
+
+	// scheduler=none bare-metal keeps the direct main.main call.
+	noneCap, err := resolveRuntimeCapability(c3Spec, "none", "none")
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepNone := makePrep(c3Spec, concSum, true)
+	prepNone.rtCap = noneCap
+	if _, o := planExeEntryMain(prepNone, nil, build.Config{CoroMode: "none"}, gc.ProfileNoGC, false, false); o.runMainSym != "" {
+		t.Fatalf("scheduler=none plan runMainSym = %q, want empty", o.runMainSym)
+	}
 }

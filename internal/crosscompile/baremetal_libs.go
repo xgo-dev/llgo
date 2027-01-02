@@ -48,6 +48,19 @@ func ldFlagsFromFileName(fileName string) string {
 	return strings.TrimPrefix(strings.TrimSuffix(fileName, ".a"), "lib")
 }
 
+// riscv32MarchFlag returns the effective -march value from target CFlags.
+// Inherited targets may list a generic -march first and a more specific
+// override later; clang uses the last occurrence, so honor the same rule.
+func riscv32MarchFlag(cflags []string) string {
+	march := ""
+	for _, f := range cflags {
+		if strings.HasPrefix(f, "-march=") {
+			march = strings.TrimPrefix(f, "-march=")
+		}
+	}
+	return march
+}
+
 func bareMetalClangTriple(triple, cpu string) string {
 	t := strings.TrimSpace(triple)
 	if strings.EqualFold(t, "xtensa") {
@@ -173,11 +186,15 @@ func ResolveBareMetalLibs(cfg EnvConfig, spec *target.Spec, opts BareMetalLibOpt
 	case "avr":
 		ccflags = append(ccflags, "-mdouble=64")
 	case "riscv32":
-		if triple == "riscv32-esp-elf" {
-			ccflags = append(ccflags, "-march=rv32imc")
-		} else {
-			ccflags = append(ccflags, "-march=rv32imac")
+		march := riscv32MarchFlag(spec.CFlags)
+		if march == "" {
+			if triple == "riscv32-esp-elf" {
+				march = "rv32imc"
+			} else {
+				march = "rv32imac"
+			}
 		}
+		ccflags = append(ccflags, "-march="+march)
 		ccflags = append(ccflags, "-fforce-enable-int128")
 	case "riscv64":
 		ccflags = append(ccflags, "-march=rv64gc")
@@ -208,6 +225,7 @@ func ResolveBareMetalLibs(cfg EnvConfig, spec *target.Spec, opts BareMetalLibOpt
 	}
 	compiledLibraryKey := compiledLibraryCacheKey(compilerKey, ccflags)
 	baseDir := cfg.CrosscompileCacheDir()
+	llgoRoot := cfg.ResolveLLGORoot()
 	archiver := resolveArchiverForCC(cc)
 
 	var out BareMetalLibs
@@ -237,7 +255,12 @@ func ResolveBareMetalLibs(cfg EnvConfig, spec *target.Spec, opts BareMetalLibOpt
 
 	if wantRT {
 		rtKey := compiledLibraryCacheKey(compiledLibraryKey, libcIncludeDir)
-		outputDir, compileCfg, err := getRTCompileConfigByName(baseDir, rtName, triple, rtKey)
+		rtHashes, hashErr := rtlibVendoredHashes(baseDir, rtName, triple, llgoRoot)
+		if hashErr != nil {
+			return BareMetalLibs{}, hashErr
+		}
+		rtKey = compiledLibraryCacheKey(rtKey, rtHashes)
+		outputDir, compileCfg, err := getRTCompileConfigByName(baseDir, rtName, triple, rtKey, llgoRoot)
 		if err != nil {
 			return BareMetalLibs{}, err
 		}

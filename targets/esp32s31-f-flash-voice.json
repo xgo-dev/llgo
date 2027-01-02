@@ -1,0 +1,4 @@
+{
+	"inherits": ["esp32s31-f-flash"],
+	"linkerscript": "targets/esp32s31-f-flash-voice.memory.ld"
+}

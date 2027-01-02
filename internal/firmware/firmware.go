@@ -38,8 +38,11 @@ type Outputs struct {
 
 // Options configures embedded firmware image generation.
 type Options struct {
-	BinaryFormat    string
-	UF2FamilyID     string
+	BinaryFormat string
+	UF2FamilyID  string
+	// FormatDetail carries per-format metadata (UF2 family ID or ESP
+	// flash-size in MiB) to the image writer.
+	FormatDetail    string
 	RP2040BootPatch bool
 	Objcopy         string
 	Toolchain       *toolchain.NativeToolchain
@@ -54,6 +57,7 @@ func OptionsFromSpec(spec *target.Spec) Options {
 	return Options{
 		BinaryFormat:    spec.BinaryFormat,
 		UF2FamilyID:     spec.UF2FamilyID,
+		FormatDetail:    spec.FormatDetail(),
 		RP2040BootPatch: spec.RP2040BootPatch,
 	}
 }
@@ -73,7 +77,7 @@ func Emit(outputs Outputs, opts Options) error {
 		var err error
 		if strings.HasPrefix(opts.BinaryFormat, "esp") {
 			opts.logf("Generating firmware image: %s -> %s (format: %s)\n", outputs.ELF, outputs.Bin, opts.BinaryFormat)
-			err = EmitESPImage(outputs.ELF, outputs.Bin, opts.BinaryFormat)
+			err = EmitESPImageWithDetail(outputs.ELF, outputs.Bin, opts.BinaryFormat, opts.FormatDetail)
 		} else {
 			err = EmitBin(outputs.ELF, outputs.Bin, opts)
 		}
@@ -95,7 +99,7 @@ func Emit(outputs Outputs, opts Options) error {
 			return fmt.Errorf("failed to convert to img format: unsupported firmware format: %s", imgFmt)
 		}
 		opts.logf("Generating firmware image: %s -> %s (format: %s)\n", outputs.ELF, outputs.Img, imgFmt)
-		if err := EmitESPImage(outputs.ELF, outputs.Img, imgFmt); err != nil {
+		if err := EmitESPImageWithDetail(outputs.ELF, outputs.Img, imgFmt, opts.FormatDetail); err != nil {
 			return fmt.Errorf("failed to convert to img format: %w", err)
 		}
 	}
@@ -144,5 +148,6 @@ func ConvertFormats(binFmt, fmtDetail string, envMap map[string]string) error {
 	}, Options{
 		BinaryFormat: binFmt,
 		UF2FamilyID:  fmtDetail,
+		FormatDetail: fmtDetail,
 	})
 }

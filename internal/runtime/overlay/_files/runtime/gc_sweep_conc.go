@@ -40,6 +40,15 @@ func gcInitSmallSpanLocked(sp *gcSpan, cls int, ns uint8, dirty uint8) uint32 {
 //go:nosplit
 //go:nowritebarrierrec
 func gcPopIdleSmallLocked(spanBytes uintptr) *gcSpan {
+	if spanBytes == gcSmallSpan4K && gcIdleSmall4K != nil {
+		sp := gcIdleSmall4K
+		gcIdleSmall4K = sp.poolNext
+		sp.poolNext = nil
+		if gcIdleSmall4KCount > 0 {
+			gcIdleSmall4KCount--
+		}
+		return sp
+	}
 	if spanBytes == gcSmallSpan16K && gcIdleSmall16K != nil {
 		sp := gcIdleSmall16K
 		gcIdleSmall16K = sp.poolNext
@@ -158,16 +167,19 @@ func gcMaybeFinishSweepLocked() (deadList, scavList *gcSpan, startedScav bool) {
 		rtAtomicLoad32(&gcUnsweptLargeFlag) == 0 &&
 		rtAtomicLoadSeq32(&gcSweepInFlight) == 0 {
 		if rtAtomicCas32(&gcSweepIdleTrimNeeded, 1, 0) {
-			if gcIsNativeOS() {
+			if gcShouldTrimIdleSpans() {
 				curForced := rtAtomicLoad64(&gcNumForcedCycles)
 				forcedCycle := curForced != gcSweepTrimForced
 				gcSweepTrimForced = curForced
 				warmBudget := gcIdleWarmBudget()
 				if rtAtomicLoad64(&gcLiveBytes) == 0 || warmBudget == 0 {
-					gcDrainNativeIdleSpans()
+					gcDrainIdleSpans()
 				} else {
 					pressured := gcMemLimitUnderPressureLocked()
 					agedFloor := gcIdleAgedFloorByte
+					if gcCompactSmallSpanBytes != 0 {
+						agedFloor = gcIdleAgedFloorFreestanding
+					}
 					if pressured {
 						agedFloor = 0
 					} else if agedFloor > warmBudget {
@@ -178,7 +190,8 @@ func gcMaybeFinishSweepLocked() (deadList, scavList *gcSpan, startedScav bool) {
 					var scavCount uint32
 					warmBudget, agedFloor, scavList, scavCount = gcTrimIdleLargeLocked(warmBudget, agedFloor, scavList, scavCount, now, ageNow)
 					gcIdleSmall64KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall64K, warmBudget, agedFloor, scavList, scavCount, now, ageNow)
-					gcIdleSmall16KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall16K, warmBudget, agedFloor, scavList, scavCount, now, ageNow)
+					gcIdleSmall16KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall16K, warmBudget, agedFloor, scavList, scavCount, now, ageNow)
+					gcIdleSmall4KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall4K, warmBudget, agedFloor, scavList, scavCount, now, ageNow)
 				}
 			}
 			deadList = gcDetachDeadSpansLocked()

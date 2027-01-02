@@ -9,15 +9,18 @@ const (
 	gcMinTargetNative       uint64 = 4 << 20  // 4 MiB minimum trigger on native (matches Go runtime floor)
 	gcMinTargetFreestanding uint64 = 64 << 10 // 64 KiB minimum trigger on Wasm/freestanding
 
-	gcIdleWarmMinBytes  uint64 = 4 << 20       // 4 MiB hot churn headroom on native OS
-	gcIdleWarmMaxBytes  uint64 = 64 << 20      // 64 MiB warm cap (scales with live * GOGC; drops on burst collapse)
-	gcIdleAgedFloorByte uint64 = 512 << 10     // 512 KiB steady-state floor after sustained idle period
-	gcIdleAgeMinNs      int64  = 2_000_000_000 // Retain warm idle spans within budget for 2s unless forced/pressured
-	gcScavGroupCap      uint32 = 32            // Cap per-cycle madvise count to keep latency smooth
-	gcDeadDetachSpans   uint32 = 64            // Compact gcSpanIdx and unmap dead spans in groups of 64 spans
-	gcDeadDetachBytes   uint64 = 4 << 20       // Or every 4 MiB of dead spans
-	gcAssistFullSpanCap int    = 64            // Max consecutive full spans swept per single refill call
-	gcBgSweepSliceCap   int    = 16            // Spans swept per background worker slice before re-checking runq
+	gcIdleWarmMinBytes          uint64 = 4 << 20       // 4 MiB hot churn headroom on native OS
+	gcIdleWarmMaxBytes          uint64 = 64 << 20      // 64 MiB warm cap (scales with live * GOGC; drops on burst collapse)
+	gcIdleAgedFloorByte         uint64 = 512 << 10     // 512 KiB steady-state floor after sustained idle period
+	gcIdleAgeMinNs              int64  = 2_000_000_000 // Retain warm idle spans within budget for 2s unless forced/pressured
+	gcIdleWarmMinFreestanding   uint64 = 32 << 10      // 32 KiB bounded idle headroom on compact bare metal
+	gcIdleWarmMaxFreestanding   uint64 = 32 << 10      // 32 KiB hard warm cap
+	gcIdleAgedFloorFreestanding uint64 = 8 << 10       // 8 KiB steady-state floor after >=2 idle cycles
+	gcScavGroupCap              uint32 = 32            // Cap per-cycle madvise count to keep latency smooth
+	gcDeadDetachSpans           uint32 = 64            // Compact gcSpanIdx and unmap dead spans in groups of 64 spans
+	gcDeadDetachBytes           uint64 = 4 << 20       // Or every 4 MiB of dead spans
+	gcAssistFullSpanCap         int    = 64            // Max consecutive full spans swept per single refill call
+	gcBgSweepSliceCap           int    = 16            // Spans swept per background worker slice before re-checking runq
 )
 
 var (
@@ -38,6 +41,7 @@ var (
 	gcPercentVal      int64
 	gcPercentSet      bool
 	gcInProgress      uint32
+	gcHeapCapacity    uintptr // bare-metal heap window; 0 on hosts/unbounded
 	gcDeadSpans       *gcSpan
 	gcDeadSpanBytes   uint64
 	gcDeadSpanCount   uint32
@@ -97,11 +101,15 @@ func gcIdleWarmBudget() uint64 {
 	} else {
 		budget = live >> 1
 	}
-	if budget < gcIdleWarmMinBytes {
-		budget = gcIdleWarmMinBytes
+	minWarm, maxWarm := gcIdleWarmMinBytes, gcIdleWarmMaxBytes
+	if gcCompactSmallSpanBytes != 0 {
+		minWarm, maxWarm = gcIdleWarmMinFreestanding, gcIdleWarmMaxFreestanding
 	}
-	if budget > gcIdleWarmMaxBytes {
-		budget = gcIdleWarmMaxBytes
+	if budget < minWarm {
+		budget = minWarm
+	}
+	if budget > maxWarm {
+		budget = maxWarm
 	}
 	return gcMemLimitClampIdleBudgetLocked(budget)
 }
@@ -144,6 +152,14 @@ func gcUpdateTrigger() {
 	gcApplyMemLimitTriggerLocked(live, target)
 }
 
+// gcHeapOverCapacity reports whether the bounded bare-metal window is close
+// enough to exhaustion that a collection should run regardless of gcNextTarget.
+//
+//go:nosplit
+func gcHeapOverCapacity() bool {
+	return gcHeapCapacity != 0 && gcOSHeapBytes+cframeOSBytes+8*1024 > uint64(gcHeapCapacity)
+}
+
 //go:nosplit
 func gcMaybeTrigger(allocBytes uintptr) {
 	if rtAtomicLoad32(&gcPhase) != gcPhaseOff {
@@ -165,8 +181,9 @@ func gcMaybeTrigger(allocBytes uintptr) {
 	}
 	live := rtAtomicLoad64(&gcLiveBytes)
 	add := uint64(allocBytes)
-	if live > maxU64-add || live+add >= target {
-		if gcLimiterShouldDefer(live, add) {
+	heapFull := gcHeapOverCapacity()
+	if live > maxU64-add || live+add >= target || heapFull {
+		if !heapFull && gcLimiterShouldDefer(live, add) {
 			return
 		}
 		gcCollect()
@@ -195,25 +212,47 @@ func gcReleaseSmallSpan(sp *gcSpan) {
 	sp.idleCycles = 0
 	sp.idleSinceNs = 0
 	sp.scavenged = 0
-	if !gcIsNativeOS() {
-		if sp.spanBytes == gcSmallSpan16K {
+	if gcCompactSmallSpanBytes == 0 {
+		if !gcIsNativeOS() {
+			if sp.spanBytes == gcSmallSpan16K {
+				sp.poolNext = gcIdleSmall16K
+				gcIdleSmall16K = sp
+				gcIdleSmall16KCount++
+			} else {
+				sp.poolNext = gcIdleSmall64K
+				gcIdleSmall64K = sp
+				gcIdleSmall64KCount++
+			}
+			return
+		}
+		if sp.spanBytes == gcSmallSpan16K && gcIdleSmall16KCount < gcNativeIdle16KCap {
 			sp.poolNext = gcIdleSmall16K
 			gcIdleSmall16K = sp
 			gcIdleSmall16KCount++
-		} else {
+			return
+		}
+		if sp.spanBytes == gcSmallSpan64K && gcIdleSmall64KCount < gcNativeIdle64KCap {
 			sp.poolNext = gcIdleSmall64K
 			gcIdleSmall64K = sp
 			gcIdleSmall64KCount++
+			return
 		}
+		gcQueueDeadSpan(sp)
 		return
 	}
-	if sp.spanBytes == gcSmallSpan16K && gcIdleSmall16KCount < gcNativeIdle16KCap {
+	if sp.spanBytes == gcSmallSpan4K && gcIdleSmall4KCount < gcBaremetalIdle4KCap {
+		sp.poolNext = gcIdleSmall4K
+		gcIdleSmall4K = sp
+		gcIdleSmall4KCount++
+		return
+	}
+	if sp.spanBytes == gcSmallSpan16K && gcIdleSmall16KCount < gcBaremetalIdle16KCap {
 		sp.poolNext = gcIdleSmall16K
 		gcIdleSmall16K = sp
 		gcIdleSmall16KCount++
 		return
 	}
-	if sp.spanBytes == gcSmallSpan64K && gcIdleSmall64KCount < gcNativeIdle64KCap {
+	if sp.spanBytes == gcSmallSpan64K && gcIdleSmall64KCount < gcBaremetalIdle64KCap {
 		sp.poolNext = gcIdleSmall64K
 		gcIdleSmall64K = sp
 		gcIdleSmall64KCount++
@@ -327,6 +366,10 @@ func gcScavengeDetachedSpansUnlocked(scavList *gcSpan) {
 		sp.poolNext = nil
 		if sp.kind == gcSpanLarge {
 			gcPushIdleLargeLocked(sp)
+		} else if sp.spanBytes == gcSmallSpan4K {
+			sp.poolNext = gcIdleSmall4K
+			gcIdleSmall4K = sp
+			gcIdleSmall4KCount++
 		} else if sp.spanBytes == gcSmallSpan16K {
 			sp.poolNext = gcIdleSmall16K
 			gcIdleSmall16K = sp
@@ -341,12 +384,14 @@ func gcScavengeDetachedSpansUnlocked(scavList *gcSpan) {
 	gcHeapLock.unlock()
 }
 
-// gcDrainNativeIdleSpans moves all pooled idle spans onto gcDeadSpans.
+// gcDrainIdleSpans moves all pooled idle spans onto gcDeadSpans.
 // Caller holds gcHeapLock or STW.
 //
 //go:nosplit
 //go:nowritebarrierrec
-func gcDrainNativeIdleSpans() {
+func gcDrainIdleSpans() {
+	gcDrainIdleSpanList(&gcIdleSmall4K)
+	gcIdleSmall4KCount = 0
 	gcDrainIdleSpanList(&gcIdleSmall16K)
 	gcIdleSmall16KCount = 0
 	gcDrainIdleSpanList(&gcIdleSmall64K)
@@ -364,7 +409,7 @@ func gcScavengeAllIdleUnlocked() {
 	gcHeapLock.lock()
 	var deadList *gcSpan
 	if rtAtomicLoad32(&gcPhase) == gcPhaseOff {
-		gcDrainNativeIdleSpans()
+		gcDrainIdleSpans()
 		deadList = gcDetachDeadSpansLocked()
 	}
 	gcHeapLock.unlock()
@@ -412,7 +457,7 @@ func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *
 				agedFloor -= sz
 				warmBudget -= sz
 				sp.idleCycles++
-			} else if sp.scavenged == 0 && scavCount < gcScavGroupCap {
+			} else if gcIsNativeOS() && sp.scavenged == 0 && scavCount < gcScavGroupCap {
 				warmBudget -= sz
 				sp.idleCycles++
 				sp.poolNext = scavOut

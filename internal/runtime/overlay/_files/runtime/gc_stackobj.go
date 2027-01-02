@@ -23,7 +23,7 @@ type gcStackObjEntry struct {
 }
 
 var (
-	gcStackObjBoot    [64]gcStackObjEntry
+	gcStackObjBoot    [gcStackObjBootLen]gcStackObjEntry
 	gcStackObjPtr     *gcStackObjEntry
 	gcStackObjLen     uintptr
 	gcStackObjCap     uintptr
@@ -31,7 +31,7 @@ var (
 	gcStackObjMinAddr uintptr
 	gcStackObjMaxAddr uintptr
 
-	gcStackObjWorkBoot [64]uint32
+	gcStackObjWorkBoot [gcStackObjWorkBootLen]uint32
 	gcStackObjWorkPtr  *uint32
 	gcStackObjWorkLen  uintptr
 	gcStackObjWorkCap  uintptr

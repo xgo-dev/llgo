@@ -1,18 +1,16 @@
 {
 	"llvm-target": "xtensa",
 	"goos": "linux",
-	"goarch": "arm",
+	"goarch": "xtensa",
 	"build-tags": [
 		"xtensa",
 		"baremetal",
-		"linux",
-		"arm"
+		"linux"
 	],
 	"gc": "conservative",
 	"scheduler": "none",
 	"cflags": [
 		"-Werror",
-		"-fshort-enums",
 		"-Wno-macro-redefined",
 		"-fno-exceptions",
 		"-fno-unwind-tables",

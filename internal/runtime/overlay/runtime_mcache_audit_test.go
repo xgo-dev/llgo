@@ -212,7 +212,7 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	}
 
 	// 3b. gcAllocLarge must recycle from gcIdleLarge and zero outside gcHeapLock,
-	// and gcDrainNativeIdleSpans must drain gcIdleLarge for debug.FreeOSMemory.
+	// and gcDrainIdleSpans must drain gcIdleLarge for debug.FreeOSMemory.
 	heapFuncs := parseFileFuncs("gc_heap.go")
 	if fn := heapFuncs["gcAllocLarge"]; fn == nil {
 		t.Fatal("gc_heap.go missing gcAllocLarge")
@@ -242,8 +242,10 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 			t.Fatalf("gc_heap.go:gcAllocLarge must recycle via gcPopIdleLargeLocked and zero outside gcHeapLock (pop=%v zero=%v)", sawPop, sawZeroUnlocked)
 		}
 	}
-	if fn := sweepFuncs["gcDrainNativeIdleSpans"]; fn == nil || !astFuncHasIdent(fn, "gcDrainIdleLargeLocked") {
-		t.Fatal("gc_sweep.go:gcDrainNativeIdleSpans must call gcDrainIdleLargeLocked")
+	if fn := sweepFuncs["gcDrainIdleSpans"]; fn == nil {
+		t.Fatal("gc_sweep.go missing gcDrainIdleSpans")
+	} else if !astFuncHasIdent(fn, "gcDrainIdleLargeLocked") {
+		t.Fatal("gc_sweep.go:gcDrainIdleSpans must call gcDrainIdleLargeLocked")
 	}
 
 	// 4. Worker retirement must flush & release mp.mcache.

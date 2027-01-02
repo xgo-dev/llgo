@@ -350,7 +350,7 @@ func debugReadGCStats(pauses *[]uint64) {
 //go:linkname debugFreeOSMemory runtime/debug.freeOSMemory
 func debugFreeOSMemory() {
 	rtRunGC()
-	if gcIsNativeOS() {
+	if gcShouldTrimIdleSpans() {
 		gcScavengeAllIdleUnlocked()
 	}
 }

@@ -28,12 +28,29 @@ var bmHeapStart byte
 //llgointernal:weak
 var bmHeapEnd byte
 
+type bmFreeBlock struct {
+	next *bmFreeBlock
+	size uintptr
+}
+
 var (
+	bmHeapBase         uintptr
 	bmHeapCur          uintptr
 	bmHeapLimit        uintptr
 	bmHeapInited       bool
+	bmFreeHead         uintptr
 	bmDefaultClockUsed uint32
 	bmRandState        uint64 = 0x9e3779b97f4a7c15
+	// Bare-metal wall clock anchor. When bmWallSet is true,
+	// osWalltimeNs returns bmWallBase + the current monotonic reading;
+	// otherwise it keeps the historical epoch-less monotonic fallback.
+	// Scalar globals only, so the precise GC root audit needs no entries.
+	bmWallBase int64
+	bmWallSet  bool
+	// Monotonic-clock offset accumulated across light sleep (ns). Added to
+	// the board clock reading so timers/time.Since advance while the CPU was
+	// stalled; scalar so precise GC needs no root registry entry.
+	bmClockOffsetNs int64
 )
 
 //go:linkname bmWriteHook C.llgo_baremetal_write
@@ -50,6 +67,15 @@ func bmWriteHook(fd uintptr, p unsafe.Pointer, n int32) int32 {
 //go:nosplit
 func bmAbortHook(code int32) {
 	bmDefaultAbort(code)
+}
+
+//go:linkname bmSysrandFatal crypto/internal/sysrand.baremetalFatal
+func bmSysrandFatal() {
+	rtFatalWrite("crypto/rand: no trusted entropy source on bare metal\n")
+	osExit(2)
+	for {
+		// An abort hook must not let the entropy request return.
+	}
 }
 
 //go:linkname bmNanotimeHook C.llgo_baremetal_nanotime
@@ -96,6 +122,27 @@ func bmSleepNsHook(ns int64) {
 	_ = ns
 }
 
+//go:linkname bmTicksPerUsHook C.llgoTimeTicksPerUs
+//llgointernal:weak
+//go:noinline
+//go:nosplit
+func bmTicksPerUsHook() uint32 { return 0 }
+
+// llgo_baremetal_idle_wait_ns is the optional board idle wait. Boards that
+// can light-sleep (S3/S31) provide a strong C implementation that calls the
+// weak llgo_baremetal_idle_light_sleep hook exported by pkg/esp/pm and falls
+// back to busy-waiting otherwise. Keeping the call in C lets the scheduler's
+// nosplit idle path stay opaque to the Go suspendability checker. The weak
+// default remains the plain busy-wait sleep.
+//
+//go:linkname bmIdleWaitNsHook C.llgo_baremetal_idle_wait_ns
+//llgointernal:weak
+//go:noinline
+//go:nosplit
+func bmIdleWaitNsHook(ns int64) {
+	bmSleepNsHook(ns)
+}
+
 //go:nosplit
 func bmInitHeap() {
 	if bmHeapInited {
@@ -105,13 +152,17 @@ func bmInitHeap() {
 	start := uintptr(unsafe.Pointer(&bmHeapStart))
 	end := uintptr(unsafe.Pointer(&bmHeapEnd))
 	if start != 0 && end > start {
-		bmHeapCur = (start + 7) &^ 7
+		bmHeapBase = (start + 7) &^ 7
+		bmHeapCur = bmHeapBase
 		bmHeapLimit = end &^ 7
+		bmSetHeapCapacity(bmHeapLimit - bmHeapBase)
 		return
 	}
 	base := uintptr(unsafe.Pointer(&bmFallbackHeap[0]))
-	bmHeapCur = (base + 7) &^ 7
+	bmHeapBase = (base + 7) &^ 7
+	bmHeapCur = bmHeapBase
 	bmHeapLimit = base + uintptr(len(bmFallbackHeap))
+	bmSetHeapCapacity(bmHeapLimit - bmHeapBase)
 }
 
 //go:linkname bmNoEscape internal/abi.NoEscape
@@ -126,26 +177,103 @@ func osWriteFD(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	return bmWriteHook(fd, bmNoEscape(p), n)
 }
 
+// osAllocPages allocates 8-byte-aligned memory from the bare-metal bump heap.
+// Freed ranges are kept in an address-sorted free list and coalesced, so a
+// trimmed GC span can be reused by any later allocation (including 16/64 KiB
+// spans or metadata slabs) instead of stranding the fixed bump heap. Reused
+// memory is zeroed to preserve the fresh-bump memory contract.
+//
 //go:nosplit
+//go:nowritebarrier
 func osAllocPages(size uintptr) unsafe.Pointer {
 	if size == 0 {
 		return nil
 	}
 	bmInitHeap()
 	aligned := (size + 7) &^ 7
-	if aligned < size || bmHeapCur > bmHeapLimit || aligned > bmHeapLimit-bmHeapCur {
+	if aligned < size {
 		return nil
 	}
-	p := unsafe.Pointer(bmHeapCur)
-	bmHeapCur += aligned
-	return p
+	minBlock := unsafe.Sizeof(bmFreeBlock{})
+	var prev *bmFreeBlock
+	for b := (*bmFreeBlock)(unsafe.Pointer(bmFreeHead)); b != nil; prev, b = b, b.next {
+		if b.size < aligned {
+			continue
+		}
+		base := unsafe.Pointer(b)
+		if b.size >= aligned+minBlock {
+			rem := (*bmFreeBlock)(unsafe.Add(base, aligned))
+			rem.next = b.next
+			rem.size = b.size - aligned
+			if prev != nil {
+				prev.next = rem
+			} else {
+				bmFreeHead = uintptr(unsafe.Pointer(rem))
+			}
+			memclrNoHeapPointers(base, aligned)
+			return base
+		}
+		if prev != nil {
+			prev.next = b.next
+		} else {
+			bmFreeHead = uintptr(unsafe.Pointer(b.next))
+		}
+		memclrNoHeapPointers(base, b.size)
+		return base
+	}
+	if bmHeapCur <= bmHeapLimit && aligned <= bmHeapLimit-bmHeapCur {
+		p := unsafe.Pointer(bmHeapCur)
+		bmHeapCur += aligned
+		return p
+	}
+	return osAllocPagesSlow(aligned)
 }
 
 //go:nosplit
 func osAllocChunkSize() uintptr { return 4096 }
 
+// osFreePages returns a bump-heap range to the address-sorted free list and
+// coalesces adjacent free ranges. It is a no-op for invalid/foreign pointers.
+//
 //go:nosplit
-func osFreePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
+//go:nowritebarrier
+func osFreePages(p unsafe.Pointer, size uintptr) {
+	if p == nil || size == 0 {
+		return
+	}
+	bmInitHeap()
+	addr := uintptr(p)
+	aligned := (size + 7) &^ 7
+	inSRAM := addr >= bmHeapBase && addr < bmHeapCur && aligned <= bmHeapCur-addr
+	inPSRAM := bmPsramBase != 0 && addr >= bmPsramBase && addr < bmPsramCur && aligned <= bmPsramCur-addr
+	if aligned < size || (!inSRAM && !inPSRAM) {
+		return
+	}
+	if aligned < unsafe.Sizeof(bmFreeBlock{}) {
+		return
+	}
+	var prev *bmFreeBlock
+	cur := (*bmFreeBlock)(unsafe.Pointer(bmFreeHead))
+	for cur != nil && uintptr(unsafe.Pointer(cur)) < addr {
+		prev = cur
+		cur = cur.next
+	}
+	blk := (*bmFreeBlock)(p)
+	blk.next, blk.size = cur, aligned
+	if prev != nil {
+		prev.next = blk
+	} else {
+		bmFreeHead = uintptr(unsafe.Pointer(blk))
+	}
+	if cur != nil && addr+aligned == uintptr(unsafe.Pointer(cur)) {
+		blk.size += cur.size
+		blk.next = cur.next
+	}
+	if prev != nil && uintptr(unsafe.Pointer(prev))+prev.size == addr {
+		prev.size += blk.size
+		prev.next = blk.next
+	}
+}
 
 //go:nosplit
 //go:nowritebarrierrec
@@ -159,8 +287,34 @@ func osAsymBarrier(initOnly bool) bool {
 //go:nosplit
 func osScavengePages(p unsafe.Pointer, size uintptr) { _, _ = p, size }
 
+// SetWallTime re-anchors the bare-metal wall clock so subsequent time.Now
+// calls report unixNs plus the monotonic time elapsed since this call.
+// Monotonic consumers (time.Since, timers, time.Sleep) keep using
+// osNanotime and are unaffected by wall-clock jumps. It may be called any
+// number of times. The scalar anchor is updated without yielding on the
+// single-hart cooperative scheduler.
+func SetWallTime(unixNs int64) {
+	bmWallBase = unixNs - osNanotime()
+	bmWallSet = true
+}
+
+// AddBaremetalClockTicks advances the software monotonic-clock offset by
+// ticks in the board clock's tick domain (llgoTimeTicksPerUs()). It is used
+// after a light sleep, where the hardware counter was frozen. The offset is
+// added to every osNanotime reading, so wall time, timers and time.Since all
+// advance together.
+//
 //go:nosplit
-func osNanotime() int64 { return bmNanotimeHook() }
+func AddBaremetalClockTicks(ticks uint32) {
+	if ticks == 0 {
+		return
+	}
+	rate := bmTicksPerUsHook()
+	if rate == 0 {
+		return
+	}
+	bmClockOffsetNs += int64(uint64(ticks) * 1000 / uint64(rate))
+}
 
 //go:nosplit
 //go:nowritebarrierrec
@@ -169,13 +323,19 @@ func osSignalNanotime() int64 { return osNanotime() }
 
 //go:nosplit
 func osWalltime() (int64, int32) {
-	w := bmNanotimeHook()
+	w := osWalltimeNs()
 	sec := w / 1_000_000_000
 	return sec, int32(w - sec*1_000_000_000)
 }
 
 //go:nosplit
-func osWalltimeNs() int64 { return bmNanotimeHook() }
+func osWalltimeNs() int64 {
+	mono := osNanotime()
+	if bmWallSet {
+		return bmWallBase + mono
+	}
+	return mono
+}
 
 func osGetRandom(dst *byte, n uintptr) {
 	s := bmRandState
@@ -314,6 +474,12 @@ func bmMulSI3(a, b uint32) uint32 {
 func osFcntl(fd, cmd, arg int32) (int32, int32) { _, _, _ = fd, cmd, arg; return -1, 1 }
 
 func osPageSize() int { return 4096 }
+
+// osWasmArgs and osWasmEnvs are the freestanding hooks' args/env providers
+// (freestanding_stdlib_hooks.go links them into os.runtime_args and
+// syscall.runtime_envs). A bare-metal image has neither.
+func osWasmArgs() []string { return nil }
+func osWasmEnvs() []string { return nil }
 
 //go:nosplit
 func osNumCPU() int { return 1 }

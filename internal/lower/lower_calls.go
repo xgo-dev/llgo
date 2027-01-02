@@ -112,7 +112,7 @@ func (fl *funcLowerer) bindCallResults(v goir.Value, ls loweredSig, callVal ssa.
 			if len(ls.sig.Results) == 1 {
 				lid = callVal
 			} else {
-				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, ls.sig.Results[i], int64(i), "", callVal)
+				lid = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, ls.sig.Results[i], int64(ls.resultFieldIndex(i)), "", callVal)
 			}
 			if rt.HasPointers() && !isLargeAggregate(rt) && v.Op() != goir.OpForeignCall {
 				fl.registerGCRoot(lid, rt.ID())
@@ -660,6 +660,7 @@ func (fl *funcLowerer) lowerLLVMIntrinsic(v goir.Value) error {
 	resTypes := fl.dataResultTypes(v)
 	var physT lir.TypeID
 	var multiRes []lir.TypeID
+	var multiPhysIdx []int
 	switch len(resTypes) {
 	case 0:
 		physT = fl.tl.voidT
@@ -671,20 +672,16 @@ func (fl *funcLowerer) lowerLLVMIntrinsic(v goir.Value) error {
 		}
 	default:
 		multiRes = make([]lir.TypeID, len(resTypes))
-		var off int64
-		var maxAlign int64 = 1
 		for i, rt := range resTypes {
 			t, err := fl.tl.lowerSSAType(rt.ID())
 			if err != nil {
 				return err
 			}
 			multiRes[i] = t
-			pt := fl.tl.cgu.Type(t)
-			fa := max(pt.Align(), 1)
-			maxAlign = max(maxAlign, fa)
-			off = alignUp(off, fa) + pt.Size()
 		}
-		physT = fl.tl.cgu.AddStructType(alignUp(off, maxAlign), maxAlign, false, multiRes...)
+		plan := fl.tl.cgu.PlanGoResultTuple(multiRes)
+		physT = fl.tl.tm.InternGoLayoutPlan(plan)
+		multiPhysIdx = plan.PhysIdx
 	}
 
 	lid := fl.lirFn.AddValue(fl.curBlk, lir.OpLLVMIntrinsic, physT, 0, v.SymName(), fl.resolveArgs(v)...)
@@ -702,7 +699,11 @@ func (fl *funcLowerer) lowerLLVMIntrinsic(v goir.Value) error {
 	default:
 		out := make([]ssa.ValueID, len(resTypes))
 		for i, rt := range resTypes {
-			elem := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, multiRes[i], int64(i), "", lid)
+			idx := i
+			if i < len(multiPhysIdx) {
+				idx = multiPhysIdx[i]
+			}
+			elem := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, multiRes[i], int64(idx), "", lid)
 			if rt.HasPointers() && !isLargeAggregate(rt) {
 				fl.registerGCRoot(elem, rt.ID())
 			}

@@ -238,6 +238,11 @@ func (d *Driver) buildSingleNonMainRoot(
 		}
 	}
 
+	libc, err := resolveBaremetalLibc(prepared.spec, cfg, nativeTC)
+	if err != nil {
+		return metrics, err
+	}
+
 	nativeRefsByPkg := make(map[string][]ArtifactRef)
 	forceNativeNoLTO := shouldForceNativeNoLTO(ltoEnabled, disableShrinkWrap)
 	for _, pkgPath := range prepared.reachableOrder {
@@ -254,7 +259,7 @@ func (d *Driver) buildSingleNonMainRoot(
 			}
 		}
 		if node := prepared.nodeByPkg[pkgPath]; node != nil && len(node.NativeFiles) > 0 {
-			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath, disableShrinkWrap, forceNativeNoLTO)
+			natRefs, nerr := d.getOrBuildSiblingNativeObjects(ctx, diskCache, prepared.spec, nativeTC, node, cm, prepared.effectiveOverlay, effDbg, cfg.TrimPath, disableShrinkWrap, forceNativeNoLTO, libc.CFlags)
 			if nerr != nil {
 				return metrics, nerr
 			}

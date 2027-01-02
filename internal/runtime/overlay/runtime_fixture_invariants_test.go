@@ -322,6 +322,7 @@ func TestRuntimeTargetKeyCoversSpecFields(t *testing.T) {
 		"UF2FamilyID":       true,
 		"FlashMethod":       true,
 		"FlashCommand":      true,
+		"FlashSize":         true,
 		"Flash1200BpsReset": true,
 		"Serial":            true,
 		"SerialPort":        true,

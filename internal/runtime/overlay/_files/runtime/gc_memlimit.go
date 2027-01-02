@@ -254,7 +254,8 @@ func gcMemLimitHeadroom(goal uint64) uint64 {
 //
 //go:nosplit
 func gcIdlePoolBytesLocked() uint64 {
-	return uint64(gcIdleSmall16KCount)*uint64(gcSmallSpan16K) +
+	return uint64(gcIdleSmall4KCount)*uint64(gcSmallSpan4K) +
+		uint64(gcIdleSmall16KCount)*uint64(gcSmallSpan16K) +
 		uint64(gcIdleSmall64KCount)*uint64(gcSmallSpan64K) +
 		gcIdleLargeBytes
 }
@@ -482,9 +483,10 @@ func gcTrimListToBudgetLocked(head **gcSpan, budget uint64) (uint32, uint64) {
 //go:nosplit
 func gcTrimIdleToBudgetLocked(budget uint64) {
 	if budget == 0 {
-		gcDrainNativeIdleSpans()
+		gcDrainIdleSpans()
 		return
 	}
+	gcIdleSmall4KCount, budget = gcTrimListToBudgetLocked(&gcIdleSmall4K, budget)
 	gcIdleSmall16KCount, budget = gcTrimListToBudgetLocked(&gcIdleSmall16K, budget)
 	gcIdleSmall64KCount, budget = gcTrimListToBudgetLocked(&gcIdleSmall64K, budget)
 	mask := gcIdleLargeMask
@@ -497,7 +499,7 @@ func gcTrimIdleToBudgetLocked(budget uint64) {
 		kept, budget = gcTrimListToBudgetLocked(&gcIdleLarge[b], budget)
 		if kept > 0 {
 			newMask |= uint64(1) << uint64(b)
-			keptBytes += uint64(kept) * (uint64(b+1) << gcPageCacheShift)
+			keptBytes += uint64(kept) * (uint64(b+1) << gcIdleLargeBucketShift)
 		}
 	}
 	gcIdleLargeMask = newMask
@@ -662,7 +664,7 @@ func rtSetMemoryLimit(in int64) int64 {
 	var deadList *gcSpan
 	needGC := false
 	if newLim < gcMemLimitOff && lowered {
-		if gcIsNativeOS() && rtAtomicLoad32(&gcPhase) == gcPhaseOff && gcPendingMappedBytesLocked() > newLim {
+		if gcShouldTrimIdleSpans() && rtAtomicLoad32(&gcPhase) == gcPhaseOff && gcPendingMappedBytesLocked() > newLim {
 			idleCap := gcMemLimitIdleCapLocked(newLim)
 			if gcIdlePoolBytesLocked() > idleCap {
 				gcTrimIdleToBudgetLocked(idleCap)
@@ -691,6 +693,13 @@ func rtSetMemoryLimit(in int64) int64 {
 //go:nosplit
 func gcEffectivePercent() int64 {
 	if !gcPercentSet {
+		if !gcIsNativeOS() {
+			// Bounded bare-metal heaps are often only a few tens of KiB and
+			// cannot grow to GOGC's default 2x live target; collect at a
+			// smaller growth step so dead spans are reclaimed before the
+			// bump window is exhausted.
+			return 10
+		}
 		return 100
 	}
 	return gcPercentVal
@@ -700,6 +709,14 @@ func gcEffectivePercent() int64 {
 func gcMinTarget() uint64 {
 	if gcIsNativeOS() {
 		return gcMinTargetNative
+	}
+	// On a bounded bare-metal window a flat 64 KiB floor is a large fraction of
+	// the entire heap, so collection starts only after garbage has already
+	// pinned most spans. Pace the floor to the window instead.
+	if gcHeapCapacity != 0 {
+		if floor := uint64(gcHeapCapacity) / 4; floor < gcMinTargetFreestanding {
+			return floor
+		}
 	}
 	return gcMinTargetFreestanding
 }

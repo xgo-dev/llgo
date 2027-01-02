@@ -303,7 +303,7 @@ func (e *emitter) ensureValueRecvThunk(methodSym, methName string, recvT, sig go
 	} else if len(results) > 1 {
 		rets = make([]lir.ValueID, len(results))
 		for ri, rt := range results {
-			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(ri), "", cv.ID).ID
+			rets[ri] = bOK.AddValue(lir.OpSelectN, rt, int64(rl.ResultFieldIndex(ri)), "", cv.ID).ID
 		}
 	}
 	e.emitEHWrapLeave(bOK, needEHWrap, wrapTok)

@@ -237,7 +237,13 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 		e.out.WriteString(tls)
 		e.out.WriteByte(' ')
 	}
-	if g.Const {
+	section := g.Section
+	constant := g.Const
+	if e.espDromGlobal(g) {
+		section = espDromDataSection
+		constant = true
+	}
+	if constant {
 		if g.UnnamedAddr || isUnnamedAddrConstGlobal(g.Sym) {
 			e.out.WriteString("unnamed_addr constant ")
 		} else {
@@ -259,7 +265,7 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 	if align == 0 {
 		align = e.cgu.Type(g.TypeID).Align()
 	}
-	sec := g.Section
+	sec := section
 	if sec == "" && e.shouldUseMachORO1Section(g, align) {
 		sec = machoAlign1ROSection
 	}

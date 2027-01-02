@@ -483,7 +483,7 @@ func rtStepGHandleDoneSusp(mp *mState, t *tlsState, gp *g, af, susp unsafe.Point
 			rtFreeCoroChain(oldRoot)
 		}
 	}
-	gp.gcFrame = t.gcFrame
+	gp.gcFrame = nil
 	rtCommitParkedG(mp, gp)
 }
 

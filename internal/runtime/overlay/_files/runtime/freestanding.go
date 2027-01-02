@@ -720,6 +720,7 @@ func mapiternext(itRaw unsafe.Pointer) {
 	it.elem = nil
 }
 
+// write is the runtime.write entrypoint called (via linkname) by internal/godebug.
 func write(fd uintptr, p unsafe.Pointer, n int32) int32 {
 	return osWriteFD(fd, p, n)
 }

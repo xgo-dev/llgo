@@ -3,6 +3,7 @@ package libc
 import (
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -598,4 +599,59 @@ func TestCompilerFlags(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestGetNewlibESP32CompileConfigXtensaBoard(t *testing.T) {
+	baseDir := filepath.FromSlash("/test/base")
+	for _, tt := range []struct {
+		mcpu  string
+		board string
+	}{
+		{"esp32", "esp32"},
+		{"esp32s3", "esp32s3"},
+	} {
+		t.Run(tt.mcpu, func(t *testing.T) {
+			cfg := GetNewlibESP32CompileConfig(baseDir, "xtensa", tt.mcpu)
+			if len(cfg.Groups) == 0 {
+				t.Fatal("CompileConfig has no groups")
+			}
+			var files, flags []string
+			for _, group := range cfg.Groups {
+				files = append(files, group.Files...)
+				flags = append(flags, group.CFlags...)
+			}
+			boardSource := filepath.Join(baseDir, "libgloss", "xtensa", "boards", tt.board, "board.c")
+			if !slices.Contains(files, boardSource) {
+				t.Errorf("board source %s missing from files", boardSource)
+			}
+			boardInclude := "-I" + filepath.Join(baseDir, "libgloss", "xtensa", "boards", tt.board, "include")
+			if !slices.Contains(flags, boardInclude) {
+				t.Errorf("board include %s missing from CFlags", boardInclude)
+			}
+			for _, file := range files {
+				if strings.Contains(file, "boards/esp32/") && tt.board != "esp32" {
+					t.Errorf("file %s uses the esp32 board directory", file)
+				}
+			}
+		})
+	}
+}
+
+func TestGetNewlibESP32ConfigRISCVLibmFenvInclude(t *testing.T) {
+	baseDir := filepath.FromSlash("/test/base")
+	cfg := getNewlibESP32ConfigRISCV(baseDir, "riscv32-esp-elf")
+	want := "-I" + filepath.Join(baseDir, "newlib", "libc", "machine", "riscv")
+	checked := 0
+	for _, group := range cfg.Groups {
+		if !strings.HasPrefix(group.OutputFileName, "libm-") {
+			continue
+		}
+		checked++
+		if !slices.Contains(group.CFlags, want) {
+			t.Errorf("%s CFlags missing the RISC-V fenv include %s", group.OutputFileName, want)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no libm groups in the riscv32 newlib config")
+	}
 }

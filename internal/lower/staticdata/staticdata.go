@@ -11,6 +11,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/typelayout"
+	"github.com/xgo-dev/llgo/target"
 )
 
 // Options carries package-local init and `-ldflags -X` override decisions from
@@ -24,6 +25,7 @@ type Options struct {
 	StringOverrides     map[string]string  // Package-local `-ldflags -X` overrides (sym -> value)
 	HideInternalSymbols bool               // Emit VisHidden for executable/archive builds to eliminate dynamic export bloat
 	Types               *typelayout.Mapper // Optional shared Stage 6 physical type mapper
+	Target              *target.Spec       // Used to build a target-aware mapper when Types is nil
 	DisableTLS          bool               // Downgrade //llgointernal:tls globals to plain globals on targets without native TLS (Wasm/baremetal)
 	ResolveTypeSym      func(goir.Type) string
 	ResolveITabSym      func(iface, concrete goir.Type) string
@@ -62,7 +64,7 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 		return fmt.Errorf("staticdata: pkg.AddrSize %d disagrees with CGU.AddrSize %d", pkg.AddrSize(), cgu.AddrSize)
 	}
 
-	b := newBuilder(pkg, cgu, opts.Types, opts.HideInternalSymbols, opts.DisableTLS, opts.ResolveTypeSym, opts.ResolveITabSym)
+	b := newBuilder(pkg, cgu, opts.Types, opts.Target, opts.HideInternalSymbols, opts.DisableTLS, opts.ResolveTypeSym, opts.ResolveITabSym)
 	embedsByVar := make(map[string][]goir.EmbedBlob)
 	for i := range pkg.NumEmbeds() {
 		eb := pkg.Embed(i)
@@ -95,6 +97,7 @@ type builder struct {
 	pkg                 *goir.Package
 	cgu                 *lir.CGU
 	tm                  *typelayout.Mapper
+	target              *target.Spec
 	wordSize            int64
 	addrSize            int64
 	hideInternalSymbols bool
@@ -104,7 +107,7 @@ type builder struct {
 	seenSyms            map[string]bool
 }
 
-func newBuilder(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper, hideInternalSymbols, disableTLS bool, resolveTypeSym func(goir.Type) string, resolveITabSym func(iface, concrete goir.Type) string) *builder {
+func newBuilder(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper, spec *target.Spec, hideInternalSymbols, disableTLS bool, resolveTypeSym func(goir.Type) string, resolveITabSym func(iface, concrete goir.Type) string) *builder {
 	seen := make(map[string]bool, len(cgu.Globals)+pkg.NumGlobals()+pkg.NumEmbeds()+1)
 	for i := range cgu.Globals {
 		seen[cgu.Globals[i].Sym] = true
@@ -113,6 +116,7 @@ func newBuilder(pkg *goir.Package, cgu *lir.CGU, tm *typelayout.Mapper, hideInte
 		pkg:                 pkg,
 		cgu:                 cgu,
 		tm:                  tm,
+		target:              spec,
 		wordSize:            pkg.WordSize(),
 		addrSize:            cgu.AddrSize,
 		hideInternalSymbols: hideInternalSymbols,
@@ -132,7 +136,7 @@ func (b *builder) symVis() lir.Visibility {
 
 func (b *builder) ensureTypes() *typelayout.Mapper {
 	if b.tm == nil {
-		b.tm = typelayout.NewMapper(b.pkg, b.cgu, nil)
+		b.tm = typelayout.NewMapper(b.pkg, b.cgu, b.target)
 	}
 	return b.tm
 }

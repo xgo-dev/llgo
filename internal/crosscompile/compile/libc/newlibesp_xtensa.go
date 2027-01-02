@@ -8,6 +8,14 @@ import (
 )
 
 func getNewlibESP32ConfigXtensa(baseDir, target string) compile.CompileConfig {
+	return getNewlibESP32ConfigXtensaBoard(baseDir, target, "esp32")
+}
+
+// getNewlibESP32ConfigXtensaBoard builds the Xtensa newlib configuration for
+// one board directory under libgloss/xtensa/boards. The board supplies
+// soc/uart.h and board.c; esp32s3 has its own UART0 register map, so using
+// the esp32 board directory would write an invalid address during board_init.
+func getNewlibESP32ConfigXtensaBoard(baseDir, target, board string) compile.CompileConfig {
 	libcDir := filepath.Join(baseDir, "newlib", "libc")
 
 	libcIncludeDir := []string{
@@ -25,7 +33,7 @@ func getNewlibESP32ConfigXtensa(baseDir, target string) compile.CompileConfig {
 					filepath.Join(baseDir, "libgloss", "xtensa", "clibrary_init.c"),
 					filepath.Join(baseDir, "libgloss", "xtensa", "syscalls.c"),
 					filepath.Join(baseDir, "libgloss", "xtensa", "sim-call.S"),
-					filepath.Join(baseDir, "libgloss", "xtensa", "boards", "esp32", "board.c"),
+					filepath.Join(baseDir, "libgloss", "xtensa", "boards", board, "board.c"),
 					filepath.Join(baseDir, "libgloss", "xtensa", "crt1-boards.S"),
 					filepath.Join(baseDir, "libgloss", "xtensa", "sleep.S"),
 					filepath.Join(baseDir, "libgloss", "xtensa", "window-vectors.S"),
@@ -38,7 +46,7 @@ func getNewlibESP32ConfigXtensa(baseDir, target string) compile.CompileConfig {
 					"-I" + filepath.Join(baseDir, "libgloss"),
 					// TODO(MeteorsLiu): support riscv
 					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "include"),
-					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "boards", "esp32", "include"),
+					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "boards", board, "include"),
 				},
 				LDFlags: _libcLDFlags,
 				CCFlags: _libcCCFlags,
@@ -232,7 +240,7 @@ func getNewlibESP32ConfigXtensa(baseDir, target string) compile.CompileConfig {
 					"-I" + filepath.Join(baseDir, "libgloss"),
 					// TODO(MeteorsLiu): support riscv
 					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "include"),
-					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "boards", "esp32", "include"),
+					"-I" + filepath.Join(baseDir, "libgloss", "xtensa", "boards", board, "include"),
 				},
 				LDFlags: _libcLDFlags,
 				CCFlags: _libcCCFlags,

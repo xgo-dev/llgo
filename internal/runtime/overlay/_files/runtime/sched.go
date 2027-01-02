@@ -208,7 +208,12 @@ const (
 	gFlagCachedSelectUse uint32 = 1 << 9
 	gFlagNeedWorkerM     uint32 = 1 << 10
 	gFlagInlineNotify    uint32 = 1 << 11
-	gFlagResetSlowMask   uint32 = gFlagHasArg | gFlagInlineSudog | gFlagInlineLeaf | gFlagInlineSema | gFlagInlineNotify | gFlagHasCachedSelect | gFlagCachedSelectUse
+	// gFlagVendorProxy marks a goroutine that owns a stackful vendor task
+	// (vendortask.Run). Nested synchronous C->Go callback steps may only run
+	// marked proxy goroutines: their C work switches to the vendor stack, so
+	// the outer machine stack does not grow with each lwIP/OSAL wait.
+	gFlagVendorProxy   uint32 = 1 << 12
+	gFlagResetSlowMask uint32 = gFlagHasArg | gFlagInlineSudog | gFlagInlineLeaf | gFlagInlineSema | gFlagInlineNotify | gFlagHasCachedSelect | gFlagCachedSelectUse
 
 	waitReasonZero       uint8 = 0
 	waitReasonChanSend   uint8 = 1

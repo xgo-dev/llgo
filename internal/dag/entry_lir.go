@@ -12,6 +12,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 )
@@ -211,7 +212,7 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 			Attr:    lir.AttrNoUnwind,
 		})
 	}
-	if opts.runMainSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
+	if opts.runMainSym != "" && (spec == nil || !spec.IsWasm()) {
 		declared[opts.runMainSym] = true
 		cgu.AddFunc(lir.FuncSpec{
 			Sym: opts.runMainSym,
@@ -345,7 +346,7 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		}
 	}
 	emitPCLNInit()
-	if opts.runMainSym != "" && !isEmbedded && (spec == nil || !spec.IsWasm()) {
+	if opts.runMainSym != "" && (spec == nil || !spec.IsWasm()) {
 		mainPtr := blk.AddValue(lir.OpSymAddr, tyPtr, 0, mainSym)
 		callGo(opts.runMainSym, mainPtr.ID)
 		if wantCheckUncaughtEH {
@@ -634,7 +635,7 @@ func planExeEntryMain(
 		opts.checkUncaughtEH = true
 	}
 	hasRtSchedMain := synthRuntimeHasInit
-	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && hasRuntimePkg && prepared.goTC != nil {
+	if !prepared.spec.IsWasm() && hasRuntimePkg && prepared.goTC != nil {
 		if _, hasRtOverlay := prepared.effectiveOverlay[filepath.Join(prepared.goTC.GOROOT, "src", "runtime", "llgo_overlay_stdlib_hooks.go")]; hasRtOverlay {
 			opts.initArgsEnvSym = "runtime.initArgsEnv"
 		}
@@ -650,7 +651,8 @@ func planExeEntryMain(
 			opts.pclnLoadPolicy = encodePCLNLoadPolicy(cfg.PCLNLoad)
 		}
 	}
-	if !prepared.spec.IsWasm() && !prepared.spec.IsBareMetal() && hasRtSchedMain && prepared.facts != nil {
+	if !prepared.spec.IsWasm() && hasRtSchedMain && prepared.facts != nil &&
+		prepared.rtCap.SchedMode != rtcontract.SchedNone {
 		if coroMode, err := parseCoroMode(cfg.CoroMode, prepared.spec); err == nil && coroMode == compiler.CoroStackless {
 			mainSym := prepared.entryPkgPath + ".main"
 			caps := prepared.facts.ProgramCaps()

@@ -704,12 +704,17 @@ func (e *emitter) emitTerminator(fs *funcState, bid lir.BlockID) error {
 			if err != nil {
 				return err
 			}
+			plan := e.cgu.PlanGoResultTuple(fs.fn.Spec.Sig.Results)
 			agg := "poison"
 			for i := 0; i < n; i++ {
 				rvID := fn.BlockControl(bid, i)
 				rTy, err := e.llvmType(fn.ValTypeID(rvID))
 				if err != nil {
 					return err
+				}
+				idx := i
+				if i < len(plan.PhysIdx) {
+					idx = plan.PhysIdx[i]
 				}
 				next := fs.nextTmp("ret")
 				e.out.WriteString("  ")
@@ -723,7 +728,7 @@ func (e *emitter) emitTerminator(fs *funcState, bid lir.BlockID) error {
 				e.out.WriteByte(' ')
 				e.writeVal(fs, rvID)
 				e.out.WriteString(", ")
-				e.out.WriteInt(int64(i))
+				e.out.WriteInt(int64(idx))
 				e.out.WriteByte('\n')
 				agg = next
 			}

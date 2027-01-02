@@ -192,7 +192,7 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 			return sp
 		}
 	}
-	spanBytes := gcSmallSpanBytes(cls)
+	spanBytes := gcSmallSpanBytes(cls, ns)
 	gcHeapLock.lock()
 	sp := gcPopIdleSmallLocked(spanBytes)
 	for tries := 0; sp == nil && tries < 4 && gcHasPendingSweepWork(); tries++ {
@@ -481,7 +481,7 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect, needZero bool
 		target := gcLoadNextTarget()
 		if target != maxU64 {
 			live := rtAtomicLoad64(&gcLiveBytes) + mp.localLiveBytes
-			if live > maxU64-uint64(elemSize) || live+uint64(elemSize) >= target {
+			if live > maxU64-uint64(elemSize) || live+uint64(elemSize) >= target || gcHeapOverCapacity() {
 				if rtMultiM != 0 {
 					gcFlushLocalCounters(mp)
 				}

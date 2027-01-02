@@ -8,6 +8,21 @@ import (
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 )
 
+func TestRuntimeIdleSpanCachesAreNotTracked(t *testing.T) {
+	// gcSpan is NotInHeap, so its idle-cache pointer globals are neither scanned
+	// nor part of runtime.$gcRoots; recording them as managed roots would even
+	// fail the exhaustive registry audit.
+	for _, sym := range []string{
+		"runtime.gcIdleSmall4K",
+		"runtime.gcIdleSmall16K",
+		"runtime.gcIdleSmall64K",
+	} {
+		if entry, ok := runtimeGCRootRegistry[sym]; ok {
+			t.Fatalf("runtimeGCRootRegistry unexpectedly tracks %s: %+v", sym, entry)
+		}
+	}
+}
+
 func TestClassifyGCTrackedGlobalRejectsZeroOrInvalidClass(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

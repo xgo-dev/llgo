@@ -1,0 +1,152 @@
+// SoftAP validation demo for ESP32-C3: bring up an open AP, report the AP
+// address and associated station DHCP leases, and echo TCP data on port 18080.
+package main
+
+import (
+	"time"
+
+	espnet "github.com/xgo-dev/llgo/pkg/esp/net"
+	"github.com/xgo-dev/llgo/pkg/esp/wifi"
+)
+
+func main() {
+	println("ap: start")
+	if err := wifi.Setup(); err != nil {
+		println("ap: setup failed:", err.Error())
+		return
+	}
+	if err := wifi.EventsRegister(); err != nil {
+		println("ap: events register failed:", err.Error())
+		return
+	}
+	if apstaMode {
+		if err := wifi.SetModeAPSTA(); err != nil {
+			println("ap: apsta mode failed:", err.Error())
+			return
+		}
+	} else if err := wifi.SetModeAP(); err != nil {
+		println("ap: mode failed:", err.Error())
+		return
+	}
+	apCfg := wifi.APConfig{
+		SSID:     "llgo-c3-ap",
+		Channel:  1,
+		MaxSTA:   4,
+		AuthMode: wifi.AuthOpen,
+	}
+	if wpa2Mode {
+		apCfg.Password = "llgopass123"
+		apCfg.AuthMode = wifi.AuthWPA2PSK
+	}
+	if err := wifi.SetAP(apCfg); err != nil {
+		println("ap: setap failed:", err.Error())
+		return
+	}
+	if apstaMode {
+		if err := wifi.SetSTA(staSSID, staPass); err != nil {
+			println("ap: setsta failed:", err.Error())
+			return
+		}
+	}
+	if err := wifi.Start(); err != nil {
+		println("ap: start wifi failed:", err.Error())
+		return
+	}
+	ip, err := wifi.GetAPIP()
+	if err != nil {
+		println("ap: getapip failed:", err.Error())
+		return
+	}
+	println("ap: up ip", wifi.IPString(ip))
+	println("ap: arena free", wifi.HeapFree(), "min", wifi.HeapMin())
+	if apstaMode {
+		if err := wifi.Connect(); err != nil {
+			println("ap: sta connect failed:", err.Error())
+			return
+		}
+		for i := 0; i < 100 && wifi.GetIP() == 0; i++ {
+			time.Sleep(50 * time.Millisecond)
+		}
+		println("ap: sta ip", wifi.IPString(wifi.GetIP()))
+		if peerHost != "" {
+			if got, err := espnet.Resolve(peerHost); err == nil {
+				if conn, err := espnet.Dial(got, 18080, 5000); err == nil {
+					_ = conn.SetDeadline(3000)
+					_, _ = conn.Write([]byte("ping-c3-sta"))
+					var buf [64]byte
+					if n, err := conn.Read(buf[:]); err == nil {
+						println("ap: sta tcp OK", string(buf[:n]))
+					} else {
+						println("ap: sta tcp read failed:", err.Error())
+					}
+					_ = conn.Close()
+				} else {
+					println("ap: sta tcp dial failed:", err.Error())
+				}
+			} else {
+				println("ap: sta resolve failed:", err.Error())
+			}
+		}
+	}
+	sub := wifi.Subscribe(wifi.EvAPStart, wifi.EvAPStaConnected,
+		wifi.EvAPStaDisconnected, wifi.EvAPStaIPAssigned)
+	defer sub.Close()
+
+	l, err := espnet.Listen(18080)
+	if err != nil {
+		println("ap: listen failed:", err.Error())
+		return
+	}
+	defer l.Close()
+	println("ap: listen 18080")
+	lastStation := ""
+
+	for {
+		for {
+			ev, err := sub.Next(0)
+			if err != nil {
+				break
+			}
+			switch ev.Kind {
+			case wifi.EvAPStart:
+				println("ap: AP_START")
+			case wifi.EvAPStaConnected:
+				println("ap: sta connected aid", int(ev.Aux))
+			case wifi.EvAPStaDisconnected:
+				println("ap: sta disconnected reason", int(ev.Aux))
+			case wifi.EvAPStaIPAssigned:
+				println("ap: sta ip", wifi.IPString(ev.IP))
+			}
+		}
+		if st, err := wifi.APStations(); err == nil && len(st) > 0 {
+			s := st[0]
+			line := s.MACString() + " " + wifi.IPString(s.IP)
+			if line != lastStation {
+				lastStation = line
+				println("ap: station", s.MACString(), "rssi", int(s.RSSI), "ip", wifi.IPString(s.IP))
+			}
+		} else {
+			lastStation = ""
+		}
+		_ = l.SetDeadline(1000)
+		c, err := l.Accept()
+		if err != nil {
+			continue
+		}
+		_ = c.SetDeadline(5000)
+		var buf [128]byte
+		if n, err := c.Read(buf[:]); err == nil && n > 0 {
+			println("ap: tcp got", n)
+			_, werr := c.Write(buf[:n])
+			if werr != nil {
+				println("ap: tcp write failed:", werr.Error())
+			} else {
+				println("ap: tcp echo ok", n)
+			}
+		} else if err != nil {
+			println("ap: tcp read failed:", err.Error())
+		}
+		_ = c.Close()
+		time.Sleep(10 * time.Millisecond)
+	}
+}

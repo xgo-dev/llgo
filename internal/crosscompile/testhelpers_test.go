@@ -13,6 +13,15 @@ import (
 	"testing"
 )
 
+func repoRootDir(t *testing.T) string {
+	t.Helper()
+	abs, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return abs
+}
+
 // safeTempDir returns a temporary directory whose path never contains subtest
 // names or cmd.exe metacharacters such as parentheses, preventing Windows
 // .cmd wrapper execution failures.

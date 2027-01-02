@@ -15,7 +15,6 @@ import "unsafe"
 // helper remains NoUnwind-safe with zero tombstones and zero GC heap traffic.
 
 const (
-	gcFinBootCap     = 64  // Power of two; zero OS allocation for <= 64 live entries
 	gcFinHashBootCap = 128 // Power of two; <= 50% load factor for <= 64 live entries
 	gcFinMaxCapShift = 7   // Upper bound shift: every entry/slot struct is <= 128 bytes
 )

@@ -513,21 +513,26 @@ func rtMainWaitFlag(done *uint32) {
 	prev := mp.mainWaitRoot
 	mp.mainWaitRoot = unsafe.Pointer(done)
 	disp := rtPreemptEnsureDispatch(mp)
+	prevActiveLoop := mp.activeLoop
+	mp.activeLoop = true
 	for rtAtomicLoad32(done) == 0 {
 		if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
 			rtPreemptLeaveDispatch(mp, disp)
+			mp.activeLoop = prevActiveLoop
 			mp.mainWaitRoot = prev
 			rtInvokeLockedMParkWaitFlagHook(mp, gp, done)
 			return
 		}
 		if !rtStepSingleM(mp, true, done) && rtAtomicLoad32(done) == 0 && rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
 			rtPreemptLeaveDispatch(mp, disp)
+			mp.activeLoop = prevActiveLoop
 			mp.mainWaitRoot = prev
 			rtFatalWrite("fatal error: all goroutines are asleep - deadlock!\n")
 			osExit(2)
 		}
 	}
 	rtPreemptLeaveDispatch(mp, disp)
+	mp.activeLoop = prevActiveLoop
 	mp.mainWaitRoot = prev
 	rtEnsurePForGo(mp)
 }

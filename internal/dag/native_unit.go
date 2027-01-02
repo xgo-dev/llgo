@@ -138,6 +138,7 @@ func computeNativeUnitCacheKey(
 	isCXX bool,
 	debugInfo bool,
 	trimPath bool,
+	libcFlags []string,
 ) [32]byte {
 	h := sha256.New()
 	writeLenStr(h, "llgo-native-unit-v6")
@@ -158,6 +159,14 @@ func computeNativeUnitCacheKey(
 		writeLenStr(h, spec.Features)
 		writeLenStr(h, spec.TargetABI)
 		for _, f := range spec.CFlags {
+			writeLenStr(h, f)
+		}
+	}
+	// libc/rtlib include flags resolved from internal/crosscompile: changing
+	// the target's libc configuration must recompile native units.
+	if len(libcFlags) > 0 {
+		writeLenStr(h, "libc-flags")
+		for _, f := range libcFlags {
 			writeLenStr(h, f)
 		}
 	}
@@ -209,6 +218,7 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 	trimPath bool,
 	disableShrinkWrap bool,
 	forceNoLTO bool,
+	libcFlags []string,
 ) ([]ArtifactRef, error) {
 	if node == nil || node.IsStd() || node.Scope() != directive.ScopeUser {
 		return nil, nil
@@ -287,7 +297,7 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 		}
 		key := mixNativeShrinkWrapAndNoLTO(computeNativeUnitCacheKey(
 			compilerPath, spec, native, node.PkgPath, node.Dir, filepath.Base(srcPath),
-			srcData, hdrDigest, cm, cxxFlags, isCXX, debugInfo, trimPath,
+			srcData, hdrDigest, cm, cxxFlags, isCXX, debugInfo, trimPath, libcFlags,
 		), disableShrinkWrap, forceNoLTO)
 
 		ref, _, err := diskCache.GetOrBuildShared(key, func(workDir string, out io.Writer) error {
@@ -300,11 +310,14 @@ func (d *Driver) getOrBuildSiblingNativeObjects(
 					return fmt.Errorf("dag: stage overlay header %s: %w", oh.name, err)
 				}
 			}
-			extra := make([]string, 0, 14)
+			extra := make([]string, 0, 14+len(libcFlags))
 			extra = append(extra, "-I", workDir)
 			if node.Dir != "" {
 				extra = append(extra, "-I", node.Dir)
 			}
+			// libc headers come after the package's own include dirs so a
+			// local header with the same name still wins.
+			extra = append(extra, libcFlags...)
 			extra = append(extra, d.clangFilePrefixMapFlags(trimPath, node.PkgPath, workDir, node.Dir)...)
 			if cm != nil {
 				if len(cm.exportHeader) > 0 {
@@ -339,6 +352,28 @@ func avrMMCUFlag(spec *target.Spec) string {
 		return "-mmcu=" + cpu
 	}
 	return ""
+}
+
+// xtensaCPUFlag returns the -mcpu flag an Xtensa target needs for native C
+// and assembly units. Xtensa codegen selects the chip (and thus its
+// instruction set and ABI) from -mcpu; without it esp32s3.S fails on
+// instructions such as `wsr a2, EPC1` / `rsr a0, EXCSAVE1`.
+//
+// Target features are deliberately not forwarded here: esp-clang rejects
+// -mattr=... (and -mllvm -mattr=...) for compile steps; the chip's feature set
+// comes from -mcpu, and the linker path adds -mllvm -mattr=... separately.
+func xtensaCPUFlag(spec *target.Spec) string {
+	if spec == nil {
+		return ""
+	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(spec.Triple)), "xtensa") {
+		return ""
+	}
+	cpu := strings.TrimSpace(spec.CPU)
+	if cpu == "" || strings.EqualFold(cpu, "generic") {
+		return ""
+	}
+	return "-mcpu=" + cpu
 }
 
 func isAsmAllowedTargetCFlag(f string) bool {
@@ -396,6 +431,9 @@ func buildNativeUnitClangArgs(
 			!strings.HasPrefix(strings.ToLower(spec.Triple), "x86_64") {
 			args = append(args, "-mcpu="+cpu)
 		}
+	}
+	if mcpu := xtensaCPUFlag(spec); mcpu != "" {
+		args = append(args, mcpu)
 	}
 	if spec != nil && spec.IsBareMetal() {
 		if !isAsm {

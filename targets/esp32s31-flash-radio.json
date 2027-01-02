@@ -1,0 +1,4 @@
+{
+	"inherits": ["esp32s31-flash"],
+	"linkerscript": "targets/esp32s31-flash-radio.memory.ld"
+}

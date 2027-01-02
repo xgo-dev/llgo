@@ -10,9 +10,19 @@
 *.a
 !runtime/internal/clite/ffi/wasm32/libffi.a
 !runtime/internal/clite/ffi/wasm64/libffi.a
+!pkg/esp/internal/mbedtls/_lib/*.a
+!pkg/esp/internal/mbedtls/_lib-f/*.a
+!pkg/esp/internal/mbedtls/_lib-s3/*.a
+!pkg/esp/internal/opus/_lib/*.a
+!pkg/esp/internal/opus/_lib-f/*.a
+!pkg/esp/internal/opus/_lib-s3/*.a
+!pkg/esp/internal/espsr/_lib/*.a
+!pkg/esp/internal/espsr/_lib-s3/*.a
+pkg/esp/internal/opus/scripts/obj*/
 
 test.db
 demo.ll
+/llgo
 llgo_autogen*.ll
 stories*.bin
 .DS_Store
@@ -63,3 +73,6 @@ go.work*
 *.uf2
 *.img
 *.zip
+
+pkg/esp/internal/espsr/scripts/obj*/
+pkg/esp/internal/espsr/scripts/__pycache__/

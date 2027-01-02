@@ -84,6 +84,30 @@ func NewCGU(id string, addrSize int64) *CGU {
 	return &CGU{ID: id, AddrSize: addrSize}
 }
 
+// LLVMWideAlign returns the LLVM ABI alignment that overrides the recorded
+// LIR alignment of i64/f64 scalars on this CGU's target, or 0 when LLVM's
+// natural alignment matches the recorded LIR alignment.
+func (c *CGU) LLVMWideAlign() int64 {
+	if c == nil {
+		return 0
+	}
+	return c.LLVMI64Align
+}
+
+// SetLLVMWideAlign records the LLVM ABI alignment for i64/f64 scalars when it
+// is wider than their Go/LIR alignment. It must be called before types are
+// interned or emitted; a zero value selects the default rule.
+func (c *CGU) SetLLVMWideAlign(align int64) {
+	c.requireMutable()
+	if align < 0 {
+		panic("lir: negative LLVM wide alignment")
+	}
+	if align > 1 && align&(align-1) != 0 {
+		panic("lir: LLVM wide alignment must be a power of two")
+	}
+	c.LLVMI64Align = align
+}
+
 func (c *CGU) NumTypes() int              { return len(c.types) }
 func (c *CGU) ValidTypeID(id TypeID) bool { return c != nil && uint64(id) < uint64(len(c.types)) }
 

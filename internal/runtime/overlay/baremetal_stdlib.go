@@ -65,6 +65,15 @@ func addBareMetalGOARCHOverlay(ov map[string][]byte, goroot string, spec *target
 		case "riscv", "riscv32":
 			family = "RISCV64"
 			pcQuantum = 2
+			if arch == "riscv32" {
+				minFrame = "8"
+			}
+		case "xtensa":
+			// Xtensa instructions are variable-width and have no fixed
+			// minimum frame; keep the values validated by ESP builds.
+			family = "ARM"
+			pcQuantum = 1
+			minFrame = "0"
 		case "avr":
 			family = "ARM"
 			pcQuantum = 2
@@ -337,6 +346,35 @@ const (
 	ENOSYS    Errno = 38
 	ENOTEMPTY Errno = 39
 	ETIMEDOUT Errno = 110
+
+	// Extended bare-metal/Linux errno values used by the lwIP net bridge and
+	// timing/process stubs. Numbers follow Linux for consistency with newlib.
+	EBUSY           Errno = 16
+	ESRCH           Errno = 3
+	ENFILE          Errno = 23
+	ESPIPE          Errno = 29
+	EROFS           Errno = 30
+	ENAMETOOLONG    Errno = 36
+	ELOOP           Errno = 40
+	EPROTONOSUPPORT Errno = 93
+	ENOTSUP         Errno = 95
+	EOPNOTSUPP      Errno = 95
+	EAFNOSUPPORT    Errno = 97
+	EADDRNOTAVAIL   Errno = 99
+	ECONNRESET      Errno = 104
+	ENOBUFS         Errno = 105
+	ESHUTDOWN       Errno = 108
+	ECONNREFUSED    Errno = 111
+	EADDRINUSE      Errno = 112
+	ECONNABORTED    Errno = 113
+	ENETUNREACH     Errno = 114
+	EHOSTUNREACH    Errno = 118
+	EINPROGRESS     Errno = 119
+	EALREADY        Errno = 120
+	EISCONN         Errno = 127
+	ENOTCONN        Errno = 128
+	EWOULDBLOCK     Errno = EAGAIN
+	EWINDOWS        Errno = 10000
 )
 
 func (e Errno) Error() string {
@@ -401,6 +439,43 @@ func (e Errno) Temporary() bool {
 func (e Errno) Timeout() bool {
 	return e == EAGAIN || e == ETIMEDOUT
 }
+
+// Socket address types and constants used by the bare-metal net overlay.
+type Sockaddr interface{ sockaddr() }
+
+type SockaddrInet4 struct {
+	Port int
+	Addr [4]byte
+}
+
+func (sa *SockaddrInet4) sockaddr() {}
+
+type SockaddrInet6 struct {
+	Port   int
+	Addr   [16]byte
+	ZoneId uint32
+}
+
+func (sa *SockaddrInet6) sockaddr() {}
+
+type SockaddrUnix struct{ Name string }
+
+func (sa *SockaddrUnix) sockaddr() {}
+
+const (
+	AF_UNIX        = 1
+	AF_INET        = 2
+	AF_INET6       = 10
+	SOCK_STREAM    = 1
+	SOCK_DGRAM     = 2
+	SOCK_RAW       = 3
+	SOCK_SEQPACKET = 5
+	SHUT_RD        = 0
+	SHUT_WR        = 1
+	SHUT_RDWR      = 2
+	IPPROTO_TCP    = 6
+	IPPROTO_UDP    = 17
+)
 
 type Signal int
 
@@ -516,7 +591,7 @@ import "syscall"
 var platformZoneSources = []string{}
 
 func initLocal() {
-	localLoc.name = "Local"
+	localLoc.name = "UTC"
 }
 
 func interrupt() {}

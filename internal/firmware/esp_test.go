@@ -24,7 +24,7 @@ func TestESP32C3FlashSectionPlacement(t *testing.T) {
 	err := appendESP32C3FlashSections(out, []*espImageSegment{
 		{addr: data, data: []byte{11, 12}},
 		{addr: code, data: []byte{1, 2, 3}},
-	})
+	}, espFlashImageSize)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,7 +37,7 @@ func TestESP32C3FlashSectionPlacement(t *testing.T) {
 func TestESP32C3FlashSectionBounds(t *testing.T) {
 	for _, offset := range []uint32{0, espFlashImageSize - 1} {
 		out := bytes.NewBuffer([]byte{0xe9})
-		if err := appendESP32C3FlashSections(out, []*espImageSegment{{addr: offset, data: []byte{1, 2}}}); err == nil {
+		if err := appendESP32C3FlashSections(out, []*espImageSegment{{addr: offset, data: []byte{1, 2}}}, espFlashImageSize); err == nil {
 			t.Errorf("accepted two bytes at offset %#x with a boot image present", offset)
 		}
 	}
@@ -236,5 +236,179 @@ func verifyESP32HeaderAndDigest(t *testing.T, raw []byte, wantChipID uint16, wan
 	wantHash := sha256.Sum256(raw[:bodyLen])
 	if !bytes.Equal(raw[bodyLen:], wantHash[:]) {
 		t.Fatalf("SHA-256 mismatch:\ngot:  %x\nwant: %x", raw[bodyLen:], wantHash[:])
+	}
+}
+
+func TestESPFlashCapacityAndSizeCode(t *testing.T) {
+	for mb, want := range map[int]int{0: 4 << 20, 1: 1 << 20, 16: 16 << 20, 128: 128 << 20} {
+		if got := espFlashCapacity(mb); got != want {
+			t.Errorf("espFlashCapacity(%d) = %d, want %d", mb, got, want)
+		}
+	}
+	for mb, want := range map[int]uint8{1: 0, 2: 1, 4: 2, 8: 3, 16: 4, 32: 5, 64: 6, 128: 7} {
+		got, ok := espFlashSizeCode(mb)
+		if !ok || got != want {
+			t.Errorf("espFlashSizeCode(%d) = %d, %v; want %d, true", mb, got, ok, want)
+		}
+	}
+	for _, mb := range []int{0, 3, 12, 256} {
+		if _, ok := espFlashSizeCode(mb); ok {
+			t.Errorf("espFlashSizeCode(%d) accepted", mb)
+		}
+	}
+	for _, tc := range []struct {
+		detail string
+		want   int
+		bad    bool
+	}{
+		{"", 0, false},
+		{"16", 16, false},
+		{"0", 0, true},
+		{"-1", 0, true},
+		{"x", 0, true},
+	} {
+		got, err := parseESPFlashSize(tc.detail)
+		if (err != nil) != tc.bad || got != tc.want {
+			t.Errorf("parseESPFlashSize(%q) = %d, %v; want %d bad=%v", tc.detail, got, err, tc.want, tc.bad)
+		}
+	}
+}
+
+func TestESP32S3FlashLayoutAndRegion(t *testing.T) {
+	const ramSize = 0x20000
+	iromAddr := uint32(0x42000000)
+	dromAddr := uint32(0x3c000000)
+	iromLen, dromLen := 3<<20, 2<<20
+	iromOff, dromOff, err := esp32s3FlashLayout(ramSize, iromAddr, iromLen, dromAddr, dromLen, 16<<20)
+	if err != nil {
+		t.Fatalf("16 MiB flash rejected: %v", err)
+	}
+	if iromOff != 0x20000 || dromOff != 0x320000 {
+		t.Errorf("layout = (%#x, %#x), want (0x20000, 0x320000)", iromOff, dromOff)
+	}
+	if _, _, err := esp32s3FlashLayout(ramSize, iromAddr, iromLen, dromAddr, dromLen, 4<<20); err == nil {
+		t.Error("layout ending past 4 MiB accepted for a 4 MiB flash")
+	}
+	if _, _, err := esp32s3FlashLayout(ramSize, iromAddr, iromLen, dromAddr, dromLen, dromOff+dromLen); err != nil {
+		t.Errorf("layout ending exactly at flash end rejected: %v", err)
+	}
+	for _, addr := range []uint32{0x3C000000, 0x42010000} {
+		if !esp32s3FlashRegion(addr) {
+			t.Errorf("flash address %#x not recognized", addr)
+		}
+	}
+	for _, addr := range []uint32{0x3FC88000, 0x40378000, 0x60000000} {
+		if esp32s3FlashRegion(addr) {
+			t.Errorf("RAM address %#x classified as flash", addr)
+		}
+	}
+	if got := esp32s3FlashOffset(0x9c0, 0x42000000); got != 0x10000 {
+		t.Errorf("IROM offset = %#x, want 0x10000", got)
+	}
+	if got := esp32s3FlashOffset(0x195f4, 0x3c010000); got != 0x20000 {
+		t.Errorf("DROM offset = %#x, want 0x20000", got)
+	}
+}
+
+func TestESPImageFlashSizeHeader(t *testing.T) {
+	dir := t.TempDir()
+	elfPath := writeSyntheticELF32(t, filepath.Join(dir, "s3.elf"), syntheticELFSpec{
+		machine: elf.EM_XTENSA,
+		entry:   0x40380000,
+		sections: []syntheticSection{
+			{name: ".text", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, addr: 0x40380000, data: []byte{1, 2, 3, 4}},
+		},
+	})
+	out := filepath.Join(dir, "s3.bin")
+	if err := EmitESPImageWithDetail(elfPath, out, "esp32s3", "16"); err != nil {
+		t.Fatalf("EmitESPImageWithDetail(esp32s3,16): %v", err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw[0] != 0xE9 || raw[3] != 0x4f {
+		t.Fatalf("esp32s3 header = %x, want spi_speed_size 0x4f (16 MiB)", raw[:8])
+	}
+	if got := binary.LittleEndian.Uint16(raw[12:14]); got != 0x0009 {
+		t.Fatalf("esp32s3 chip id = %#x, want 0x0009", got)
+	}
+	if err := EmitESPImageWithDetail(elfPath, out, "esp32s3", "bad"); err == nil {
+		t.Fatal("invalid flash-size accepted")
+	}
+}
+
+func TestESP32S3FlashBootloaderImage(t *testing.T) {
+	dir := t.TempDir()
+	// The linker script places the mapped segments at file-offset-congruent
+	// virtual addresses; keep that invariant in the synthetic layout.
+	elfPath := writeSyntheticELF32(t, filepath.Join(dir, "s3-flash.elf"), syntheticELFSpec{
+		machine: elf.EM_XTENSA,
+		entry:   0x40380000,
+		sections: []syntheticSection{
+			{name: ".rodata", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC, addr: 0x3c00002c, data: []byte{0x31, 0x32, 0x33, 0x34}},
+			{name: ".data", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_WRITE, addr: 0x3fc8c000, data: []byte{1, 2, 3, 4}},
+			{name: ".text", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, addr: 0x42000038, data: []byte{5, 6, 7, 8}},
+		},
+	})
+	out := filepath.Join(dir, "s3-flash.bin")
+	if err := EmitESPImageWithDetail(elfPath, out, "esp32s3-flash", "16"); err != nil {
+		t.Fatalf("EmitESPImageWithDetail(esp32s3-flash): %v", err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw[0] != 0xE9 || raw[1] != 3 || raw[3] != 0x4f {
+		t.Fatalf("esp32s3-flash header = %x, want 3 segments and 16 MiB flash", raw[:8])
+	}
+	if got := binary.LittleEndian.Uint16(raw[12:14]); got != 0x0009 {
+		t.Fatalf("esp32s3-flash chip id = %#x, want 0x0009", got)
+	}
+	// Segments must be RAM (.data), DROM (.rodata), IROM (.text) in that
+	// order; each mapped segment's file data offset must agree with its load
+	// address modulo the fixed 64 KiB S3 MMU page size.
+	off := 24
+	wantAddr := []uint32{0x3fc8c000, 0x3c00002c, 0x42000038}
+	for i, want := range wantAddr {
+		if off+8 > len(raw) {
+			t.Fatalf("segment %d header truncated", i)
+		}
+		addr := binary.LittleEndian.Uint32(raw[off : off+4])
+		length := binary.LittleEndian.Uint32(raw[off+4 : off+8])
+		if addr != want {
+			t.Fatalf("segment %d load addr = %#x, want %#x", i, addr, want)
+		}
+		if i > 0 && (off+8)%0x10000 != int(addr%0x10000) {
+			t.Fatalf("segment %d data offset %#x not congruent with load addr %#x", i, off+8, addr)
+		}
+		off += 8 + int(length)
+	}
+}
+
+func TestESP32S31ImageHeaderAndSegmentAlignment(t *testing.T) {
+	dir := t.TempDir()
+	elfPath := writeSyntheticELF32(t, filepath.Join(dir, "s31.elf"), syntheticELFSpec{
+		machine: elf.EM_RISCV,
+		entry:   0x40001000,
+		sections: []syntheticSection{
+			{name: ".data", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_WRITE, addr: 0x3fc80000, data: []byte{1, 2, 3, 4}},
+			{name: ".text", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, addr: 0x40001000, data: []byte{5, 6, 7, 8}},
+			{name: ".text2", typ: elf.SHT_PROGBITS, flags: elf.SHF_ALLOC | elf.SHF_EXECINSTR, addr: 0x40001004, data: []byte{9, 10, 11, 12}},
+		},
+	})
+	out := filepath.Join(dir, "s31.bin")
+	if err := EmitESPImage(elfPath, out, "esp32s31"); err != nil {
+		t.Fatalf("EmitESPImage(esp32s31): %v", err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if raw[0] != 0xE9 || raw[1] != 2 {
+		t.Fatalf("esp32s31 header = %x, want 2 segments (.data and merged .text)", raw[:8])
+	}
+	if got := binary.LittleEndian.Uint16(raw[12:14]); got != 0x0020 {
+		t.Fatalf("esp32s31 chip id = %#x, want 0x0020", got)
 	}
 }

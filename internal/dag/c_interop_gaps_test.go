@@ -200,8 +200,8 @@ func TestNativeUnit_CXXFlagsIsolationCacheAndCompilerResolution(t *testing.T) {
 	var hdr [32]byte
 	src := []byte("int f() { return 1; }\n")
 
-	kCpp17 := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/p", cm.pkgDir, "a.cpp", src, hdr, cm, cm.cxxFlags, true, false, false)
-	kCpp20 := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/p", cm.pkgDir, "a.cpp", src, hdr, cm, []string{"-std=c++20"}, true, false, false)
+	kCpp17 := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/p", cm.pkgDir, "a.cpp", src, hdr, cm, cm.cxxFlags, true, false, false, nil)
+	kCpp20 := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/p", cm.pkgDir, "a.cpp", src, hdr, cm, []string{"-std=c++20"}, true, false, false, nil)
 	if kCpp17 == kCpp20 {
 		t.Fatal(".cpp cache key must change when CXXFLAGS change")
 	}
@@ -209,17 +209,17 @@ func TestNativeUnit_CXXFlagsIsolationCacheAndCompilerResolution(t *testing.T) {
 	// Changing CFLAGS must NOT change .cpp cache key, and changing CXXFLAGS must NOT change .c cache key.
 	cmAltC := *cm
 	cmAltC.cFlags = []string{"-std=c99"}
-	kCppAltC := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/p", cm.pkgDir, "a.cpp", src, hdr, &cmAltC, cmAltC.cxxFlags, true, false, false)
+	kCppAltC := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/p", cm.pkgDir, "a.cpp", src, hdr, &cmAltC, cmAltC.cxxFlags, true, false, false, nil)
 	if kCpp17 != kCppAltC {
 		t.Fatal(".cpp cache key must not depend on C-only CFLAGS")
 	}
 
-	kC1 := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/p", cm.pkgDir, "a.c", src, hdr, cm, cm.cxxFlags, false, false, false)
-	kC2 := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/p", cm.pkgDir, "a.c", src, hdr, cm, []string{"-std=c++20"}, false, false, false)
+	kC1 := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/p", cm.pkgDir, "a.c", src, hdr, cm, cm.cxxFlags, false, false, false, nil)
+	kC2 := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/p", cm.pkgDir, "a.c", src, hdr, cm, []string{"-std=c++20"}, false, false, false, nil)
 	if kC1 != kC2 {
 		t.Fatal(".c cache key must not depend on C++-only CXXFLAGS")
 	}
-	kCAltC := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/p", cm.pkgDir, "a.c", src, hdr, &cmAltC, cmAltC.cxxFlags, false, false, false)
+	kCAltC := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/p", cm.pkgDir, "a.c", src, hdr, &cmAltC, cmAltC.cxxFlags, false, false, false, nil)
 	if kC1 == kCAltC {
 		t.Fatal(".c cache key must change when CFLAGS change")
 	}
@@ -353,13 +353,13 @@ import "C"
 	natTC := &toolchain.NativeToolchain{Clang: "/fake/bin/clang", ClangXX: "/fake/bin/clang++", SDKPath: "/fake/sdk"}
 	var hdr [32]byte
 	body := []byte("int f() { return 1; }\n")
-	kCpp1 := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/inih", cm.pkgDir, "reader.cpp", body, hdr, cm, cm.cxxFlags, true, false, false)
-	kC1 := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/inih", cm.pkgDir, "helper.c", body, hdr, cm, cm.cxxFlags, false, false, false)
+	kCpp1 := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/inih", cm.pkgDir, "reader.cpp", body, hdr, cm, cm.cxxFlags, true, false, false, nil)
+	kC1 := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/inih", cm.pkgDir, "helper.c", body, hdr, cm, cm.cxxFlags, false, false, false, nil)
 
 	cmAltPC := *cm
 	cmAltPC.cppFlags = []string{"-DFROM_CPP=1", "-I/opt/inih-v2/include", "-DINIH_PKG=2"}
-	kCpp2 := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/inih", cm.pkgDir, "reader.cpp", body, hdr, &cmAltPC, cmAltPC.cxxFlags, true, false, false)
-	kC2 := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/inih", cm.pkgDir, "helper.c", body, hdr, &cmAltPC, cmAltPC.cxxFlags, false, false, false)
+	kCpp2 := computeNativeUnitCacheKey("/fake/bin/clang++", spec, natTC, "example.com/inih", cm.pkgDir, "reader.cpp", body, hdr, &cmAltPC, cmAltPC.cxxFlags, true, false, false, nil)
+	kC2 := computeNativeUnitCacheKey("/fake/bin/clang", spec, natTC, "example.com/inih", cm.pkgDir, "helper.c", body, hdr, &cmAltPC, cmAltPC.cxxFlags, false, false, false, nil)
 	if kCpp1 == kCpp2 {
 		t.Fatal(".cpp cache key must change when pkg-config --cflags changes")
 	}

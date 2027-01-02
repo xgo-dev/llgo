@@ -474,7 +474,7 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 			retVals[0] = goCallID
 		} else {
 			for i, rt := range goSig.sig.Results {
-				retVals[i] = fn.AddValue(curBlk, lir.OpSelectN, rt, int64(i), "", goCallID)
+				retVals[i] = fn.AddValue(curBlk, lir.OpSelectN, rt, int64(goSig.resultFieldIndex(i)), "", goCallID)
 			}
 		}
 	}

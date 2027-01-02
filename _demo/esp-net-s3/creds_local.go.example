@@ -1,0 +1,11 @@
+//go:build creds_local
+
+package main
+
+var wifiSSID = "your-ssid"
+var wifiPass = "your-passphrase"
+
+// Optional for a board on a real LAN: the host running the local services
+// and the local SNTP server (IP or hostname reachable from the board).
+var peerHost = "192.168.1.101"
+var sntpHost = "192.168.1.101"

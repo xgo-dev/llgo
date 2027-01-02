@@ -39,5 +39,9 @@ func GetNewlibESP32CompileConfig(baseDir, target, mcpu string) compile.CompileCo
 	if strings.Contains(target, "riscv32") {
 		return getNewlibESP32ConfigRISCV(baseDir, target)
 	}
-	return getNewlibESP32ConfigXtensa(baseDir, target)
+	board := "esp32"
+	if mcpu == "esp32s3" {
+		board = "esp32s3"
+	}
+	return getNewlibESP32ConfigXtensaBoard(baseDir, target, board)
 }

@@ -414,6 +414,23 @@ func TestPlanLinkWindowsWasmEmbeddedArchive(t *testing.T) {
 	}
 	assertContainsAll(t, esp.Args, "--target=xtensa-esp32-elf", "-nostdlib", "-Wl,--gc-sections", "-Wl,--build-id=none")
 	assertContainsSeq(t, esp.Args, "-T", "esp32.ld")
+	assertContainsSeq(t, esp.Args, "-T", "esp32.ld")
+
+	espDriver, err := PlanLink(Config{
+		Target: &target.Spec{
+			GOOS: "none", GOARCH: "xtensa", Triple: "xtensa",
+			CPU: "esp32", Features: "+bool,+clamps", BuildTags: []string{"baremetal"},
+		},
+		Tools:  &toolchain.NativeToolchain{EspClang: "/opt/esp/bin/esp-clang"},
+		Output: "esp-driver.elf", LinkerScript: "esp32.ld", Inputs: []Input{{Path: "app.o"}},
+	})
+	if err != nil || espDriver.Tool != "/opt/esp/bin/esp-clang" {
+		t.Fatalf("PlanLink xtensa clang driver unexpected: tool=%q err=%v", espDriver.Tool, err)
+	}
+	assertContainsAll(t, espDriver.Args, "--target=xtensa-esp32-elf", "-mcpu=esp32", "-mllvm", "-mattr=+bool,+clamps")
+	if slices.Contains(espDriver.Args, "--target=xtensa") {
+		t.Fatalf("xtensa clang driver must not receive bare --target=xtensa: %v", espDriver.Args)
+	}
 
 	// BuildModeCArchive.
 	arPlan, err := PlanLink(Config{

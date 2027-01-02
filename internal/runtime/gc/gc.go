@@ -45,6 +45,11 @@ func (p Profile) Caps() GCModeCaps {
 			SupportsFinalizer: true,
 		}
 	case ProfileTiny:
+		// The bare-metal runtime executes the precise GC overlay for this
+		// profile, so its compiler contract must emit the same stack and
+		// package-global root metadata as precise mode. Without shadow roots
+		// the collector cannot see live locals or globals and sweeps their
+		// backing storage.
 		return GCModeCaps{
 			NeedsShadowRoots: true,
 			NeedsTypeBitmap:  true,

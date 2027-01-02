@@ -566,6 +566,7 @@ func (d *Driver) appendExeEntryAndTargetObjects(
 	baseCodegenCfg [32]byte,
 	backendOpts backend.Options,
 	artifactKind linker.InputKind,
+	libcFlags []string,
 	inputs *[]linker.Input,
 	inputDigests *[][32]byte,
 	pclnRefs *[]ArtifactRef,
@@ -588,5 +589,5 @@ func (d *Driver) appendExeEntryAndTargetObjects(
 			*pclnRefs = append(*pclnRefs, entryRef)
 		}
 	}
-	return d.appendTargetExtraObjects(ctx, diskCache, prepared.spec, nativeTC, cfg, effDbg, inputs, inputDigests)
+	return d.appendTargetExtraObjects(ctx, diskCache, prepared.spec, nativeTC, cfg, effDbg, libcFlags, inputs, inputDigests)
 }

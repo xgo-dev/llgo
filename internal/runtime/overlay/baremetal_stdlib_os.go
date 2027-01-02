@@ -328,6 +328,26 @@ func IsTimeout(err error) bool {
 	return ok && t.Timeout()
 }
 
+// ReadDir and Readlink are filepath.Walk/WalkDir and symlink helpers; a
+// bare-metal image has no filesystem tree.
+func ReadDir(name string) ([]DirEntry, error) {
+	return nil, &PathError{Op: "readdirent", Path: name, Err: syscall.ENOSYS}
+}
+
+func Readlink(name string) (string, error) {
+	return "", &PathError{Op: "readlink", Path: name, Err: syscall.ENOSYS}
+}
+
+// dirFS is the minimal fs.FS returned by DirFS so net/http's FileServer
+// compiles; every operation reports ENOSYS on bare metal.
+type dirFS string
+
+func (dir dirFS) Open(name string) (fs.File, error) {
+	return nil, &PathError{Op: "open", Path: name, Err: syscall.ENOSYS}
+}
+
+func DirFS(dir string) fs.FS { return dirFS(dir) }
+
 func Open(name string) (*File, error) {
 	return OpenFile(name, O_RDONLY, 0)
 }

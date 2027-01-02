@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -111,6 +112,7 @@ type Spec struct {
 	JLinkDevice        string
 	BinaryFormat       string
 	UF2FamilyID        string
+	FlashSize          int // ESP flash capacity in MiB; zero keeps the format default
 	DefaultStackSize   int64
 	AutomaticStackSize bool
 	FlashMethod        string
@@ -154,6 +156,9 @@ func (s *Spec) FormatDetail() string {
 	}
 	if s.BinaryFormat == "uf2" {
 		return s.UF2FamilyID
+	}
+	if s.FlashSize > 0 {
+		return strconv.Itoa(s.FlashSize)
 	}
 	return ""
 }
@@ -361,6 +366,7 @@ type JSONTargetSpec struct {
 	JLinkDevice        string    `json:"jlink-device,omitempty"`
 	BinaryFormat       string    `json:"binary-format,omitempty"`
 	UF2FamilyID        string    `json:"uf2-family-id,omitempty"`
+	FlashSize          int       `json:"flash-size,omitempty"`
 	DefaultStackSize   int64     `json:"default-stack-size,omitempty"`
 	AutomaticStackSize *FlexBool `json:"automatic-stack-size,omitempty"`
 	FlashMethod        string    `json:"flash-method,omitempty"`
@@ -504,6 +510,9 @@ func (j *JSONTargetSpec) ApplyTo(dst *Spec) {
 	}
 	if j.UF2FamilyID != "" {
 		dst.UF2FamilyID = j.UF2FamilyID
+	}
+	if j.FlashSize != 0 {
+		dst.FlashSize = j.FlashSize
 	}
 	if j.DefaultStackSize != 0 {
 		dst.DefaultStackSize = j.DefaultStackSize

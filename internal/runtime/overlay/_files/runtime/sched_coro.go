@@ -618,7 +618,7 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 				}
 				rtAdvanceCursor(gp, susp)
 				t.suspFrame = nil
-				gp.gcFrame = t.gcFrame
+				gp.gcFrame = nil
 				rtCommitParkedG(mp, gp)
 			} else {
 				gp.gcFrame = nil
@@ -681,7 +681,7 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 					break
 				}
 				rtAdvanceCursor(gp, af)
-				gp.gcFrame = t.gcFrame
+				gp.gcFrame = nil
 				rtCommitParkedG(mp, gp)
 				if chainMax > 1 && susp == nil && gp.gcFrame == nil {
 					goto doneChain

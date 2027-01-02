@@ -459,7 +459,7 @@ func rtStepG(gp *g) {
 			}
 			rtAdvanceCursor(gp, susp)
 			t.suspFrame = nil
-			gp.gcFrame = t.gcFrame
+			gp.gcFrame = nil
 			rtCommitParkedG(mp, gp)
 		} else {
 			gp.gcFrame = nil
@@ -511,7 +511,7 @@ func rtStepG(gp *g) {
 
 			// Hot path: af re-suspended cleanly in O(1).
 			rtAdvanceCursor(gp, af)
-			gp.gcFrame = t.gcFrame
+			gp.gcFrame = nil
 			rtCommitParkedG(mp, gp)
 			break
 		}
@@ -648,7 +648,7 @@ func rtStepSingleMSlow(mp *mState, allowBlock bool, done *uint32) bool {
 		if done != nil && rtAtomicLoadSeq32(done) != 0 {
 			return true
 		}
-		osSleepNs(delayNs)
+		osIdleWaitNs(delayNs)
 	}
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
 		rtInvokeTimersPollHook(osNanotime())
@@ -670,6 +670,12 @@ func rtStepSingleM(mp *mState, allowBlock bool, done *uint32) bool {
 		if (mp.schedPollTicks & 63) == 0 {
 			if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
 				rtInvokeTimersPollHook(osNanotime())
+			}
+			if done != nil && rtAtomicLoad32(done) != 0 {
+				// rtFindRunnableFast already dequeued gp; losing it here
+				// strands a runnable goroutine and can deadlock the waiter.
+				pRunqPut((*pState)(mp.p), gp, true)
+				return true
 			}
 			if rtPollWaiterCount() > 0 {
 				if ng := rtInvokeNetpollPollNonBlockHook(mp); ng != nil {

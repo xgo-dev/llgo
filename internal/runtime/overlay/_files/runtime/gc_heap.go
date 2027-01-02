@@ -12,17 +12,24 @@ import "unsafe"
 const (
 	gcNumSizeClasses = 24
 	gcMaxSmallSize   = 32768
-	gcSmallSpan16K   = 16384 // Classes 0..17 (8..4096 B), max 2048 slots
-	gcSmallSpan64K   = 65536 // Classes 18..23 (6144..32768 B), 2..10 slots
-	gcBitmapWords    = 32    // 32 * 64 = 2048 max slots per small span
+	gcSmallSpan4K    = 4096  // Bare-metal compact classes 0..13 (<=4 KiB slots)
+	gcSmallSpan16K   = 16384 // Native classes 0..2 and non-compact classes 0..17 (max 2048 slots)
+	gcSmallSpan64K   = 65536 // Native classes 3..17 and all targets' classes 18..23
 
-	gcPageCacheShift = 14 // 16 KiB page granularity (gcPageCacheSize in tables_*.go)
+	// Compact 4 KiB spans are used for the compact classes where a scan
+	// object fits after the inline tail heapBits are reserved; class 17
+	// (4096 B) falls back to 16 KiB for scan spans, while noscan class 17
+	// still uses a 4 KiB span.
+	gcIdleLargeBucketShift = 14 // 16 KiB granularity for large idle buckets
 
 	gcSpanSmall uint8 = 0
 	gcSpanLarge uint8 = 1
 
 	gcNativeIdle16KCap        = 1024     // Up to 16 MiB hard cap for 16 KiB span recycle pool on native OS
 	gcNativeIdle64KCap        = 256      // Up to 16 MiB hard cap for 64 KiB span recycle pool on native OS
+	gcBaremetalIdle4KCap      = 8        // 32 KiB hard cap; trimmed spans return to the bare-metal free list
+	gcBaremetalIdle16KCap     = 2        // 32 KiB hard cap
+	gcBaremetalIdle64KCap     = 1        // 64 KiB hard cap; warm budget trims it on aged cycles
 	gcNativeIdleLargeMaxSpan  = 1 << 20  // Recycle large spans up to 1 MiB (64 x 16 KiB page buckets)
 	gcIdleLargeBuckets        = 64       // 16 KiB .. 1024 KiB exact-size buckets (bitmask fits in uint64)
 	gcNativeIdleLargeMaxBytes = 64 << 20 // Hard cap on pooled idle large spans on native OS
@@ -114,8 +121,10 @@ var (
 	gcLargeAll [2]*gcSpan
 
 	// Empty small-span recycle lists (protected by gcHeapLock).
+	gcIdleSmall4K       *gcSpan
 	gcIdleSmall16K      *gcSpan
 	gcIdleSmall64K      *gcSpan
+	gcIdleSmall4KCount  uint32
 	gcIdleSmall16KCount uint32
 	gcIdleSmall64KCount uint32
 
@@ -125,12 +134,14 @@ var (
 	gcIdleLargeBytes uint64
 
 	// Unmanaged gcSpan header pool (static bootstrap + osAllocPages slabs).
-	gcSpanBoot     [32]gcSpan
+	// The bare-metal bootstrap covers 16 spans (64 KiB of 4 KiB span data) with
+	// compact 8-word bitmaps; native keeps a small 8-entry bootstrap.
+	gcSpanBoot     [gcSpanBootLen]gcSpan
 	gcSpanBootUsed uintptr
 	gcFreeSpanHdrs *gcSpan
 
 	// Unmanaged sorted span directory + O(1) direct-mapped page cache.
-	gcSpanIdxBoot [256]gcSpanRange
+	gcSpanIdxBoot [gcSpanIdxBootLen]gcSpanRange
 	gcSpanIdxPtr  *gcSpanRange
 	gcSpanIdxLen  uintptr
 	gcSpanIdxCap  uintptr
@@ -146,12 +157,19 @@ func gcIsNativeOS() bool {
 }
 
 //go:nosplit
-func gcSmallSpanBytes(cls int) uintptr {
+func gcSmallSpanBytes(cls int, ns uint8) uintptr {
 	if gcIsNativeOS() {
 		if cls <= 15 {
 			return gcSmallSpan16K
 		}
 		return gcSmallSpan64K
+	}
+	if cls <= gcCompactSmallSpanMaxClass && gcCompactSmallSpanBytes != 0 {
+		// Scan spans reserve their inline heapBits at the tail; class 17
+		// (4096 B) does not fit a 4 KiB span once that bitmap is subtracted.
+		if ns != 0 || gcClassSize(cls) <= gcCompactSmallSpanBytes-gcSmallHeapBitsBytes(gcCompactSmallSpanBytes) {
+			return gcCompactSmallSpanBytes
+		}
 	}
 	if cls <= 17 {
 		return gcSmallSpan16K
@@ -256,6 +274,12 @@ func gcEnsureSpanIdxRoom() (oldBuf unsafe.Pointer, oldBytes uintptr) {
 		gcSpanIdxPtr = (*gcSpanRange)(newBuf)
 		gcSpanIdxCap = newBytes / entrySz
 		gcSpanIdxOSB = newBytes
+		if uint64(oldBytes) <= gcOSHeapBytes {
+			gcOSHeapBytes -= uint64(oldBytes)
+		} else {
+			gcOSHeapBytes = 0
+		}
+		gcOSHeapBytes += uint64(newBytes)
 		return oldBuf, oldBytes
 	}
 }
@@ -451,12 +475,23 @@ func gcUnlinkSpan(head **gcSpan, sp *gcSpan) {
 
 // --- Bounded Idle Large-Span Pool (protected by gcHeapLock or STW) ---
 
+// gcShouldTrimIdleSpans reports whether GC sweep/maintenance should age and
+// trim idle spans. Native heaps have full OS reclaim; compact bare-metal heaps
+// have a coalescing page free list behind osFreePages, so trimming returns
+// pages for reuse by any later span size.
+//
+//go:nosplit
+//go:nosplit
+func gcShouldTrimIdleSpans() bool {
+	return gcIsNativeOS() || gcCompactSmallSpanBytes != 0
+}
+
 //go:nosplit
 func gcIdleLargeBucket(spanBytes uintptr) int {
 	if spanBytes <= gcMaxSmallSize || spanBytes > gcNativeIdleLargeMaxSpan || (spanBytes&(gcSmallSpan16K-1)) != 0 {
 		return -1
 	}
-	return int((spanBytes >> gcPageCacheShift) - 1)
+	return int((spanBytes >> gcIdleLargeBucketShift) - 1)
 }
 
 //go:nosplit
@@ -544,7 +579,7 @@ func gcTrimIdleLargeLocked(warmBudget, agedFloor uint64, scavOut *gcSpan, scavCo
 		kept, warmBudget, agedFloor, scavOut, scavCount = gcTrimIdlePoolLocked(&gcIdleLarge[b], warmBudget, agedFloor, scavOut, scavCount, now, ageNow)
 		if kept > 0 {
 			newMask |= uint64(1) << uint64(b)
-			keptBytes += uint64(kept) * (uint64(b+1) << gcPageCacheShift)
+			keptBytes += uint64(kept) * (uint64(b+1) << gcIdleLargeBucketShift)
 		}
 	}
 	gcIdleLargeMask = newMask
@@ -674,16 +709,18 @@ func gcAllocSpanHdrUnlockedRefill() *gcSpan {
 		if !ok || stride == 0 {
 			rtOOM()
 		}
+		slabBytes := gcSpanHdrSlabBytes
 		gcHeapLock.unlock()
-		raw := osAllocPages(gcSmallSpan16K)
+		raw := osAllocPages(slabBytes)
 		if raw == nil {
 			rtOOM()
 		}
 		gcHeapLock.lock()
-		count := gcSmallSpan16K / stride
+		count := slabBytes / stride
 		if count == 0 {
 			rtOOM()
 		}
+		gcOSHeapBytes += uint64(slabBytes)
 		for i := uintptr(1); i < count; i++ {
 			hdr := (*gcSpan)(unsafe.Add(raw, i*stride))
 			hdr.poolNext = gcFreeSpanHdrs

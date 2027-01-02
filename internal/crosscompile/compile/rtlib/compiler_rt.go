@@ -8,7 +8,56 @@ import (
 	"github.com/xgo-dev/llgo/internal/crosscompile/compile"
 )
 
-func platformSpecifiedFiles(builtinsDir, target string) []string {
+// EspAtomicRiscv32RelPath is the llgo-root-relative path of the vendored
+// __atomic_* fallback linked into every riscv32 compiler-rt archive.
+const EspAtomicRiscv32RelPath = "internal/crosscompile/rtlib/atomic_esp_rv32.c"
+
+// espAtomicRiscv32File is LLGo's vendored __atomic_* fallback for riscv32
+// targets (RV32IMC, no A extension). It ships with the llgo root, like
+// targets/*.ld, because it is repo source rather than part of the downloaded
+// compiler-rt tree.
+func espAtomicRiscv32File(llgoRoot string) string {
+	return filepath.Join(llgoRoot, filepath.FromSlash(EspAtomicRiscv32RelPath))
+}
+
+// div64File returns the vendored 64-bit integer division implementation for
+// targets with a 32-bit divider (riscv32 and xtensa). compiler-rt's
+// divdi3/udivdi3 builtins use a bit-serial shift/subtract loop; this file
+// uses the hardware 32-bit divider (with Knuth D for full-width divisors)
+// and exports the same weak libcall set.
+func div64File(llgoRoot string) string {
+	return filepath.Join(llgoRoot, filepath.FromSlash("internal/crosscompile/rtlib/divdi3_riscv32.c"))
+}
+
+// divExcludedBuiltins lists the compiler-rt members replaced by div64File.
+// Excluding them is required: lld resolves lazy archive members in link-line
+// order, and the builtins archive precedes the vendored weak symbols.
+var divExcludedBuiltins = map[string]bool{
+	"divdi3.c":     true,
+	"divmoddi4.c":  true,
+	"moddi3.c":     true,
+	"udivdi3.c":    true,
+	"udivmoddi4.c": true,
+	"umoddi3.c":    true,
+}
+
+// llgoDivFiles swaps the compiler-rt di-division builtins for div64File on
+// riscv32 and xtensa, which only have a 32-bit hardware divider.
+func llgoDivFiles(target string, files []string, llgoRoot string) []string {
+	if !strings.Contains(target, "riscv32") && target != "xtensa" {
+		return files
+	}
+	out := make([]string, 0, len(files)+1)
+	for _, f := range files {
+		if divExcludedBuiltins[filepath.Base(f)] {
+			continue
+		}
+		out = append(out, f)
+	}
+	return append(out, div64File(llgoRoot))
+}
+
+func platformSpecifiedFiles(builtinsDir, target, llgoRoot string) []string {
 	switch {
 	case strings.Contains(target, "riscv32"):
 		files := []string{
@@ -17,10 +66,12 @@ func platformSpecifiedFiles(builtinsDir, target string) []string {
 			filepath.Join(builtinsDir, "riscv", "save.S"),
 			filepath.Join(builtinsDir, "riscv", "restore.S"),
 		}
-		// Only add atomic.c for non-ESP targets (ESP doesn't support A extension)
-		if target != "riscv32-esp-elf" {
-			files = append(files, filepath.Join(builtinsDir, "atomic.c"))
-		}
+		// compiler-rt's atomic.c is excluded for all riscv32 targets: its
+		// spinlocks deadlock when an interrupt interrupts a holder. LLGo's
+		// vendored interrupt-masked implementation covers the libcall set
+		// instead; its symbols are weak so llgo's Go runtime wins when both
+		// link, and pure-C links keep a fallback.
+		files = append(files, espAtomicRiscv32File(llgoRoot))
 		return files
 	case strings.Contains(target, "riscv64"):
 		return []string{
@@ -99,9 +150,9 @@ func platformSpecifiedFiles(builtinsDir, target string) []string {
 	return nil
 }
 
-func withPlatformSpecifiedFiles(baseDir, target string, files []string) []string {
+func withPlatformSpecifiedFiles(baseDir, target, llgoRoot string, files []string) []string {
 	builtinsDir := filepath.Join(baseDir, "lib", "builtins")
-	return append(files, platformSpecifiedFiles(builtinsDir, target)...)
+	return append(files, platformSpecifiedFiles(builtinsDir, target, llgoRoot)...)
 }
 
 func GetCompilerRTConfig() compile.LibConfig {
@@ -115,12 +166,12 @@ func GetCompilerRTConfig() compile.LibConfig {
 	}
 }
 
-func GetCompilerRTCompileConfig(baseDir, target string) compile.CompileConfig {
+func GetCompilerRTCompileConfig(baseDir, target, llgoRoot string) compile.CompileConfig {
 	return compile.CompileConfig{
 		Groups: []compile.CompileGroup{
 			{
 				OutputFileName: fmt.Sprintf("libclang_builtins-%s.a", target),
-				Files: withPlatformSpecifiedFiles(baseDir, target, []string{
+				Files: llgoDivFiles(target, withPlatformSpecifiedFiles(baseDir, target, llgoRoot, []string{
 					filepath.Join(baseDir, "lib", "builtins", "absvdi2.c"),
 					filepath.Join(baseDir, "lib", "builtins", "absvsi2.c"),
 					filepath.Join(baseDir, "lib", "builtins", "absvti2.c"),
@@ -268,7 +319,7 @@ func GetCompilerRTCompileConfig(baseDir, target string) compile.CompileConfig {
 					filepath.Join(baseDir, "lib", "builtins", "trunctfdf2.c"),
 					filepath.Join(baseDir, "lib", "builtins", "trunctfhf2.c"),
 					filepath.Join(baseDir, "lib", "builtins", "trunctfsf2.c"),
-				}),
+				}), llgoRoot),
 				CFlags: []string{
 					"-DNDEBUG",
 					"-DVISIBILITY_HIDDEN",
