@@ -586,7 +586,7 @@ func (p *ProgramFacts) LiveDefinedFuncsForPkg(pkg *goir.Package, extraLive map[s
 			extraLive[sym] ||
 			fn.IsExported() || fn.WasmExportName() != "" ||
 			fn.IsWeak() ||
-			isInitFuncSym(pkgPath, sym) ||
+			(pf.ReachableInit && isInitFuncSym(pkgPath, sym)) ||
 			sym == "main.main" ||
 			keepMT {
 			enqueue(sym)
@@ -604,8 +604,9 @@ func (p *ProgramFacts) LiveDefinedFuncsForPkg(pkg *goir.Package, extraLive map[s
 				switch v.Op() {
 				case goir.OpCall, goir.OpFuncAddr, goir.OpMakeClosure, goir.OpGoSpawn, goir.OpDeferPush:
 					if sym := v.SymName(); sym != "" {
-						if (pkgPath == "reflect" || strings.HasPrefix(fn.Sym(), "reflect.")) && sym == "reflect.makeMethodValue" &&
-							v.Op() == goir.OpCall && p.HasFunc(sym) && !p.Func(sym).Reachable() {
+						if v.Op() == goir.OpCall && (p.IsPrunedInitHelperCall(pkgPath, sym) ||
+							((pkgPath == "reflect" || strings.HasPrefix(fn.Sym(), "reflect.")) && sym == "reflect.makeMethodValue" &&
+								p.HasFunc(sym) && !p.Func(sym).Reachable())) {
 							continue
 						}
 						if _, isDef := defined[sym]; isDef {

@@ -153,6 +153,9 @@ func (a *outlineAnalysis) lookupMaySuspend(sym string) bool {
 	if a.facts == nil {
 		return true
 	}
+	if a.facts.IsPrunedInitHelperCall(a.pkg.PkgPath(), sym) {
+		return false
+	}
 	return a.facts.Func(sym).MaySuspend()
 }
 

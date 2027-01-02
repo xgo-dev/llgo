@@ -185,6 +185,19 @@ func (cr *callResolution) buildFuncSlotResolution() funcSlotResolution {
 				}
 			}
 		}
+		for gSym, refs := range s.Reach.SymbolRefs {
+			if !a.symReachable[gSym] || !strings.Contains(gSym, ".$") {
+				continue
+			}
+			for _, ref := range refs {
+				if ref == gSym {
+					continue
+				}
+				if _, isFn := a.funcBySym[ref]; !isFn {
+					res.globalDisqualified[ref] = true
+				}
+			}
+		}
 	}
 
 	// 2. Propagate funcWritesStructField backward along DirectCalls to a fixed

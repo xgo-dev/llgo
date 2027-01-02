@@ -167,7 +167,9 @@ func (s *parametricEffectSolver) initSeeds(loopsNoSusp []bool) {
 		}
 
 		for _, c := range fs.DirectCalls {
-			if c == "" || isPureStdIntrinsic(c) || goir.IsNoReturnTrapSym(c) || a.shouldDeferMakeMethodVal(rec.pkgPath, fs.Sym, c) {
+			if c == "" || isPureStdIntrinsic(c) || goir.IsNoReturnTrapSym(c) ||
+				a.shouldDeferMakeMethodVal(rec.pkgPath, fs.Sym, c) ||
+				a.isPrunedPureInitCall(rec.pkgPath, fs.Sym, c) {
 				continue
 			}
 			if _, ok := cr.funcID[c]; !ok && !isArchSIMDIntrinsic(c) {

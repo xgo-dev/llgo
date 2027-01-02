@@ -281,6 +281,9 @@ func (ac *analyzeCtx) symMayPanic(sym string) bool {
 		return true
 	}
 	if ac.facts != nil {
+		if ac.facts.IsPrunedInitHelperCall(ac.pkg.PkgPath(), sym) {
+			return false
+		}
 		if ac.opts.SpecFacts != nil {
 			if ff, ok := ac.opts.SpecFacts[sym]; ok && ff.Reachable() {
 				return ff.MayPanic()
@@ -339,6 +342,9 @@ func (ac *analyzeCtx) symMayRecover(sym string) bool {
 		return true
 	}
 	if ac.facts != nil {
+		if ac.facts.IsPrunedInitHelperCall(ac.pkg.PkgPath(), sym) {
+			return false
+		}
 		if ff := ac.facts.Func(sym); ff.Reachable() {
 			return ff.MayRecover()
 		}
@@ -365,6 +371,9 @@ func (ac *analyzeCtx) symMaySuspend(sym string) bool {
 		return df.MaySuspend
 	}
 	if ac.facts != nil {
+		if ac.facts.IsPrunedInitHelperCall(ac.pkg.PkgPath(), sym) {
+			return false
+		}
 		return ac.facts.Func(sym).MaySuspend()
 	}
 	if rtcontract.HasAttr(sym, rtcontract.AttrNoSafepoint) || rtcontract.HasAttr(sym, rtcontract.AttrNoPanic) {

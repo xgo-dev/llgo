@@ -239,7 +239,9 @@ func verifyCallEscapeSink(
 	switch v.Op() {
 	case goir.OpCall:
 		calleeSym := v.SymName()
-		if calleeSym == "internal/abi.NoEscape" || facts.IsPrunedReflectCall(pkg.PkgPath(), calleeSym) {
+		if calleeSym == "internal/abi.NoEscape" ||
+			facts.IsPrunedReflectCall(pkg.PkgPath(), calleeSym) ||
+			facts.IsPrunedInitHelperCall(pkg.PkgPath(), calleeSym) {
 			return nil
 		}
 		callee := pkg.Func(calleeSym)
@@ -531,7 +533,8 @@ func verifyFuncReadOnlyMask(
 					}
 
 				case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect:
-					if v.Op() == goir.OpCall && facts.IsPrunedReflectCall(pkg.PkgPath(), v.SymName()) {
+					if v.Op() == goir.OpCall && (facts.IsPrunedReflectCall(pkg.PkgPath(), v.SymName()) ||
+						facts.IsPrunedInitHelperCall(pkg.PkgPath(), v.SymName())) {
 						continue
 					}
 					if v.Op() == goir.OpCall && v.SymName() == "internal/abi.NoEscape" && v.NumArgs() == 1 {
@@ -638,7 +641,9 @@ func verifyFuncReadOnlyMask(
 				}
 			case goir.OpCall:
 				calleeSym := v.SymName()
-				if calleeSym == "internal/abi.NoEscape" || facts.IsPrunedReflectCall(pkg.PkgPath(), calleeSym) {
+				if calleeSym == "internal/abi.NoEscape" ||
+					facts.IsPrunedReflectCall(pkg.PkgPath(), calleeSym) ||
+					facts.IsPrunedInitHelperCall(pkg.PkgPath(), calleeSym) {
 					continue
 				}
 				es := lookupFuncFacts(pkg, facts, specFacts, calleeSym).Escape()

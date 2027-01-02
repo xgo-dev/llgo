@@ -374,7 +374,8 @@ func ValueMaySuspend(
 			sym == "runtime.dstackTop" || sym == "runtime.dstackUnwindTo" ||
 			sym == "runtime.dstackPopOnRecover" ||
 			isPureStdIntrinsic(sym) || isArchSIMDIntrinsic(sym) ||
-			goir.IsNoReturnTrapSym(sym) {
+			goir.IsNoReturnTrapSym(sym) ||
+			facts.IsPrunedInitHelperCall(pkgPath, sym) {
 			return false
 		}
 		if facts != nil && !facts.IsSharedStdPkg(pkgPath) && !facts.caps.PluginHostOpenWorld {

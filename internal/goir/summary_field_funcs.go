@@ -502,7 +502,7 @@ func analyzePkgStructFieldFuncs(
 		openList := sortedKeys(pkgOpenFields)
 		targetIdx := -1
 		for i := range raw.Funcs {
-			if isPkgInitSym(pkgPath, raw.Funcs[i].Sym) {
+			if isPkgInitSym(pkgPath, raw.Funcs[i].Sym) && !isPureInitHelperSym(pkgPath, raw.Funcs[i].Sym) {
 				targetIdx = i
 				break
 			}

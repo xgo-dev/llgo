@@ -370,26 +370,31 @@ func ZeroElideStruct(z float64) struct{ A, B, C float64 } {
 		t.Fatalf("AfterSideEffect must remain runtime-initialized after impure init, got relocs=%+v", gAfter.RelocsCopy())
 	}
 
-	// 4. Both map[string]*Table literals must share ONE $mapinit helper and pkg.init must have 0 OpMapAssign.
+	// 4. Both map[string]*Table literals must share ONE $mapinit helper and init helpers must have 0 OpMapAssign.
 	initFn := pkg.Func("example.com/littables.init")
 	if !initFn.Valid() {
 		t.Fatal("missing pkg.init")
 	}
 	mapInitCalls := 0
-	for bi := range initFn.NumBlocks() {
-		b := initFn.BlockAt(bi)
-		for vi := range b.NumValues() {
-			v := b.Value(vi)
-			if v.Op() == goir.OpMapAssign {
-				t.Fatalf("expected static map literals to avoid inline OpMapAssign in pkg.init:\n%s", initFn.String())
-			}
-			if v.Op() == goir.OpCall && strings.Contains(v.SymName(), ".$mapinit.") {
-				mapInitCalls++
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if fn.Sym() != "example.com/littables.init" && !strings.HasPrefix(fn.Sym(), "example.com/littables.init$v") {
+			continue
+		}
+		for bi := range fn.NumBlocks() {
+			for vi := range fn.BlockAt(bi).NumValues() {
+				v := fn.BlockAt(bi).Value(vi)
+				if v.Op() == goir.OpMapAssign {
+					t.Fatalf("expected static map literals to avoid inline OpMapAssign in %s:\n%s", fn.Sym(), fn.String())
+				}
+				if v.Op() == goir.OpCall && strings.Contains(v.SymName(), ".$mapinit.") {
+					mapInitCalls++
+				}
 			}
 		}
 	}
 	if mapInitCalls != 3 {
-		t.Fatalf("expected 3 calls to $mapinit helpers in pkg.init, got %d:\n%s", mapInitCalls, initFn.String())
+		t.Fatalf("expected 3 calls to $mapinit helpers across pkg.init helpers, got %d:\n%s", mapInitCalls, initFn.String())
 	}
 	helperCount := 0
 	for fi := range pkg.NumFuncs() {

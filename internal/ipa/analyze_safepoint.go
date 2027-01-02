@@ -459,6 +459,9 @@ func (s *safepointSolver) initSeeds() {
 				continue
 			}
 			if _, ok := cr.funcID[c]; !ok {
+				if a.isPrunedPureInitCall(rec.pkgPath, fs.Sym, c) {
+					continue
+				}
 				if a.shouldDeferMakeMethodVal(rec.pkgPath, fs.Sym, c) {
 					s.addBase(uid, spBitPanic, "pruned reflect trap", c, "")
 				} else if isArchSIMDIntrinsic(c) {

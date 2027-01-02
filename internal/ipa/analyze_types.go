@@ -18,6 +18,7 @@ func (a *analyzeState) isOpenIfaceWorld() bool {
 }
 
 func (a *analyzeState) markConservativeMissingReach(dynamicIfaceMethod bool) {
+	wasMissing := a.anyMissingReach
 	a.anyMissingReach = true
 	a.pf.caps.UsesReflect = true
 	a.pf.caps.UsesDynamicIfaceAssert = true
@@ -29,6 +30,9 @@ func (a *analyzeState) markConservativeMissingReach(dynamicIfaceMethod bool) {
 	a.activateAllMethodTables()
 	a.maybeEscalateOpenAllMT()
 	a.wakeDeferredMakeMethodVal()
+	if !wasMissing {
+		a.markAllReachableInitStmtsLive()
+	}
 }
 
 func (a *analyzeState) isClosedLiveMT() bool {

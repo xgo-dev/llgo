@@ -51,10 +51,13 @@ type ReachUses struct {
 
 // InitStmtSummary describes one initializer in canonical source order.
 // Pure means that skipping it preserves observable effects if its outputs
-// are unused. Defines and Refs use qualified symbol identities.
+// are unused. InitFuncSym names the outlined 0-arg helper (<pkg>.init$v<idx>)
+// for a pure dynamic single-var initializer. Defines and Refs use qualified
+// symbol identities.
 type InitStmtSummary struct {
 	ReachUses
 	Pure          bool
+	InitFuncSym   string
 	Defines, Refs []string
 }
 

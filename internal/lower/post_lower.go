@@ -187,8 +187,30 @@ func hugeLoopFreeOptAttr(pkg *goir.Package, fn goir.Func) lir.FuncAttr {
 	return lir.AttrNoInline | lir.AttrOptNone | lir.AttrCold
 }
 
+func isLowerPureVarInitSym(pkgPath, sym string) bool {
+	if pkgPath == "" {
+		return false
+	}
+	rest, ok := strings.CutPrefix(sym, pkgPath+".init$v")
+	if !ok || len(rest) == 0 {
+		return false
+	}
+	for i := range len(rest) {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isPkgVarInitFuncSym(pkgPath, sym string) bool {
+	return sym == pkgPath+".init" ||
+		strings.HasPrefix(sym, pkgPath+".init$p") ||
+		isLowerPureVarInitSym(pkgPath, sym)
+}
+
 func isLowerInitSym(pkgPath, sym string) bool {
-	if sym == pkgPath+".init" {
+	if sym == pkgPath+".init" || isLowerPureVarInitSym(pkgPath, sym) {
 		return true
 	}
 	if rest, ok := strings.CutPrefix(sym, pkgPath+".init"); ok && len(rest) > 0 {

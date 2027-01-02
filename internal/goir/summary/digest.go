@@ -401,7 +401,7 @@ func (s *RawSummary) Digest() [32]byte {
 		cmpEdge:     cmpParamCallEdge,
 		writeEdge:   writeOneParamCallEdge,
 	}
-	h.Write([]byte("llgo-goir-raw-summary-v24\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v25\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -449,6 +449,7 @@ func (s *RawSummary) Digest() [32]byte {
 			st := &r.InitStmts[i]
 			writeReachUses(st.ReachUses)
 			writeBool(st.Pure)
+			writeStr(st.InitFuncSym)
 			writeStrSet(st.Defines)
 			writeStrSet(st.Refs)
 		}
