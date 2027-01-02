@@ -130,6 +130,15 @@ func TestESPS31StackBudgetForNestedCallbacks(t *testing.T) {
 	if !strings.Contains(string(body), "PROVIDE(STACK_SIZE = 16K);") {
 		t.Errorf("esp32s31-flash.app.elf.ld does not provide STACK_SIZE = 16K")
 	}
+	for _, name := range []string{"esp32s31-flash.json", "esp32s31-f-flash.json"} {
+		meta, err := os.ReadFile(filepath.Join("..", "targets", name))
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		if !strings.Contains(string(meta), "\"default-stack-size\": 16384,") {
+			t.Errorf("%s default-stack-size does not match the 16K stack", name)
+		}
+	}
 }
 
 // S31 radio targets keep the full 144 KiB OSAL/coex arena and use 16K stack.
