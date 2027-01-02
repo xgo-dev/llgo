@@ -232,6 +232,11 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 		}
 		newPhi := e.fb.AddPhi(blk, e.fn.Value(phi.origVal).TypeID(), args...)
 		e.absGoIR[phi.id] = newPhi
+		if e.origDefMap != nil {
+			if origV := e.fn.Value(phi.origVal); origV.Op() == goir.OpPhi && origV.BlockID() == n.origB {
+				e.origDefMap[phi.origVal] = newPhi
+			}
+		}
 	}
 
 	var segSaveVals map[ssa.ValueID]ssa.ValueID
@@ -309,6 +314,9 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 			}
 		} else {
 			e.bindLocal(nid, vid, newID)
+			if e.origDefMap != nil {
+				e.origDefMap[vid] = newID
+			}
 			if e.saveBuf != nil && e.plan.isSaveBufVal(vid) {
 				segSaveVals[vid] = newID
 				if endSiteProjs[vid] {

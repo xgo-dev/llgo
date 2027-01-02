@@ -272,7 +272,7 @@ func (e *emitter) mdTypeForDebugType(dtID lir.DebugTypeID) int {
 		return id
 
 	case lir.DebugTypePointer:
-		if dt.Elem == 0 {
+		if dt.Elem == 0 && dt.Name == "" {
 			id := e.mdVoidPtrType()
 			ds.debugTypeMD[dtID] = id
 			return id
@@ -288,9 +288,13 @@ func (e *emitter) mdTypeForDebugType(dtID lir.DebugTypeID) int {
 		if ptrBits == 0 {
 			ptrBits = e.rt.addrSize * 8
 		}
+		namePart := ""
+		if dt.Name != "" {
+			namePart = fmt.Sprintf(`name: "%s", `, escapeLLVMString(dt.Name))
+		}
 		ds.mdNodes[id] = fmt.Sprintf(
-			"!DIDerivedType(tag: DW_TAG_pointer_type, baseType: %s, size: %d)",
-			baseStr, ptrBits,
+			"!DIDerivedType(tag: DW_TAG_pointer_type, %sbaseType: %s, size: %d)",
+			namePart, baseStr, ptrBits,
 		)
 		return id
 
@@ -604,6 +608,25 @@ func (e *emitter) emitDebugTrailer() {
 	ds := e.dbg
 	if ds == nil {
 		return
+	}
+
+	if !e.lineTableOnly && len(ds.info.Types) > 0 {
+		retained := make([]string, 0, len(ds.info.Types))
+		seen := make(map[int]bool, len(ds.info.Types))
+		for i := range ds.info.Types {
+			dtID := lir.DebugTypeID(i + 1)
+			if mdID := e.mdTypeForDebugType(dtID); mdID > 0 && !seen[mdID] {
+				seen[mdID] = true
+				retained = append(retained, "!"+strconv.Itoa(mdID))
+			}
+		}
+		if len(retained) > 0 {
+			retainedListID := ds.addMD("!{" + strings.Join(retained, ", ") + "}")
+			cu := ds.mdNodes[ds.cuID]
+			if strings.HasSuffix(cu, ")") {
+				ds.mdNodes[ds.cuID] = cu[:len(cu)-1] + fmt.Sprintf(", retainedTypes: !%d)", retainedListID)
+			}
+		}
 	}
 
 	if len(ds.globalExprMD) > 0 {

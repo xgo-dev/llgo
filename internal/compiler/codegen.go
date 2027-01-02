@@ -285,7 +285,7 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 	opts := opt.Options{
 		Target:            o.Target,
 		Cache:             ssaCache,
-		DisableInline:     o.DisableInline || o.DisableOpt,
+		DisableInline:     o.DisableInline || o.DisableOpt || (o.FastO0 && o.DebugInfo && !o.LineTablesOnly && o.PGO == nil),
 		DisableMemProfile: o.DisableMemProfile,
 		OptimizeSize:      o.OptimizeSize,
 		FastO0:            o.FastO0,
