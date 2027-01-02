@@ -624,3 +624,99 @@ func TestSizeOptRefusesMultiCallerWBAndCallBloat(t *testing.T) {
 		})
 	}
 }
+
+func TestSizeOptPreservesEscapeEnablingHelpersAndConstructors(t *testing.T) {
+	buildPkg := func() (*goir.Package, *ipa.ProgramFacts) {
+		pkg := goir.NewPackage("example.com/szesc", 8, 8)
+		i64 := pkg.AddBasicType(goir.TypeInt64)
+		ptrI64 := pkg.AddPointerType(i64)
+		boolT := pkg.AddBasicType(goir.TypeBool)
+		sinkSig := pkg.AddFuncType([]goir.TypeID{i64}, nil, directive.CallConvGo, false)
+		initSig := pkg.AddFuncType([]goir.TypeID{ptrI64}, nil, directive.CallConvGo, false)
+		ctorSig := pkg.AddFuncType(nil, []goir.TypeID{ptrI64}, directive.CallConvGo, false)
+		ptrHelperSig := pkg.AddFuncType([]goir.TypeID{ptrI64, boolT}, nil, directive.CallConvGo, false)
+		callerSig := pkg.AddFuncType([]goir.TypeID{ptrI64, boolT}, []goir.TypeID{ptrI64}, directive.CallConvGo, false)
+
+		fbSink := pkg.NewFuncBuilder("example.com/szesc.extSink", sinkSig)
+		fbSink.SetPolicy(goir.PolicyNoInline)
+		fbSink.NewBlock().Set(goir.Ret())
+		pkg.AddFunc(fbSink)
+		symSink := pkg.AddSymbol("example.com/szesc.extSink")
+
+		fbInit := pkg.NewFuncBuilder("example.com/szesc.initObj", initSig)
+		fbInit.SetPolicy(goir.PolicyNoInline)
+		fbInit.NewBlock().Set(goir.Ret())
+		pkg.AddFunc(fbInit)
+		symInit := pkg.AddSymbol("example.com/szesc.initObj")
+
+		// 1. Multi-caller exported new(T) constructor (OpHeapAlloc + 1 call):
+		//    inlines under -Os (escape promotion), refused under -Oz.
+		fbCtor := pkg.NewFuncBuilder("example.com/szesc.NewObj", ctorSig)
+		bc := fbCtor.NewBlock()
+		ptr, mem1 := bc.AddMemOp(goir.OpHeapAlloc, fbCtor.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+		_, _ = bc.AddCall(mem1.ID(), symInit, nil, ptr[0].ID())
+		bc.Set(goir.Ret(ptr[0].ID()))
+		pkg.AddFunc(fbCtor)
+
+		// 2. Multi-caller private pointer-param helper with 1 guarded call
+		//    (like reflect.contentEscapes): inlines under -Os, refused under -Oz.
+		fbPtr := pkg.NewFuncBuilder("example.com/szesc.guardEscape", ptrHelperSig)
+		bp0, bp1, bp2 := fbPtr.NewBlock(), fbPtr.NewBlock(), fbPtr.NewBlock()
+		bp0.Set(goir.If(fbPtr.Param(1), bp1.BlockID(), bp2.BlockID()))
+		ld, memLd := bp1.AddMemOp(goir.OpLoad, fbPtr.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fbPtr.Param(0))
+		_, _ = bp1.AddCall(memLd.ID(), symSink, nil, ld[0].ID())
+		bp1.Set(goir.Ret())
+		bp2.Set(goir.Ret())
+		pkg.AddFunc(fbPtr)
+
+		symCtor := pkg.AddSymbol("example.com/szesc.NewObj")
+		symPtr := pkg.AddSymbol("example.com/szesc.guardEscape")
+
+		for _, name := range []string{"example.com/szesc.CallerA", "example.com/szesc.CallerB"} {
+			fb := pkg.NewFuncBuilder(name, callerSig)
+			b := fb.NewBlock()
+			_, m1 := b.AddCall(fb.InitMem(), symPtr, nil, fb.Param(0), fb.Param(1))
+			res, _ := b.AddCall(m1.ID(), symCtor, []goir.TypeID{ptrI64})
+			b.Set(goir.Ret(res[0].ID()))
+			pkg.AddFunc(fb)
+		}
+
+		pkg.Freeze()
+		sum := goir.ComputeSummary(pkg)
+		return pkg, ipa.NewFactsFromSummaries([]*goir.RawSummary{sum}, [32]byte{23})
+	}
+	hasCallTo := func(ir, sym string) bool {
+		for _, line := range strings.Split(ir, "\n") {
+			if strings.Contains(line, "Call ") && strings.Contains(line, sym) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// -Os: inlines both NewObj and guardEscape to preserve zero-alloc escape analysis.
+	pkgOs, factsOs := buildPkg()
+	workOs := pkgOs.Derive()
+	if err := inline.Run(workOs, factsOs, inline.Options{OptimizeSize: true}); err != nil {
+		t.Fatalf("inline.Run(-Os): %v", err)
+	}
+	irOs := workOs.Func("example.com/szesc.CallerA").String()
+	for _, sym := range []string{"NewObj", "guardEscape"} {
+		if hasCallTo(irOs, sym) {
+			t.Fatalf("-Os expected %s inlined into CallerA:\n%s", sym, irOs)
+		}
+	}
+
+	// -Oz: stays tighter and keeps both out-of-line across multiple callers.
+	pkgOz, factsOz := buildPkg()
+	workOz := pkgOz.Derive()
+	if err := inline.Run(workOz, factsOz, inline.Options{OptimizeSize: true, MinSize: true}); err != nil {
+		t.Fatalf("inline.Run(-Oz): %v", err)
+	}
+	irOz := workOz.Func("example.com/szesc.CallerA").String()
+	for _, sym := range []string{"NewObj", "guardEscape"} {
+		if !hasCallTo(irOz, sym) {
+			t.Fatalf("-Oz must NOT inline %s into CallerA:\n%s", sym, irOz)
+		}
+	}
+}
