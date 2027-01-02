@@ -709,13 +709,18 @@ func gcRescanOverflow() {
 //go:nosplit
 //go:nowritebarrierrec
 func gcDrainMarkStack() {
+	useFast := !gcCheckmarkEnabled && rtAtomicLoadRelaxed32(&gcConcMarkingFlag) == 0
 	for {
-		for {
-			sp, slot, ok := gcMarkPop()
-			if !ok {
-				break
+		if useFast {
+			gcDrainMarkStackFast()
+		} else {
+			for {
+				sp, slot, ok := gcMarkPop()
+				if !ok {
+					break
+				}
+				gcScanObjectSlot(sp, slot)
 			}
-			gcScanObjectSlot(sp, slot)
 		}
 		if gcDrainStackObjects() {
 			continue

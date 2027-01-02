@@ -75,14 +75,17 @@ var schedStructBudgets64 = []schedStructBudget{
 		align:      8,
 		multipleOf: 128,
 		requiredOffsets: map[string]int64{
-			"id":        0,
-			"runqHead":  128,
-			"runqTail":  256,
-			"runq":      384,
-			"coroDelta": 2432,
-			"gFreeCnt":  2452,
-			"gFreeHead": 2456,
-			"timers":    2560,
+			"id":                0,
+			"m":                 8, // Isolated on cache line 0 (>= 120B from runqHead, >= 248B from runqTail/runnext).
+			"runqHead":          128,
+			"runqTail":          256,
+			"runnext":           280,
+			"runnextSliceStart": 296,
+			"runq":              384,
+			"coroDelta":         2432,
+			"gFreeCnt":          2452,
+			"gFreeHead":         2456,
+			"timers":            2560,
 		},
 	},
 	{
@@ -124,6 +127,15 @@ var schedStructBudgets64 = []schedStructBudget{
 		shortName: "semaWaiter",
 		maxSize:   32,
 		align:     8,
+	},
+	{
+		goirName:  "runtime.rtGFreeBatchPoolState",
+		shortName: "rtGFreeBatchPoolState",
+		maxSize:   1800, // 128B leading pad + 64 * 24B batches + 4B len + 124B tail pad.
+		align:     8,
+		requiredOffsets: map[string]int64{
+			"batches": 128,
+		},
 	},
 }
 

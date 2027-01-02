@@ -99,7 +99,7 @@ func gcSweepOneSmallUnlocked(sp *gcSpan) (uint16, bool) {
 		rtAtomicStore64(&sp.markBits[w], 0)
 		for dead != 0 {
 			bit := gcTrailingZeros64(dead)
-			dead &^= uint64(1) << uint64(bit)
+			dead &= dead - 1
 			slotIdx := (uint16(w) << 6) + bit
 			if sp.noscan == 0 {
 				memclrNoHeapPointers(unsafe.Add(sp.base, uintptr(slotIdx)*sp.elemSize), sp.elemSize)

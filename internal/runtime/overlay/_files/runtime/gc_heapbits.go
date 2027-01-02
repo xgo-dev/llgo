@@ -125,8 +125,10 @@ func gcHeapBitsUpdateRange(hb *uint64, startWord, count uintptr, set bool) {
 		wp := gcHeapBitsWord(hb, w)
 		old := rtAtomicLoadRelaxed64(wp)
 		if set {
-			rtAtomicStoreRelaxed64(wp, old|mask)
-		} else {
+			if (old & mask) != mask {
+				rtAtomicStoreRelaxed64(wp, old|mask)
+			}
+		} else if (old & mask) != 0 {
 			rtAtomicStoreRelaxed64(wp, old&^mask)
 		}
 		s += take
@@ -576,6 +578,21 @@ func gcScanSpanObject(mp *mState, sp *gcSpan, slot uint32, concurrent bool, mark
 		slotWords := elemSize >> uint(gcPtrShift)
 		wIdx := startWord >> 6
 		bitOff := uint(startWord & 63)
+		if slotWords <= 64 {
+			bits := rtAtomicLoadRelaxed64(gcHeapBitsWord(sp.heapBits, wIdx)) >> bitOff
+			if uintptr(bitOff)+slotWords > 64 {
+				bits |= rtAtomicLoadRelaxed64(gcHeapBitsWord(sp.heapBits, wIdx+1)) << (64 - bitOff)
+			}
+			if slotWords < 64 {
+				bits &= (uint64(1) << uint(slotWords)) - 1
+			}
+			for bits != 0 {
+				b := uintptr(gcTrailingZeros64(bits))
+				bits &= bits - 1
+				gcScanPtrWord(mp, unsafe.Add(base, b<<uint(gcPtrShift)), concurrent, markedOut)
+			}
+			return elemSize
+		}
 		rem := slotWords
 		objWord := uintptr(0)
 		for rem > 0 {
@@ -589,7 +606,7 @@ func gcScanSpanObject(mp *mState, sp *gcSpan, slot uint32, concurrent bool, mark
 			}
 			for bits != 0 {
 				b := uintptr(gcTrailingZeros64(bits))
-				bits &^= uint64(1) << uint(b)
+				bits &= bits - 1
 				gcScanPtrWord(mp, unsafe.Add(base, (objWord+b)<<uint(gcPtrShift)), concurrent, markedOut)
 			}
 			objWord += take

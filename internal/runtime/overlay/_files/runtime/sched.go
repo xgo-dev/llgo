@@ -226,7 +226,6 @@ const (
 	rtMaxInlineSpawnDepth = 8
 	pGFreeCap             = 64
 	pGFreeChunk           = 32
-	rtSchedFreeGCap       = 256
 	rtSchedFreeGGCKeep    = 64
 	rtPFreeGGCKeep        = 32
 	goidBatchSize         = 64

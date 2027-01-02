@@ -207,7 +207,7 @@ func pRunqPut(pp *pState, gp *g, next bool) bool {
 		dsimOnGReady(gp)
 	}
 	if next {
-		rtAtomicStore32(&pp.runnextGen, pp.runnextGen+1)
+		rtAtomicStoreRelaxed32(&pp.runnextGen, pp.runnextGen+1)
 		old := (*g)(rtAtomicXchgPtr(&pp.runnext, unsafe.Pointer(gp)))
 		if old == nil {
 			h := rtAtomicLoad32(&pp.runqHead)
@@ -463,16 +463,27 @@ func pRunqDrainToGlobal(pp *pState) {
 //go:nosplit
 //go:nowritebarrierrec
 func pRunqSteal(dst, victim *pState, stealRunNext bool) *g {
+	return pRunqStealMin(dst, victim, 1, stealRunNext)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func pRunqStealMin(dst, victim *pState, minLen uint32, stealRunNext bool) *g {
 	if victim == nil || dst == nil || dst == victim {
 		return nil
+	}
+	if minLen < 1 {
+		minLen = 1
 	}
 	for {
 		h := rtAtomicLoad32(&victim.runqHead)
 		t := rtAtomicLoad32(&victim.runqTail)
-		n := t - h
-		n = n - n/2
-		if n == 0 {
-			if stealRunNext {
+		qlen := t - h
+		if qlen > rtLocalQSize {
+			continue
+		}
+		if qlen < minLen {
+			if qlen == 0 && stealRunNext {
 				if rn := rtAtomicLoadPtr(&victim.runnext); rn != nil {
 					if rtAtomicCasPtr(&victim.runnext, rn, nil) {
 						rtAtomicStore32(&victim.directHandoffs, 0)
@@ -488,9 +499,7 @@ func pRunqSteal(dst, victim *pState, stealRunNext bool) *g {
 			}
 			return nil
 		}
-		if n > rtLocalQSize/2 {
-			continue
-		}
+		n := qlen - qlen/2
 		dstTail := dst.runqTail
 		dstHead := rtAtomicLoad32(&dst.runqHead)
 		if dstTail-dstHead+n > rtLocalQSize {
@@ -517,19 +526,17 @@ func pRunqSteal(dst, victim *pState, stealRunNext bool) *g {
 
 //go:nosplit
 func rtStealWork(mp *mState, stealRunNext bool) *g {
-	var seenP int32 = -1
-	var seenG unsafe.Pointer
-	var seenGen uint32
-	return rtStealWorkHysteresis(mp, stealRunNext, &seenP, &seenG, &seenGen)
+	return rtStealWorkHysteresis(mp, 1, stealRunNext, nil, nil, nil)
 }
 
-// rtStealWorkHysteresis steals immediately from any active victim's ring buffer
-// or idle/in-C/non-handoff runnext using rtActivePMask. When a busy victim is
-// in direct-handoff mode (directHandoffs > 0), runnext is only stolen if the
-// exact same (seenG, seenGen) pair sat unconsumed until forceHysteresis is true.
+// rtStealWorkHysteresis steals from active victims' ring buffers or idle/in-C/
+// non-handoff runnext using rtActivePMask. For running victims, minBatch sets
+// the minimum ring length required before stealing (idle/in-C victims always
+// steal with minBatch=1), allowing burst producers to batch steals cleanly
+// without cache-line ping-pong while spin probes relax minBatch down to 1.
 //
 //go:nosplit
-func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG *unsafe.Pointer, seenGen *uint32) *g {
+func rtStealWorkHysteresis(mp *mState, minBatch uint32, forceHysteresis bool, seenP *int32, seenG *unsafe.Pointer, seenGen *uint32) *g {
 	pp := (*pState)(mp.p)
 	if pp == nil {
 		return nil
@@ -552,32 +559,58 @@ func rtStealWorkHysteresis(mp *mState, forceHysteresis bool, seenP *int32, seenG
 			continue
 		}
 		victim := &rtAllP[idx]
-		vm := (*mState)(rtAtomicLoadPtr(&victim.m))
-		victimIdle := (runMask&(uint64(1)<<uint32(idx))) == 0 || vm == nil ||
-			int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&vm.cState)))) != mCStateGo
-		stealRN := victimIdle || (forceHysteresis && rtAtomicLoadRelaxed32(&victim.directHandoffs) == 0)
-		if gp := pRunqSteal(pp, victim, stealRN); gp != nil {
+		victimIdle := (runMask & (uint64(1) << uint32(idx))) == 0
+		needLen := minBatch
+		if victimIdle || needLen < 1 {
+			needLen = 1
+		}
+		// Try stealing from victim's ring buffer first without touching victim.m
+		// or victim.runnext unless the ring has fewer than needLen entries.
+		if gp := pRunqStealMin(pp, victim, needLen, false); gp != nil {
 			if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
 				rtAtomicStore32(&pp.directHandoffs, 0)
 			}
 			return gp
 		}
-		if *seenG == nil {
+		if !victimIdle {
+			vm := (*mState)(rtAtomicLoadPtr(&victim.m))
+			victimIdle = vm == nil || int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&vm.cState)))) != mCStateGo
+			if victimIdle && needLen > 1 {
+				if gp := pRunqStealMin(pp, victim, 1, false); gp != nil {
+					if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+						rtAtomicStore32(&pp.directHandoffs, 0)
+					}
+					return gp
+				}
+			}
+		}
+		stealRN := victimIdle || (forceHysteresis && rtAtomicLoadRelaxed32(&victim.directHandoffs) == 0)
+		if stealRN {
+			if rn := rtAtomicLoadPtr(&victim.runnext); rn != nil {
+				if rtAtomicCasPtr(&victim.runnext, rn, nil) {
+					rtAtomicStore32(&victim.directHandoffs, 0)
+					if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
+						rtAtomicStore32(&pp.directHandoffs, 0)
+					}
+					if rtSchedStatsOn {
+						rtSchedStatIncRunqSteal()
+					}
+					if rtDSimOn {
+						dsimOnSteal(pp, victim, (*g)(rn))
+					}
+					return (*g)(rn)
+				}
+			}
+		} else if seenG != nil && *seenG == nil {
 			if rn := rtAtomicLoadPtr(&victim.runnext); rn != nil {
 				gen := rtAtomicLoad32(&victim.runnextGen)
-				if rtAtomicLoadRelaxed32(&victim.directHandoffs) == 0 {
-					if forceHysteresis && rtAtomicCasPtr(&victim.runnext, rn, nil) {
-						rtAtomicStore32(&victim.directHandoffs, 0)
-						return (*g)(rn)
-					}
-				}
 				*seenP = idx
 				*seenG = rn
 				*seenGen = gen
 			}
 		}
 	}
-	if !forceHysteresis || *seenG == nil || *seenP < 0 || *seenP >= rtMaxP {
+	if !forceHysteresis || seenG == nil || *seenG == nil || *seenP < 0 || *seenP >= rtMaxP {
 		return nil
 	}
 	victim := &rtAllP[*seenP]
@@ -636,6 +669,11 @@ func rtFindRunnableLocal(mp *mState) *g {
 
 //go:nosplit
 func rtFindRunnableWorker(mp *mState, pollSys, stealRunNext bool) *g {
+	return rtFindRunnableWorkerBatch(mp, pollSys, stealRunNext, 1)
+}
+
+//go:nosplit
+func rtFindRunnableWorkerBatch(mp *mState, pollSys, stealRunNext bool, minBatch uint32) *g {
 	pp := (*pState)(mp.p)
 	if pp == nil {
 		return nil
@@ -662,7 +700,10 @@ func rtFindRunnableWorker(mp *mState, pollSys, stealRunNext bool) *g {
 			}
 		}
 	}
-	if gp := rtStealWork(mp, stealRunNext); gp != nil {
+	if stealRunNext || minBatch < 1 {
+		minBatch = 1
+	}
+	if gp := rtStealWorkHysteresis(mp, minBatch, stealRunNext, nil, nil, nil); gp != nil {
 		return gp
 	}
 	return globRunqPop(pp, rtLocalQSize/2)

@@ -6,7 +6,24 @@ import "unsafe"
 
 // Per-P G freelist, allG tracking, G root scanning, sudog pool, chan helpers.
 
-const rtAllGBootCap = 256
+const (
+	rtAllGBootCap        = 256
+	rtSchedFreeGSpillCap = 1024 // Higher burst pool cap between GCs; rtTrimGPoolSTW still trims to rtSchedFreeGGCKeep
+	rtGFreeBatchCap      = 64   // Pre-linked batch stack for O(1) rtGPoolLock spill/refill (rooted by rtAllG)
+)
+
+type rtGFreeBatch struct {
+	head uintptr
+	tail uintptr
+	n    uint32
+}
+
+type rtGFreeBatchPoolState struct {
+	_pad0   [128]byte
+	batches [rtGFreeBatchCap]rtGFreeBatch
+	length  uint32
+	_pad1   [124]byte
+}
 
 var (
 	rtAllGBoot        [rtAllGBootCap]*g
@@ -16,6 +33,7 @@ var (
 	rtAllGOSBytes     uintptr
 	rtAllGDetachedPtr unsafe.Pointer
 	rtAllGDetachedOSB uintptr
+	rtGFreeBatchPool  rtGFreeBatchPoolState
 )
 
 //go:nosplit
@@ -127,6 +145,28 @@ func rtTrimGPoolSTW() {
 			rtUnregisterGLocked(gp)
 		}
 	}
+	for rtGFreeBatchPool.length > 0 && rtSched.freeGCnt > rtSchedFreeGGCKeep {
+		rtGFreeBatchPool.length--
+		b := rtGFreeBatchPool.batches[rtGFreeBatchPool.length]
+		rtGFreeBatchPool.batches[rtGFreeBatchPool.length] = rtGFreeBatch{}
+		head := (*g)(unsafe.Pointer(b.head))
+		tail := (*g)(unsafe.Pointer(b.tail))
+		if rtSched.freeGCnt >= rtSchedFreeGGCKeep+b.n {
+			for cur := head; cur != nil; {
+				next := cur.schedNext
+				cur.schedNext = nil
+				rtUnregisterGLocked(cur)
+				cur = next
+			}
+			rtSched.freeGCnt -= b.n
+		} else {
+			if tail != nil {
+				tail.schedNext = rtSched.freeG
+				rtSched.freeG = head
+			}
+			break
+		}
+	}
 	for rtSched.freeGCnt > rtSchedFreeGGCKeep && rtSched.freeG != nil {
 		gp := rtSched.freeG
 		rtSched.freeG = gp.schedNext
@@ -204,20 +244,67 @@ func rtNextGoid(mp *mState) uint64 {
 func rtAllocGSlow(mp *mState, pp *pState) *g {
 	if rtAtomicLoadRelaxed32(&rtSched.freeGCnt) != 0 {
 		rtGPoolLock.lock()
+		if pp != nil && pp.gFreeHead == nil && rtGFreeBatchPool.length > 0 {
+			rtGFreeBatchPool.length--
+			b := rtGFreeBatchPool.batches[rtGFreeBatchPool.length]
+			rtGFreeBatchPool.batches[rtGFreeBatchPool.length] = rtGFreeBatch{}
+			rtAtomicStoreRelaxed32(&rtSched.freeGCnt, rtSched.freeGCnt-b.n)
+			rtGPoolLock.unlock()
+			gp := (*g)(unsafe.Pointer(b.head))
+			pp.gFreeHead = gp.schedNext
+			pp.gFreeCnt = b.n - 1
+			gp.schedNext = nil
+			gp.goid = rtNextGoid(mp)
+			return gp
+		}
 		if gp := rtSched.freeG; gp != nil {
 			rtSched.freeG = gp.schedNext
 			gp.schedNext = nil
 			rtAtomicStoreRelaxed32(&rtSched.freeGCnt, rtSched.freeGCnt-1)
 			if pp != nil {
-				for i := 1; i < pGFreeChunk && rtSched.freeG != nil && pp.gFreeCnt < pGFreeCap; i++ {
+				var pulled uint32
+				for pulled < pGFreeChunk-1 && rtSched.freeG != nil && pp.gFreeCnt < pGFreeCap {
 					g2 := rtSched.freeG
 					rtSched.freeG = g2.schedNext
-					rtAtomicStoreRelaxed32(&rtSched.freeGCnt, rtSched.freeGCnt-1)
 					g2.schedNext = pp.gFreeHead
 					pp.gFreeHead = g2
 					pp.gFreeCnt++
+					pulled++
+				}
+				if pulled > 0 {
+					rtAtomicStoreRelaxed32(&rtSched.freeGCnt, rtSched.freeGCnt-pulled)
 				}
 			}
+			rtGPoolLock.unlock()
+			gp.goid = rtNextGoid(mp)
+			return gp
+		}
+		if rtGFreeBatchPool.length > 0 {
+			rtGFreeBatchPool.length--
+			b := rtGFreeBatchPool.batches[rtGFreeBatchPool.length]
+			rtGFreeBatchPool.batches[rtGFreeBatchPool.length] = rtGFreeBatch{}
+			head := (*g)(unsafe.Pointer(b.head))
+			tail := (*g)(unsafe.Pointer(b.tail))
+			if pp != nil && pp.gFreeCnt+b.n <= pGFreeCap+1 {
+				rtAtomicStoreRelaxed32(&rtSched.freeGCnt, rtSched.freeGCnt-b.n)
+				rtGPoolLock.unlock()
+				gp := head
+				if b.n > 1 {
+					tail.schedNext = pp.gFreeHead
+					pp.gFreeHead = gp.schedNext
+					pp.gFreeCnt += b.n - 1
+				}
+				gp.schedNext = nil
+				gp.goid = rtNextGoid(mp)
+				return gp
+			}
+			gp := head
+			if b.n > 1 && gp.schedNext != nil && tail != nil {
+				tail.schedNext = rtSched.freeG
+				rtSched.freeG = gp.schedNext
+			}
+			gp.schedNext = nil
+			rtAtomicStoreRelaxed32(&rtSched.freeGCnt, rtSched.freeGCnt-1)
 			rtGPoolLock.unlock()
 			gp.goid = rtNextGoid(mp)
 			return gp
@@ -307,7 +394,18 @@ func rtFreeGSpillChunk(head, tail *g, n uint32) {
 		return
 	}
 	rtGPoolLock.lock()
-	if rtSched.freeGCnt < rtSchedFreeGCap {
+	if rtSched.freeGCnt < rtSchedFreeGSpillCap {
+		if n > 1 && rtGFreeBatchPool.length < rtGFreeBatchCap {
+			rtGFreeBatchPool.batches[rtGFreeBatchPool.length] = rtGFreeBatch{
+				head: uintptr(unsafe.Pointer(head)),
+				tail: uintptr(unsafe.Pointer(tail)),
+				n:    n,
+			}
+			rtGFreeBatchPool.length++
+			rtAtomicStoreRelaxed32(&rtSched.freeGCnt, rtSched.freeGCnt+n)
+			rtGPoolLock.unlock()
+			return
+		}
 		tail.schedNext = rtSched.freeG
 		rtSched.freeG = head
 		rtAtomicStoreRelaxed32(&rtSched.freeGCnt, rtSched.freeGCnt+n)
@@ -336,8 +434,17 @@ func rtFreeGOnP(pp *pState, gp *g) {
 	}
 	gp.gcFrame, gp.coro.rootFrame, gp.coro.activeFrame, gp.m = nil, nil, nil, nil
 	gp.fn, gp.profLabels = nil, nil
-	rtDStackReleaseAll(gp)
-	rtClearGAllocMeta(gp)
+	a := (*rtGAlloc)(unsafe.Pointer(gp))
+	if !gp.isCoro {
+		if a.coroOwner != nil {
+			rtDStackReleaseAll(gp)
+		}
+	} else if a.creatorPC != 0 {
+		rtDStackReleaseAll(gp)
+	}
+	a.creatorPC = 0
+	a.creatorGoid = 0
+	a.coroOwner = nil
 	rtAtomicStoreRelaxed32(&gp.parkState, gParkNone)
 	rtAtomicStoreRelaxed32(&gp.lockedParked, 0)
 	rtAtomicStoreRelaxed32(&gp.mParkFutex, 0)

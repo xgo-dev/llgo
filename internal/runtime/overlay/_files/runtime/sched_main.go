@@ -436,17 +436,6 @@ func rtNotifyMainIfAllIdle() {
 	}
 }
 
-//go:nosplit
-func rtMaxSpinningMs(np int32) uint32 {
-	if np <= 1 {
-		return 0
-	}
-	if np == 2 {
-		return 1
-	}
-	return 2
-}
-
 // rtFinishMainG finalizes rtSched.mainG on normal return or runtime.Goexit().
 //
 //go:nosplit
