@@ -60,8 +60,7 @@ expected output starts with `init ok backend= bluedroid`, `bonds at-init = N`,
 `SUBSCRIBED handle= 42 cccd= 1`, `notify sent`, `DISCONNECT`, and
 `bonds disconnect = N`. The S31 central uses the same `central` program and
 the same target; its pairing/bond count comes from the Bluedroid bond store
-(NVS). The 144 KiB OSAL SRAM arena is tight at the 16 KiB vendor task stack
-floor: a central scan can fail with `[sram] btdm alloc FAIL 12`. A 12 KiB
-floor frees 16 KiB and lets both central GATT client and peripheral pairing
-run without arena allocation failures, but it changes classic BT/A2DP stack
-headroom and is kept as a separate decision from this demo.
+(NVS). The Bluedroid vendor tasks use role-sized stacks: the host tasks
+(`BTC_TASK`, `BTU_TASK`) keep 16 KiB for SSP/auth, while the controller tasks
+(`btdm`, `hciT`) use 12 KiB, freeing 8 KiB of the 144 KiB OSAL SRAM arena for
+BLE scan/GATT allocations. Both directions run without `btdm alloc FAIL`.
