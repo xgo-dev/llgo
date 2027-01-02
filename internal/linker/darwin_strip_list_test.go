@@ -99,8 +99,10 @@ func TestPlanDarwinNonGlobalStripList(t *testing.T) {
 			t.Fatalf("darwinNonGlobalStripList must not strip %q", forbidden)
 		}
 	}
-	if !strings.Contains(darwinNonGlobalStripList, "_$lc$*\n") {
-		t.Fatalf("darwinNonGlobalStripList missing _$lc$* pattern")
+	for _, want := range []string{"_$lc$*\n", "_$lcp$*\n"} {
+		if !strings.Contains(darwinNonGlobalStripList, want) {
+			t.Fatalf("darwinNonGlobalStripList missing %q pattern", strings.TrimSpace(want))
+		}
 	}
 }
 

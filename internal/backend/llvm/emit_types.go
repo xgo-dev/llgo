@@ -237,15 +237,6 @@ func (e *emitter) formatParamAttrs(p lir.ParamSpec) string {
 	return strings.Join(parts, " ")
 }
 
-// funcNeedsLineTableNoOutline reports whether fn must carry LLVM's nooutline
-// attribute under -Os/-Oz to preserve exact DWARF line-table attribution.
-// On AArch64, LLVM's MachineOutliner outlines repeated call/trap sequences
-// into synthetic _OUTLINED_FUNCTION_N stubs with an empty DebugLoc, causing
-// .debug_line to inherit the preceding statement's source line (corrupting
-// runtime.Caller, Callers, MemProfile, pprof, and panic tracebacks). Any
-// function containing a stack-visible call or synchronously trapping op
-// (matching valueNeedsLineTableDebugLoc), or lacking a normal return,
-// requires nooutline; pure leaf functions remain eligible for outlining.
 func isDarwinArm64Target(spec *target.Spec, rt resolvedTarget) bool {
 	if spec == nil || !spec.IsDarwin() {
 		return false
@@ -387,19 +378,31 @@ func funcNeedsHardNoOutline(fn *lir.Func, asyncUnwind, disableShrinkWrap bool) b
 	return false
 }
 
-func (e *emitter) funcUsesOutlineLocAnchors(fn *lir.Func, hasFuncDbg bool) bool {
-	if !hasFuncDbg || !e.lineTableOnly || fn == nil {
-		return false
+func (e *emitter) initFuncOutlinePolicy(fs *funcState) {
+	if fs == nil || fs.dbg == nil || !e.lineTableOnly || fs.fn == nil {
+		return
 	}
 	if e.opts.OptLevel != backend.OptOs && e.opts.OptLevel != backend.OptOz {
-		return false
+		return
 	}
-	if !supportsMachineOutlinerTarget(e.rt) || isWrapperSkipSymForOutline(fn.Spec.Sym) {
-		return false
+	if !supportsMachineOutlinerTarget(e.rt) || isWrapperSkipSymForOutline(fs.fn.Spec.Sym) {
+		return
 	}
-	return !funcNeedsHardNoOutline(fn, e.opts.AsyncUnwind, e.opts.DisableShrinkWrap)
+	fs.hardNoOutline = funcNeedsHardNoOutline(fs.fn, e.opts.AsyncUnwind, e.opts.DisableShrinkWrap)
+	fs.outlineLocAnchors = !fs.hardNoOutline
 }
 
+// funcNeedsLineTableNoOutline reports whether fn must carry LLVM's nooutline
+// attribute under -Os/-Oz when zero-byte .loc anchors are inactive (e.g. full
+// DWARF debug builds or targets outside supportsMachineOutlinerTarget). On
+// outliner-capable targets (AArch64 and x86_64 Mach-O/ELF), LLVM's
+// MachineOutliner outlines repeated call/trap sequences into synthetic
+// _OUTLINED_FUNCTION_N stubs with an empty DebugLoc, causing .debug_line to
+// inherit the preceding statement's source line (corrupting runtime.Caller,
+// Callers, MemProfile, pprof, and panic tracebacks). Any function containing a
+// stack-visible call or synchronously trapping op (matching
+// valueNeedsLineTableDebugLoc), or lacking a normal return, requires
+// nooutline; pure leaf functions remain eligible for outlining.
 func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind, disableShrinkWrap bool) bool {
 	if fn == nil {
 		return false
@@ -425,7 +428,7 @@ func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind, disableShrinkWrap bo
 	return !hasRet
 }
 
-func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Func, hasFuncDbg bool) (int, error) {
+func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fs *funcState) (int, error) {
 	var attrs []string
 	optNone := spec.HasAttr(lir.AttrOptNone)
 	if optNone || spec.HasAttr(lir.AttrNoInline) {
@@ -503,8 +506,11 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 		attrs = append(attrs, `"frame-pointer"="all"`)
 	} else if spec.HasAttr(lir.AttrPreserveFPNonLeaf) || (isDef && isDarwinArm64Target(e.opts.Target, e.rt)) {
 		// Darwin ARM64 compact unwind requires x29 frame setup on every
-		// non-leaf function that saves x29/x30; omitting it forces a 60-byte
-		// DWARF __eh_frame FDE fallback while saving 0 instructions on leaves.
+		// non-leaf function that saves x29/x30; forcing non-leaf across all
+		// Darwin ARM64 definitions (including helpers like rtti.eq.* or
+		// cold-trap leaves whose lowering cleared AttrPreserveFPNonLeaf)
+		// avoids 60-byte DWARF __eh_frame FDE fallbacks while keeping zero
+		// frame-setup overhead on true leaves.
 		attrs = append(attrs, `"frame-pointer"="non-leaf"`)
 	}
 	if spec.HasAttr(lir.AttrStackRealign) {
@@ -513,21 +519,22 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 	if spec.HasAttr(lir.AttrNoTailCalls) {
 		attrs = append(attrs, `"disable-tail-calls"="true"`)
 	}
-	if isDef && hasFuncDbg {
+	if isDef && fs != nil && fs.dbg != nil {
 		// Prevent LLVM's MachineOutliner from breaking -O0/-O1/-O2/-O3 or full
-		// -g debug frames; under -Os/-Oz lineTableOnly on outliner targets,
-		// zero-byte .loc anchors protect stack-visible calls and inlined ranges
-		// so only async-faulting frames and inlined invokes require nooutline.
+		// debug frames; under -Os/-Oz lineTableOnly on outliner targets
+		// (AArch64 and x86_64 Mach-O/ELF), zero-byte .loc anchors protect
+		// stack-visible calls and inlined ranges so only AttrUWTableAsync
+		// frames, SetPanicOnFault frames with potentially-faulting ops,
+		// explicit trap intrinsics, and inlined invokes require nooutline.
 		// Upstream LLVM 23 promoted nooutline to an unquoted enum attribute;
 		// LLVM <= 22 and Apple Clang require the quoted string attribute.
 		var needNoOutline bool
 		if e.opts.OptLevel != backend.OptOs && e.opts.OptLevel != backend.OptOz {
 			needNoOutline = true
 		} else if e.lineTableOnly && supportsMachineOutlinerTarget(e.rt) {
-			needNoOutline = !isWrapperSkipSymForOutline(fn.Spec.Sym) &&
-				funcNeedsHardNoOutline(fn, e.opts.AsyncUnwind, e.opts.DisableShrinkWrap)
+			needNoOutline = fs.hardNoOutline
 		} else {
-			needNoOutline = funcNeedsLineTableNoOutline(fn, e.opts.AsyncUnwind, e.opts.DisableShrinkWrap)
+			needNoOutline = funcNeedsLineTableNoOutline(fs.fn, e.opts.AsyncUnwind, e.opts.DisableShrinkWrap)
 		}
 		if needNoOutline {
 			if e.compat.enumNoOutline {

@@ -36,7 +36,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	}
 
 	if !isDef {
-		attrID, err := e.internFuncAttrGroup(&fn.Spec, false, nil, false)
+		attrID, err := e.internFuncAttrGroup(&fn.Spec, false, nil)
 		if err != nil {
 			return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
 		}
@@ -79,7 +79,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	if err != nil {
 		return err
 	}
-	fs.outlineLocAnchors = e.funcUsesOutlineLocAnchors(fn, fs.dbg != nil)
+	e.initFuncOutlinePolicy(fs)
 	defSpec := fn.Spec
 	if fs.hasEH {
 		// Functions using invoke/landingpad must not simultaneously carry nounwind.
@@ -89,7 +89,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		// mark every non-EH definition (including reflectdata thunks) nounwind.
 		defSpec.Attr |= lir.AttrNoUnwind
 	}
-	attrID, err := e.internFuncAttrGroup(&defSpec, true, fn, fs.dbg != nil)
+	attrID, err := e.internFuncAttrGroup(&defSpec, true, fs)
 	if err != nil {
 		return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
 	}
@@ -386,7 +386,7 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 
 	// 3. Emit remaining instructions in block order.
 	terminated := false
-	lastAnchorLoc := -1
+	lastInstLoc := -1
 	for vi := 0; vi < nBVals; vi++ {
 		vid := fn.BlockValueID(bid, vi)
 		op := fn.ValOp(vid)
@@ -410,9 +410,8 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 		}
 		anchorCall := fs.outlineLocAnchors && locID >= 0 && curVal.Op != lir.OpInlineAsm &&
 			valueNeedsLineTableDebugLoc(&curVal, false)
-		if anchorCall && (curVal.InlSite > 0 || locID != lastAnchorLoc) {
+		if anchorCall && locID != lastInstLoc {
 			e.emitOutlineLocAnchor(locID)
-			lastAnchorLoc = locID
 		}
 		var term bool
 		err := e.emitWithDbgLoc(locID, func() error {
@@ -423,8 +422,13 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 			term, ierr = e.emitInst(fs, &curVal)
 			return ierr
 		})
+		lastInstLoc = locID
 		if err == nil && anchorCall && curVal.InlSite > 0 && !term && curVal.Flags&FlagMustTail == 0 {
-			e.emitOutlineLocAnchor(locID)
+			// Skip the trailing inlined-range anchor when the next instruction is
+			// a BlockRet terminator so sibling/tail-call optimization stays intact.
+			if fn.BlockKind(bid) != lir.BlockRet || fs.hasLaterEmittedVal(bid, vi) {
+				e.emitOutlineLocAnchor(locID)
+			}
 		}
 		if restore != nil {
 			restore()
@@ -468,7 +472,7 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 			}
 			restore = e.reloadHomedParamArgs(fs, argIDs, termLoc)
 		}
-		if fs.outlineLocAnchors && termLoc >= 0 && termLoc != lastAnchorLoc {
+		if fs.outlineLocAnchors && termLoc >= 0 && termLoc != lastInstLoc {
 			e.emitOutlineLocAnchor(termLoc)
 		}
 		err := e.emitWithDbgLoc(termLoc, func() error {

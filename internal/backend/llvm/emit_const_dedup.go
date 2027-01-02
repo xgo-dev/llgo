@@ -97,11 +97,13 @@ func (e *emitter) prepareConstDedup() {
 	if e.opts.OptLevel != backend.OptOs && e.opts.OptLevel != backend.OptOz {
 		return
 	}
-	// On Mach-O with full DWARF debug info (-g), promoting private literals to
-	// linkonce_odr hidden globals causes ld64 to emit per-symbol STABS debug-map
-	// entries in __LINKEDIT. Restrict Mach-O -g to intra-module private
-	// deduplication of duplicate literals, and use cross-module linkonce_odr
-	// deduplication for -w/-s builds and all ELF/COFF targets.
+	// On Mach-O when DWARF debug info is enabled (e.opts.DebugInfo, the default
+	// on hosted Darwin builds unless stripped with -ldflags=-w), promoting
+	// private literals to linkonce_odr hidden globals causes ld64 to emit
+	// per-symbol STABS debug-map entries in __LINKEDIT. Restrict Mach-O
+	// debug-info builds to intra-module private deduplication ($lcp$) of
+	// duplicate literals, and use cross-module linkonce_odr deduplication
+	// ($lc$) when debug info is omitted or on ELF/COFF targets.
 	privateOnly := e.rt.isMachO && e.opts.DebugInfo
 	type cand struct {
 		idx      int

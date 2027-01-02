@@ -311,8 +311,8 @@ func TestEmitFramePointerNonLeafSelectiveNoOutlineAndLineTableInlStrip(t *testin
 		t.Fatalf("NormalLeaf must not emit .loc anchors:\n%s", leafIR)
 	}
 	inlIR := ExtractFuncIR(irLT, "example.com/osir.WithInlCall")
-	if n := strings.Count(inlIR, "asm sideeffect"); n < 2 {
-		t.Fatalf("WithInlCall must emit before+after .loc anchors around inlined call, got %d:\n%s", n, inlIR)
+	if n := strings.Count(inlIR, "asm sideeffect"); n != 1 {
+		t.Fatalf("WithInlCall (inlined call directly before ret) must emit 1 pre-call .loc anchor without blocking tail-call position, got %d:\n%s", n, inlIR)
 	}
 	panicIR := ExtractFuncIR(irLT, "example.com/osir.DirectPanic")
 	if !strings.Contains(panicIR, "asm sideeffect") {

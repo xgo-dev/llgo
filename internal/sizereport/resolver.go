@@ -166,6 +166,8 @@ func moduleNameFromSymbol(raw string) string {
 	switch {
 	case strings.HasPrefix(trimmed, "$lp$"), strings.HasPrefix(trimmed, "$ls$"):
 		return "(pcln)"
+	case strings.HasPrefix(trimmed, "$lc$"), strings.HasPrefix(trimmed, "$lcp$"):
+		return "(rodata)"
 	case strings.HasPrefix(trimmed, "rtti."), strings.HasPrefix(trimmed, "itab."):
 		return "(rtti)"
 	case strings.HasPrefix(trimmed, "GCC_except_table"):

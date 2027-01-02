@@ -47,6 +47,7 @@ type funcState struct {
 	lpadRawName       map[int]string
 	hoistedAllocas    []lir.ValueID
 	hasEH             bool
+	hardNoOutline     bool
 	outlineLocAnchors bool
 	personality       string
 	unnamed           bool
@@ -66,6 +67,19 @@ func (fs *funcState) isHoistedAllocaVal(id lir.ValueID) bool {
 
 func (fs *funcState) isInvokeCtrlVal(id lir.ValueID) bool {
 	return fs.valKind[int(id)]&vfInvokeCtrl != 0
+}
+
+func (fs *funcState) hasLaterEmittedVal(bid lir.BlockID, afterVI int) bool {
+	fn := fs.fn
+	nBVals := fn.BlockNumValues(bid)
+	for j := afterVI + 1; j < nBVals; j++ {
+		vid := fn.BlockValueID(bid, j)
+		if fn.ValOp(vid) == lir.OpPhi || fs.isSkipEmitVal(vid) || fs.isHoistedAllocaVal(vid) || fs.isInvokeCtrlVal(vid) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func (fs *funcState) setCABIValExpr(id lir.ValueID, expr string) {

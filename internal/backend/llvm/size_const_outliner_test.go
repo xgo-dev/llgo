@@ -486,3 +486,173 @@ func TestLineTableOnlyInlinableGlueCallPassesLLVMVerifier(t *testing.T) {
 		t.Fatalf("example.com/dbgver.Caller lost line 23 in extracted PCLN: %+v", recs)
 	}
 }
+
+func TestOutlineLocAnchorsInterveningLocAndInlinedCalls(t *testing.T) {
+	darwinSpec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgu := lir.NewCGU("example.com/anchor", 8)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	fMain := cgu.InternSrcFile("/work/main.go")
+	fHelp := cgu.InternSrcFile("/work/help.go")
+
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/anchor.sink",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+	})
+	cgu.AddFunc(lir.FuncSpec{
+		Sym:     "runtime.ehPersonality",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Results: []lir.TypeID{i64T}},
+	})
+
+	// 1. call@L1 -> unanchored inst@L2 (OpInlineAsm) -> call@L1 must emit a
+	//    fresh .loc barrier before the second call@L1 (regression for tracking
+	//    lastInstLoc rather than lastAnchorLoc).
+	fnInter := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/anchor.InterveningLoc",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+	})
+	bInter := fnInter.NewBlock()
+	ix := bInter.AddValue(lir.OpParam, i64T, 0, "x")
+	ic1 := bInter.AddValue(lir.OpCall, i64T, 0, "example.com/anchor.sink", ix.ID)
+	ic1.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 11})
+	iasm := bInter.AddValue(lir.OpInlineAsm, voidT, 0, "nop\x00")
+	iasm.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 12})
+	ic3 := bInter.AddValue(lir.OpCall, i64T, 0, "example.com/anchor.sink", ic1.ID)
+	ic3.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 11})
+	bInter.Set(lir.BlockRet, []lir.ValueID{ic3.ID}, nil)
+
+	// 2. call@L1 -> unanchored inst@L2 (OpInlineAsm) -> invoke@L1 must emit a
+	//    fresh .loc barrier before the invoke terminator.
+	fnInv := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/anchor.InterveningInvoke",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+	})
+	bInv0ID := fnInv.AddBlock()
+	bInvNormID := fnInv.AddBlock()
+	bInvUnwID := fnInv.AddBlock()
+	bInv0 := fnInv.Block(bInv0ID)
+	bInvNorm := fnInv.Block(bInvNormID)
+	bInvUnw := fnInv.Block(bInvUnwID)
+	vx := bInv0.AddValue(lir.OpParam, i64T, 0, "x")
+	vc1 := bInv0.AddValue(lir.OpCall, i64T, 0, "example.com/anchor.sink", vx.ID)
+	vc1.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 21})
+	vasm := bInv0.AddValue(lir.OpInlineAsm, voidT, 0, "nop\x00")
+	vasm.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 22})
+	vc3 := bInv0.AddValue(lir.OpCall, i64T, 0, "example.com/anchor.sink", vc1.ID)
+	vc3.SetLoc(lir.SrcLoc{FileIdx: fMain, Line: 21})
+	bInv0.Set(lir.BlockInvoke, []lir.ValueID{vc3.ID}, []lir.BlockID{bInvNormID, bInvUnwID})
+	bInvNorm.Set(lir.BlockRet, []lir.ValueID{vc3.ID}, nil)
+	lp := bInvUnw.AddValue(lir.OpLandingPad, ptrT, 0, "runtime.ehPersonality")
+	_ = bInvUnw.AddValue(lir.OpResume, voidT, 0, "", lp.ID)
+	bInvUnw.Set(lir.BlockUnreachable, nil, nil)
+
+	// 3. Consecutive inlined calls at the same locID before non-ret work must reuse
+	//    the post-call anchor of the first call as the pre-call barrier of the second
+	//    (3 total anchors, not 4).
+	fnConsecInl := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/anchor.ConsecInlined",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+	})
+	bConsec := fnConsecInl.NewBlock()
+	cx := bConsec.AddValue(lir.OpParam, i64T, 0, "x")
+	cc1 := bConsec.AddValue(lir.OpCall, i64T, 0, "example.com/anchor.sink", cx.ID)
+	cc1.SetLoc(lir.SrcLoc{FileIdx: fHelp, Line: 5})
+	cc1.SetInlSite(1)
+	cc2 := bConsec.AddValue(lir.OpCall, i64T, 0, "example.com/anchor.sink", cc1.ID)
+	cc2.SetLoc(lir.SrcLoc{FileIdx: fHelp, Line: 5})
+	cc2.SetInlSite(1)
+	csum := bConsec.AddValue(lir.OpIAdd, i64T, 0, "", cc1.ID, cc2.ID)
+	bConsec.Set(lir.BlockRet, []lir.ValueID{csum.ID}, nil)
+
+	// 4. Tail-positioned inlined call directly before BlockRet skips post-call anchor
+	//    so tail-call optimization is not blocked.
+	fnTailInl := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/anchor.TailInlined",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+	})
+	bTail := fnTailInl.NewBlock()
+	tx := bTail.AddValue(lir.OpParam, i64T, 0, "x")
+	tc := bTail.AddValue(lir.OpCall, i64T, 0, "example.com/anchor.sink", tx.ID)
+	tc.SetLoc(lir.SrcLoc{FileIdx: fHelp, Line: 8})
+	tc.SetInlSite(1)
+	bTail.Set(lir.BlockRet, []lir.ValueID{tc.ID}, nil)
+
+	cgu.Debug = &lir.DebugInfo{
+		Producer: "LLGo", UnitName: cgu.ID, Triple: darwinSpec.Triple,
+		GOOS: "darwin", GOARCH: "arm64", AddrSize: 8, DWARFVersion: 4,
+		Files: []string{"/work/main.go", "/work/help.go"},
+		Subprograms: []lir.DebugSubprogram{
+			{Sym: "example.com/anchor.InterveningLoc", Name: "example.com/anchor.InterveningLoc", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 10}, Line: 10},
+			{Sym: "example.com/anchor.InterveningInvoke", Name: "example.com/anchor.InterveningInvoke", IsDefined: true, Loc: lir.SrcLoc{FileIdx: fMain, Line: 20}, Line: 20},
+			{
+				Sym: "example.com/anchor.ConsecInlined", Name: "example.com/anchor.ConsecInlined", IsDefined: true,
+				Loc: lir.SrcLoc{FileIdx: fMain, Line: 30}, Line: 30,
+				InlSites: []lir.DebugInlSite{{
+					CalleeSym: "example.com/anchor.helper",
+					CalleeLoc: lir.SrcLoc{FileIdx: fHelp, Line: 4},
+					CallLoc:   lir.SrcLoc{FileIdx: fMain, Line: 31},
+					Parent:    -1, Line: 31,
+				}},
+			},
+			{
+				Sym: "example.com/anchor.TailInlined", Name: "example.com/anchor.TailInlined", IsDefined: true,
+				Loc: lir.SrcLoc{FileIdx: fMain, Line: 40}, Line: 40,
+				InlSites: []lir.DebugInlSite{{
+					CalleeSym: "example.com/anchor.tailHelper",
+					CalleeLoc: lir.SrcLoc{FileIdx: fHelp, Line: 7},
+					CallLoc:   lir.SrcLoc{FileIdx: fMain, Line: 41},
+					Parent:    -1, Line: 41,
+				}},
+			},
+		},
+	}
+
+	rt, err := resolveTarget(darwinSpec, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	irLT, err := emitModuleIRLineTables(cgu, rt, backend.Options{Target: darwinSpec, OptLevel: backend.OptOz}, irCompat{enumNoOutline: true})
+	if err != nil {
+		t.Fatalf("emitModuleIRLineTables: %v", err)
+	}
+
+	interIR := ExtractFuncIR(irLT, "example.com/anchor.InterveningLoc")
+	if n := strings.Count(interIR, `asm sideeffect "/*`); n != 2 {
+		t.Fatalf("InterveningLoc (call@L1 -> asm@L2 -> call@L1) want 2 .loc anchors, got %d:\n%s", n, interIR)
+	}
+
+	invIR := ExtractFuncIR(irLT, "example.com/anchor.InterveningInvoke")
+	invEntry, _, ok := strings.Cut(invIR, "\nb1:")
+	if !ok {
+		t.Fatalf("InterveningInvoke missing b1 label:\n%s", invIR)
+	}
+	if n := strings.Count(invEntry, `asm sideeffect "/*`); n != 2 {
+		t.Fatalf("InterveningInvoke entry (call@L1 -> asm@L2 -> invoke@L1) want 2 .loc anchors, got %d:\n%s", n, invEntry)
+	}
+
+	consecIR := ExtractFuncIR(irLT, "example.com/anchor.ConsecInlined")
+	if n := strings.Count(consecIR, `asm sideeffect "/*`); n != 3 {
+		t.Fatalf("ConsecInlined (2 consecutive inlined calls at same loc) want 3 .loc anchors, got %d:\n%s", n, consecIR)
+	}
+
+	tailIR := ExtractFuncIR(irLT, "example.com/anchor.TailInlined")
+	if n := strings.Count(tailIR, `asm sideeffect "/*`); n != 1 {
+		t.Fatalf("TailInlined (inlined call directly before ret) want 1 .loc anchor, got %d:\n%s", n, tailIR)
+	}
+	callIdx := strings.Index(tailIR, `call i64 @"example.com/anchor.sink"`)
+	asmIdx := strings.Index(tailIR, "asm sideeffect")
+	retIdx := strings.Index(tailIR, "ret i64")
+	if asmIdx < 0 || callIdx < asmIdx || retIdx < callIdx || strings.Contains(tailIR[callIdx:retIdx], "asm sideeffect") {
+		t.Fatalf("TailInlined must place anchor before call and nothing between call and ret:\n%s", tailIR)
+	}
+}
