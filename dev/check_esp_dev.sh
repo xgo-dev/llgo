@@ -28,7 +28,7 @@
 # across the ESP32-C3/S3/S31 targets, plus net/tls/sntp/ws, perf, opus,
 # wakenet, audio, voice-loop/voice-net, stdlib net/http (`esp-http-dev`),
 # BLE, Wi-Fi+BLE, sleep, SoftAP/APSTA and ESP-NOW probes (the matrix
-# currently has 70 build combinations), the
+# currently has 72 build combinations), the
 # ESP32-S3 emulator Wi-Fi loop (scan/assoc/DHCP/TCP/UDP/TLS/WS against local
 # host services), and the emulator checks: a hello smoke (esp32c3-emu by
 # default) and an optional ESP32-S31 main-return regression with an IDF boot
