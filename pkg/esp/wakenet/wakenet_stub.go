@@ -2,12 +2,12 @@
 
 package wakenet
 
-import "errors"
+import "github.com/xgo-dev/llgo/pkg/esp/esperr"
 
 // Host / unsupported-target stubs: no engine exists, every entry point
 // reports it. The probes never see these (they build for esp32s31 only);
 // they keep go vet and host test builds honest.
-var errUnsupported = errors.New("esp/wakenet: unsupported on this target")
+var errUnsupported = esperr.New("esp/wakenet: unsupported on this target")
 
 func Init(cfg Config) error             { return errUnsupported }
 func ModelName() string                 { return "" }

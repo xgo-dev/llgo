@@ -38,9 +38,9 @@
 package sntp
 
 import (
-	"errors"
 	"time"
 
+	"github.com/xgo-dev/llgo/pkg/esp/esperr"
 	"github.com/xgo-dev/llgo/pkg/esp/wallclock"
 )
 
@@ -59,20 +59,20 @@ const ntpEpochOffset = 2208988800
 // values, e.g. ErrTimeout, ErrWouldBlock).
 var (
 	// ErrInvalidServer: an empty server argument.
-	ErrInvalidServer = errors.New("sntp: invalid server")
+	ErrInvalidServer = esperr.New("sntp: invalid server")
 	// ErrInvalidTimeout: timeoutMs <= 0 (the bounded model requires an
 	// explicit deadline).
-	ErrInvalidTimeout = errors.New("sntp: timeoutMs must be positive")
+	ErrInvalidTimeout = esperr.New("sntp: timeoutMs must be positive")
 	// ErrInvalidAttempts: attempts <= 0.
-	ErrInvalidAttempts = errors.New("sntp: attempts must be positive")
+	ErrInvalidAttempts = esperr.New("sntp: attempts must be positive")
 	// ErrBadResponse: the reply is too short, not a mode-4 server reply,
 	// an unsupported NTP version, does not echo the request's transmit
 	// timestamp in its originate field, or carries a zero transmit
 	// timestamp.
-	ErrBadResponse = errors.New("sntp: bad response")
+	ErrBadResponse = esperr.New("sntp: bad response")
 	// ErrServerUnsynced: the server reports itself unsynchronized (leap
 	// indicator 3, stratum 0 or stratum above 15).
-	ErrServerUnsynced = errors.New("sntp: server not synchronized")
+	ErrServerUnsynced = esperr.New("sntp: server not synchronized")
 )
 
 // Sync queries the SNTP server and anchors the wall clock at the returned

@@ -2,11 +2,11 @@
 
 package sntp
 
-import "errors"
+import "github.com/xgo-dev/llgo/pkg/esp/esperr"
 
 // errUnsupported reports that this host build has no lwIP UDP layer
 // (matching pkg/esp/net's host stub tag).
-var errUnsupported = errors.New("sntp: unsupported on this platform")
+var errUnsupported = esperr.New("sntp: unsupported on this platform")
 
 // exchange is the platform request/reply hook. Host builds have no socket
 // layer; host tests replace this function with a scripted peer.
