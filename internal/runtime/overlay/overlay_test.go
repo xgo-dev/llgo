@@ -682,7 +682,7 @@ func TestBuildOverlayMap(t *testing.T) {
 func TestStdlibHooksCommonSingleDefinitionMatrix(t *testing.T) {
 	t.Parallel()
 	commonSrc, err := os.ReadFile(filepath.Join("_files", "runtime", "stdlib_hooks_common.go"))
-	if err != nil || !strings.HasPrefix(string(commonSrc), "//go:build llgo && (!freestanding || wasm)\n") {
+	if err != nil || !strings.HasPrefix(strings.ReplaceAll(string(commonSrc), "\r\n", "\n"), "//go:build llgo && (!freestanding || wasm)\n") {
 		t.Fatalf("stdlib_hooks_common.go missing or wrong build tag (err=%v)", err)
 	}
 	commonDefs, _ := collectLinknameDecls(t, []overlay.SourceFile{{Name: "stdlib_hooks_common.go", Src: commonSrc}})
