@@ -4,9 +4,12 @@
 # esp-opus component's CMakeLists.txt, plus pkg/esp/opus/opus_glue.c.
 #
 # Toolchain: the ESP-IDF xtensa-esp-elf GCC (esp-clang cannot select a
-# constant in celt_decoder.c / VAD.c) with the esp32s3 dynconfig. Do not add
-# -mlongcalls: lld crashes in MergeNoTailSection::writeTo on the resulting
-# relaxations.
+# constant in celt_decoder.c / VAD.c) with the esp32s3 dynconfig. The archive
+# is compiled with -mlongcalls so calls to libc/compiler-rt/ROM helpers stay
+# in range in large images. The assembler emits R_XTENSA_ASM_EXPAND markers
+# alongside the long-call literal relocations; lld crashes on those markers
+# (MergeNoTailSection::writeTo / relocateAlloc), so the post-processing below
+# drops the markers while keeping the actual l32r/callx8 relocations.
 #
 # The Xtensa assembler stores the addend of R_XTENSA_32 relocations in the
 # section contents (REL convention) while emitting a RELA section with
@@ -30,7 +33,7 @@ OBJ="$DIR/obj"
 mkdir -p "$OBJ" "$(dirname "$OUT")"
 
 FLAGS=(
-  "-mdynconfig=$DYN" -O2 -ffunction-sections -fdata-sections
+  "-mdynconfig=$DYN" -O2 -mlongcalls -ffunction-sections -fdata-sections
   -DFIXED_POINT=1 -DDISABLE_FLOAT_API -DHAVE_ALLOCA_H -DHAVE_LRINT
   -DHAVE_LRINTF -DHAVE_MEMORY_H -DUSE_ALLOCA -DOPUS_BUILD -DOPUS_XTENSA_LX7
   -I"$SRC" -I"$SRC/celt" -I"$SRC/silk" -I"$SRC/silk/fixed" -I"$SRC/src"
@@ -86,6 +89,37 @@ for path in sys.argv[1:]:
             if val:
                 struct.pack_into("<I", data, ent + 8, (addend + val) & 0xFFFFFFFF)
                 struct.pack_into("<I", data, tgt[4] + roff, 0)
+    open(path, "wb").write(data)
+EOF
+
+# Remove the R_XTENSA_ASM_EXPAND marker relocations that GCC emits with
+# -mlongcalls. The paired R_XTENSA_SLOT0_OP relocation against the .literal
+# pool already carries the long-call address, so the marker is only needed by
+# linkers that perform Xtensa call relaxation (lld crashes on it).
+python3 - "$OBJ"/*.o <<'EOF'
+import struct, sys
+SHT_RELA, R_XTENSA_ASM_EXPAND = 4, 11
+for path in sys.argv[1:]:
+    data = bytearray(open(path, "rb").read())
+    shoff, = struct.unpack_from("<I", data, 0x20)
+    shentsize, shnum = struct.unpack_from("<HH", data, 0x2e)
+    for i in range(shnum):
+        shp = shoff + i * shentsize
+        _, typ, _, _, off, size, _, _, _, entsize = struct.unpack_from("<IIIIIIIIII", data, shp)
+        if typ != SHT_RELA or entsize != 12:
+            continue
+        kept = bytearray()
+        dropped = 0
+        for j in range(size // 12):
+            ent = bytes(data[off + j * 12:off + (j + 1) * 12])
+            rinfo, = struct.unpack_from("<I", ent, 4)
+            if (rinfo & 0xFF) == R_XTENSA_ASM_EXPAND:
+                dropped += 1
+            else:
+                kept += ent
+        if dropped:
+            data[off:off + len(kept)] = kept
+            struct.pack_into("<I", data, shp + 20, len(kept))
     open(path, "wb").write(data)
 EOF
 
