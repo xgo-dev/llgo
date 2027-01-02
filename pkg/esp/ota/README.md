@@ -1,15 +1,17 @@
 # pkg/esp/ota — over-the-air application updates
 
 `pkg/esp/ota` updates the firmware of ESP32 targets that boot through the
-ESP-IDF second-stage bootloader (`esp32c3-flash` and `esp32s31-flash`). It
+ESP-IDF second-stage bootloader (`esp32c3-flash`, `esp32s3-psram-flash` and
+`esp32s31-flash`). It
 streams a new application image from an HTTP or HTTPS URL into the inactive
 OTA partition, validates it while writing, switches the boot selection in
 otadata, and reboots into it.
 
-`esp32s3` is not supported: that target runs directly from ROM with no
-bootloader and no partition table, so it has neither OTA slots nor otadata.
-`Restart` returns `ErrUnsupported`, while `Update`/`GetStatus` report
-`ErrNoOTA*` there.
+The plain `esp32s3` target runs directly from ROM with no bootloader or
+partition table, so it has neither OTA slots nor otadata. Use the
+`esp32s3-psram-flash` target (bootloader at 0x0, app in an OTA slot) for S3
+OTA; other unsupported targets return `ErrUnsupported` from `Restart` and
+`ErrNoOTA*` from `Update`/`GetStatus`.
 
 ## API
 
@@ -83,12 +85,12 @@ the 16-byte-aligned checksum block, and the appended 32-byte SHA-256. The
 image must have `hash_appended` set; an image without it is rejected because a
 truncated transfer could not be detected.
 
-The parser understands both `esp32c3-flash` and `esp32s31-flash` images:
-C3 images carry DROM/IROM segments at `0x3C000000`/`0x42000000`; S31 images
-carry flash-mapped segments in the unified `0x40000000` window. Segment
-alignment is checked against the MMU page size in the app descriptor
-(64 KiB on C3, 32 KiB on S31), using the target partition's absolute flash
-offset. The target partition offset must therefore be a multiple of the MMU
+The parser understands `esp32c3-flash`, `esp32s3-psram-flash` and
+`esp32s31-flash` images: C3/S3 images carry DROM/IROM segments at
+`0x3C000000`/`0x42000000`; S31 images carry flash-mapped segments in the
+unified `0x40000000` window. Segment alignment is checked against the MMU
+page size in the app descriptor (64 KiB on C3/S3, 32 KiB on S31), using the
+target partition's absolute flash offset. The target partition offset must therefore be a multiple of the MMU
 page size (the examples below use 64 KiB alignment for both chips).
 
 ## Partition table
@@ -167,10 +169,15 @@ flash paths in this package are target-independent.
   reject it.
 - `Update` is serialised by a package-wide mutex: two concurrent calls run
   one after the other, the second selecting the slot the first left inactive.
-- OTA is supported only on `esp32c3-flash` and `esp32s31-flash`. The S3 and
-  non-flash targets have no bootloader OTA path.
+- OTA is supported on `esp32c3-flash`, `esp32s3-psram-flash` and
+  `esp32s31-flash`. The plain `esp32s3` and non-flash targets have no
+  bootloader OTA path.
 - `Update` requires the target OTA partition to be at least
   `SectorSize`-aligned in both offset and size (`ErrInvalidPartition`).
+- ESP32-S3 stages the download in the PSRAM-backed heap before programming
+  flash: its WiFi ISR runs from the Go scheduler, so a sector erase that
+  suspends the flash cache would otherwise starve the radio mid-stream.
+  C3 and S31 stream directly to the inactive partition.
 - Only app images are supported; there is no NVS or filesystem migration and
   no version comparison between old and new firmware.
 

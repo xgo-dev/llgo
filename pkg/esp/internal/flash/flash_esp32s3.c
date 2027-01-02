@@ -40,6 +40,10 @@ typedef void (*rom_cache_inv_all_fn)(void);
 #define ROM_CACHE_RESUME_DCACHE   ((rom_cache_resume_fn)0x400018c0u)
 #define ROM_CACHE_INV_ICACHE_ALL  ((rom_cache_inv_all_fn)0x400016d4u)
 #define ROM_CACHE_INV_DCACHE_ALL  ((rom_cache_inv_all_fn)0x400016e0u)
+/* Dirty DCache lines must reach PSRAM before the post-flash invalidate; the
+ * write path stages caller buffers through a cache-invalidating loop, so a
+ * cached PSRAM/DRAM buffer would otherwise lose its last dirty lines. */
+#define ROM_CACHE_WRITEBACK_ALL   ((rom_cache_inv_all_fn)0x400016f8u)
 /* esp_rom_spiflash_config_param writes the six-word legacy chip-info struct
  * through the pointer at rom_spiflash_legacy_data (0x3fceffe4). The ROM
  * bootloader leaves chip_size at its 2 MiB default for a raw app image, so
@@ -56,16 +60,34 @@ typedef void (*rom_cache_inv_all_fn)(void);
 static uint32_t s_chunk[64]; /* 256-byte 4B-aligned RAM staging buffer */
 static uint8_t s_unlocked;
 
+/* WiFi/BT interrupts run flash-resident code. Mask interrupts around the
+ * cache-suspended ROM calls, just like the C3/S31 flash drivers; otherwise
+ * an ISR fetched from IROM while ICache/DCache are suspended resets the
+ * chip (observed during S3 OTA while WiFi is active). */
+static inline __attribute__((always_inline)) uint32_t flash_irq_save(void) {
+    uint32_t prev;
+    __asm__ volatile("rsil %0, 15" : "=r"(prev) : : "memory");
+    return prev;
+}
+
+static inline __attribute__((always_inline)) void flash_irq_restore(uint32_t prev) {
+    __asm__ volatile("wsr.ps %0\n\trsync" :: "r"(prev) : "memory");
+}
+
 FLASH_IRAM static int32_t iram_read_aligned(uint32_t addr, uint32_t *dst, int32_t len) {
+    uint32_t irq = flash_irq_save();
     uint32_t ia = ROM_CACHE_SUSPEND_ICACHE();
     uint32_t da = ROM_CACHE_SUSPEND_DCACHE();
     int rc = ROM_SPIFLASH_READ(addr, dst, len);
     ROM_CACHE_RESUME_ICACHE(ia);
     ROM_CACHE_RESUME_DCACHE(da);
+    flash_irq_restore(irq);
     return (int32_t)rc;
 }
 
 FLASH_IRAM static int32_t iram_write_aligned(uint32_t addr, const uint32_t *src, int32_t len) {
+    uint32_t irq = flash_irq_save();
+    ROM_CACHE_WRITEBACK_ALL();
     uint32_t ia = ROM_CACHE_SUSPEND_ICACHE();
     uint32_t da = ROM_CACHE_SUSPEND_DCACHE();
     int rc = 0;
@@ -82,10 +104,13 @@ FLASH_IRAM static int32_t iram_write_aligned(uint32_t addr, const uint32_t *src,
     ROM_CACHE_INV_ICACHE_ALL();
     ROM_CACHE_RESUME_ICACHE(ia);
     ROM_CACHE_RESUME_DCACHE(da);
+    flash_irq_restore(irq);
     return (int32_t)rc;
 }
 
 FLASH_IRAM static int32_t iram_erase_sector(uint32_t sector) {
+    uint32_t irq = flash_irq_save();
+    ROM_CACHE_WRITEBACK_ALL();
     uint32_t ia = ROM_CACHE_SUSPEND_ICACHE();
     uint32_t da = ROM_CACHE_SUSPEND_DCACHE();
     int rc = 0;
@@ -102,6 +127,7 @@ FLASH_IRAM static int32_t iram_erase_sector(uint32_t sector) {
     ROM_CACHE_INV_ICACHE_ALL();
     ROM_CACHE_RESUME_ICACHE(ia);
     ROM_CACHE_RESUME_DCACHE(da);
+    flash_irq_restore(irq);
     return (int32_t)rc;
 }
 

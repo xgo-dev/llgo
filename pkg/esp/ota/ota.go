@@ -1,17 +1,21 @@
 // Package ota implements ESP32 over-the-air firmware updates for llgo
 // bare-metal targets that boot through the ESP-IDF second-stage bootloader
-// (esp32c3-flash and esp32s31-flash).
+// (esp32c3-flash, esp32s3-psram-flash and esp32s31-flash).
 //
-// An update streams an application image (the llgo -obin output) from an
-// HTTP or HTTPS URL directly into the inactive OTA partition, validating the
-// image header, segments, app descriptor, XOR checksum and appended SHA-256
-// as the bytes arrive. Only after the partition is written and read back
-// successfully does it write a new entry to the otadata partition selecting
-// the new slot; Restart reboots into it. A failed download or a corrupted
-// image leaves both the inactive partition and the boot selection untouched.
+// An update downloads an application image (the llgo -obin output) from an
+// HTTP or HTTPS URL into the inactive OTA partition, validating the image
+// header, segments, app descriptor, XOR checksum and appended SHA-256 as the
+// bytes arrive. C3 and S31 stream directly to flash; S3 stages the image in
+// its PSRAM-backed heap first because its polled WiFi ISR cannot survive a
+// flash cache suspend during sector erase. Only after the partition is
+// written and read back successfully does it write a new entry to the otadata
+// partition selecting the new slot; Restart reboots into it. A failed
+// download or a corrupted image leaves both the inactive partition and the
+// boot selection untouched.
 //
-// esp32s3 has no second-stage bootloader (the ROM jumps straight to the app
-// at 0x0), so it has no partition table or OTA slots and is not supported.
+// esp32s3-psram-flash uses the second-stage bootloader and OTA slots; the
+// plain esp32s3 target still boots directly from ROM at 0x0 and has no
+// partition table.
 package ota
 
 import (
@@ -24,6 +28,15 @@ import (
 // updateMu serialises Update: the update target and otadata selection are
 // single shared resources.
 var updateMu sync.Mutex
+
+// memSink collects a download in memory when the target cannot keep its
+// radio alive across a flash erase (see bufferUpdate).
+type memSink struct{ buf []byte }
+
+func (m *memSink) Write(p []byte) error {
+	m.buf = append(m.buf, p...)
+	return nil
+}
 
 // Device is the flash device an update reads from and programs. It is the
 // same device interface pkg/esp/fs and pkg/esp/internal/flash use, so
@@ -204,6 +217,11 @@ func Update(dev Device, url string, cfg *Config) (*Result, error) {
 		partitionSize:   target.Size,
 		sink:            sink,
 	}
+	var staged *memSink
+	if bufferUpdate {
+		staged = &memSink{}
+		opts.sink = staged
+	}
 	chipID, hdrSPIMode, ok, err := readImageHeader(dev, running)
 	if err != nil {
 		return nil, err
@@ -223,6 +241,14 @@ func Update(dev Device, url string, cfg *Config) (*Result, error) {
 	info, err := fetchAndParse(url, cfg, &opts)
 	if err != nil {
 		return nil, err
+	}
+	if staged != nil {
+		if uint64(len(staged.buf)) != uint64(info.Length) {
+			return nil, ErrVerifyFailed
+		}
+		if err := sink.Write(staged.buf); err != nil {
+			return nil, err
+		}
 	}
 
 	// Read the written partition back and validate it end to end before

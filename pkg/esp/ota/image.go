@@ -130,18 +130,22 @@ func parseAppDesc(b []byte) (AppDesc, error) {
 
 const (
 	chipIDESP32C3  uint16 = 5
+	chipIDESP32S3  uint16 = 0x0009
 	chipIDESP32S31 uint16 = 0x20
 )
 
 // isFlashMapped reports whether a segment load address lives in one of the
-// XIP flash windows for the image's chip. ESP32-C3 has internal IRAM/DRAM at
-// 0x403xxxxx, which overlaps the ESP32-S31 unified flash window; keep the
+// XIP flash windows for the image's chip. ESP32-C3/S3 have internal IRAM/DRAM
+// at 0x403xxxxx, which overlaps the ESP32-S31 unified flash window; keep the
 // windows chip-specific so internal RAM segments are not alignment-checked as
 // flash-mapped data.
 func isFlashMapped(addr uint32, chipID uint16) bool {
 	switch chipID {
 	case chipIDESP32C3:
 		return (addr >= 0x3C000000 && addr < 0x3C800000) ||
+			(addr >= 0x42000000 && addr < 0x42800000)
+	case chipIDESP32S3:
+		return (addr >= 0x3C000000 && addr < 0x3D000000) ||
 			(addr >= 0x42000000 && addr < 0x42800000)
 	case chipIDESP32S31:
 		return addr >= 0x40000000 && addr < 0x44000000

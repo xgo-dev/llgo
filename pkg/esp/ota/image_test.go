@@ -281,6 +281,14 @@ func TestImageHelpers(t *testing.T) {
 		{0x42000000, chipIDESP32C3, true},
 		{0x427FFFFF, chipIDESP32C3, true},
 		{0x42800000, chipIDESP32C3, false},
+		{0x3BFFFFFF, chipIDESP32S3, false},
+		{0x3C000000, chipIDESP32S3, true},
+		{0x3CFFFFFF, chipIDESP32S3, true},
+		{0x3D000000, chipIDESP32S3, false},
+		{0x40378000, chipIDESP32S3, false},
+		{0x42000000, chipIDESP32S3, true},
+		{0x427FFFFF, chipIDESP32S3, true},
+		{0x42800000, chipIDESP32S3, false},
 		{0x40000000, chipIDESP32S31, true},
 		{0x43FFFFFF, chipIDESP32S31, true},
 		{0x44000000, chipIDESP32S31, false},
@@ -299,6 +307,15 @@ func TestImageHelpers(t *testing.T) {
 	}
 	if err := checkSegmentAlign(0x20000, 0x24, 0x3FC80000, 0x10000, chipIDESP32C3); err != nil {
 		t.Fatalf("non-mapped: %v", err)
+	}
+	if err := checkSegmentAlign(0x10000, 0x20, 0x3C000020, 0x10000, chipIDESP32S3); err != nil {
+		t.Fatalf("s3 DROM segment alignment: %v", err)
+	}
+	if err := checkSegmentAlign(0x10000, 0x24, 0x3C000020, 0x10000, chipIDESP32S3); !errors.Is(err, ErrBadImage) {
+		t.Fatalf("s3 DROM misalignment err = %v, want ErrBadImage", err)
+	}
+	if err := checkSegmentAlign(0x10000, 0x24, 0x40378000, 0x10000, chipIDESP32S3); err != nil {
+		t.Fatalf("s3 RAM segment must not require flash alignment: %v", err)
 	}
 	// C3 internal IRAM at 0x403ba000 overlaps S31's unified flash window but
 	// is not flash-mapped on C3.
