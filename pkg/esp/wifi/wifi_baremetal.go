@@ -8,112 +8,112 @@ import (
 	_ "unsafe" // for go:linkname
 )
 
-//go:linkname glueABI C.llgo_wifi_glue_abi
+//go:linkname glueABI llgo_wifi_glue_abi
 func glueABI() int32
 
-//go:linkname setup C.llgo_wifi_setup
+//go:linkname setup llgo_wifi_setup
 func setup() int32
 
-//go:linkname eventsRegister C.llgo_wifi_events_register
+//go:linkname eventsRegister llgo_wifi_events_register
 func eventsRegister() int32
 
-//go:linkname printVersion C.llgo_wifi_print_version
+//go:linkname printVersion llgo_wifi_print_version
 func printVersion() int32
 
-//go:linkname start C.llgo_wifi_start
+//go:linkname start llgo_wifi_start
 func start() int32
 
-//go:linkname stop C.llgo_wifi_stop
+//go:linkname stop llgo_wifi_stop
 func stop() int32
 
-//go:linkname setMode C.llgo_wifi_set_mode
+//go:linkname setMode llgo_wifi_set_mode
 func setMode(mode int32) int32
 
-//go:linkname setSTA C.llgo_wifi_set_sta
+//go:linkname setSTA llgo_wifi_set_sta
 func setSTA(ssid *uint8, ssidLen int32, pass *uint8, passLen int32) int32
 
-//go:linkname setAP C.llgo_wifi_set_ap
+//go:linkname setAP llgo_wifi_set_ap
 func setAP(ssid *uint8, ssidLen int32, pass *uint8, passLen int32,
 	channel int32, hidden int32, maxSTA int32, authMode int32) int32
 
-//go:linkname getAPConfig C.llgo_wifi_get_ap_config
+//go:linkname getAPConfig llgo_wifi_get_ap_config
 func getAPConfig(ssid *uint8, ssidMax int32, ssidLen *int32,
 	channel *int32, hidden *int32, maxSTA *int32, authMode *int32) int32
 
-//go:linkname scanStart C.llgo_wifi_scan
+//go:linkname scanStart llgo_wifi_scan
 func scanStart(blocking int32) int32
 
-//go:linkname scanFetch C.llgo_wifi_scan_fetch
+//go:linkname scanFetch llgo_wifi_scan_fetch
 func scanFetch(out *ApInfo, max int32, count *int32) int32
 
-//go:linkname scanStop C.llgo_wifi_scan_stop
+//go:linkname scanStop llgo_wifi_scan_stop
 func scanStop() int32
 
-//go:linkname setPowerSave C.llgo_wifi_set_ps
+//go:linkname setPowerSave llgo_wifi_set_ps
 func setPowerSave(ps int32) int32
 
-//go:linkname getPowerSave C.llgo_wifi_get_ps
+//go:linkname getPowerSave llgo_wifi_get_ps
 func getPowerSave(ps *int32) int32
 
-//go:linkname setMaxTxPower C.llgo_wifi_set_max_tx_power
+//go:linkname setMaxTxPower llgo_wifi_set_max_tx_power
 func setMaxTxPower(qdbm int32) int32
 
-//go:linkname connect C.llgo_wifi_connect
+//go:linkname connect llgo_wifi_connect
 func connect() int32
 
-//go:linkname disconnect C.llgo_wifi_disconnect
+//go:linkname disconnect llgo_wifi_disconnect
 func disconnect() int32
 
-//go:linkname getIP C.llgo_wifi_get_ip
+//go:linkname getIP llgo_wifi_get_ip
 func getIP() uint32
 
-//go:linkname getAPIP C.llgo_wifi_get_ap_ip
+//go:linkname getAPIP llgo_wifi_get_ap_ip
 func getAPIP(ip *uint32) int32
 
-//go:linkname apStaList C.llgo_wifi_ap_sta_list
+//go:linkname apStaList llgo_wifi_ap_sta_list
 func apStaList(out *Station, max int32, count *int32) int32
 
-//go:linkname maxSTA C.llgo_wifi_max_sta
+//go:linkname maxSTA llgo_wifi_max_sta
 func maxSTA() int32
 
-//go:linkname deauthSta C.llgo_wifi_deauth_sta
+//go:linkname deauthSta llgo_wifi_deauth_sta
 func deauthSta(mac *uint8) int32
 
-//go:linkname promBegin C.llgo_wifi_prom_begin
+//go:linkname promBegin llgo_wifi_prom_begin
 func promBegin(channel int32) int32
 
-//go:linkname promEnd C.llgo_wifi_prom_end
+//go:linkname promEnd llgo_wifi_prom_end
 func promEnd() int32
 
-//go:linkname promToggle C.llgo_wifi_prom_toggle
+//go:linkname promToggle llgo_wifi_prom_toggle
 func promToggle() int32
 
-//go:linkname promCount C.llgo_wifi_prom_count
+//go:linkname promCount llgo_wifi_prom_count
 func promCount() uint32
 
-//go:linkname defaultSTA C.llgo_wifi_default_sta
+//go:linkname defaultSTA llgo_wifi_default_sta
 func defaultSTA(ssid *uint8, ssidMax int32, ssidLen *int32,
 	pass *uint8, passMax int32, passLen *int32)
 
-//go:linkname finish C.llgo_wifi_finish
+//go:linkname finish llgo_wifi_finish
 func finish()
 
-//go:linkname heapFree C.llgo_wifi_heap_free
+//go:linkname heapFree llgo_wifi_heap_free
 func heapFree() uint32
 
-//go:linkname heapMin C.llgo_wifi_heap_min
+//go:linkname heapMin llgo_wifi_heap_min
 func heapMin() uint32
 
-//go:linkname heapInternalFree C.llgo_wifi_heap_internal_free
+//go:linkname heapInternalFree llgo_wifi_heap_internal_free
 func heapInternalFree() uint32
 
-//go:linkname heapSpiramFree C.llgo_wifi_heap_spiram_free
+//go:linkname heapSpiramFree llgo_wifi_heap_spiram_free
 func heapSpiramFree() uint32
 
-//go:linkname poll C.llgo_wifi_poll
+//go:linkname poll llgo_wifi_poll
 func poll(kind *int32, aux *int32, ip *uint32, mac *uint8, aid *uint16) int32
 
 func gosched() { runtime.Gosched() }
 
-//go:linkname getMAC C.llgo_wifi_get_mac
+//go:linkname getMAC llgo_wifi_get_mac
 func getMAC(out *uint8) int32
