@@ -13,7 +13,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -323,17 +322,6 @@ func (e *Exec) exchange(ctx context.Context, kind string, input, output any, bod
 	return e.exchangeWith(ctx, kind, input, output, "body", onMsg)
 }
 
-// On Windows a canceled clang may still hold its output open briefly
-// after the worker exits. Retry sharing failures for at most 630 ms.
-func removeEmitDir(dir string) {
-	for delay := 10 * time.Millisecond; ; delay *= 2 {
-		if os.RemoveAll(dir) == nil || runtime.GOOS != "windows" || delay > 320*time.Millisecond {
-			return
-		}
-		time.Sleep(delay)
-	}
-}
-
 func (e *Exec) exchangeWith(ctx context.Context, kind string, input, output any, reqKind string, onMsg func(*frame, io.Writer) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -378,7 +366,7 @@ func (e *Exec) exchangeWith(ctx context.Context, kind string, input, output any,
 	start := time.Now()
 	var release func()
 	if cancellableEmit {
-		release, err = execgroup.Start(cmd)
+		release, err = execgroup.StartWorker(cmd)
 	} else {
 		err = cmd.Start()
 	}

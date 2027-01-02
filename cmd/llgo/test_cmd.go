@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -328,7 +327,9 @@ func runTest(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	}
 	defer sess.Close()
 
-	results, err := sess.Test(context.Background(), patterns...)
+	ctx, stop := extras.buildFlags.compilerMode.buildContext()
+	defer stop()
+	results, err := sess.Test(ctx, patterns...)
 	if extras.metrics || extras.printCmds {
 		printMetrics(stderr, drv.LastMetrics())
 	}

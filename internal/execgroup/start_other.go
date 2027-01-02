@@ -1,11 +1,13 @@
-//go:build !unix && !windows
+//go:build !windows
 
 package execgroup
 
 import "os/exec"
 
-// Start retains CommandContext's direct cancellation on other systems.
-func Start(cmd *exec.Cmd) (func(), error) {
+// StartWorker starts a compiler that waits for work on stdin. The caller
+// must call release after cmd.Wait.
+func StartWorker(cmd *exec.Cmd) (release func(), err error) {
+	ConfigureTool(cmd)
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}

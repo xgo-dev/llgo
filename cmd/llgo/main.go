@@ -8,9 +8,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/xgo-dev/llgo/build"
@@ -459,6 +461,15 @@ func runClean(preWorkDir string, args []string, stderr io.Writer) int {
 	return 0
 }
 
+// Exec emitters run in separate process groups. Let the driver cancel
+// and reap them before exiting, even when only the driver gets SIGINT.
+func (m compilerMode) buildContext() (context.Context, context.CancelFunc) {
+	if m != modeExec {
+		return context.Background(), func() {}
+	}
+	return signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+}
+
 func runBuild(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	wd, rest, code, err := resolveSubcommandWorkDir(preWorkDir, args)
 	if err != nil {
@@ -521,7 +532,9 @@ func runBuild(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer sess.Close()
-	return executeBuildSession(context.Background(), drv, sess, cfg, &fl, patterns, stdout, stderr)
+	ctx, stop := fl.compilerMode.buildContext()
+	defer stop()
+	return executeBuildSession(ctx, drv, sess, cfg, &fl, patterns, stdout, stderr)
 }
 
 func buildRunExecCommand(execProg, binPath string, progArgs []string) (*exec.Cmd, error) {
@@ -639,7 +652,9 @@ func runExec(preWorkDir string, args []string, stdin io.Reader, stdout, stderr i
 	}
 	defer sess.Close()
 
-	res, err := sess.Build(context.Background(), patterns...)
+	ctx, stop := fl.compilerMode.buildContext()
+	res, err := sess.Build(ctx, patterns...)
+	stop() // Restore normal terminal signal handling before running the program.
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo run: %v\n", err)
 		return 1
@@ -697,7 +712,9 @@ func runIR(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 	if fl.attrs || len(fl.checkAttrs) > 0 {
 		return runIRAttrs(wd, &fl, cfg, drv, patterns, stdout, stderr)
 	}
-	artifacts, metrics, err := drv.InspectPackages(context.Background(), cfg, false, patterns...)
+	ctx, stop := fl.compilerMode.buildContext()
+	defer stop()
+	artifacts, metrics, err := drv.InspectPackages(ctx, cfg, false, patterns...)
 	if err != nil {
 		fmt.Fprintf(stderr, "llgo ir: %v\n", err)
 		return 1

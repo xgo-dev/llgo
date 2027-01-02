@@ -14,7 +14,7 @@ import (
 
 func TestCancelProcessGroupUnix(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), "true")
-	configure(cmd)
+	ConfigureTool(cmd)
 	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
 		t.Fatalf("expected Unix process-group SysProcAttr{Setpgid: true}, got %+v", cmd.SysProcAttr)
 	}
@@ -42,7 +42,7 @@ func TestCancelProcessGroupUnix(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StdoutPipe: %v", err)
 	}
-	release, err := Start(pgCmd)
+	release, err := StartWorker(pgCmd)
 	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}

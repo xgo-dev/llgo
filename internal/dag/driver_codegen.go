@@ -157,6 +157,14 @@ func (d *Driver) emitCGU(ctx context.Context, cgu *lir.CGU, opts backend.Options
 }
 
 func (d *Driver) emit(ctx context.Context, cgu *lir.CGU, ir string, opts backend.Options) (*backend.CompileOutput, error) {
+	// A canceled shared flight can return to its last waiter before the
+	// worker has exited. Keep Close from racing its scratch cleanup.
+	if d.isExecCompiler() {
+		if !d.beginBackgroundWork() {
+			return nil, fmt.Errorf("dag: driver is closed")
+		}
+		defer d.pending.Done()
+	}
 	var cfg backend.ActionConfig
 	if b, ok := d.backend.(backend.ActionConfigurer); ok {
 		cfg = b.ActionConfig()

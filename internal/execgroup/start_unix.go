@@ -9,17 +9,8 @@ import (
 	"syscall"
 )
 
-// Start runs a CommandContext in a separate process group. On success
-// the caller must call release after cmd.Wait.
-func Start(cmd *exec.Cmd) (release func(), err error) {
-	configure(cmd)
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	return func() {}, nil
-}
-
-func configure(cmd *exec.Cmd) {
+// ConfigureTool makes cancellation terminate a tool's entire process group.
+func ConfigureTool(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil || cmd.Process.Pid <= 0 {

@@ -538,12 +538,8 @@ func (b *Backend) CompileIRToAsm(ctx context.Context, irText string, opts backen
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	release, err := execgroup.Start(cmd)
-	if err != nil {
-		return "", "", err
-	}
-	defer release()
-	err = cmd.Wait()
+	execgroup.ConfigureTool(cmd)
+	err = cmd.Run()
 	return stdout.String(), stderr.String(), err
 }
 
