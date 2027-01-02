@@ -18,7 +18,34 @@ var (
 	reDefineSym     = regexp.MustCompile(`^define\b.*@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\(`)
 	reTrailingAttr  = regexp.MustCompile(`(#\d+)(?:\s+!dbg\s+!\d+)?\s*\{$`)
 	reDirectCallSym = regexp.MustCompile(`\b(?:call|invoke)\b[^@\n]*@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\(`)
+	reAsmCallTarget = regexp.MustCompile(`^\s+(?:bl|b|callq|call|jmp)\s+([^\s.%][^\s/#@]*)`)
 )
+
+func extractELFAsmFuncCalls(asm, sym string) ([]string, bool) {
+	lines := strings.Split(asm, "\n")
+	header1 := sym + ":"
+	header2 := `"` + sym + `":`
+	inFunc := false
+	var calls []string
+	for _, line := range lines {
+		if !inFunc {
+			if strings.HasPrefix(line, header1) || strings.HasPrefix(line, header2) {
+				inFunc = true
+			}
+			continue
+		}
+		if strings.HasPrefix(line, ".Lfunc_end") {
+			break
+		}
+		if m := reAsmCallTarget.FindStringSubmatch(line); m != nil {
+			target := strings.TrimSpace(m[1])
+			if !strings.HasPrefix(target, ".L") && !slices.Contains(calls, target) {
+				calls = append(calls, target)
+			}
+		}
+	}
+	return calls, inFunc
+}
 
 type parsedTSanIRModule struct {
 	hasSanitizeThread map[string]bool
@@ -100,10 +127,20 @@ func extractDirectCalleeSyms(body string) []string {
 
 func TestE2E_Sanitizer_LinuxAMD64_NoRaceForkAndSignalIR(t *testing.T) {
 	t.Parallel()
+	runLinuxNoRaceForkAndSignalIRTest(t, &target.Spec{GOOS: "linux", GOARCH: "amd64", Triple: "x86_64-unknown-linux-gnu"})
+}
+
+func TestE2E_Sanitizer_LinuxARM64_NoRaceForkAndSignalIR(t *testing.T) {
+	t.Parallel()
+	runLinuxNoRaceForkAndSignalIRTest(t, &target.Spec{GOOS: "linux", GOARCH: "arm64", Triple: "aarch64-unknown-linux-gnu"})
+}
+
+func runLinuxNoRaceForkAndSignalIRTest(t *testing.T, spec *target.Spec) {
+	t.Helper()
 	drv, be := sharedTestDriverWithBackend(t)
 
 	modDir := t.TempDir()
-	writeTestFile(t, modDir, "go.mod", "module example.com/linuxamd64norace\n\ngo 1.24\n")
+	writeTestFile(t, modDir, "go.mod", "module example.com/linuxnorace\n\ngo 1.24\n")
 	writeTestFile(t, modDir, "main.go", `package main
 
 import (
@@ -137,8 +174,6 @@ func main() {
 }
 `)
 
-	spec := &target.Spec{GOOS: "linux", GOARCH: "amd64", Triple: "x86_64-unknown-linux-gnu"}
-
 	// Functions that MUST omit sanitize_thread and set disable_sanitizer_instrumentation.
 	mustOmitSanitizeThread := []struct {
 		pkg string
@@ -153,6 +188,12 @@ func main() {
 		{"runtime", "runtime.rtProfRecordSample"},
 		{"runtime", "runtime.rtSigHandler"},
 		{"runtime", "runtime.rtLinuxFaultSigHandler"},
+		{"runtime", "runtime.rtFaultShouldRecover"},
+		{"runtime", "runtime.rtFaultIsGoPC"},
+		{"runtime", "runtime.ehPCLNFindEntryNoAlloc"},
+		{"runtime", "runtime.rtPCLNBSearch"},
+		{"runtime", "runtime.rtPCLNStart"},
+		{"runtime", "runtime.rtPCLNEnd"},
 		{"syscall", "syscall.forkAndExecInChild"},
 		{"syscall", "syscall.forkAndExecInChild1"},
 		{"syscall", "syscall.doCheckClonePidfd"},
@@ -175,6 +216,12 @@ func main() {
 		{"runtime", "runtime.rtProfRecordSample"},
 		{"runtime", "runtime.rtSigHandler"},
 		{"runtime", "runtime.rtLinuxFaultSigHandler"},
+		{"runtime", "runtime.rtFaultShouldRecover"},
+		{"runtime", "runtime.rtFaultIsGoPC"},
+		{"runtime", "runtime.ehPCLNFindEntryNoAlloc"},
+		{"runtime", "runtime.rtPCLNBSearch"},
+		{"runtime", "runtime.rtPCLNStart"},
+		{"runtime", "runtime.rtPCLNEnd"},
 		{"syscall", "syscall.doCheckClonePidfd"},
 		{"syscall", "syscall.RawSyscall"},
 		{"syscall", "syscall.RawSyscall6"},
@@ -191,12 +238,33 @@ func main() {
 		"runtime.keepAlive",
 	}
 
+	// Runtime async-signal handlers and post-clone helpers that MUST emit zero
+	// libc memory-intrinsic calls (memset/memcpy/memmove/bzero) and zero
+	// __tsan_* calls even after Clang optimization and target codegen (-Os/-O2).
+	asmCheckedRuntimeSyms := []string{
+		"runtime.rtProfSigHandler",
+		"runtime.rtProfRecordSample",
+		"runtime.rtSigHandler",
+		"runtime.rtLinuxFaultSigHandler",
+		"runtime.rtFaultShouldRecover",
+		"runtime.rtFaultIsGoPC",
+		"runtime.ehPCLNFindEntryNoAlloc",
+		"runtime.rtPCLNBSearch",
+		"runtime.rtPCLNStart",
+		"runtime.rtPCLNEnd",
+		"runtime.gcAfterCOWForkInChild",
+		"runtime.gcConcResetAfterCOWFork",
+		"runtime.gcAfterForkInChild",
+	}
+
 	optCases := []struct {
-		name string
-		opt  build.OptLevel
+		name      string
+		opt       build.OptLevel
+		clangFlag string
 	}{
-		{"O2", build.OptO2},
-		{"O0", build.OptO0},
+		{"Os", build.OptOs, "-Os"},
+		{"O2", build.OptO2, "-O2"},
+		{"O0", build.OptO0, ""},
 	}
 
 	for _, oc := range optCases {
@@ -210,12 +278,12 @@ func main() {
 				Race:      true,
 			}, false, ".")
 			if err != nil {
-				t.Fatalf("InspectPackages(linux/amd64 %s -race): %v", oc.name, err)
+				t.Fatalf("InspectPackages(%s/%s %s -race): %v", spec.GOOS, spec.GOARCH, oc.name, err)
 			}
 
 			rtArt := arts["runtime"]
 			sysArt := arts["syscall"]
-			mainArt := arts["example.com/linuxamd64norace"]
+			mainArt := arts["example.com/linuxnorace"]
 			if mainArt == nil {
 				mainArt = arts["main"]
 			}
@@ -265,6 +333,16 @@ func main() {
 						t.Errorf("%s: //go:norace %s directly calls sanitize_thread callee %s:\n%s",
 							oc.name, tc.sym, callee, body)
 					}
+				}
+			}
+
+			// 2a. runtime.rtProfSigHandler must NOT emit a return-flag gTLS.ehActive
+			// check after runtime.rtProfRecordSample (which would skip decrementing
+			// rtProfInHandler and deadlock STW if SIGPROF interrupts a panic unwind).
+			if body := parsedByPkg["runtime"].bodies["runtime.rtProfSigHandler"]; body != "" {
+				if strings.Contains(body, "i64 60") {
+					t.Errorf("%s: runtime.rtProfSigHandler must not check gTLS.ehActive (offset 60) after rtProfRecordSample:\n%s",
+						oc.name, body)
 				}
 			}
 
@@ -337,9 +415,13 @@ func main() {
 				}
 			}
 
-			// 4. On -O2, run Clang's actual -fsanitize=thread pass over runtime and
-			// syscall IR and verify ZERO @__tsan_ calls appear inside any //go:norace func.
-			if oc.opt == build.OptO2 {
+			// 4. On -Os and -O2, run Clang's actual -fsanitize=thread pass over
+			// runtime and syscall IR (emitting both post-opt IR and target assembly)
+			// and verify ZERO @__tsan_ calls, ZERO non-inline @llvm.memset/memcpy/
+			// memmove intrinsics (which MemCpyOpt can synthesize from non-volatile
+			// .inline intrinsics), and ZERO libc memset/memcpy/memmove/bzero or
+			// __tsan_* calls in target assembly for async-signal/post-clone funcs.
+			if oc.clangFlag != "" {
 				clangPath := resolveTSanIRClang(t, be)
 				for _, pkgName := range []string{"runtime", "syscall"} {
 					srcIR := rtArt.IR
@@ -347,8 +429,8 @@ func main() {
 						srcIR = sysArt.IR
 					}
 					cmd := exec.Command(clangPath,
-						"-x", "ir", "-O2",
-						"-target", "x86_64-unknown-linux-gnu",
+						"-x", "ir", oc.clangFlag,
+						"-target", spec.Triple,
 						"-fsanitize=thread",
 						"-Wno-override-module",
 						"-S", "-emit-llvm",
@@ -359,7 +441,8 @@ func main() {
 					cmd.Stdout = &stdout
 					cmd.Stderr = &stderr
 					if err := cmd.Run(); err != nil {
-						t.Fatalf("clang -fsanitize=thread on linux/amd64 %s IR failed: %v\nstderr:\n%s", pkgName, err, stderr.String())
+						t.Fatalf("clang %s -fsanitize=thread on %s/%s %s IR failed: %v\nstderr:\n%s",
+							oc.clangFlag, spec.GOOS, spec.GOARCH, pkgName, err, stderr.String())
 					}
 					tsanMod := parseLLVMTSanModuleFuncs(stdout.String())
 					for _, tc := range mustOmitSanitizeThread {
@@ -371,12 +454,50 @@ func main() {
 							continue
 						}
 						if strings.Contains(body, "@__tsan_") {
-							t.Errorf("Clang -fsanitize=thread unexpectedly instrumented //go:norace %s:\n%s", tc.sym, body)
+							t.Errorf("%s %s: Clang -fsanitize=thread unexpectedly instrumented //go:norace %s:\n%s",
+								spec.GOARCH, oc.name, tc.sym, body)
+						}
+						for _, badIntr := range []string{"@llvm.memset.p0.", "@llvm.memcpy.p0.", "@llvm.memmove.p0."} {
+							if strings.Contains(body, badIntr) {
+								t.Errorf("%s %s: Clang %s downgraded //go:norace %s to non-inline %s (lowers to libtsan interceptor):\n%s",
+									spec.GOARCH, oc.name, oc.clangFlag, tc.sym, badIntr, body)
+							}
 						}
 					}
 					if pkgName == "runtime" {
 						if body, ok := tsanMod.bodies["runtime.gcAllocObject"]; ok && !strings.Contains(body, "@__tsan_") {
-							t.Errorf("Clang -fsanitize=thread failed to instrument normal runtime.gcAllocObject:\n%s", body)
+							t.Errorf("%s %s: Clang -fsanitize=thread failed to instrument normal runtime.gcAllocObject:\n%s",
+								spec.GOARCH, oc.name, body)
+						}
+
+						asmCmd := exec.Command(clangPath,
+							"-x", "ir", oc.clangFlag,
+							"-target", spec.Triple,
+							"-fsanitize=thread",
+							"-Wno-override-module",
+							"-S",
+							"-o", "-", "-",
+						)
+						asmCmd.Stdin = strings.NewReader(srcIR)
+						var asmOut, asmErr bytes.Buffer
+						asmCmd.Stdout = &asmOut
+						asmCmd.Stderr = &asmErr
+						if err := asmCmd.Run(); err != nil {
+							t.Fatalf("clang %s -fsanitize=thread -S on %s/%s runtime failed: %v\nstderr:\n%s",
+								oc.clangFlag, spec.GOOS, spec.GOARCH, err, asmErr.String())
+						}
+						asmText := asmOut.String()
+						for _, sym := range asmCheckedRuntimeSyms {
+							calls, found := extractELFAsmFuncCalls(asmText, sym)
+							if !found {
+								continue
+							}
+							for _, c := range calls {
+								if c == "memset" || c == "memcpy" || c == "memmove" || c == "bzero" || strings.HasPrefix(c, "__tsan_") {
+									t.Errorf("%s %s: //go:norace %s emitted forbidden asm call %q (all calls=%v)",
+										spec.GOARCH, oc.name, sym, c, calls)
+								}
+							}
 						}
 					}
 				}
