@@ -181,13 +181,17 @@ func rtTraceGStack(
 	if gp.status == gRunning {
 		if mp := rtFindRunningMForG(gp, self); mp != nil {
 			cSt := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
-			if (cSt == mCStateSTWParked || ((cSt == mCStateDetachedSTW || cSt == mCStateDetachedBoth) && mp.stwFP != 0)) && rem > 0 {
+			if cSt == mCStateInC || ((cSt == mCStateDetachedSTW || cSt == mCStateDetachedBoth) && mp.stwFP == 0) {
+				// On Linux with asymmetric membarrier (rtAsymCBarrier != 0),
+				// gcStopTheWorld leaves syscall Ms in mCStateInC instead of
+				// transitioning them to mCStateDetachedSTW. Classify syscall
+				// independently of the remaining PC snapshot budget.
+				res.isSyscall = true
+			} else if (cSt == mCStateSTWParked || cSt == mCStateDetachedSTW || cSt == mCStateDetachedBoth) && rem > 0 {
 				n := rtWalkSTWMStack(mp, dst, flags, rem, dropMarked)
 				res.liveLen = n
 				used += n
 				rem -= n
-			} else if cSt == mCStateDetachedSTW || cSt == mCStateDetachedBoth {
-				res.isSyscall = true
 			}
 		}
 	} else if gp.status == gWaiting && gp.usesDirectPark() && rem > 0 {

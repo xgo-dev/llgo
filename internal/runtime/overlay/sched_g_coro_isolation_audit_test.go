@@ -211,6 +211,22 @@ func auditGCoroIsolationAndBoundaries(rtFiles map[string]string) []string {
 	requireCallInFile("callers_stack.go", "rtSnapRecordG", "rtTraceGStack")
 	requireCallInFile("callers_outline.go", "rtAppendResumedGoroutineTailSkip", "rtGHasSavedAncestors")
 
+	// Verify rtTraceGStack classifies Linux asymmetric-barrier mCStateInC Ms
+	// as syscall (gcStopTheWorld leaves syscall Ms in mCStateInC when
+	// rtAsymCBarrier != 0).
+	if gtFile := parsed["callers_g_trace.go"]; gtFile != nil {
+		for _, decl := range gtFile.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != "rtTraceGStack" || fn.Body == nil {
+				continue
+			}
+			idents, _, _ := collectFuncIdents(fn)
+			if !idents["mCStateInC"] {
+				errs = append(errs, "callers_g_trace.go:rtTraceGStack must classify mCStateInC as syscall (Linux asym membarrier STW)")
+			}
+		}
+	}
+
 	// Verify rtSnapRecordG invokes rtTraceGStack at top level (not gated on rem > 0)
 	// so syscall status classification remains independent of the PC snapshot budget.
 	if csFile := parsed["callers_stack.go"]; csFile != nil {
@@ -398,6 +414,13 @@ func TestFormalGCoroIsolationAndCentralizedBoundaries(t *testing.T) {
 			oldText:   "if gp != nil && !gp.isCoro && rtGHasSavedAncestors(gp) {",
 			newText:   "if gp != nil && !gp.isCoro {",
 			wantMatch: "rtAppendResumedGoroutineTailSkip must delegate through rtGHasSavedAncestors",
+		},
+		{
+			name:      "Mutant_DropMCStateInCInRtTraceGStack",
+			file:      "callers_g_trace.go",
+			oldText:   "if cSt == mCStateInC || ((cSt == mCStateDetachedSTW || cSt == mCStateDetachedBoth) && mp.stwFP == 0) {",
+			newText:   "if (cSt == mCStateDetachedSTW || cSt == mCStateDetachedBoth) && mp.stwFP == 0 {",
+			wantMatch: "rtTraceGStack must classify mCStateInC as syscall",
 		},
 		{
 			name:      "Mutant_DropNoWriteBarrierRecOnRtScanGRoots",
