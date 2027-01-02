@@ -283,13 +283,14 @@ func (c *Local) GenerateCode(ctx context.Context, r *CodegenRequest) (*CodegenRe
 	ssaCache := acquireSSACache()
 	defer releaseSSACache(ssaCache)
 	opts := opt.Options{
-		Target:        o.Target,
-		Cache:         ssaCache,
-		DisableInline: o.DisableInline || o.DisableOpt,
-		OptimizeSize:  o.OptimizeSize,
-		FastO0:        o.FastO0,
-		Race:          o.Race,
-		PGO:           o.PGO.WithIndexes(),
+		Target:            o.Target,
+		Cache:             ssaCache,
+		DisableInline:     o.DisableInline || o.DisableOpt,
+		DisableMemProfile: o.DisableMemProfile,
+		OptimizeSize:      o.OptimizeSize,
+		FastO0:            o.FastO0,
+		Race:              o.Race,
+		PGO:               o.PGO.WithIndexes(),
 	}
 	lookup := bodyLookup{source: r.Bodies, blocked: o.BlockedInlinePkgs}
 	if r.Bodies != nil && !opts.DisableInline {
