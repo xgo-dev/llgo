@@ -174,14 +174,15 @@ int32_t llgo_net_close(int32_t fd)
  * backlog. SO_REUSEADDR first: without it lwip keeps the closed listener's
  * PCB in TIME_WAIT-ish lingering state, so a development restart that
  * re-binds the same port fails with EADDRINUSE. */
-int32_t llgo_net_bind_listen(int32_t fd, int32_t port, int32_t backlog)
+static int32_t bind_listen_common(int32_t fd, uint32_t ip, int32_t port,
+                                  int32_t backlog)
 {
     struct sockaddr_in sa;
     int one = 1;
     memset(&sa, 0, sizeof(sa));
     sa.sin_family = AF_INET;
     sa.sin_port = htons((uint16_t)port);
-    sa.sin_addr.s_addr = INADDR_ANY;
+    sa.sin_addr.s_addr = ip;
     if (lwip_setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) < 0) {
         return errno;
     }
@@ -194,16 +195,32 @@ int32_t llgo_net_bind_listen(int32_t fd, int32_t port, int32_t backlog)
     return 0;
 }
 
+int32_t llgo_net_bind_listen(int32_t fd, int32_t port, int32_t backlog)
+{
+    return bind_listen_common(fd, INADDR_ANY, port, backlog);
+}
+
+/* IP-aware sibling used by the stdlib net overlay, which passes the local
+ * address word from ListenTCP (0 = INADDR_ANY). The old port-only entry point
+ * stays unchanged for pkg/esp/net's ABI. */
+int32_t llgo_net_bind_listen_ip(int32_t fd, uint32_t ip, int32_t port,
+                                 int32_t backlog)
+{
+    return bind_listen_common(fd, ip, port, backlog);
+}
+
 /* One accept attempt; the accepted socket is put into O_NONBLOCK too, so
  * every socket the Go side ever sees follows the same quantum model. A
  * failed F_GETFL/F_SETFL closes the connection and propagates the errno,
  * mirroring llgo_net_socket: an accepted socket must never silently stay
- * in blocking mode. The peer address is not handed back - a device probe
- * talks to known peers. */
-int32_t llgo_net_accept(int32_t fd, int32_t *out_conn_fd)
+ * in blocking mode. The peer address is returned by the _peer variant; the
+ * old entry point keeps its ABI for pkg/esp/net. */
+static int32_t accept_common(int32_t fd, int32_t *out_conn_fd,
+                             uint32_t *out_ip, int32_t *out_port)
 {
     struct sockaddr_in sa;
     socklen_t len = sizeof(sa);
+    memset(&sa, 0, sizeof(sa));
     int conn = lwip_accept(fd, (struct sockaddr *)&sa, &len);
     if (conn < 0) {
         return errno;
@@ -220,7 +237,25 @@ int32_t llgo_net_accept(int32_t fd, int32_t *out_conn_fd)
         return e;
     }
     *out_conn_fd = conn;
+    if (out_ip != NULL && out_port != NULL) {
+        *out_ip = sa.sin_addr.s_addr;
+        *out_port = (int32_t)ntohs(sa.sin_port);
+    }
     return 0;
+}
+
+int32_t llgo_net_accept(int32_t fd, int32_t *out_conn_fd)
+{
+    return accept_common(fd, out_conn_fd, NULL, NULL);
+}
+
+int32_t llgo_net_accept_peer(int32_t fd, int32_t *out_conn_fd,
+                             uint32_t *out_ip, int32_t *out_port)
+{
+    if (out_ip == NULL || out_port == NULL) {
+        return EINVAL;
+    }
+    return accept_common(fd, out_conn_fd, out_ip, out_port);
 }
 
 /* ---- UDP datagram primitives (udp.go) ----

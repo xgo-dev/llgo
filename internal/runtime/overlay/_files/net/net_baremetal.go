@@ -38,11 +38,11 @@ func llgoNetConnect(fd int32, ip uint32, port int32) int32
 //go:linkname llgoNetBind C.llgo_net_bind
 func llgoNetBind(fd int32, ip uint32, port int32) int32
 
-//go:linkname llgoNetBindListen C.llgo_net_bind_listen
-func llgoNetBindListen(fd int32, port int32, backlog int32) int32
+//go:linkname llgoNetBindListenIP C.llgo_net_bind_listen_ip
+func llgoNetBindListenIP(fd int32, ipWord uint32, port int32, backlog int32) int32
 
-//go:linkname llgoNetAccept C.llgo_net_accept
-func llgoNetAccept(fd int32, connFd *int32) int32
+//go:linkname llgoNetAcceptPeer C.llgo_net_accept_peer
+func llgoNetAcceptPeer(fd int32, connFd *int32, ipWord *uint32, port *int32) int32
 
 //go:linkname llgoNetPoll C.llgo_net_poll
 func llgoNetPoll(fd int32, wantWrite int32, timeoutMs int32, ready *int32) int32
@@ -322,7 +322,7 @@ func lwipErrno(code int32) error {
 	case lwipENETUNREACH:
 		return syscall.ENETUNREACH
 	case lwipETIMEDOUT:
-		return os.ErrDeadlineExceeded
+		return syscall.ETIMEDOUT
 	case lwipEHOSTUNREACH:
 		return syscall.EHOSTUNREACH
 	case lwipEINPROGRESS:
@@ -451,7 +451,7 @@ func internetSocket(ctx context.Context, network string, laddr, raddr sockaddr, 
 	switch mode {
 	case "listen":
 		if sotype == syscall.SOCK_STREAM {
-			if e = llgoNetBindListen(sfd, int32(lport), 4); e != 0 {
+			if e = llgoNetBindListenIP(sfd, lip, int32(lport), 4); e != 0 {
 				return closeOnErr(lwipErrno(e))
 			}
 			if lOut == nil {
@@ -890,12 +890,15 @@ func (fd *netFD) accept() (*netFD, error) {
 			return nil, os.ErrDeadlineExceeded
 		}
 		var connFD int32
-		e := llgoNetAccept(sfd, &connFD)
+		var peerIP uint32
+		var peerPort int32
+		e := llgoNetAcceptPeer(sfd, &connFD, &peerIP, &peerPort)
 		if e == 0 {
 			if st := lwipSlot(int(connFD)); st != nil {
 				*st = lwipFDState{open: true}
 			}
 			fd.mu.Unlock()
+			b := lwipWordToIPv4(peerIP)
 			return &netFD{
 				pfd:         poll.FD{Sysfd: int(connFD)},
 				family:      syscall.AF_INET,
@@ -903,7 +906,7 @@ func (fd *netFD) accept() (*netFD, error) {
 				isConnected: true,
 				net:         fd.net,
 				laddr:       fd.laddr,
-				raddr:       &TCPAddr{IP: IPv4zero, Port: 0},
+				raddr:       &TCPAddr{IP: IPv4(b[0], b[1], b[2], b[3]), Port: int(peerPort)},
 			}, nil
 		}
 		if e != lwipEAGAIN {
