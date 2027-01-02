@@ -360,6 +360,9 @@ func (e *emitter) emitHWIntrinsic(fs *funcState, v *lir.Value) error {
 }
 
 func (e *emitter) emitLLVMIntrinsic(fs *funcState, v *lir.Value) error {
+	if fs.splitFMulAdd[v.ID] {
+		return e.emitSplitFMulAdd(fs, v)
+	}
 	sym := strings.TrimSpace(v.AuxSym)
 	if sym == "" {
 		return fmt.Errorf("llvm: %s %s OpLLVMIntrinsic requires non-empty AuxSym", fs.fn.Spec.Sym, v)

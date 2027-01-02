@@ -91,12 +91,14 @@ type emitter struct {
 	unnamedSSA         bool
 	profLikelyMD       int
 	profUnlikelyMD     int
+	unrollDisableMD    int
 	extraMD            []string
 	pclnNeedELFStart   bool
 	pclnNeedELFEnd     bool
 	pclnNeedCOFFA      bool
 	pclnNeedCOFFZ      bool
 	pclnNeedAnchorDecl bool
+	needExpF32Helper   bool
 
 	out irWriter
 }
@@ -125,6 +127,7 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 		attrGroupID:      make(map[string]int),
 		profLikelyMD:     -1,
 		profUnlikelyMD:   -1,
+		unrollDisableMD:  -1,
 		dbgBuf:           irWriter{buf: make([]byte, 0, 512)},
 		out:              irWriter{bw: bw},
 	}
@@ -190,6 +193,7 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 	e.emitArm64FaultTrampoline()
 	e.emitModuleRetainedSymbols()
 	e.emitNoRaceMemHelpers()
+	e.emitExpF32Helper()
 	// Auto-declared external globals (deterministic sorted order) as unsized
 	// [0 x i8] so LLVM AA/InstCombine never treats cross-module GEPs as poison.
 	e.emitExternalGlobals()

@@ -55,6 +55,10 @@ type funcState struct {
 	emittedSlot       int32
 	tmpCounter        int
 	dbg               *funcDebugState
+	splitFMulAdd      map[lir.ValueID]bool
+	noContractVals    map[lir.ValueID]bool
+	expF32Arg         map[lir.ValueID]lir.ValueID
+	noUnrollLatch     map[lir.BlockID]bool
 }
 
 func (fs *funcState) isSkipEmitVal(id lir.ValueID) bool {
