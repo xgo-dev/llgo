@@ -141,9 +141,12 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 		}
 	}
 
-	// 5. Rematerialize ONLY demanded conditionally-pruned pure offsets/projections in topological order.
+	// 5. Rematerialize ONLY demanded (or saveBuf-backed) conditionally-pruned pure
+	//    offsets/projections in topological order, storing saveBuf-backed values
+	//    back into ptrBuf/nonPtrBuf (since DeadPtrSlot zeroed them on suspend).
 	for _, rv := range s.rematValues {
-		if !e.ssa.isValDemanded(nid, rv) {
+		isSB := e.saveBuf != nil && e.plan.isSaveBufVal(rv)
+		if !e.ssa.isValDemanded(nid, rv) && !isSB {
 			continue
 		}
 		if e.saveBuf != nil {
@@ -159,7 +162,12 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 			return err
 		}
 		m = mNext
-		e.bindLocal(nid, rv, newID)
+		if isSB {
+			m = e.saveBuf.emitStoreVal(e.fb, blk, m, rv, newID)
+			segSaveVals[rv] = newID
+		} else {
+			e.bindLocal(nid, rv, newID)
+		}
 	}
 	if e.saveBuf != nil {
 		if kills := e.plan.saveBufDead.afterSiteKills(si); len(kills) > 0 {

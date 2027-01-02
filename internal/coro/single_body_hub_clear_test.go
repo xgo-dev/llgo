@@ -335,3 +335,135 @@ func TestSaveBufRetainsBlockRetAndRematBase(t *testing.T) {
 		t.Fatalf("expected rematBase field %d to be cleared after final yield before runtime.GC:\n%s", rematBaseField, fn.String())
 	}
 }
+
+// TestSaveBufRematerializesSaveBufBackedFieldAcrossSuspend verifies the exact
+// pattern where a derived field pointer rv = OpFieldAddr(env, 1) is:
+//   - rematerialized at site 0 (where env is live in site 0 LiveAcross and rv
+//     is in site 0 rematValues & DeadPtrSlot, so suspending at site 0 zeroes
+//     rv's slot in frame -> ptrBuf), AND
+//   - spilled in saveBuf at a later site 1 (where env is dead, so rv itself is
+//     in site 1 LiveAcross -> isSaveBufVal(rv) == true).
+//
+// On resume at site 0 (emitChildDone), rv MUST be rematerialized and stored
+// back into $sbPtr$frame so downstream loads from $sbPtr$frame never see nil.
+func TestSaveBufRematerializesSaveBufBackedFieldAcrossSuspend(t *testing.T) {
+	pkg := goir.NewPackage("example.com/sbremat", 8, 8)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	envT := pkg.AddStructType("example.com/sbremat.Env", []goir.FieldDesc{
+		{Name: "a", TypeID: i64T},
+		{Name: "b", TypeID: i64T},
+	})
+	ptrEnv := pkg.AddPointerType(envT)
+	ptrI64 := pkg.AddPointerType(i64T)
+
+	sigVoid := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	sigUsePtr := pkg.AddFuncType([]goir.TypeID{ptrI64}, nil, directive.CallConvGo, false)
+	yieldSym := pkg.AddSymbol("example.com/sbremat.yield")
+	usePtrSym := pkg.AddSymbol("example.com/sbremat.usePtr")
+	pkg.AddFunc(pkg.NewFuncBuilder("example.com/sbremat.yield", sigVoid))
+	pkg.AddFunc(pkg.NewFuncBuilder("example.com/sbremat.usePtr", sigUsePtr))
+
+	params := []goir.TypeID{ptrEnv}
+	for range 26 {
+		params = append(params, i64T)
+	}
+	sigFn := pkg.AddFuncType(params, []goir.TypeID{i64T}, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("example.com/sbremat.EnvRematThenSpill", sigFn)
+	b0 := fb.NewBlock()
+
+	env := fb.Param(0)
+	fillers := make([]ssa.ValueID, 26)
+	for i := range fillers {
+		fillers[i] = fb.Param(1 + i)
+	}
+
+	m := fb.InitMem()
+	// Derive both fields of env before yield 0:
+	//   - Across yield 0: BOTH fa and fbField are live -> pruneCondRemat keeps
+	//     env in site 0 LiveAcross and puts BOTH fa & fbField in site 0 rematValues.
+	//   - After yield 0: fa is consumed (last use of fa -> env no longer needed
+	//     for 2 fields!).
+	//   - Across yield 1..3: ONLY fbField is live -> pruneCondRemat keeps fbField
+	//     directly in LiveAcross -> fbField is saveBuf-backed ($sbPtr$frame)!
+	fa := b0.AddOp(goir.OpFieldAddr, ptrI64, ssa.NoValue, 0, 0, 0, env).ID()
+	fbField := b0.AddOp(goir.OpFieldAddr, ptrI64, ssa.NoValue, 1, 0, 0, env).ID()
+
+	// Yield 0 (site 0: fa & fbField rematerialized from env).
+	_, mY0 := b0.AddCall(m, yieldSym, nil)
+	// Consume fa right after yield 0.
+	_, mU0 := b0.AddCall(mY0.ID(), usePtrSym, nil, fa)
+	m = mU0.ID()
+
+	// Yields 1..3 (only fbField + fillers live across -> fbField is in saveBuf!).
+	for step := range 3 {
+		for i := range fillers {
+			c := b0.AddConstInt(i64T, int64(step*10+i+1))
+			fillers[i] = b0.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, fillers[i], c.ID()).ID()
+		}
+		_, mNext := b0.AddCall(m, yieldSym, nil)
+		m = mNext.ID()
+	}
+
+	// Read fbField after yields 1..3 (reloaded from $sbPtr$frame!).
+	ldRes, mLd := b0.AddMemOp(goir.OpLoad, m, 0, 0, 0, []goir.TypeID{i64T}, fbField)
+	_ = mLd
+	sum := ldRes[0].ID()
+	for _, f := range fillers {
+		sum = b0.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, sum, f).ID()
+	}
+	b0.Set(goir.Ret(sum))
+	pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	facts := makeFacts("example.com/sbremat",
+		goir.FuncSummary{Sym: "example.com/sbremat.yield", LocalSuspend: true},
+		goir.FuncSummary{Sym: "example.com/sbremat.EnvRematThenSpill", LocalSuspend: true},
+	)
+	out, err := coro.Lower(pkg, facts, coro.Options{
+		Mode:         coro.ModeStackless,
+		OptimizeSize: true,
+	})
+	if err != nil {
+		t.Fatalf("coro.Lower: %v", err)
+	}
+	fn := out.Func("example.com/sbremat.EnvRematThenSpill")
+	if !fn.Valid() {
+		t.Fatalf("missing EnvRematThenSpill")
+	}
+
+	// Locate $sbPtr$frame and verify that OpFieldAddr [1] of env (fbField) is
+	// stored into $sbPtr$frame BOTH on initial entry AND in a resume childDone
+	// block (count >= 2), proving emitChildDone restores saveBuf-backed remats.
+	var ptrBufAlloc ssa.ValueID
+	for bi := range fn.NumBlocks() {
+		b := fn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpSelectN && v.Type().Kind() == goir.TypePointer &&
+				strings.HasSuffix(v.Type().Elem().Name(), "$sbPtr$frame") {
+				ptrBufAlloc = v.ID()
+			}
+		}
+	}
+	if ptrBufAlloc == ssa.NoValue {
+		t.Fatalf("expected $sbPtr$frame saveBuf alloc in EnvRematThenSpill:\n%s", fn.String())
+	}
+	fbFieldStores := 0
+	for bi := range fn.NumBlocks() {
+		b := fn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpStore && v.NumArgs() >= 2 &&
+				v.Arg(0).Op() == goir.OpFieldAddr && v.Arg(0).ArgID(0) == ptrBufAlloc &&
+				v.Arg(1).Op() == goir.OpFieldAddr && v.Arg(1).AuxInt() == 1 &&
+				v.Arg(1).Arg(0).Type().Kind() == goir.TypePointer &&
+				v.Arg(1).Arg(0).Type().Elem().Name() == "example.com/sbremat.Env" {
+				fbFieldStores++
+			}
+		}
+	}
+	if fbFieldStores < 2 {
+		t.Fatalf("expected fbField (FieldAddr [1] of Env) stored into $sbPtr$frame in both entry and resume emitChildDone (>= 2), got %d:\n%s",
+			fbFieldStores, fn.String())
+	}
+}

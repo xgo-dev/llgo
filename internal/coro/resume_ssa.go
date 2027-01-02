@@ -723,8 +723,12 @@ func planResumeSSAImpl(fn goir.Func, plan *funcPlan, g *resumeGraph, singleBody 
 		remats := plan.sites[n.siteIdx].rematValues
 		for i := len(remats) - 1; i >= 0; i-- {
 			rv := remats[i]
-			av, ok := p.curDef[nid][rv]
-			if !ok || !demanded[p.deref(av)] {
+			need := useSaveBuf && plan.isSaveBufVal(rv)
+			if !need {
+				av, ok := p.curDef[nid][rv]
+				need = ok && demanded[p.deref(av)]
+			}
+			if !need {
 				continue
 			}
 			v := fn.Value(rv)
