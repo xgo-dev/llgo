@@ -26,6 +26,23 @@ def configure(apt_dir, architecture):
                 f"{url}\tpriority:{priority}\n"
                 for priority, url in enumerate(mirrors, 1)))
 
+    # GitHub-hosted ubuntu-24.04-arm runners pre-install Microsoft's APT repo,
+    # which intermittently returns HTTP 429 during `apt-get update` and aborts
+    # under `APT::Update::Error-Mode "any"`. LLGo CI never installs packages
+    # from packages.microsoft.com, so disable those unrelated third-party lists
+    # while keeping strict error checking for Ubuntu and apt.llvm.org sources.
+    sources_dir = apt_dir / "sources.list.d"
+    if sources_dir.is_dir():
+        for entry in sorted(sources_dir.iterdir()):
+            if entry.suffix not in (".list", ".sources") or not entry.is_file():
+                continue
+            try:
+                content = entry.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if "packages.microsoft.com" in content:
+                entry.rename(entry.with_suffix(entry.suffix + ".disabled"))
+
     conf_dir = apt_dir / "apt.conf.d"
     conf_dir.mkdir(parents=True, exist_ok=True)
     (conf_dir / "80-llgo-downloads").write_text('''\
