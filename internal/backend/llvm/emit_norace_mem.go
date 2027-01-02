@@ -160,6 +160,12 @@ func (e *emitter) registerNoRaceMemHelper(kind, lenTy, lenSuf string, volatile b
 	return sym
 }
 
+// emitNoRaceMemset emits a guaranteed-non-libc memset for //go:norace functions
+// under -race. Constant-size transfers use llvm.memset.inline with isvolatile=true
+// because LLVM's MemCpyOpt merges adjacent non-volatile llvm.memset.inline calls
+// (or llvm.memset.inline + store zeroinitializer) into plain llvm.memset, which
+// SelectionDAG lowers to a libc memset call (libtsan's __interceptor_memset)
+// even with disable_sanitizer_instrumentation and "no-builtin-memset".
 func (e *emitter) emitNoRaceMemset(fs *funcState, dstID, valID, nID lir.ValueID, valTy, lenTy, lenSuf, volStr string, align int64) {
 	fn := fs.fn
 	if fn.ValOp(nID) == lir.OpConstInt && fn.ValAuxInt(nID) >= 0 && fn.ValAuxInt(nID) <= noRaceMemInlineLimit {
@@ -182,9 +188,7 @@ func (e *emitter) emitNoRaceMemset(fs *funcState, dstID, valID, nID lir.ValueID,
 		e.out.WriteString(lenTy)
 		e.out.WriteByte(' ')
 		e.out.WriteInt(fn.ValAuxInt(nID))
-		e.out.WriteString(", i1 ")
-		e.out.WriteString(volStr)
-		e.out.WriteString(")\n")
+		e.out.WriteString(", i1 true)\n")
 		return
 	}
 	sym := e.registerNoRaceMemHelper("memset", lenTy, lenSuf, volStr == "true")
@@ -203,6 +207,10 @@ func (e *emitter) emitNoRaceMemset(fs *funcState, dstID, valID, nID lir.ValueID,
 	e.out.WriteString(")\n")
 }
 
+// emitNoRaceMemTransfer emits a guaranteed-non-libc memcpy/memmove for
+// //go:norace functions under -race. Constant-size memcpy uses
+// llvm.memcpy.inline with isvolatile=true so MemCpyOpt cannot downgrade it to
+// plain llvm.memcpy (which SelectionDAG lowers to libtsan's __interceptor_memcpy).
 func (e *emitter) emitNoRaceMemTransfer(fs *funcState, name string, dstID, srcID, nID lir.ValueID, lenTy, lenSuf, volStr string, align int64) {
 	fn := fs.fn
 	if name == "memcpy" && fn.ValOp(nID) == lir.OpConstInt && fn.ValAuxInt(nID) >= 0 && fn.ValAuxInt(nID) <= noRaceMemInlineLimit {
@@ -228,9 +236,7 @@ func (e *emitter) emitNoRaceMemTransfer(fs *funcState, name string, dstID, srcID
 		e.out.WriteString(lenTy)
 		e.out.WriteByte(' ')
 		e.out.WriteInt(fn.ValAuxInt(nID))
-		e.out.WriteString(", i1 ")
-		e.out.WriteString(volStr)
-		e.out.WriteString(")\n")
+		e.out.WriteString(", i1 true)\n")
 		return
 	}
 	sym := e.registerNoRaceMemHelper(name, lenTy, lenSuf, volStr == "true")
@@ -251,7 +257,7 @@ func (e *emitter) emitNoRaceMemHelpers() {
 	if len(e.noRaceMemHelpers) == 0 {
 		return
 	}
-	attrs := []string{"nounwind"}
+	attrs := []string{"noinline", "nounwind"}
 	if e.opts.Target != nil && (e.opts.Target.IsWindows() || e.opts.Target.UsesDwarfEH()) {
 		attrs = append(attrs, "uwtable(sync)")
 	}

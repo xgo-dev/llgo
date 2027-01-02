@@ -104,6 +104,7 @@ var symTable = map[string]SymAttr{
 	"runtime.ehBridgeCatchNative":   AttrNoPanic | AttrNoSafepoint,
 	"runtime.ehBridgePrepareNative": AttrNoPanic | AttrNoSafepoint,
 	"runtime.rtResolveResumeFV":     AttrNoPanic | AttrNoSafepoint,
+	"runtime.rtProfRecordSample":    AttrNoPanic | AttrNoSafepoint,
 	"runtime.ehCheckUncaught":       AttrNoPanic | AttrNoSafepoint,
 	"runtime.cgocallbackEnter":      AttrNoPanic,
 	"runtime.cgocallbackExit":       AttrNoPanic | AttrNoSafepoint,

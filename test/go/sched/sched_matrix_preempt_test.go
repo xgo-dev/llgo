@@ -25,6 +25,7 @@ func init() {
 	registerSubproc("MatrixSpinExec", subprocMatrixSpinExec)
 	registerSubproc("MatrixSpinCPUProfile", subprocMatrixSpinCPUProfile)
 	registerSubproc("MatrixSIGPROFGCMarkLabels", subprocMatrixSIGPROFGCMarkLabels)
+	registerSubproc("MatrixSIGPROFPanicRecoverGC", subprocMatrixSIGPROFPanicRecoverGC)
 }
 
 func subprocMatrixExecChild() {
@@ -442,6 +443,61 @@ func subprocMatrixSIGPROFGCMarkLabels() {
 	fmt.Println("OK")
 }
 
+//go:noinline
+func matrixPanicRecoverStep(i int) (out int) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = i + 1
+		}
+	}()
+	panic(i)
+}
+
+// subprocMatrixSIGPROFPanicRecoverGC exercises SIGPROF sampling while workers
+// continuously unwind panics (with gTLS.ehActive != 0) alongside frequent GC
+// cycles, guarding against rtProfSigHandler leaking rtProfInHandler on an
+// interrupted panic unwind.
+func subprocMatrixSIGPROFPanicRecoverGC() {
+	var prof bytes.Buffer
+	if err := pprof.StartCPUProfile(&prof); err != nil {
+		fmt.Printf("StartCPUProfile: %v\n", err)
+		os.Exit(1)
+	}
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	workers := 4
+	if runtime.GOMAXPROCS(0) == 1 {
+		workers = 2
+	}
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var sum int
+			for i := 0; !stop.Load(); i++ {
+				sum += matrixPanicRecoverStep(i)
+			}
+			if sum == -1 {
+				fmt.Println(sum)
+			}
+		}()
+	}
+
+	for range 10 {
+		runtime.GC()
+		time.Sleep(4 * time.Millisecond)
+	}
+	stop.Store(true)
+	wg.Wait()
+	pprof.StopCPUProfile()
+	if prof.Len() == 0 {
+		fmt.Println("empty CPU profile")
+		os.Exit(1)
+	}
+	fmt.Println("OK")
+}
+
 // TestMatrixTightNonSuspendingLoopWithBlockingSiblings stresses pure
 // non-suspending tight compute loops alongside blocking OS syscalls (os.Pipe,
 // TCP/net.Pipe, os/exec, and CPU profiling) under GOMAXPROCS=1, 2, and 4.
@@ -485,6 +541,26 @@ func TestMatrixSIGPROFDuringGCMarkWithLabels(t *testing.T) {
 		name := fmt.Sprintf("GOMAXPROCS_%d", procs)
 		t.Run(name, func(t *testing.T) {
 			out, err := runSubproc(t, "MatrixSIGPROFGCMarkLabels", 20*time.Second, fmt.Sprintf("GOMAXPROCS=%d", procs))
+			if err != nil {
+				t.Fatalf("%s failed: %v\noutput:\n%s", name, err, out)
+			}
+			if out != "OK\n" {
+				t.Fatalf("%s: want %q, got %q", name, "OK\n", out)
+			}
+		})
+	}
+}
+
+// TestMatrixSIGPROFDuringPanicRecoverAndGC stresses SIGPROF sampling while
+// goroutines actively unwind panics via defer/recover alongside STW GC cycles.
+func TestMatrixSIGPROFDuringPanicRecoverAndGC(t *testing.T) {
+	if runtime.GOARCH == "wasm" {
+		t.Skip("no SIGPROF/subprocess on wasm")
+	}
+	for _, procs := range []int{1, 4} {
+		name := fmt.Sprintf("GOMAXPROCS_%d", procs)
+		t.Run(name, func(t *testing.T) {
+			out, err := runSubproc(t, "MatrixSIGPROFPanicRecoverGC", 20*time.Second, fmt.Sprintf("GOMAXPROCS=%d", procs))
 			if err != nil {
 				t.Fatalf("%s failed: %v\noutput:\n%s", name, err, out)
 			}
