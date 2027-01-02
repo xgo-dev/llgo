@@ -2,10 +2,7 @@
 
 package flash
 
-import (
-	"sync"
-	"unsafe"
-)
+import "unsafe"
 
 //go:linkname cFlashRead C.llgo_esp_flash_read_esp32s31
 func cFlashRead(offset uint32, dst unsafe.Pointer, n uint32) int32
@@ -15,47 +12,3 @@ func cFlashWrite(offset uint32, src unsafe.Pointer, n uint32) int32
 
 //go:linkname cFlashEraseSector C.llgo_esp_flash_erase_sector_esp32s31
 func cFlashEraseSector(sector uint32) int32
-
-type romFlash struct {
-	mu sync.Mutex
-}
-
-var defaultDev = &romFlash{}
-
-// Default returns the chip's internal SPI flash device.
-func Default() Device { return defaultDev }
-
-func (*romFlash) SectorSize() uint32 { return SectorSize }
-
-func (f *romFlash) Read(offset uint32, dst []byte) error {
-	if len(dst) == 0 {
-		return nil
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if cFlashRead(offset, unsafe.Pointer(&dst[0]), uint32(len(dst))) != 0 {
-		return ErrFlashIO
-	}
-	return nil
-}
-
-func (f *romFlash) Write(offset uint32, src []byte) error {
-	if len(src) == 0 {
-		return nil
-	}
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if cFlashWrite(offset, unsafe.Pointer(&src[0]), uint32(len(src))) != 0 {
-		return ErrFlashIO
-	}
-	return nil
-}
-
-func (f *romFlash) EraseSector(sector uint32) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if cFlashEraseSector(sector) != 0 {
-		return ErrFlashIO
-	}
-	return nil
-}
