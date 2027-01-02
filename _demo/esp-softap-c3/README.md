@@ -42,3 +42,7 @@ For TCP from the host, add `--net
 and connect to `127.0.0.1:18080`; the emulator's station joins the firmware
 AP and receives a DHCP lease (`192.168.4.2`), while the firmware station
 gets `10.0.2.2` from the emulator AP.
+
+For WPA2 SoftAP, build with `-tags wpa2`: the demo configures
+`AuthMode: wifi.AuthWPA2PSK` with password `llgopass123`. The same tag applies
+when combining with APSTA (`-tags wpa2,apsta,creds_local`).

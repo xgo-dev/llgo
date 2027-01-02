@@ -28,12 +28,17 @@ func main() {
 		println("ap: mode failed:", err.Error())
 		return
 	}
-	if err := wifi.SetAP(wifi.APConfig{
+	apCfg := wifi.APConfig{
 		SSID:     "llgo-c3-ap",
 		Channel:  1,
 		MaxSTA:   4,
 		AuthMode: wifi.AuthOpen,
-	}); err != nil {
+	}
+	if wpa2Mode {
+		apCfg.Password = "llgopass123"
+		apCfg.AuthMode = wifi.AuthWPA2PSK
+	}
+	if err := wifi.SetAP(apCfg); err != nil {
 		println("ap: setap failed:", err.Error())
 		return
 	}
