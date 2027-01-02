@@ -41,6 +41,12 @@ var (
 
 //go:nosplit
 func rtSysmonEnsureStarted() {
+	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 && rtAtomicLoadRelaxed32(&rtSysmonStarted) != 0 {
+		if rtAtomicLoadRelaxed32(&rtSysmonParked) != 0 {
+			rtSysmonWake()
+		}
+		return
+	}
 	if !osSupportsThreads() {
 		return
 	}

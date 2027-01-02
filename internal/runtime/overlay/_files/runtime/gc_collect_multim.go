@@ -23,6 +23,9 @@ func rtFuncValDriveConcPtr(fn func(*mState, uint32)) unsafe.Pointer {
 //go:nosplit
 //go:nowritebarrierrec
 func gcRegisterMultiMCollectHook() {
+	if rtAtomicLoadRelaxedPtr(&gcHookDriveConcCycle) != nil {
+		return
+	}
 	rtSetOptionalHook(&gcHookCollectMultiM, rtFuncValBoolPtr(gcCollectMultiM))
 	rtSetOptionalHook(&gcHookMutatorAssist, rtFuncValMutatorAssistPtr(gcMutatorAssist))
 	rtSetOptionalHook(&gcHookDriveConcCycle, rtFuncValDriveConcPtr(gcDriveAndWaitConcurrentCycle))
