@@ -198,29 +198,9 @@ func bmReflectliteUnsafeNew(t *rtABIType) unsafe.Pointer {
 //go:linkname bmReflectliteTypedmemmove internal/reflectlite.typedmemmove
 func bmReflectliteTypedmemmove(t *rtABIType, dst, src unsafe.Pointer) { bmTypedmemmove(t, dst, src) }
 
-//go:linkname bmReflectCompiledTypelinks reflect.compiledTypelinks
-func bmReflectCompiledTypelinks() ([]unsafe.Pointer, [][]unsafe.Pointer) { return nil, nil }
-
-//go:linkname bmReflectTypelinks reflect.typelinks
-func bmReflectTypelinks() ([]unsafe.Pointer, [][]int32) { return nil, nil }
-
-//go:linkname bmReflectResolveNameOff reflect.resolveNameOff
-func bmReflectResolveNameOff(ptrInModule unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(ptrInModule, off)
-}
-
-//go:linkname bmReflectResolveTypeOff reflect.resolveTypeOff
-func bmReflectResolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(rtype, off)
-}
-
-//go:linkname bmReflectResolveTextOff reflect.resolveTextOff
-func bmReflectResolveTextOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
-	return rtReflectResolveOff(rtype, off)
-}
-
-//go:linkname bmReflectAddReflectOff reflect.addReflectOff
-func bmReflectAddReflectOff(ptr unsafe.Pointer) int32 { return rtReflectAddOff(ptr) }
+// reflect.typelinks, reflect.compiledTypelinks, and reflect.resolve*Off /
+// reflect.addReflectOff are provided directly by typelinks.go so bare-metal
+// reflect shares compiled typelink registration with hosted/Wasm builds.
 
 //go:linkname bmReflectUnsafeNew reflect.unsafe_New
 func bmReflectUnsafeNew(t *rtABIType) unsafe.Pointer {

@@ -36,8 +36,10 @@ func bmSyncNotifyListNotifyOne(l unsafe.Pointer) { rtNotifyOne(l) }
 func bmTimeSleep(ns int64) { rtSleepNs(ns) }
 
 //go:linkname bmTimeNewTimer time.newTimer
-//go:nosplit
 func bmTimeNewTimer(when, period int64, f func(any, uintptr, int64), arg any, cp unsafe.Pointer) unsafe.Pointer {
+	if !bmHasBoardClock() {
+		gopanic(plainError("time: timers require llgo_baremetal_nanotime board clock"))
+	}
 	return rtTimerNewWithChan(when, period, f, arg, 0, cp)
 }
 

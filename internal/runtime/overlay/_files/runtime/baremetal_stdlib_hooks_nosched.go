@@ -5,11 +5,17 @@ package runtime
 import "unsafe"
 
 // Single-goroutine sync and time linkname hooks for -scheduler=none bare-metal targets.
+// Uncontended locks never enter runtime_Semacquire* / notifyListWait; reaching
+// these slow paths without a scheduler means real contention/deadlock and fails closed.
+
+func bmNoSchedSyncPanic() {
+	gopanic(plainError("sync: blocking synchronization requires a scheduler"))
+}
 
 //go:linkname bmInternalSyncSemacquireMutex internal/sync.runtime_SemacquireMutex
-//go:nosplit
 func bmInternalSyncSemacquireMutex(s *uint32, lifo bool, skipframes int) {
 	_, _, _ = s, lifo, skipframes
+	bmNoSchedSyncPanic()
 }
 
 //go:linkname bmInternalSyncSemrelease internal/sync.runtime_Semrelease
@@ -18,29 +24,33 @@ func bmInternalSyncSemrelease(s *uint32, handoff bool, skipframes int) {
 }
 
 //go:linkname bmSyncSemacquire sync.runtime_Semacquire
-//go:nosplit
-func bmSyncSemacquire(s *uint32) { _ = s }
+func bmSyncSemacquire(s *uint32) {
+	_ = s
+	bmNoSchedSyncPanic()
+}
 
 //go:linkname bmSyncSemacquireWaitGroup sync.runtime_SemacquireWaitGroup
-//go:nosplit
-func bmSyncSemacquireWaitGroup(s *uint32, synctestDurable bool) { _, _ = s, synctestDurable }
+func bmSyncSemacquireWaitGroup(s *uint32, synctestDurable bool) {
+	_, _ = s, synctestDurable
+	bmNoSchedSyncPanic()
+}
 
 //go:linkname bmSyncSemacquireMutex sync.runtime_SemacquireMutex
-//go:nosplit
 func bmSyncSemacquireMutex(s *uint32, lifo bool, skipframes int) {
 	_, _, _ = s, lifo, skipframes
+	bmNoSchedSyncPanic()
 }
 
 //go:linkname bmSyncSemacquireRWMutex sync.runtime_SemacquireRWMutex
-//go:nosplit
 func bmSyncSemacquireRWMutex(s *uint32, lifo bool, skipframes int) {
 	_, _, _ = s, lifo, skipframes
+	bmNoSchedSyncPanic()
 }
 
 //go:linkname bmSyncSemacquireRWMutexR sync.runtime_SemacquireRWMutexR
-//go:nosplit
 func bmSyncSemacquireRWMutexR(s *uint32, lifo bool, skipframes int) {
 	_, _, _ = s, lifo, skipframes
+	bmNoSchedSyncPanic()
 }
 
 //go:linkname bmSyncSemrelease sync.runtime_Semrelease
@@ -52,8 +62,10 @@ func bmSyncSemrelease(s *uint32, handoff bool, skipframes int) {
 func bmSyncNotifyListAdd(l unsafe.Pointer) uint32 { _ = l; return 0 }
 
 //go:linkname bmSyncNotifyListWait sync.runtime_notifyListWait
-//go:nosplit
-func bmSyncNotifyListWait(l unsafe.Pointer, t uint32) { _, _ = l, t }
+func bmSyncNotifyListWait(l unsafe.Pointer, t uint32) {
+	_, _ = l, t
+	bmNoSchedSyncPanic()
+}
 
 //go:linkname bmSyncNotifyListNotifyAll sync.runtime_notifyListNotifyAll
 func bmSyncNotifyListNotifyAll(l unsafe.Pointer) { _ = l }

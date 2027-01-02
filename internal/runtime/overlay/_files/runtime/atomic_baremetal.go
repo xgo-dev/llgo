@@ -160,18 +160,26 @@ func atomicSwapPointer(addr *unsafe.Pointer, newVal unsafe.Pointer) unsafe.Point
 	if addr == nil {
 		return nil
 	}
+	st := bmCriticalEnter()
 	old := *addr
 	*addr = newVal
+	bmCriticalExit(st)
 	return old
 }
 
 //go:linkname atomicCompareAndSwapPointer sync/atomic.CompareAndSwapPointer
 //go:nosplit
 func atomicCompareAndSwapPointer(addr *unsafe.Pointer, oldVal, newVal unsafe.Pointer) bool {
-	if addr == nil || *addr != oldVal {
+	if addr == nil {
+		return false
+	}
+	st := bmCriticalEnter()
+	if *addr != oldVal {
+		bmCriticalExit(st)
 		return false
 	}
 	*addr = newVal
+	bmCriticalExit(st)
 	return true
 }
 

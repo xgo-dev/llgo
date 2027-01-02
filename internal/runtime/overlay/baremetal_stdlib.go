@@ -1,25 +1,145 @@
 package overlay
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/xgo-dev/llgo/target"
 )
 
 // addBareMetalStdlibOverlays adds minimal GOOS="none" stdlib overlays under
 // cfg.GOROOT/src when targeting bare-metal embedded boards. Standard Go's
-// GOROOT has no GOOS="none" files for internal/goos, syscall, time, or os;
-// these compact overlays let unmodified stdlib packages (fmt, reflect, sync,
+// GOROOT has no GOOS="none" files for internal/goos, syscall, time, or os (and
+// omits non-standard bare-metal GOARCH definitions such as riscv32/avr); these
+// compact overlays let unmodified stdlib packages (fmt, reflect, sync,
 // encoding/json, time, etc.) compile and link across Go 1.24+ with minimal
 // Flash/RAM footprint and zero GOROOT source patches.
-func addBareMetalStdlibOverlays(ov map[string][]byte, goroot string) {
+func addBareMetalStdlibOverlays(ov map[string][]byte, goroot string, spec *target.Spec, goMinor int) {
 	addBareMetalGOOSOverlay(ov, goroot)
+	addBareMetalGOARCHOverlay(ov, goroot, spec)
+	addBareMetalCPUOverlay(ov, goroot, spec)
 	addBareMetalAtomicOverlay(ov, goroot)
 	addBareMetalSyncAtomicOverlay(ov, goroot)
-	addBareMetalMapsOverlay(ov, goroot)
+	addBareMetalMapsOverlay(ov, goroot, goMinor)
 	addBareMetalSyscallOverlay(ov, goroot)
 	addBareMetalTimeOverlay(ov, goroot)
 	addBareMetalOSOverlay(ov, goroot)
+}
+
+// addBareMetalGOARCHOverlay synthesizes missing internal/goarch files for
+// bare-metal architectures absent from GOROOT (such as GOARCH="riscv32",
+// GOARCH="riscv" lacking goarch_riscv.go, or GOARCH="avr").
+func addBareMetalGOARCHOverlay(ov map[string][]byte, goroot string, spec *target.Spec) {
+	if spec == nil {
+		return
+	}
+	arch := strings.TrimSpace(spec.GOARCH)
+	if arch == "" {
+		return
+	}
+	goarchDir := filepath.Join(goroot, "src", "internal", "goarch")
+	if _, err := os.Stat(goarchDir); err != nil {
+		return
+	}
+
+	if _, err := os.Stat(filepath.Join(goarchDir, "zgoarch_"+arch+".go")); err != nil {
+		if raw, rerr := os.ReadFile(filepath.Join(goarchDir, "zgoarch_arm.go")); rerr == nil {
+			src := string(stripLeadingBuildTag(raw))
+			src = strings.ReplaceAll(src, "`arm`", "`"+arch+"`")
+			src = strings.ReplaceAll(src, `"arm"`, `"`+arch+`"`)
+			src = strings.ReplaceAll(src, "= 1", "= 0")
+			if arch == "riscv32" {
+				src = strings.Replace(src, "const IsRiscv = 0", "const IsRiscv = 1", 1)
+			}
+			ov[filepath.Join(goarchDir, "llgo_overlay_zgoarch_"+arch+".go")] = []byte(src)
+		}
+	}
+
+	if _, err := os.Stat(filepath.Join(goarchDir, "goarch_"+arch+".go")); err != nil {
+		family := "ARM"
+		pcQuantum := 4
+		minFrame := "PtrSize"
+		switch arch {
+		case "riscv", "riscv32":
+			family = "RISCV64"
+			pcQuantum = 2
+		case "avr":
+			family = "ARM"
+			pcQuantum = 2
+			minFrame = "0"
+		}
+		src := fmt.Sprintf(`package goarch
+
+const (
+	_ArchFamily          = %s
+	_DefaultPhysPageSize = 4096
+	_PCQuantum           = %d
+	_MinFrameSize        = %s
+	_StackAlign          = PtrSize
+)
+`, family, pcQuantum, minFrame)
+		ov[filepath.Join(goarchDir, "llgo_overlay_goarch_"+arch+".go")] = []byte(src)
+	}
+}
+
+// addBareMetalCPUOverlay supplies CacheLinePadSize and doinit() for bare-metal
+// GOARCH values absent from GOROOT/src/internal/cpu (such as riscv32, riscv, avr).
+func addBareMetalCPUOverlay(ov map[string][]byte, goroot string, spec *target.Spec) {
+	if spec == nil {
+		return
+	}
+	arch := strings.TrimSpace(spec.GOARCH)
+	switch arch {
+	case "", "386", "amd64", "arm", "arm64", "loong64", "mips", "mipsle",
+		"mips64", "mips64le", "ppc64", "ppc64le", "riscv64", "s390x", "wasm":
+		return
+	}
+	// Suppress Plan 9 stub/test .s files in stdlib packages so bare-metal
+	// GOARCH values unsupported by plan9asm (riscv32, riscv, avr) do not
+	// invoke the Plan 9 assembler on empty linker-permission or test stubs.
+	for _, relDir := range []string{
+		"internal/abi",
+		"internal/cpu",
+		"internal/reflectlite",
+		"internal/runtime/sys",
+		"runtime/debug",
+		"crypto/internal/boring/bcache",
+		"os/signal",
+	} {
+		dir := filepath.Join(goroot, "src", filepath.FromSlash(relDir))
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, ent := range entries {
+				if !ent.IsDir() && strings.HasSuffix(ent.Name(), ".s") {
+					ov[filepath.Join(dir, ent.Name())] = nil
+				}
+			}
+		}
+	}
+	// internal/bytealg/compare_generic.go is selected on non-standard GOARCH
+	// values (riscv32, riscv, avr) and linknames runtime.cmpstring with a Go
+	// string signature that collides with LLGo's runtime.cmpstring. Drop only
+	// that linkname directive so bytealg.CompareString stays local.
+	cmpGen := filepath.Join(goroot, "src", "internal", "bytealg", "compare_generic.go")
+	if raw, err := os.ReadFile(cmpGen); err == nil {
+		patched := strings.ReplaceAll(string(raw), "//go:linkname runtime_cmpstring runtime.cmpstring", "// runtime.cmpstring is provided by LLGo runtime")
+		ov[cmpGen] = []byte(patched)
+	}
+
+	cpuDir := filepath.Join(goroot, "src", "internal", "cpu")
+	if _, err := os.Stat(cpuDir); err != nil {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(cpuDir, "cpu_"+arch+".go")); err == nil {
+		return
+	}
+	ov[filepath.Join(cpuDir, "llgo_overlay_cpu_"+arch+".go")] = []byte(`package cpu
+
+const CacheLinePadSize = 32
+
+func doinit() {}
+`)
 }
 
 func addBareMetalSyncAtomicOverlay(ov map[string][]byte, goroot string) {
@@ -35,7 +155,7 @@ func addBareMetalSyncAtomicOverlay(ov map[string][]byte, goroot string) {
 	}
 }
 
-func addBareMetalMapsOverlay(ov map[string][]byte, goroot string) {
+func addBareMetalMapsOverlay(ov map[string][]byte, goroot string, goMinor int) {
 	dir := filepath.Join(goroot, "src", "internal", "runtime", "maps")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -50,7 +170,12 @@ func addBareMetalMapsOverlay(ov map[string][]byte, goroot string) {
 			ov[filepath.Join(dir, name)] = nil
 		}
 	}
-	ov[filepath.Join(dir, "llgo_overlay_maps_none.go")] = []byte(bareMetalMapsNoneSrc)
+	// Go 1.24 and 1.25 define abi.SwissMapType; Go 1.26+ renamed it to abi.MapType.
+	mapTypeName := "abi.MapType"
+	if goMinor < 26 {
+		mapTypeName = "abi.SwissMapType"
+	}
+	ov[filepath.Join(dir, "llgo_overlay_maps_none.go")] = []byte(fmt.Sprintf(bareMetalMapsNoneTmpl, mapTypeName))
 }
 
 func addBareMetalAtomicOverlay(ov map[string][]byte, goroot string) {
@@ -86,24 +211,6 @@ func addBareMetalTimeOverlay(ov map[string][]byte, goroot string) {
 		return
 	}
 	ov[filepath.Join(dir, "llgo_overlay_time_none.go")] = []byte(bareMetalTimeNoneSrc)
-}
-
-func addBareMetalOSOverlay(ov map[string][]byte, goroot string) {
-	dir := filepath.Join(goroot, "src", "os")
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return
-	}
-	for _, ent := range entries {
-		if ent.IsDir() {
-			continue
-		}
-		name := ent.Name()
-		if strings.HasSuffix(name, ".go") || strings.HasSuffix(name, ".s") || strings.HasSuffix(name, ".h") {
-			ov[filepath.Join(dir, name)] = nil
-		}
-	}
-	ov[filepath.Join(dir, "llgo_overlay_os_none.go")] = []byte(bareMetalOSNoneSrc)
 }
 
 const bareMetalAtomicNoneSrc = `package atomic
@@ -149,7 +256,7 @@ func Anduintptr(ptr *uintptr, val uintptr) uintptr
 func Oruintptr(ptr *uintptr, val uintptr) uintptr
 `
 
-const bareMetalMapsNoneSrc = `package maps
+const bareMetalMapsNoneTmpl = `package maps
 
 import (
 	"internal/abi"
@@ -172,7 +279,7 @@ type Iter struct {
 
 func bmIterNext(it unsafe.Pointer)
 
-func (it *Iter) Init(typ *abi.MapType, m *Map) {
+func (it *Iter) Init(typ *%s, m *Map) {
 	it.key = nil
 	it.elem = nil
 	it.typ = unsafe.Pointer(typ)
@@ -181,11 +288,11 @@ func (it *Iter) Init(typ *abi.MapType, m *Map) {
 	it.inited = true
 }
 
-func (it *Iter) Initialized() bool { return it.inited }
-func (it *Iter) Map() *Map         { return it.m }
+func (it *Iter) Initialized() bool    { return it.inited }
+func (it *Iter) Map() *Map            { return it.m }
 func (it *Iter) Key() unsafe.Pointer  { return it.key }
 func (it *Iter) Elem() unsafe.Pointer { return it.elem }
-func (it *Iter) Next()             { bmIterNext(unsafe.Pointer(it)) }
+func (it *Iter) Next()                { bmIterNext(unsafe.Pointer(it)) }
 `
 
 const bareMetalSyscallNoneSrc = `package syscall
@@ -374,32 +481,32 @@ func Write(fd int, p []byte) (int, error) {
 	return int(n), nil
 }
 
-func Read(fd int, p []byte) (int, error)                { _, _ = fd, p; return 0, ENOSYS }
+func Read(fd int, p []byte) (int, error)                   { _, _ = fd, p; return 0, ENOSYS }
 func Open(path string, mode int, perm uint32) (int, error) { _, _, _ = path, mode, perm; return -1, ENOSYS }
-func Close(fd int) error                                { _ = fd; return ENOSYS }
+func Close(fd int) error                                   { _ = fd; return ENOSYS }
 func Seek(fd int, offset int64, whence int) (int64, error) { _, _, _ = fd, offset, whence; return 0, ENOSYS }
-func Stat(path string, st *Stat_t) error                { _, _ = path, st; return ENOSYS }
-func Lstat(path string, st *Stat_t) error               { _, _ = path, st; return ENOSYS }
-func Fstat(fd int, st *Stat_t) error                    { _, _ = fd, st; return ENOSYS }
-func Unlink(path string) error                          { _ = path; return ENOSYS }
-func Mkdir(path string, mode uint32) error              { _, _ = path, mode; return ENOSYS }
-func Rmdir(path string) error                           { _ = path; return ENOSYS }
-func Rename(from, to string) error                      { _, _ = from, to; return ENOSYS }
-func Chdir(path string) error                           { _ = path; return ENOSYS }
-func Getwd() (string, error)                            { return "", ENOSYS }
-func Getpid() int                                       { return 1 }
-func Getppid() int                                      { return 0 }
-func Getuid() int                                       { return 0 }
-func Geteuid() int                                      { return 0 }
-func Getgid() int                                       { return 0 }
-func Getegid() int                                      { return 0 }
-func Getgroups() ([]int, error)                         { return nil, ENOSYS }
-func Kill(pid int, sig Signal) error                    { _, _ = pid, sig; return ENOSYS }
-func Getenv(key string) (string, bool)                  { _ = key; return "", false }
-func Setenv(key, value string) error                    { _, _ = key, value; return ENOSYS }
-func Unsetenv(key string) error                         { _ = key; return ENOSYS }
-func Clearenv()                                         {}
-func Environ() []string                                 { return nil }
+func Stat(path string, st *Stat_t) error                   { _, _ = path, st; return ENOSYS }
+func Lstat(path string, st *Stat_t) error                  { _, _ = path, st; return ENOSYS }
+func Fstat(fd int, st *Stat_t) error                       { _, _ = fd, st; return ENOSYS }
+func Unlink(path string) error                             { _ = path; return ENOSYS }
+func Mkdir(path string, mode uint32) error                 { _, _ = path, mode; return ENOSYS }
+func Rmdir(path string) error                              { _ = path; return ENOSYS }
+func Rename(from, to string) error                         { _, _ = from, to; return ENOSYS }
+func Chdir(path string) error                              { _ = path; return ENOSYS }
+func Getwd() (string, error)                               { return "", ENOSYS }
+func Getpid() int                                          { return 1 }
+func Getppid() int                                         { return 0 }
+func Getuid() int                                          { return 0 }
+func Geteuid() int                                         { return 0 }
+func Getgid() int                                          { return 0 }
+func Getegid() int                                         { return 0 }
+func Getgroups() ([]int, error)                            { return nil, ENOSYS }
+func Kill(pid int, sig Signal) error                       { _, _ = pid, sig; return ENOSYS }
+func Getenv(key string) (string, bool)                     { _ = key; return "", false }
+func Setenv(key, value string) error                       { _, _ = key, value; return ENOSYS }
+func Unsetenv(key string) error                            { _ = key; return ENOSYS }
+func Clearenv()                                            {}
+func Environ() []string                                    { return nil }
 `
 
 const bareMetalTimeNoneSrc = `package time
@@ -431,303 +538,5 @@ func closefd(fd uintptr) {
 func preadn(fd uintptr, buf []byte, off int) error {
 	_, _, _ = fd, buf, off
 	return syscall.ENOSYS
-}
-`
-
-const bareMetalOSNoneSrc = `package os
-
-import (
-	"errors"
-	"io"
-	"io/fs"
-	"syscall"
-	"time"
-)
-
-const (
-	O_RDONLY int = syscall.O_RDONLY
-	O_WRONLY int = syscall.O_WRONLY
-	O_RDWR   int = syscall.O_RDWR
-	O_APPEND int = syscall.O_APPEND
-	O_CREATE int = syscall.O_CREAT
-	O_EXCL   int = syscall.O_EXCL
-	O_SYNC   int = syscall.O_SYNC
-	O_TRUNC  int = syscall.O_TRUNC
-
-	SEEK_SET int = 0
-	SEEK_CUR int = 1
-	SEEK_END int = 2
-
-	PathSeparator     = '/'
-	PathListSeparator = ':'
-	DevNull           = "/dev/null"
-)
-
-type (
-	FileInfo  = fs.FileInfo
-	FileMode  = fs.FileMode
-	DirEntry  = fs.DirEntry
-	PathError = fs.PathError
-)
-
-const (
-	ModeDir        = fs.ModeDir
-	ModeAppend     = fs.ModeAppend
-	ModeExclusive  = fs.ModeExclusive
-	ModeTemporary  = fs.ModeTemporary
-	ModeSymlink    = fs.ModeSymlink
-	ModeDevice     = fs.ModeDevice
-	ModeNamedPipe  = fs.ModeNamedPipe
-	ModeSocket     = fs.ModeSocket
-	ModeSetuid     = fs.ModeSetuid
-	ModeSetgid     = fs.ModeSetgid
-	ModeCharDevice = fs.ModeCharDevice
-	ModeSticky     = fs.ModeSticky
-	ModeIrregular  = fs.ModeIrregular
-	ModeType       = fs.ModeType
-	ModePerm       = fs.ModePerm
-)
-
-var (
-	ErrInvalid          = fs.ErrInvalid
-	ErrPermission       = fs.ErrPermission
-	ErrExist            = fs.ErrExist
-	ErrNotExist         = fs.ErrNotExist
-	ErrClosed           = fs.ErrClosed
-	ErrNoDeadline       = errors.New("file type does not support deadline")
-	ErrDeadlineExceeded = errors.New("i/o timeout")
-	ErrProcessDone      = errors.New("os: process already finished")
-)
-
-type SyscallError struct {
-	Syscall string
-	Err     error
-}
-
-func (e *SyscallError) Error() string { return e.Syscall + ": " + e.Err.Error() }
-func (e *SyscallError) Unwrap() error { return e.Err }
-func (e *SyscallError) Timeout() bool {
-	t, ok := e.Err.(interface{ Timeout() bool })
-	return ok && t.Timeout()
-}
-
-func NewSyscallError(syscall string, err error) error {
-	if err == nil {
-		return nil
-	}
-	return &SyscallError{Syscall: syscall, Err: err}
-}
-
-type LinkError struct {
-	Op  string
-	Old string
-	New string
-	Err error
-}
-
-func (e *LinkError) Error() string { return e.Op + " " + e.Old + " " + e.New + ": " + e.Err.Error() }
-func (e *LinkError) Unwrap() error { return e.Err }
-
-type Signal interface {
-	String() string
-	Signal()
-}
-
-var (
-	Interrupt Signal = syscall.SIGINT
-	Kill      Signal = syscall.SIGKILL
-)
-
-type File struct {
-	fd   uintptr
-	name string
-}
-
-var (
-	Stdin  = NewFile(uintptr(syscall.Stdin), "/dev/stdin")
-	Stdout = NewFile(uintptr(syscall.Stdout), "/dev/stdout")
-	Stderr = NewFile(uintptr(syscall.Stderr), "/dev/stderr")
-	Args   []string
-)
-
-func NewFile(fd uintptr, name string) *File {
-	return &File{fd: fd, name: name}
-}
-
-func (f *File) Name() string {
-	if f == nil {
-		return ""
-	}
-	return f.name
-}
-
-func (f *File) Fd() uintptr {
-	if f == nil {
-		return ^uintptr(0)
-	}
-	return f.fd
-}
-
-func (f *File) Write(b []byte) (int, error) {
-	if f == nil {
-		return 0, ErrInvalid
-	}
-	if len(b) == 0 {
-		return 0, nil
-	}
-	n, err := syscall.Write(int(f.fd), b)
-	if err != nil {
-		return n, &PathError{Op: "write", Path: f.name, Err: err}
-	}
-	if n < len(b) {
-		return n, io.ErrShortWrite
-	}
-	return n, nil
-}
-
-func (f *File) WriteString(s string) (int, error) {
-	if f == nil {
-		return 0, ErrInvalid
-	}
-	if len(s) == 0 {
-		return 0, nil
-	}
-	return f.Write([]byte(s))
-}
-
-func (f *File) Read(b []byte) (int, error) {
-	if f == nil {
-		return 0, ErrInvalid
-	}
-	n, err := syscall.Read(int(f.fd), b)
-	if err != nil {
-		return n, &PathError{Op: "read", Path: f.name, Err: err}
-	}
-	if n == 0 && len(b) > 0 {
-		return 0, io.EOF
-	}
-	return n, nil
-}
-
-func (f *File) Close() error {
-	if f == nil {
-		return ErrInvalid
-	}
-	return nil
-}
-
-func (f *File) Stat() (FileInfo, error) { return nil, &PathError{Op: "stat", Path: f.Name(), Err: syscall.ENOSYS} }
-func (f *File) Sync() error             { return nil }
-func (f *File) Seek(offset int64, whence int) (int64, error) {
-	_, _ = offset, whence
-	return 0, &PathError{Op: "seek", Path: f.Name(), Err: syscall.ENOSYS}
-}
-func (f *File) Truncate(size int64) error {
-	_ = size
-	return &PathError{Op: "truncate", Path: f.Name(), Err: syscall.ENOSYS}
-}
-func (f *File) ReadAt(b []byte, off int64) (int, error) {
-	_, _ = b, off
-	return 0, &PathError{Op: "read", Path: f.Name(), Err: syscall.ENOSYS}
-}
-func (f *File) WriteAt(b []byte, off int64) (int, error) {
-	_, _ = b, off
-	return 0, &PathError{Op: "write", Path: f.Name(), Err: syscall.ENOSYS}
-}
-func (f *File) Chmod(mode FileMode) error {
-	_ = mode
-	return &PathError{Op: "chmod", Path: f.Name(), Err: syscall.ENOSYS}
-}
-func (f *File) Chown(uid, gid int) error {
-	_, _ = uid, gid
-	return &PathError{Op: "chown", Path: f.Name(), Err: syscall.ENOSYS}
-}
-func (f *File) SetDeadline(t time.Time) error      { _ = t; return ErrNoDeadline }
-func (f *File) SetReadDeadline(t time.Time) error  { _ = t; return ErrNoDeadline }
-func (f *File) SetWriteDeadline(t time.Time) error { _ = t; return ErrNoDeadline }
-
-func Exit(code int) { syscall.Exit(code) }
-
-func IsPathSeparator(c uint8) bool { return c == PathSeparator }
-func IsExist(err error) bool       { return errors.Is(err, ErrExist) }
-func IsNotExist(err error) bool    { return errors.Is(err, ErrNotExist) }
-func IsPermission(err error) bool  { return errors.Is(err, ErrPermission) }
-func IsTimeout(err error) bool {
-	t, ok := err.(interface{ Timeout() bool })
-	return ok && t.Timeout()
-}
-
-func Open(name string) (*File, error) {
-	return OpenFile(name, O_RDONLY, 0)
-}
-
-func Create(name string) (*File, error) {
-	return OpenFile(name, O_RDWR|O_CREATE|O_TRUNC, 0o666)
-}
-
-func OpenFile(name string, flag int, perm FileMode) (*File, error) {
-	_, _ = flag, perm
-	return nil, &PathError{Op: "open", Path: name, Err: syscall.ENOSYS}
-}
-
-func ReadFile(name string) ([]byte, error) {
-	return nil, &PathError{Op: "open", Path: name, Err: syscall.ENOSYS}
-}
-
-func WriteFile(name string, data []byte, perm FileMode) error {
-	_, _ = data, perm
-	return &PathError{Op: "open", Path: name, Err: syscall.ENOSYS}
-}
-
-func Stat(name string) (FileInfo, error)  { return nil, &PathError{Op: "stat", Path: name, Err: syscall.ENOSYS} }
-func Lstat(name string) (FileInfo, error) { return nil, &PathError{Op: "lstat", Path: name, Err: syscall.ENOSYS} }
-func Remove(name string) error            { return &PathError{Op: "remove", Path: name, Err: syscall.ENOSYS} }
-func RemoveAll(path string) error         { return &PathError{Op: "remove", Path: path, Err: syscall.ENOSYS} }
-func Rename(oldpath, newpath string) error {
-	return &LinkError{Op: "rename", Old: oldpath, New: newpath, Err: syscall.ENOSYS}
-}
-func Mkdir(name string, perm FileMode) error {
-	_ = perm
-	return &PathError{Op: "mkdir", Path: name, Err: syscall.ENOSYS}
-}
-func MkdirAll(path string, perm FileMode) error {
-	_ = perm
-	return &PathError{Op: "mkdir", Path: path, Err: syscall.ENOSYS}
-}
-func Chdir(dir string) error         { return &PathError{Op: "chdir", Path: dir, Err: syscall.ENOSYS} }
-func Getwd() (string, error)         { return "", syscall.ENOSYS }
-func TempDir() string                { return "/tmp" }
-func UserHomeDir() (string, error)   { return "", syscall.ENOSYS }
-func UserCacheDir() (string, error)  { return "", syscall.ENOSYS }
-func UserConfigDir() (string, error) { return "", syscall.ENOSYS }
-func Hostname() (string, error)      { return "", syscall.ENOSYS }
-func Getpid() int                    { return syscall.Getpid() }
-func Getppid() int                   { return syscall.Getppid() }
-func Getuid() int                    { return syscall.Getuid() }
-func Geteuid() int                   { return syscall.Geteuid() }
-func Getgid() int                    { return syscall.Getgid() }
-func Getegid() int                   { return syscall.Getegid() }
-func Getpagesize() int               { return syscall.Getpagesize() }
-
-func Getenv(key string) string            { v, _ := LookupEnv(key); return v }
-func LookupEnv(key string) (string, bool) { return syscall.Getenv(key) }
-func Setenv(key, value string) error      { return syscall.Setenv(key, value) }
-func Unsetenv(key string) error           { return syscall.Unsetenv(key) }
-func Clearenv()                           { syscall.Clearenv() }
-func Environ() []string                   { return syscall.Environ() }
-
-type Process struct{ Pid int }
-type ProcessState struct{}
-type ProcAttr struct {
-	Dir   string
-	Env   []string
-	Files []*File
-	Sys   *syscall.SysProcAttr
-}
-
-func FindProcess(pid int) (*Process, error) { return &Process{Pid: pid}, nil }
-func StartProcess(name string, argv []string, attr *ProcAttr) (*Process, error) {
-	_, _ = argv, attr
-	return nil, &PathError{Op: "fork/exec", Path: name, Err: syscall.ENOSYS}
 }
 `

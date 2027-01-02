@@ -17,7 +17,7 @@ func indexByte(p unsafe.Pointer, n int, c byte) int {
 	}
 	un := uintptr(n)
 	var i uintptr
-	if un >= 8 {
+	if un >= 8 && (unsafe.Sizeof(uintptr(0)) == 8 || (uintptr(p)&7) == 0) {
 		mask := uint64(c) * 0x0101010101010101
 		for ; i+8 <= un; i += 8 {
 			x := *(*uint64)(unsafe.Add(p, i)) ^ mask
@@ -42,6 +42,24 @@ func memequal(a, b unsafe.Pointer, sz uintptr) bool {
 	}
 	if a == nil || b == nil {
 		return false
+	}
+	if unsafe.Sizeof(uintptr(0)) < 8 {
+		// Strict-alignment 32-bit/16-bit targets (Cortex-M0/M3/M4, RV32, AVR)
+		// fault on unaligned LDRD (uint64) or multi-byte loads.
+		var i uintptr
+		if unsafe.Sizeof(uintptr(0)) == 4 && ((uintptr(a)|uintptr(b))&3) == 0 {
+			for ; i+4 <= sz; i += 4 {
+				if *(*uint32)(unsafe.Add(a, i)) != *(*uint32)(unsafe.Add(b, i)) {
+					return false
+				}
+			}
+		}
+		for ; i < sz; i++ {
+			if *(*byte)(unsafe.Add(a, i)) != *(*byte)(unsafe.Add(b, i)) {
+				return false
+			}
+		}
+		return true
 	}
 	if sz <= 16 {
 		if sz >= 8 {
@@ -155,7 +173,7 @@ func ifaceEq(ta *rtABIType, da unsafe.Pointer, tb *rtABIType, db unsafe.Pointer)
 		if da == db {
 			return true
 		}
-		if da != nil && db != nil {
+		if unsafe.Sizeof(uintptr(0)) == 8 && da != nil && db != nil {
 			if ta.size == 8 {
 				return *(*uint64)(da) == *(*uint64)(db)
 			}
