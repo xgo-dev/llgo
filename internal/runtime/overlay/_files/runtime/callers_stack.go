@@ -205,6 +205,7 @@ func rtIsSTWParkLeadFunc(name string) bool {
 	case "runtime.rtSaveSTWFrame", "runtime.gcSTWPark", "runtime.gcSTWCheck",
 		"runtime.rtPreemptCheck", "runtime.preemptCheck", "runtime.preemptPoll",
 		"runtime.rtLockedMParkWaitFlag", "runtime.rtLockedMParkPoll",
+		"runtime.rtParkWaitFlagDirect", "runtime.rtParkPollDirect", "runtime.rtParkYieldDirect",
 		"runtime.rtLockedMYield", "runtime.rtTryYieldPForWaiter",
 		"runtime.rtEnsurePForGo", "runtime.rtAcquirePForForeignPin":
 		return true

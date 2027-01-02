@@ -190,10 +190,10 @@ func (b *pkgBuilder) validateDirectNoSplitSuspend() error {
 						sym,
 					)
 				case OpCall:
-					if v.SymName() == "runtime.rtPublishLeafFrame" {
+					if rtcontract.IsRuntimeLeafParkBoundary(v.SymName()) {
 						return fmt.Errorf(
-							"LLGO0173: //go:nosplit function %s directly calls runtime.rtPublishLeafFrame without an audited runtime leaf-suspend contract",
-							sym,
+							"LLGO0173: //go:nosplit function %s directly calls %s without an audited runtime leaf-suspend contract",
+							sym, v.SymName(),
 						)
 					}
 				}

@@ -541,14 +541,16 @@ func leafSynctestFlagResume(tls, frame, retOut unsafe.Pointer) int32 {
 }
 
 //go:nosplit
-func rtSynctestParkOnFlag(flag *uint32, reason uint8) {
-	if rtCanSuspend() {
-		frame := (*leafSynctestFlagFrame)(coroPoolAlloc(unsafe.Sizeof(leafSynctestFlagFrame{})))
-		frame.flag = flag
-		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafSynctestFlagResume))
-		return
+func rtSynctestParkOnFlag(canSusp bool, flag *uint32) {
+	var frame unsafe.Pointer
+	var resumePC uintptr
+	if canSusp {
+		f := (*leafSynctestFlagFrame)(coroPoolAlloc(unsafe.Sizeof(leafSynctestFlagFrame{})))
+		f.flag = flag
+		frame = unsafe.Pointer(f)
+		resumePC = rtResumeCodePtr(leafSynctestFlagResume)
 	}
-	rtMainWaitFlag(flag)
+	_ = rtParkCurrent(canSusp, frame, resumePC, 0, flag, rtDirectWakeDone)
 }
 
 // --- Goroutine Spawn / Exit Hooks (called from sched.go) ---
@@ -639,16 +641,11 @@ func rtSynctestWaitExit(b *rtSynctestBubble) {
 		b.mu.unlock()
 		return
 	}
-	if rtCanSuspend() {
-		gopark(waitReasonSema)
-		b.mu.unlock()
-		rtSynctestParkOnFlag(&b.doneFlag, waitReasonSema)
-		return
-	}
-	b.doneDirect = true
+	canSusp := rtCanSuspend()
+	b.doneDirect = !canSusp
+	rtParkPrepare(gp, waitReasonSema, canSusp)
 	b.mu.unlock()
-	rtMainWaitFlag(&b.doneFlag)
-	rtWaitDirectWakeDone(&b.doneFlag, rtDirectWakeDone)
+	rtSynctestParkOnFlag(canSusp, &b.doneFlag)
 }
 
 func rtSynctestFinishBubble(b *rtSynctestBubble) {
@@ -687,16 +684,11 @@ func rtSynctestWait() {
 	}
 	rtAtomicStore32(&b.waiterFlag, 0)
 	b.waiterG = gp
-	if rtCanSuspend() {
-		gopark(waitReasonSema)
-		b.mu.unlock()
-		rtSynctestParkOnFlag(&b.waiterFlag, waitReasonSema)
-		return
-	}
-	b.waiterDirect = true
+	canSusp := rtCanSuspend()
+	b.waiterDirect = !canSusp
+	rtParkPrepare(gp, waitReasonSema, canSusp)
 	b.mu.unlock()
-	rtMainWaitFlag(&b.waiterFlag)
-	rtWaitDirectWakeDone(&b.waiterFlag, rtDirectWakeDone)
+	rtSynctestParkOnFlag(canSusp, &b.waiterFlag)
 }
 
 func rtSynctestAcquire() any {

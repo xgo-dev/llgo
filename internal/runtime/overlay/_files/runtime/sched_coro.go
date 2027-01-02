@@ -50,11 +50,10 @@ func goschedSlow(mp *mState, gp *g) {
 	if mp == nil {
 		mp = rtCurrentM()
 	}
-	if gp != nil && gp.lockedCount > 0 {
-		rtLockedMYield(mp)
-		return
-	}
-	if rtCanSuspend() {
+	canSusp := rtCanSuspendOn(mp, gp)
+	var frame unsafe.Pointer
+	var fpc uintptr
+	if canSusp {
 		gp.clearFlag(gFlagParked)
 		gp.waitReason = waitReasonGosched
 		pc := rtLoadPC(&rtLeafYieldResumePC)
@@ -62,20 +61,9 @@ func goschedSlow(mp *mState, gp *g) {
 			gTLS.suspFrame = initInlineYieldLeaf(gp, pc)
 			return
 		}
-		frame, fpc := goschedAllocFallback()
-		rtPublishLeafFrame(frame, fpc)
-		return
+		frame, fpc = goschedAllocFallback()
 	}
-	if rtMultiM == 0 && osSupportsThreads() && rtLiveGoroutines() > 1 {
-		rtEnableMultiMForceIfHooked()
-	}
-	if rtMultiM != 0 && (mp.id >= 0 || rtNeedsPForGo(mp)) {
-		rtLockedMYield(mp)
-		return
-	}
-	if !rtScheduleStep(false) {
-		osYield()
-	}
+	rtParkCurrentYield(mp, gp, canSusp, frame, fpc)
 }
 
 //go:nosplit
@@ -116,7 +104,7 @@ func goschedSoloTick64(mp *mState, gp *g) {
 		return
 	}
 	frame, fpc := goschedAllocFallback()
-	rtPublishLeafFrame(frame, fpc)
+	rtParkCurrentYield(nil, nil, true, frame, fpc)
 }
 
 //go:nosplit
@@ -178,7 +166,7 @@ func Gosched() {
 		return
 	}
 	frame, fpc := goschedAllocFallback()
-	rtPublishLeafFrame(frame, fpc)
+	rtParkCurrentYield(nil, nil, true, frame, fpc)
 }
 
 //go:nosplit

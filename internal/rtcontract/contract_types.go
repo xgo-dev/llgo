@@ -276,8 +276,25 @@ func IsRuntimeNonBlockingExempt(targetSym string) bool {
 	return false
 }
 
+// IsRuntimeLeafParkBoundary reports whether sym is one of the centralized
+// runtime leaf suspend/park boundary functions (rtPublishLeafFrame or
+// rtParkCurrent*) that directly establish LocalSuspend=true on themselves
+// and their direct callers.
+func IsRuntimeLeafParkBoundary(sym string) bool {
+	switch sym {
+	case "runtime.rtPublishLeafFrame",
+		"runtime.rtParkCurrent",
+		"runtime.rtParkCurrentPoll",
+		"runtime.rtParkCurrentForever",
+		"runtime.rtParkCurrentYield":
+		return true
+	}
+	return false
+}
+
 // IsRuntimeLeafSuspendInitiator reports whether sym is an audited //go:nosplit
-// runtime leaf suspend initiator permitted to directly call rtPublishLeafFrame.
+// runtime leaf suspend initiator permitted to directly call rtPublishLeafFrame
+// or rtParkCurrent*.
 func IsRuntimeLeafSuspendInitiator(sym string) bool {
 	c, ok := LookupRuntimeContract(sym)
 	return ok && c.Suspend == SuspendLeafInitiator

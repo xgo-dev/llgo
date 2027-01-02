@@ -39,6 +39,10 @@ func init() {
 		"runtime.goschedSoloTick64",
 		"runtime.preemptCheck",
 		"runtime.rtNotifyWait",
+		"runtime.rtParkCurrent",
+		"runtime.rtParkCurrentForever",
+		"runtime.rtParkCurrentPoll",
+		"runtime.rtParkCurrentYield",
 		"runtime.rtPollWait",
 		"runtime.rtPublishLeafFrame",
 		"runtime.rtReadTrace",
@@ -51,6 +55,7 @@ func init() {
 		"runtime.selectParkForever",
 		"runtime.selectgo",
 		"runtime.selectgoLarge",
+		"runtime.selectgoSmall",
 	)
 
 	// Audited //go:nosplit wrappers around leaf suspend initiators (lower-bound MaySuspend).
@@ -73,7 +78,6 @@ func init() {
 		"runtime.rtSynctestSleepNsImpl",
 		"runtime.rtSynctestWait",
 		"runtime.rtSynctestWaitExit",
-		"runtime.selectgoSmall",
 		"runtime.traceAdvance",
 		"sync.runtime_Semacquire",
 		"sync.runtime_SemacquireMutex",

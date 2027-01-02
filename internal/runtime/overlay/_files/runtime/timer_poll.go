@@ -404,9 +404,7 @@ func rtSleepArmTimer(mp *mState, gp *g, t *rtTimer, deadline int64, reused, park
 					ots.addCounts(rtTimerCntZombieToActive)
 				}
 			}
-			if parkG {
-				goparkOnG(gp, waitReasonSleep)
-			}
+			rtParkPrepare(gp, waitReasonSleep, parkG)
 			t.unlockWithM(mp)
 			ts.mu.unlockWithM(mp)
 		} else {
@@ -419,9 +417,7 @@ func rtSleepArmTimer(mp *mState, gp *g, t *rtTimer, deadline int64, reused, park
 			}
 			t.state = st
 			t.ts = ts
-			if parkG {
-				goparkOnG(gp, waitReasonSleep)
-			}
+			rtParkPrepare(gp, waitReasonSleep, parkG)
 			ts.addHeapLocked(t)
 			rtAtomicStoreRelaxed32(&ts.len, uint32(ts.heapLen))
 			t.unlockWithM(mp)
@@ -430,9 +426,7 @@ func rtSleepArmTimer(mp *mState, gp *g, t *rtTimer, deadline int64, reused, park
 	} else {
 		t.when = deadline
 		t.wakeG = gp
-		if parkG {
-			goparkOnG(gp, waitReasonSleep)
-		}
+		rtParkPrepare(gp, waitReasonSleep, parkG)
 		st := timerHeaped
 		if !parkG {
 			st |= timerDirectWake
@@ -459,54 +453,43 @@ func rtSleepNs(ns int64) {
 	if deadline <= 0 {
 		deadline = rtMaxWhen
 	}
-	if rtCanSuspend() {
-		gp := rtCurrentG()
-		mp := rtTimerCurM()
-		var t *rtTimer
-		reused := false
-		if gp != nil {
-			t = gp.timer
-		}
-		if t == nil {
-			t = (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
-			t.wakeG = gp
-			if gp != nil {
-				gp.timer = t
-			}
-		} else {
-			reused = true
-		}
-		var frameRaw unsafe.Pointer
-		if gp != nil && !gp.hasFlag(gFlagInlineLeaf) {
-			frameRaw = initInlineSleepLeaf(gp, t)
+	t := &gTLS
+	mp := t.m
+	gp := rtResolveCurrentG(t, mp)
+	canSusp := rtCanSuspendOn(mp, gp)
+	if !canSusp && (gp == nil || (rtMultiM == 0 && runqEmpty() && rtTimerCount() == 0 && !rtPollHasWaiters())) {
+		osSleepNs(ns)
+		return
+	}
+	if mp == nil {
+		mp = rtTimerCurM()
+	}
+	tm := gp.timer
+	reused := true
+	if tm == nil {
+		tm = (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
+		tm.wakeG = gp
+		gp.timer = tm
+		reused = false
+	}
+	var frameRaw unsafe.Pointer
+	var resumePC uintptr
+	if canSusp {
+		if !gp.hasFlag(gFlagInlineLeaf) {
+			frameRaw = initInlineSleepLeaf(gp, tm)
 		} else {
 			frame := (*leafSleepFrame)(coroPoolAlloc(unsafe.Sizeof(leafSleepFrame{})))
-			frame.tm = t
+			frame.tm = tm
 			frameRaw = unsafe.Pointer(frame)
 		}
-		rtSleepArmTimer(mp, gp, t, deadline, reused, true)
-		pc := rtLoadPC(&rtLeafSleepResumePC)
-		if pc == 0 {
-			pc = rtResumeCodePtr(leafSleepResume)
-			rtStorePC(&rtLeafSleepResumePC, pc)
-		}
-		rtPublishLeafFrame(frameRaw, pc)
-		return
 	}
-	if gp := rtCurrentG(); gp != nil && (rtMultiM != 0 || !runqEmpty() || rtTimerCount() > 0 || rtPollHasWaiters()) {
-		mp := rtTimerCurM()
-		t := gp.timer
-		reused := true
-		if t == nil {
-			t = (*rtTimer)(rtAllocZeroed(unsafe.Sizeof(rtTimer{})))
-			t.wakeG = gp
-			gp.timer = t
-			reused = false
+	rtSleepArmTimer(mp, gp, tm, deadline, reused, canSusp)
+	if canSusp {
+		resumePC = rtLoadPC(&rtLeafSleepResumePC)
+		if resumePC == 0 {
+			resumePC = rtResumeCodePtr(leafSleepResume)
+			rtStorePC(&rtLeafSleepResumePC, resumePC)
 		}
-		rtSleepArmTimer(mp, gp, t, deadline, reused, false)
-		rtMainWaitFlag(&t.fired)
-		rtWaitDirectWakeDone(&t.fired, rtDirectWakeDone)
-		return
 	}
-	osSleepNs(ns)
+	_ = rtParkCurrent(canSusp, frameRaw, resumePC, 0, &tm.fired, rtDirectWakeDone)
 }

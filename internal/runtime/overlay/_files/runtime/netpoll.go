@@ -416,7 +416,7 @@ func rtPollTryPark(pd *pollDesc, mode int, gp *g, seq uint64, canSuspend bool) (
 			continue
 		}
 		if old == nil {
-			goparkOnG(gp, waitReasonNetpoll)
+			rtParkPrepare(gp, waitReasonNetpoll, true)
 			rtPollAdjustWaitersShard(shard, 1)
 			if rtAtomicCasPtr(gpp, nil, unsafe.Pointer(gp)) {
 				// SC Dekker pair: CASAL(gpp) -> LDAR(seq)/LDAR(atomicInfo) pairs
@@ -556,10 +556,11 @@ func rtPollWait(ctx uintptr, mode int) int {
 				pc = rtResumeCodePtr(leafPollWaitResume)
 				rtStorePC(&rtLeafPollWaitResumePC, pc)
 			}
-			rtPublishLeafFrame(frame, pc)
+			var extra uint32
 			if mode == 'w' {
-				(*coroFrameHeader)(frame).flags |= cframeFlagLeafAux
+				extra = cframeFlagLeafAux
 			}
+			_ = rtParkCurrentPoll(mp, gp, true, frame, pc, extra, false, 0, true)
 			return pollNoError
 		}
 	}
@@ -567,11 +568,7 @@ func rtPollWait(ctx uintptr, mode int) int {
 	gpp, readyPtr := rtPollSlot(pd, mode), pollReadyPtr()
 	firstPoll := true
 	for {
-		var parkSeq uint32
-		directPark := rtMultiM != 0 && rtNeedsDirectMPark(mp, gp)
-		if directPark {
-			parkSeq = rtAtomicLoadSeq32(&gp.mParkFutex)
-		}
+		directPark, parkSeq := rtParkPreparePoll(gp, false)
 		if rtAtomicLoad64(&pd.seq) != seq {
 			return pollErrClosing
 		}
@@ -612,11 +609,7 @@ func rtPollWait(ctx uintptr, mode int) int {
 				continue
 			}
 		}
-		if directPark {
-			rtLockedMParkPoll(mp, gp, parkSeq, true)
-		} else {
-			rtScheduleStep(true)
-		}
+		_ = rtParkCurrentPoll(mp, gp, false, nil, 0, 0, directPark, parkSeq, true)
 	}
 }
 

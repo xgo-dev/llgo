@@ -249,19 +249,19 @@ func DefaultRuntimeLowerBoundSpecs() []IRLowerBoundSpec {
 			ID:         "runtime_chansend_park_slow_transition",
 			FuncSym:    "runtime.chansendParkSlow",
 			Kind:       LowerBoundParkTransition,
-			RequireAny: []string{"chanMainWaitSend", "rtGetLeafChanSendResumePC", "rtPublishLeafFrame", "gopark", "osFutexWait"},
+			RequireAny: []string{"rtParkCurrent", "rtParkWaitFlagDirect", "rtMainWaitFlag", "rtGetLeafChanSendResumePC", "rtPublishLeafFrame", "gopark", "osFutexWait"},
 		},
 		{
 			ID:         "runtime_chanrecv_park_slow_transition",
 			FuncSym:    "runtime.chanrecvParkSlow",
 			Kind:       LowerBoundParkTransition,
-			RequireAny: []string{"chanMainWaitRecv", "rtGetLeafChanRecvResumePC", "rtPublishLeafFrame", "gopark", "osFutexWait"},
+			RequireAny: []string{"rtParkCurrent", "rtParkWaitFlagDirect", "rtMainWaitFlag", "rtGetLeafChanRecvResumePC", "rtPublishLeafFrame", "gopark", "osFutexWait"},
 		},
 		{
 			ID:         "runtime_sema_acquire_park_transition",
 			FuncSym:    "runtime.rtSemaAcquire",
 			Kind:       LowerBoundParkTransition,
-			RequireAny: []string{"rtPublishLeafFrame", "gopark", "osFutexWait"},
+			RequireAny: []string{"rtParkCurrent", "rtParkWaitFlagDirect", "rtMainWaitFlag", "rtPublishLeafFrame", "gopark", "osFutexWait"},
 		},
 		{
 			ID:         "runtime_gc_stw_park_transition",
