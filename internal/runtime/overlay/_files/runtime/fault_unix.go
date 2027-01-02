@@ -157,30 +157,35 @@ func rtFaultWriteHexUintptr(v uintptr) {
 }
 
 // rtFaultWriteHexByte writes " 0x<hex>" for a single byte to stderr using one
-// 8-byte scalar (zero memset/memcpy libcalls, async-signal-safe).
+// little-endian 8-byte scalar (zero pointer deref, zero panicNil, zero memset).
 //
 //go:nosplit
 //go:nowritebarrierrec
 //go:norace
 func rtFaultWriteHexByte(b byte) {
-	var word uint64
-	p := printNoEscape(unsafe.Pointer(&word))
-	*(*byte)(p) = ' '
-	*(*byte)(unsafe.Add(p, 1)) = '0'
-	*(*byte)(unsafe.Add(p, 2)) = 'x'
-	n := int32(3)
+	word := uint64(' ') | (uint64('0') << 8) | (uint64('x') << 16)
+	var n int32 = 3
 	if hi := b >> 4; hi != 0 {
-		*(*byte)(unsafe.Add(p, uintptr(n))) = rtFaultHexDigit(hi)
-		n++
+		word |= uint64(rtFaultHexDigit(hi)) << 24
+		word |= uint64(rtFaultHexDigit(b&0xF)) << 32
+		n = 5
+	} else {
+		word |= uint64(rtFaultHexDigit(b&0xF)) << 24
+		n = 4
 	}
-	*(*byte)(unsafe.Add(p, uintptr(n))) = rtFaultHexDigit(b & 0xF)
-	n++
-	_ = osWriteFD(2, p, n)
+	_ = osWriteFD(2, printNoEscape(unsafe.Pointer(&word)), n)
 }
 
-// rtFaultDumpSigill writes a Go-compatible SIGILL crash header and up to 16
-// hex instruction bytes starting at pc (clamped to the current 4 KiB page) to
-// stderr. Strictly async-signal-safe, zero heap allocation, zero memset/memcpy.
+type rtFaultBytes16 struct {
+	lo uint64
+	hi uint64
+}
+
+// rtFaultDumpSigill writes a Go-compatible SIGILL crash header and, when pc is
+// safely readable via rtFaultSafeRead, up to 16 hex instruction bytes starting
+// at pc (clamped to the current 4 KiB page) to stderr. Strictly
+// async-signal-safe, provably NoPanic, zero heap allocation, zero memset/memcpy,
+// zero TLS.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -188,22 +193,35 @@ func rtFaultWriteHexByte(b byte) {
 func rtFaultDumpSigill(pc uintptr) {
 	const (
 		hdr   = "SIGILL: illegal instruction\nPC="
-		label = "\ninstruction bytes:"
+		label = "instruction bytes:"
 		nl    = "\n"
 		maxN  = uintptr(16)
 		pgSz  = uintptr(4096)
 	)
 	_ = osWriteFD(2, unsafe.Pointer(unsafe.StringData(hdr)), int32(len(hdr)))
 	rtFaultWriteHexUintptr(pc)
-	if pc >= pgSz {
-		n := maxN
-		if rem := pgSz - (pc & (pgSz - 1)); n > rem {
-			n = rem
+	_ = osWriteFD(2, unsafe.Pointer(unsafe.StringData(nl)), int32(len(nl)))
+	if pc < pgSz {
+		return
+	}
+	n := maxN
+	if rem := pgSz - (pc & (pgSz - 1)); n > rem {
+		n = rem
+	}
+	var raw rtFaultBytes16
+	got := rtFaultSafeRead(pc, printNoEscape(unsafe.Pointer(&raw)), n)
+	if got == 0 {
+		return
+	}
+	_ = osWriteFD(2, unsafe.Pointer(unsafe.StringData(label)), int32(len(label)))
+	for i := uintptr(0); i < got; i++ {
+		var b byte
+		if i < 8 {
+			b = byte(raw.lo >> (i * 8))
+		} else {
+			b = byte(raw.hi >> ((i - 8) * 8))
 		}
-		_ = osWriteFD(2, unsafe.Pointer(unsafe.StringData(label)), int32(len(label)))
-		for i := uintptr(0); i < n; i++ {
-			rtFaultWriteHexByte(*(*byte)(unsafe.Pointer(pc + i)))
-		}
+		rtFaultWriteHexByte(b)
 	}
 	_ = osWriteFD(2, unsafe.Pointer(unsafe.StringData(nl)), int32(len(nl)))
 }

@@ -98,7 +98,8 @@ func isNonQuiescentRootName(name string) bool {
 		"rtExitIdleM", "rtPublishIdleAfterSTWSave",
 		"rtAttachForeignM", "cgocallbackEnter", "cgocallbackExit", "cgocallbackUnwind",
 		"rtSigHandler", "rtProfSigHandler", "rtProfRecordSample",
-		"rtDarwinFaultSigHandler", "rtLinuxFaultSigHandler",
+		"rtDarwinFaultSigHandler", "rtDarwinIllSigHandler",
+		"rtLinuxFaultSigHandler", "rtLinuxIllSigHandler",
 		"rtWinVEHHandler", "winProfThreadEntry",
 		"gcAfterForkInChild", "gcAfterCOWForkInChild":
 		return true
