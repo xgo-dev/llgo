@@ -40,8 +40,9 @@ func rtReflectFuncConvMismatch(t, v unsafe.Pointer) bool {
 
 // rtRecordReflectFuncLayout associates a reflect.funcLayout frametype pointer
 // with its exact {ftyp, isMethod} descriptor (with isMethod derived directly
-// from rcvr != nil) so runtime.reflectcall never relies on display-name lookups
-// or "methodargs(" string prefix checks.
+// from rcvr != nil). The registry is the exact primary resolution path for
+// runtime.reflectcall; rtParseReflectSig remains only as a string-parsing
+// fallback on registry misses.
 // Hot reflect.funcLayout cache hits check the lock-free rtReflectSigCache
 // before taking rtReflectLayoutMu or writing rtReflectLayoutMap.
 func rtRecordReflectFuncLayout(frametype, ftyp, rcvr unsafe.Pointer) {

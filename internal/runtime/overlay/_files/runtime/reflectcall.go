@@ -344,20 +344,14 @@ func rtReflectClassifyABIType(t *rtABIType) (intWords, floatWords int, size, ali
 	}
 }
 
-// rtParseReflectSig resolves {ftyp, isMethod} from the reflect.funcLayout
-// registry first without inspecting frametype.Str, falling back to string
-// parsing of "funcargs(func(<in>) <out>)" or
-// "methodargs(<rcvr>)(func(<in>) <out>)" only when the registry misses.
+// rtParseReflectSig is the string-parsing fallback called by
+// rtReflectSigLookupSlow when stackArgsType misses the reflect.funcLayout
+// {ftyp, isMethod} registry. It parses "funcargs(func(<in>) <out>)" or
+// "methodargs(<rcvr>)(func(<in>) <out>)" from frametype.Str without
+// allocating memory and increments rtReflectSigStringFallbacks on every call.
 func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 	if stackArgsType == nil {
 		return rtReflectSigInfo{}
-	}
-	// Resolve exact {ftyp, isMethod} recorded by reflect.funcLayout first so
-	// named function types across packages with identical short package names
-	// (including //llgo:cdecl vs Go funcs) never collide by display name and
-	// never check frametype.Str on registry hits.
-	if ent, ok := rtLookupReflectFuncLayout(stackArgsType); ok {
-		return rtReflectPopulateFromFuncType(ent.ftyp, ent.isMethod)
 	}
 	rtAtomicXadd64(&rtReflectSigStringFallbacks, 1)
 	s := rtTypeName((*rtABIType)(unsafe.Pointer(stackArgsType)))
