@@ -298,3 +298,54 @@ func TestModemSleepSignalsLightSleepToStack(t *testing.T) {
 		t.Fatalf("Stop signalled light sleep on=%d, want 0", on)
 	}
 }
+
+// TestStopDoesNotReholdLock pins the Stop ordering: llgo_wifi_stop clears the
+// radio association and fires the state hook before returning, so Stop must
+// mark wifiStarted false before entering the glue or the hook would re-hold
+// NoLightSleep for a station that is being torn down.
+func TestStopDoesNotReholdLock(t *testing.T) {
+	resetWiFiPM(t)
+	override(t, &glueABI, func() int32 { return glueABIVersion })
+	override(t, &setup, func() int32 { return 0 })
+	override(t, &start, func() int32 { return 0 })
+	override(t, &setPowerSave, func(ps int32) int32 { return 0 })
+
+	connected := false
+	override(t, &staConnected, func() bool { return connected })
+	override(t, &wifiScanning, func() bool { return false })
+	var hook func()
+	override(t, &setWiFiStateHook, func(f func()) { hook = f })
+	if err := Setup(); err != nil {
+		t.Fatalf("Setup = %v", err)
+	}
+	if err := Start(); err != nil {
+		t.Fatalf("Start = %v", err)
+	}
+	if err := SetPowerSave(PowerSaveMinModem); err != nil {
+		t.Fatalf("SetPowerSave = %v", err)
+	}
+	connected = true
+	hook()
+	if lockCount() != 0 {
+		t.Fatalf("lock after connection = %d, want 0", lockCount())
+	}
+
+	inStop := -1
+	override(t, &stop, func() int32 {
+		// Match llgo_wifi_stop: clear the radio association and notify before
+		// returning to Stop.
+		connected = false
+		hook()
+		inStop = lockCount()
+		return 0
+	})
+	if err := Stop(); err != nil {
+		t.Fatalf("Stop = %v", err)
+	}
+	if inStop != 0 {
+		t.Fatalf("state hook re-held NoLightSleep during stop: count=%d, want 0", inStop)
+	}
+	if lockCount() != 0 {
+		t.Fatalf("Stop left the lock held: count=%d", lockCount())
+	}
+}

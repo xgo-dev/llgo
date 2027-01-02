@@ -413,12 +413,14 @@ func Start() error {
 // its one-shot Setup model, so a program that wants the radio again calls
 // Start after reconfiguring.
 func Stop() error {
-	err := errOf(stop())
-	// The glue marks the stack stopped before calling the driver, so the
-	// policy drops the lock and disarms the wake trigger whether or not the
-	// driver reported an error: a failed stop must not disable automatic
-	// light sleep for the rest of the run.
+	// Mark the driver stopped before entering the glue: llgo_wifi_stop clears
+	// the radio state and calls the state hook before returning, so the hook
+	// must not briefly re-hold NoLightSleep for a station that is already
+	// being stopped. The glue marks the stack stopped before calling the
+	// driver, so a failed stop still leaves the policy disarmed (a failed
+	// stop must not disable automatic light sleep for the rest of the run).
 	wifiStarted = false
+	err := errOf(stop())
 	syncPowerLock()
 	return err
 }

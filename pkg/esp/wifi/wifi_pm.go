@@ -29,6 +29,14 @@ import (
 
 // wifiPSMode is the last mode SetPowerSave accepted. PowerSaveNone is what
 // Start leaves the driver in until a mode is selected.
+//
+// wifiPSMode, wifiStarted and noLightSleep are plain package state, not
+// atomics. Every writer (Setup/Start/Stop/SetPowerSave) runs on the single
+// bare-metal Go scheduler, and the state hook is invoked from the radio event
+// path (the C3/S3 event loop or S31 blob task context), never from an ISR;
+// the cooperative scheduler serializes those callbacks. Keep the fields
+// non-atomic for the host test seams and do not call syncPowerLock from an
+// ISR or another hart.
 var wifiPSMode PowerSaveMode
 
 // wifiStarted mirrors a successful Start until Stop.

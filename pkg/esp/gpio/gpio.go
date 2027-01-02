@@ -126,6 +126,11 @@ func (p Pin) Toggle() error {
 // RTC pads on those chips and every valid pad on the S31 support per-pad
 // deep-sleep hold.
 //
+// IDF's gpio_hold_en additionally rejects non-output-capable digital pads;
+// on the C3, S3 and S31 SOC_GPIO_VALID_OUTPUT_GPIO_MASK equals
+// SOC_GPIO_VALID_GPIO_MASK, so pinOK already accepts the same set of pins
+// (RTC pads take the rtc_gpio_hold_en path, which has no output check).
+//
 // Errors: ESP_ERR_INVALID_ARG (0x102) for a pin this chip does not have
 // (including the S3's 22..25 and the S31's 29 and 41 holes).
 func (p Pin) Hold() error {
