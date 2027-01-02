@@ -113,7 +113,7 @@ func TestGoIRSpillStoreBudgetDecodeAndCleanup(t *testing.T) {
 }
 
 func TestWithSessionGoIRSpillRespectsCacheDirAndRaceMode(t *testing.T) {
-	dc, err := OpenDiskCache(t.TempDir(), DiskCacheOptions{})
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "cache"), DiskCacheOptions{})
 	if err != nil {
 		t.Fatalf("OpenDiskCache: %v", err)
 	}
@@ -140,7 +140,7 @@ func TestWithSessionGoIRSpillRespectsCacheDirAndRaceMode(t *testing.T) {
 }
 
 func TestL1EntryReleaseExportDataIfSavedAndConcurrentReload(t *testing.T) {
-	dc, err := OpenDiskCache(t.TempDir(), DiskCacheOptions{})
+	dc, err := OpenDiskCache(filepath.Join(t.TempDir(), "cache"), DiskCacheOptions{})
 	if err != nil {
 		t.Fatalf("OpenDiskCache: %v", err)
 	}
