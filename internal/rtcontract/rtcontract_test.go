@@ -395,8 +395,8 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 	if expectsSuspend != 68 {
 		t.Errorf("expected 68 ExpectsSuspendWhenSchedActive contracts, got %d", expectsSuspend)
 	}
-	if nonSuspIndir != 82 {
-		t.Errorf("expected 82 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
+	if nonSuspIndir != 83 {
+		t.Errorf("expected 83 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
 	}
 	if allocRoots != 12 {
 		t.Errorf("expected 12 AllocRoot contracts, got %d", allocRoots)

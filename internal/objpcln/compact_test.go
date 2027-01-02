@@ -1,8 +1,12 @@
 package objpcln
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -231,13 +235,13 @@ func TestCompactEncodeDecodeRoundTrip(t *testing.T) {
 }
 
 func TestPackUnpackEmbeddedSizeFlags(t *testing.T) {
-	allFlags := FlagSkip | FlagMainEntry | FlagCompact | FlagPCShift2 | FlagWrapper | FlagCoroBoundary
+	allFlags := FlagSkip | FlagMainEntry | FlagCompact | FlagPCShift2 | FlagWrapper | FlagCoroBoundary | FlagOutline | FlagCompactV4
 	for _, tc := range []struct {
 		fnSize, flags   uint32
 		wantSz, wantFlg uint32
 	}{
 		{0, 0, 0, 0},
-		{16, FlagCompact | FlagWrapper, 16, FlagCompact | FlagWrapper},
+		{16, FlagCompact | FlagCompactV4 | FlagWrapper, 16, FlagCompact | FlagCompactV4 | FlagWrapper},
 		{EmbeddedFnSizeMask, allFlags, EmbeddedFnSizeMask, allFlags},
 		{EmbeddedFnSizeMask + 1, allFlags, EmbeddedFnSizeMask, allFlags},
 		{0xffffffff, FlagCompact | FlagSkip, EmbeddedFnSizeMask, FlagCompact | FlagSkip},
@@ -248,5 +252,418 @@ func TestPackUnpackEmbeddedSizeFlags(t *testing.T) {
 			t.Fatalf("Pack/Unpack(%#x, %#x) = (%#x, %#x), want (%#x, %#x)",
 				tc.fnSize, tc.flags, gotSz, gotFlg, tc.wantSz, tc.wantFlg)
 		}
+	}
+}
+
+func TestCompactV4RootPrefixFallbackAndExtremeDeltas(t *testing.T) {
+	// 1. Canonical workspace root (/internal/) + single-method receiver prefix
+	//    falling back to shared package prefix + all-pool vs mixed inline names
+	//    + large steps/deltas/gaps/lengths (> 1022) + > 32 files.
+	files := make([]string, 36)
+	for i := range files {
+		files[i] = fmt.Sprintf("/workspace/project/internal/engine/file_%02d.go", i)
+	}
+	lines := []LineEntry{
+		{PCOff: 0, FileIdx: 0, Line: 2500},
+		{PCOff: 4, FileIdx: 0, Line: 2491},     // ld = -9 (bucket10 boundary)
+		{PCOff: 8, FileIdx: 0, Line: 2507},     // ld = +16 (bucket10 boundary)
+		{PCOff: 12, FileIdx: 0, Line: 900},     // ld = -1607 (EG0 negative)
+		{PCOff: 6000, FileIdx: 35, Line: 3200}, // steps = 1497 (EG0), file >= 32
+		{PCOff: 6004, FileIdx: 0, Line: 900},   // swap back to file 0
+		{PCOff: 6068, FileIdx: 35, Line: 3201}, // steps = 16 (direct boundary)
+		{PCOff: 6140, FileIdx: 35, Line: 3202}, // steps = 18 (bucket10)
+	}
+	funcs := []*FuncRecord{
+		{
+			GoName:   "example.com/engine.(*RareA).Run",
+			FnSize:   16384,
+			Files:    files,
+			InlNames: []string{"example.com/engine.SharedInl", "example.com/engine.(*RareB).Helper"},
+			Lines:    lines,
+			InlRanges: []InlinedSite{
+				{StartOff: 4, EndOff: 20, NameIdx: 0, CallFileIdx: 0, CallLine: 2500, ParentIdx: -1},
+				{StartOff: 5000, EndOff: 10000, NameIdx: 1, CallFileIdx: 35, CallLine: 100, ParentIdx: -1},
+			},
+		},
+		{
+			GoName:   "example.com/engine.SharedInl",
+			FnSize:   64,
+			Files:    files[:2],
+			InlNames: []string{"example.com/engine.SharedInl"},
+			Lines:    []LineEntry{{PCOff: 0, FileIdx: 0, Line: 10}},
+			InlRanges: []InlinedSite{
+				{StartOff: 0, EndOff: 28, NameIdx: 0, CallFileIdx: 0, CallLine: 10, ParentIdx: -1},
+			},
+		},
+		{
+			GoName: "example.com/engine.Other",
+			FnSize: 32,
+			Files:  files[:1],
+			Lines:  []LineEntry{{PCOff: 0, FileIdx: 0, Line: 42}},
+		},
+	}
+
+	batch := EncodeCompactBatch(funcs)
+	if batch.Pool.Root != "/workspace/project" {
+		t.Fatalf("Pool.Root = %q, want %q", batch.Pool.Root, "/workspace/project")
+	}
+	if _, ok := batch.Pool.lookup("example.com/engine.(*RareA)"); ok {
+		t.Fatalf("single-use receiver prefix example.com/engine.(*RareA) should not enter CGU pool")
+	}
+	if _, ok := batch.Pool.lookup("example.com/engine"); !ok {
+		t.Fatalf("shared package prefix example.com/engine should enter CGU pool")
+	}
+
+	payOffs, img := buildCompactVMImage(t, batch)
+	const baseVA uint64 = 0x200000
+	readAtVM := func(addr uint64) ([]byte, bool) {
+		if addr < baseVA || addr-baseVA >= uint64(len(img)) {
+			return nil, false
+		}
+		return img[addr-baseVA:], true
+	}
+	validatedPools := make(map[uint64]uint64)
+	for i, f := range funcs {
+		cp := batch.Payloads[i]
+		if err := ValidateCompactPayload(img, payOffs[i], uint64(len(cp.Bytes)), cp.Flags, validatedPools); err != nil {
+			t.Fatalf("func[%d] ValidateCompactPayload: %v", i, err)
+		}
+		got, err := DecodeCompactPayload(baseVA+payOffs[i], img[payOffs[i]:], cp.Flags, readAtVM)
+		if err != nil {
+			t.Fatalf("func[%d] DecodeCompactPayload: %v", i, err)
+		}
+		want, _, err := DecodePayload(EncodePayload(f))
+		if err != nil {
+			t.Fatalf("func[%d] DecodePayload(v1): %v", i, err)
+		}
+		tblGot := &SymbolTable{Entries: []SymbolEntry{{LinkedPC: 0x1000, FnSize: f.FnSize, Flags: cp.Flags, Payload: got}}}
+		tblWant := &SymbolTable{Entries: []SymbolEntry{{LinkedPC: 0x1000, FnSize: f.FnSize, Flags: f.Flags, Payload: want}}}
+		for _, off := range []uint32{0, 4, 8, 12, 20, 5000, 6000, 6004, 6068, 6140, 9996, 10000} {
+			if off >= f.FnSize {
+				continue
+			}
+			gf := tblGot.Resolve(0x1000 + uint64(off))
+			wf := tblWant.Resolve(0x1000 + uint64(off))
+			if len(gf) != len(wf) {
+				t.Fatalf("func[%d] off=%d frames=%d want %d", i, off, len(gf), len(wf))
+			}
+			for k := range gf {
+				if gf[k] != wf[k] {
+					t.Fatalf("func[%d] off=%d frame[%d]=%+v want %+v", i, off, k, gf[k], wf[k])
+				}
+			}
+		}
+	}
+}
+
+func buildLegacyV3PoolBytes(root string, entries []string) []byte {
+	var dataBuf []byte
+	var prev string
+	numBlocks := (len(entries) + v3PoolBlockSz - 1) / v3PoolBlockSz
+	blockOffs := make([]uint32, numBlocks)
+	for i, s := range entries {
+		if i%v3PoolBlockSz == 0 {
+			blockOffs[i/v3PoolBlockSz] = uint32(len(dataBuf))
+			dataBuf = appendULEB128(dataBuf, uint64(len(s)))
+			dataBuf = append(dataBuf, s...)
+		} else {
+			lcp := 0
+			lim := min(len(prev), len(s), 255)
+			for lcp < lim && prev[lcp] == s[lcp] {
+				lcp++
+			}
+			tail := s[lcp:]
+			dataBuf = append(dataBuf, byte(lcp))
+			dataBuf = appendULEB128(dataBuf, uint64(len(tail)))
+			dataBuf = append(dataBuf, tail...)
+		}
+		prev = s
+	}
+	var buf []byte
+	buf = append(buf, 0, 0, 0, 0) // rootRel placeholder
+	buf = append(buf, 0)          // v3 flags: compactPoolFlagV4 == 0
+	buf = appendULEB128(buf, uint64(len(entries)))
+	if numBlocks > 1 {
+		var u16 [2]byte
+		for b := 1; b < numBlocks; b++ {
+			binary.LittleEndian.PutUint16(u16[:], uint16(blockOffs[b]))
+			buf = append(buf, u16[:]...)
+		}
+	}
+	buf = append(buf, dataBuf...)
+	return buf
+}
+
+func TestCompactLegacyV3AndV4Compatibility(t *testing.T) {
+	// Build a genuine legacy v3 pool (flags=0, 16-entry block size, literal ASCII
+	// dict bytes) and a genuine v3 payload (FlagCompact|FlagPCShift2 without
+	// FlagCompactV4), alongside a v4 batch for the exact same FuncRecord, and
+	// verify DecodeCompactPoolStrings, ValidateCompactPool, ValidateCompactPayload,
+	// DecodeCompactPayload, ParseAndVerifyExternalPCLN, and LoadExternalSymbolTable
+	// decode BOTH identically while rejecting mismatched v3/v4 combinations.
+	rec := &FuncRecord{
+		GoName:   "net/http.(*Client).Do",
+		FnSize:   40,
+		Files:    []string{"/opt/go/src/net/http/client.go", "/opt/go/src/net/http/transport.go"},
+		InlNames: []string{"net/http.(*Client).do"},
+		Lines: []LineEntry{
+			{PCOff: 0, FileIdx: 0, Line: 100},
+			{PCOff: 8, FileIdx: 0, Line: 102},
+			{PCOff: 16, FileIdx: 1, Line: 50},
+			{PCOff: 24, FileIdx: 0, Line: 105},
+		},
+		InlRanges: []InlinedSite{
+			{StartOff: 8, EndOff: 24, NameIdx: 0, CallFileIdx: 0, CallLine: 101, ParentIdx: -1},
+		},
+	}
+
+	root := "/opt/go/src"
+	// Sorted v3 pool entries (17 entries -> exercises 16-entry v3 block restart).
+	v3Entries := make([]string, 0, 18)
+	v3Entries = append(v3Entries, "\x01net/http/client.go", "\x01net/http/transport.go")
+	for i := range 14 {
+		v3Entries = append(v3Entries, fmt.Sprintf("aaa/pad%02d", i))
+	}
+	v3Entries = append(v3Entries, "net/http.(*Client)", "net/http.(*Client).do")
+	// Entries are already in sorted ASCII order (\x01 < 'a' < 'n').
+	poolBytesV3 := buildLegacyV3PoolBytes(root, v3Entries)
+
+	gotPoolStrs, err := DecodeCompactPoolStrings(poolBytesV3, append([]byte(root), 0))
+	if err != nil {
+		t.Fatalf("DecodeCompactPoolStrings(v3): %v", err)
+	}
+	if gotPoolStrs[0] != rec.Files[0] || gotPoolStrs[1] != rec.Files[1] || gotPoolStrs[16] != "net/http.(*Client)" {
+		t.Fatalf("unexpected v3 decoded pool entries: [0]=%q [1]=%q [16]=%q", gotPoolStrs[0], gotPoolStrs[1], gotPoolStrs[16])
+	}
+
+	// Encode legacy v3 payload for rec:
+	//   hdr: hasPool | namePfx | hasInl | hasLines | fileCount=2
+	hLineV3 := buildCanonicalEncoder(pclnHuffLineCntV3, pclnHuffLineSymV3, len(pclnHuffLineSymV3))
+	hNodeV3 := buildCanonicalEncoder(pclnHuffNodeCntV3, pclnHuffNodeSymV3, len(pclnHuffNodeSymV3))
+	hRngV3 := buildCanonicalEncoder(pclnHuffRngCntV3, pclnHuffRngSymV3, len(pclnHuffRngSymV3))
+	hSmallV3 := buildCanonicalEncoder(pclnHuffQSmallCntV3, pclnHuffQSmallSymV3, 16)
+	hWideV3 := buildCanonicalEncoder(pclnHuffQWideCntV3, pclnHuffQWideSymV3, 16)
+
+	var payV3 []byte
+	hdrV3 := compactHdrHasPool | compactHdrNamePfx | compactHdrHasInl | compactHdrHasLines | (2 << compactHdrFileShift)
+	payV3 = append(payV3, hdrV3, 0, 0, 0, 0) // poolRel placeholder at offset 1..4
+	payV3 = appendULEB128(payV3, 16)         // prefix pool idx: "net/http.(*Client)"
+	payV3 = appendULEB128(payV3, 2)          // suffix len("Do")
+	payV3 = append(payV3, "Do"...)
+	payV3 = appendULEB128(payV3, 0) // file 0
+	payV3 = appendULEB128(payV3, 1) // file 1
+	// Legacy v3 inline names: plain count (no allPool bit) + tag = idx<<1.
+	payV3 = appendULEB128(payV3, 1)
+	payV3 = appendULEB128(payV3, 17<<1) // "net/http.(*Client).do"
+
+	var bw compactBitWriter
+	bw.writeBit(0)                    // PCOff == 0
+	bw.writeQuant(hWideV3, 100)       // line 100
+	bw.writeQuant(hSmallV3, 0)        // initial file 0 (numFiles > 1 in v3)
+	bw.writeHuff(hLineV3, (2-1)*14+6) // steps=2 (8>>2), ld=+2 (+2+4=6) -> pc=8, line=102
+	bw.writeHuff(hLineV3, v3LineSetFile0+1)
+	bw.writeHuff(hLineV3, v3LineStepEsc)
+	bw.writeQuant(hSmallV3, 2-1)             // steps=2 -> pc=16
+	bw.writeQuant(hWideV3, zigzagEncode(50)) // ld=+50 (from cached 0) -> line=50
+	bw.writeHuff(hLineV3, v3LineSwapAlt)     // swap back to file 0 (line=102)
+	bw.writeHuff(hLineV3, (2-1)*14+(3+4))    // steps=2, ld=+3 -> pc=24, line=105
+	bw.writeHuff(hLineV3, v3LineEnd)
+	// Legacy v3 inline nodes: 1 node (parent=-1, sameFile=1 -> tag=1, nameIdx=0, ld=+1).
+	bw.writeQuant(hSmallV3, 1)
+	bw.writeHuff(hNodeV3, 1)
+	bw.writeQuant(hSmallV3, 0)
+	bw.writeQuant(hWideV3, zigzagEncode(1)) // callLine = 100 + 1 = 101
+	// Legacy v3 inline ranges: 1 range (nm=1, gap=2 (8>>2), rlen=4 (16>>2)).
+	bw.writeQuant(hSmallV3, 1)
+	bw.writeHuff(hRngV3, 1*24+2*6+(4-1))
+	payV3 = append(payV3, bw.flush()...)
+
+	// Assemble an external .pclntab sidecar with the legacy v3 payload (FlagCompact|FlagPCShift2).
+	var payloadBuf bytes.Buffer
+	payloadBuf.WriteString(root)
+	payloadBuf.WriteByte(0)
+	poolOff := int64(payloadBuf.Len())
+	pCopy := append([]byte(nil), poolBytesV3...)
+	binary.LittleEndian.PutUint32(pCopy[0:4], uint32(int32(0-poolOff)))
+	payloadBuf.Write(pCopy)
+	payOff := int64(payloadBuf.Len())
+	payCopy := append([]byte(nil), payV3...)
+	binary.LittleEndian.PutUint32(payCopy[1:5], uint32(int32(poolOff-(payOff+1))))
+	payloadBuf.Write(payCopy)
+
+	v3Flags := FlagCompact | FlagPCShift2
+	binData := []byte("legacy-v3-binary-fixture")
+	var hdr ExternalHeader
+	copy(hdr.Magic[:], ExternalMagic)
+	hdr.Version = ExternalVersion
+	hdr.Flags = EncodeExternalFlagsWithFP("darwin", "arm64", 8, ExternalFPFileSHA256)
+	hdr.Fingerprint = sha256.Sum256(binData)
+	hdr.AnchorPC = 0x100001000
+	hdr.EntryCount = 1
+	hdr.PayloadBytes = uint32(payloadBuf.Len())
+	ent := ExternalEntry{
+		LinkedPC:      0x100002000,
+		FnSize:        rec.FnSize,
+		Flags:         v3Flags,
+		PayloadOffset: uint32(payOff),
+		PayloadLen:    uint32(len(payCopy)),
+	}
+	var hb bytes.Buffer
+	_ = binary.Write(&hb, binary.LittleEndian, hdr)
+	_ = binary.Write(&hb, binary.LittleEndian, ent)
+	hb.Write(payloadBuf.Bytes())
+	sum := sha256.Sum256(hb.Bytes())
+	v3Sidecar := append(append([]byte(nil), hb.Bytes()...), sum[:]...)
+
+	tmpDir := t.TempDir()
+	binPath := filepath.Join(tmpDir, "v3-app")
+	pclnPath := binPath + ".pclntab"
+	if err := os.WriteFile(binPath, binData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := WriteExternalPCLN(pclnPath, v3Sidecar); err != nil {
+		t.Fatal(err)
+	}
+
+	tblV3, err := LoadExternalSymbolTable(pclnPath, binPath)
+	if err != nil {
+		t.Fatalf("LoadExternalSymbolTable(v3): %v", err)
+	}
+
+	// Build v4 symbol table for the exact same FuncRecord and compare all PCs.
+	batchV4 := EncodeCompactBatch([]*FuncRecord{rec})
+	if batchV4.Payloads[0].Flags&FlagCompactV4 == 0 {
+		t.Fatalf("v4 payload missing FlagCompactV4: %#x", batchV4.Payloads[0].Flags)
+	}
+	if batchV4.Pool.Bytes[4]&compactPoolFlagV4 == 0 {
+		t.Fatalf("v4 pool missing compactPoolFlagV4: %#x", batchV4.Pool.Bytes[4])
+	}
+	payOffsV4, imgV4 := buildCompactVMImage(t, batchV4)
+	readV4 := func(addr uint64) ([]byte, bool) {
+		if addr >= uint64(len(imgV4)) {
+			return nil, false
+		}
+		return imgV4[addr:], true
+	}
+	decV4, err := DecodeCompactPayload(payOffsV4[0], imgV4[payOffsV4[0]:], batchV4.Payloads[0].Flags, readV4)
+	if err != nil {
+		t.Fatalf("DecodeCompactPayload(v4): %v", err)
+	}
+	tblV4 := &SymbolTable{Entries: []SymbolEntry{{LinkedPC: 0x100002000, FnSize: rec.FnSize, Flags: batchV4.Payloads[0].Flags, Payload: decV4}}}
+
+	for off := uint32(0); off < rec.FnSize; off += 4 {
+		f3 := tblV3.Resolve(0x100002000 + uint64(off))
+		f4 := tblV4.Resolve(0x100002000 + uint64(off))
+		if len(f3) != len(f4) {
+			t.Fatalf("off=%d: v3 frames=%+v != v4 frames=%+v", off, f3, f4)
+		}
+		for i := range f3 {
+			if f3[i] != f4[i] {
+				t.Fatalf("off=%d frame[%d]: v3=%+v != v4=%+v", off, i, f3[i], f4[i])
+			}
+		}
+	}
+
+	// Cross-version mismatch checks (including with pre-populated validatedPools cache):
+	v3PayRegion := payloadBuf.Bytes()
+	sharedCache := make(map[uint64]uint64)
+	if err := ValidateCompactPayload(v3PayRegion, uint64(payOff), uint64(len(payCopy)), v3Flags, sharedCache); err != nil {
+		t.Fatalf("ValidateCompactPayload(v3): %v", err)
+	}
+	if err := ValidateCompactPayload(v3PayRegion, uint64(payOff), uint64(len(payCopy)), v3Flags|FlagCompactV4, sharedCache); err == nil {
+		t.Fatal("expected v4 payload flags against v3 pool to be rejected")
+	}
+	v4Cache := make(map[uint64]uint64)
+	if err := ValidateCompactPayload(imgV4, payOffsV4[0], uint64(len(batchV4.Payloads[0].Bytes)), batchV4.Payloads[0].Flags, v4Cache); err != nil {
+		t.Fatalf("ValidateCompactPayload(v4): %v", err)
+	}
+	if err := ValidateCompactPayload(imgV4, payOffsV4[0], uint64(len(batchV4.Payloads[0].Bytes)), batchV4.Payloads[0].Flags&^FlagCompactV4, v4Cache); err == nil {
+		t.Fatal("expected v3 payload flags against v4 pool to be rejected")
+	}
+}
+
+func TestCompactWindowsRootSharingAndLinearScoring(t *testing.T) {
+	cases := []struct {
+		name     string
+		files    []string
+		wantRoot string
+	}{
+		{
+			name: "windows_go_src_with_spaces",
+			files: []string{
+				"C:/Program Files/Go/src/net/http/client.go",
+				"C:/Program Files/Go/src/net/http/transport.go",
+				"C:/Program Files/Go/src/runtime/proc.go",
+			},
+			wantRoot: "C:/Program Files/Go/src",
+		},
+		{
+			name: "windows_short_drive_src",
+			files: []string{
+				"C:/go/src/fmt/print.go",
+				"C:/go/src/fmt/format.go",
+			},
+			wantRoot: "C:/go/src",
+		},
+		{
+			name: "windows_workspace_with_root_siblings",
+			files: []string{
+				"D:/work/repo/internal/engine/a.go",
+				"D:/work/repo/main.go",
+				"D:/work/repo/cli.go",
+				"D:/work/repo/version.go",
+				"C:/go/src/os/file.go",
+			},
+			wantRoot: "D:/work/repo",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := make([]LineEntry, len(tc.files))
+			for i := range tc.files {
+				lines[i] = LineEntry{PCOff: uint32(i * 4), FileIdx: uint32(i), Line: uint32(10 + i)}
+			}
+			rec := &FuncRecord{
+				GoName: "example.com/win.Run",
+				FnSize: uint32(len(tc.files)*4 + 8),
+				Files:  tc.files,
+				Lines:  lines,
+			}
+			batch := EncodeCompactBatch([]*FuncRecord{rec})
+			if batch.Pool.Root != tc.wantRoot {
+				t.Fatalf("Pool.Root = %q, want %q", batch.Pool.Root, tc.wantRoot)
+			}
+			payOffs, img := buildCompactVMImage(t, batch)
+			readAt := func(addr uint64) ([]byte, bool) {
+				if addr >= uint64(len(img)) {
+					return nil, false
+				}
+				return img[addr:], true
+			}
+			got, err := DecodeCompactPayload(payOffs[0], img[payOffs[0]:], batch.Payloads[0].Flags, readAt)
+			if err != nil {
+				t.Fatalf("DecodeCompactPayload: %v", err)
+			}
+			if len(got.Files) != len(tc.files) {
+				t.Fatalf("len(Files)=%d want %d", len(got.Files), len(tc.files))
+			}
+			for i, want := range tc.files {
+				if got.Files[i] != want {
+					t.Fatalf("Files[%d] = %q, want %q", i, got.Files[i], want)
+				}
+			}
+		})
+	}
+
+	// Deterministic linear-pass tie-breaking across many distinct roots.
+	many := make(map[string]struct{}, 600)
+	for i := range 500 {
+		many[fmt.Sprintf("C:/roots/r%03d/internal/pkg/file.go", i)] = struct{}{}
+	}
+	many["C:/roots/winner/internal/a.go"] = struct{}{}
+	many["C:/roots/winner/internal/b.go"] = struct{}{}
+	if got := pickCompactRoot(many); got != "C:/roots/winner" {
+		t.Fatalf("pickCompactRoot(500 roots) = %q, want %q", got, "C:/roots/winner")
 	}
 }

@@ -88,7 +88,7 @@ func TestCompactPCLNSizeCeilingGate(t *testing.T) {
 	t.Parallel()
 	recs := buildCompactSizeGateCorpus()
 
-	// 1. Embedded canonical compact v3 encoding + validation + round-trip.
+	// 1. Embedded canonical compact v4 encoding + validation + round-trip.
 	batch := EncodeCompactBatch(recs)
 	if batch.Pool == nil || len(batch.Pool.Bytes) == 0 {
 		t.Fatal("expected non-empty compactPool for 64-function corpus")
@@ -155,7 +155,7 @@ func TestCompactPCLNSizeCeilingGate(t *testing.T) {
 
 	embeddedTotal := len(batch.Pool.Root) + 1 + len(batch.Pool.Bytes) + payloadBytes
 	embeddedPerFunc := float64(embeddedTotal) / float64(len(recs))
-	t.Logf("compact v3 embedded (64 funcs): root=%d B, pool=%d B, payloads=%d B, total=%d B (%.1f B/func, vs V1=%d B, %.1f%% of V1)",
+	t.Logf("compact v4 embedded (64 funcs): root=%d B, pool=%d B, payloads=%d B, total=%d B (%.1f B/func, vs V1=%d B, %.1f%% of V1)",
 		len(batch.Pool.Root)+1, len(batch.Pool.Bytes), payloadBytes, embeddedTotal, embeddedPerFunc,
 		v1TotalBytes, 100*float64(embeddedTotal)/float64(v1TotalBytes))
 
@@ -201,8 +201,8 @@ func TestCompactPCLNSizeCeilingGate(t *testing.T) {
 		t.Fatalf("external entries = %d, want %d", len(extEntries), len(recs))
 	}
 	for i, ee := range extEntries {
-		if ee.Flags&FlagCompact == 0 {
-			t.Fatalf("external entry %d missing FlagCompact", i)
+		if ee.Flags&(FlagCompact|FlagCompactV4) != (FlagCompact | FlagCompactV4) {
+			t.Fatalf("external entry %d missing FlagCompact|FlagCompactV4 (got %#x)", i, ee.Flags)
 		}
 	}
 	pclnPath := fakeBin + ".pclntab"
@@ -221,7 +221,7 @@ func TestCompactPCLNSizeCeilingGate(t *testing.T) {
 	fixedOverhead := 64 + 24*len(recs) + 32
 	extPayloadSection := len(sidecar) - fixedOverhead
 	extPerFunc := float64(extPayloadSection) / float64(len(recs))
-	t.Logf("compact v3 external (64 funcs): sidecar=%d B, payloadSection=%d B (%.1f B/func)",
+	t.Logf("compact v4 external (64 funcs): sidecar=%d B, payloadSection=%d B (%.1f B/func)",
 		len(sidecar), extPayloadSection, extPerFunc)
 	if extPayloadSection > maxExternalPayloadBytes {
 		t.Fatalf("compact PCLN external payload regression: %d B > ceiling %d B", extPayloadSection, maxExternalPayloadBytes)

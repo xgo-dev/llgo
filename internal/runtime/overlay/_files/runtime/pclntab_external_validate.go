@@ -1,11 +1,11 @@
-//go:build llgo && !freestanding
+//go:build llgo && !freestanding && !wasm
 
 package runtime
 
 import "unsafe"
 
 // Strict untrusted-input bounds validator for external <executable>.pclntab
-// compact string pools and canonical compact v3 function payloads.
+// compact string pools and canonical compact v4 function payloads.
 
 func extSkipDictStrChecked(p, end uintptr) (uintptr, bool) {
 	n, next, ok := extReadULEB128Checked(p, end)
@@ -45,7 +45,7 @@ func extValidateCompactPool(regionBase, regionEnd, poolAddr uintptr) (uint64, bo
 		}
 	}
 	flags := *(*byte)(unsafe.Pointer(poolAddr + 4))
-	if flags&^pclnPoolFlagWide != 0 {
+	if flags&pclnPoolFlagV4 == 0 || flags&^(pclnPoolFlagWide|pclnPoolFlagV4) != 0 {
 		return 0, false
 	}
 	count, p, ok := extReadULEB128Checked(poolAddr+5, regionEnd)
@@ -117,7 +117,7 @@ func extValidateCompactPool(regionBase, regionEnd, poolAddr uintptr) (uint64, bo
 }
 
 func extValidateCompactPayload(regionBase, regionEnd, payBase, payLen uintptr, flags uint32, cachedPoolAddr *uintptr, cachedPoolCount *uint64) bool {
-	if flags&pclnFlagCompact == 0 || payLen == 0 || payBase < regionBase || payLen > regionEnd-payBase {
+	if flags&(pclnFlagCompact|pclnFlagCompactV4) != (pclnFlagCompact|pclnFlagCompactV4) || payLen == 0 || payBase < regionBase || payLen > regionEnd-payBase {
 		return false
 	}
 	end := payBase + payLen
@@ -188,25 +188,40 @@ func extValidateCompactPayload(regionBase, regionEnd, payBase, payLen uintptr, f
 	var numInl uint64
 	hasInl := hdr&pclnHdrHasInl != 0
 	if hasInl {
-		if numInl, p, ok = extReadULEB128Checked(p, end); !ok || numInl > uint64(end-p) {
+		var inlHdr uint64
+		if inlHdr, p, ok = extReadULEB128Checked(p, end); !ok {
 			return false
 		}
-		for i := uint64(0); i < numInl; i++ {
-			var tag uint64
-			if tag, p, ok = extReadULEB128Checked(p, end); !ok {
-				return false
-			}
-			if tag&1 == 0 {
-				if !hasPool || (tag>>1) >= poolCount {
+		numInl = inlHdr >> 1
+		inlAllPool := (inlHdr & 1) == 0
+		if numInl > uint64(end-p) {
+			return false
+		}
+		if inlAllPool {
+			for i := uint64(0); i < numInl; i++ {
+				var idx uint64
+				if idx, p, ok = extReadULEB128Checked(p, end); !ok || !hasPool || idx >= poolCount {
 					return false
 				}
-				continue
 			}
-			if pfxPlus1 := tag >> 1; pfxPlus1 > 0 && (!hasPool || pfxPlus1-1 >= poolCount) {
-				return false
-			}
-			if p, ok = extSkipDictStrChecked(p, end); !ok {
-				return false
+		} else {
+			for i := uint64(0); i < numInl; i++ {
+				var tag uint64
+				if tag, p, ok = extReadULEB128Checked(p, end); !ok {
+					return false
+				}
+				if tag&1 == 0 {
+					if !hasPool || (tag>>1) >= poolCount {
+						return false
+					}
+					continue
+				}
+				if pfxPlus1 := tag >> 1; pfxPlus1 > 0 && (!hasPool || pfxPlus1-1 >= poolCount) {
+					return false
+				}
+				if p, ok = extSkipDictStrChecked(p, end); !ok {
+					return false
+				}
 			}
 		}
 	}
@@ -226,11 +241,6 @@ func extValidateCompactPayload(regionBase, regionEnd, payBase, payLen uintptr, f
 				_ = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
 			}
 			_ = br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym)
-			if numFiles > 1 {
-				if f0 := br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym); f0 >= numFiles {
-					return false
-				}
-			}
 			for !br.err {
 				op := br.readHuff(pclnHuffLineCnt, pclnHuffLineSym)
 				if br.err {
@@ -254,10 +264,10 @@ func extValidateCompactPayload(regionBase, regionEnd, payBase, payLen uintptr, f
 					}
 					continue
 				}
-				if op == pclnLineStepEsc {
-					_ = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
-					_ = br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym)
+				if op >= pclnLineStepDirectMax {
+					_ = br.readBucket10(op - pclnLineStepDirectMax)
 				}
+				_ = br.readLineDelta()
 			}
 			if br.err {
 				return false
@@ -282,9 +292,10 @@ func extValidateCompactPayload(regionBase, regionEnd, payBase, payLen uintptr, f
 			parPtr = heapPar
 		}
 		valid := true
+		nextName := uint64(0)
 		for i := uint64(0); i < numNodes && valid; i++ {
 			tag := br.readHuff(pclnHuffNodeCnt, pclnHuffNodeSym)
-			pm, sameFile := tag>>1, tag&1
+			pm, sameFile, isNext := tag>>2, (tag>>1)&1, tag&1
 			par := int32(-1)
 			if pm == 1 {
 				if i == 0 {
@@ -306,11 +317,18 @@ func extValidateCompactPayload(regionBase, regionEnd, payBase, payLen uintptr, f
 					break
 				}
 			}
-			if nIdx := br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym); numInl > 0 && nIdx >= numInl {
+			var nIdx uint64
+			if isNext != 0 {
+				nIdx = nextName
+				nextName++
+			} else {
+				nIdx = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+			}
+			if numInl > 0 && nIdx >= numInl {
 				valid = false
 				break
 			}
-			_ = br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym)
+			_ = br.readLineDelta()
 			*(*int32)(unsafe.Add(parPtr, uintptr(i)*4)) = par
 			if br.err {
 				valid = false
@@ -324,13 +342,14 @@ func extValidateCompactPayload(regionBase, regionEnd, payBase, payLen uintptr, f
 			prevNid, prev2Nid := int32(-1), int32(-1)
 			for i := uint64(0); i < numRanges && valid; i++ {
 				op := br.readHuff(pclnHuffRngCnt, pclnHuffRngSym)
-				var nm int
-				if op < pclnRngFastMax {
-					nm = op / 24
-				} else {
-					nm = op - pclnRngFastMax
-					_ = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
-					_ = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+				nm, hasGap := op>>1, op&1
+				if hasGap != 0 {
+					if gs := br.readHuff(pclnHuffGapCnt, pclnHuffGapSym); gs >= pclnGapDirectMax {
+						_ = br.readBucket10(gs - pclnGapDirectMax)
+					}
+				}
+				if rs := br.readHuff(pclnHuffRlenCnt, pclnHuffRlenSym); rs >= pclnRlenDirectMax {
+					_ = br.readBucket10(rs - pclnRlenDirectMax)
 				}
 				var nid int32
 				switch nm {

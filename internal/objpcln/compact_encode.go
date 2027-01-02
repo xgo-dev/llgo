@@ -317,7 +317,7 @@ func encodeCompactPayloadWithPool(f *FuncRecord, pool *compactPool) CompactPaylo
 		pcShift = 0
 	}
 
-	flags := (f.Flags &^ (FlagCompact | FlagPCShift2)) | FlagCompact
+	flags := (f.Flags &^ (FlagCompact | FlagCompactV4 | FlagPCShift2)) | FlagCompact | FlagCompactV4
 	if pcShift == 2 {
 		flags |= FlagPCShift2
 	}
@@ -327,23 +327,7 @@ func encodeCompactPayloadWithPool(f *FuncRecord, pool *compactPool) CompactPaylo
 	singleLine := hasLines && len(lines) == 1 && lines[0].PCOff == 0 && lines[0].FileIdx == 0
 
 	// Decide name encoding against pool.
-	var (
-		nameInPool   bool
-		nameIsShared bool
-		namePoolIdx  uint32
-		nameRest     string
-	)
-	if idx, ok := pool.lookup(f.GoName); ok && f.GoName != "" {
-		nameInPool = true
-		nameIsShared = true
-		namePoolIdx = idx
-	} else if pfx, rest := splitSymPrefix(f.GoName); len(pfx) >= 5 && rest != "" {
-		if idx, ok := pool.lookup(pfx); ok {
-			nameInPool = true
-			namePoolIdx = idx
-			nameRest = rest
-		}
-	}
+	namePoolIdx, nameRest, nameIsShared, nameInPool := pool.lookupSymPrefix(f.GoName)
 
 	// Determine whether this payload references the pool at all.
 	usesPool := nameInPool || len(usedFiles) > 0
@@ -353,11 +337,9 @@ func encodeCompactPayloadWithPool(f *FuncRecord, pool *compactPool) CompactPaylo
 				usesPool = true
 				break
 			}
-			if pfx, rest := splitSymPrefix(nm); len(pfx) >= 5 && rest != "" {
-				if _, ok := pool.lookup(pfx); ok {
-					usesPool = true
-					break
-				}
+			if _, _, _, ok := pool.lookupSymPrefix(nm); ok {
+				usesPool = true
+				break
 			}
 		}
 	}
@@ -415,21 +397,34 @@ func encodeCompactPayloadWithPool(f *FuncRecord, pool *compactPool) CompactPaylo
 	}
 
 	if hasInl {
-		buf = appendULEB128(buf, uint64(len(usedInlNames)))
+		allPool := true
 		for _, nm := range usedInlNames {
-			if idx, ok := pool.lookup(nm); ok {
-				buf = appendULEB128(buf, uint64(idx)<<1)
-				continue
+			if _, ok := pool.lookup(nm); !ok {
+				allPool = false
+				break
 			}
-			if pfx, rest := splitSymPrefix(nm); len(pfx) >= 5 && rest != "" {
-				if idx, ok := pool.lookup(pfx); ok {
+		}
+		if allPool {
+			buf = appendULEB128(buf, uint64(len(usedInlNames))<<1)
+			for _, nm := range usedInlNames {
+				idx, _ := pool.lookup(nm)
+				buf = appendULEB128(buf, uint64(idx))
+			}
+		} else {
+			buf = appendULEB128(buf, (uint64(len(usedInlNames))<<1)|1)
+			for _, nm := range usedInlNames {
+				if idx, ok := pool.lookup(nm); ok {
+					buf = appendULEB128(buf, uint64(idx)<<1)
+					continue
+				}
+				if idx, rest, _, ok := pool.lookupSymPrefix(nm); ok {
 					buf = appendULEB128(buf, ((uint64(idx)+1)<<1)|1)
 					appendDictStr(rest)
 					continue
 				}
+				buf = appendULEB128(buf, 1) // inline standalone (pfxPlus1 = 0, bit 0 = 1)
+				appendDictStr(nm)
 			}
-			buf = appendULEB128(buf, 1) // inline standalone (pfxPlus1 = 0, bit 0 = 1)
-			appendDictStr(nm)
 		}
 	}
 
@@ -443,7 +438,7 @@ func encodeCompactPayloadWithPool(f *FuncRecord, pool *compactPool) CompactPaylo
 			if singleLine {
 				bw.writeQuant(huffEncQWide, uint64(lines[0].Line))
 			} else {
-				encodeCompactLinesBits(&bw, lines, len(usedFiles), pcShift)
+				encodeCompactLinesBits(&bw, lines, pcShift)
 			}
 		}
 		if hasInl {
@@ -459,7 +454,7 @@ func encodeCompactPayloadWithPool(f *FuncRecord, pool *compactPool) CompactPaylo
 	}
 }
 
-func encodeCompactLinesBits(bw *compactBitWriter, lines []LineEntry, numFiles int, pcShift uint) {
+func encodeCompactLinesBits(bw *compactBitWriter, lines []LineEntry, pcShift uint) {
 	l0 := lines[0]
 	if l0.PCOff == 0 {
 		bw.writeBit(0)
@@ -468,14 +463,11 @@ func encodeCompactLinesBits(bw *compactBitWriter, lines []LineEntry, numFiles in
 		bw.writeQuant(huffEncQSmall, uint64(l0.PCOff>>pcShift))
 	}
 	bw.writeQuant(huffEncQWide, uint64(l0.Line))
-	if numFiles > 1 {
-		bw.writeQuant(huffEncQSmall, uint64(l0.FileIdx))
-	}
 
-	var lastLine [16]int32
+	var lastLine [compactLastLineCacheN]int32
 	curFile := l0.FileIdx
 	curLine := int64(l0.Line)
-	if curFile < 16 {
+	if curFile < compactLastLineCacheN {
 		lastLine[curFile] = int32(curLine)
 	}
 	altFile := ^uint32(0)
@@ -489,7 +481,7 @@ func encodeCompactLinesBits(bw *compactBitWriter, lines []LineEntry, numFiles in
 			continue
 		}
 		if le.FileIdx != curFile {
-			if curFile < 16 {
+			if curFile < compactLastLineCacheN {
 				lastLine[curFile] = int32(curLine)
 			}
 			if le.FileIdx == altFile {
@@ -499,7 +491,7 @@ func encodeCompactLinesBits(bw *compactBitWriter, lines []LineEntry, numFiles in
 			} else {
 				altFile, altLine = curFile, curLine
 				curFile = le.FileIdx
-				if curFile < 16 {
+				if curFile < compactLastLineCacheN {
 					curLine = int64(lastLine[curFile])
 				} else {
 					curLine = 0
@@ -512,14 +504,12 @@ func encodeCompactLinesBits(bw *compactBitWriter, lines []LineEntry, numFiles in
 				}
 			}
 		}
-		ld := int64(le.Line) - curLine
-		if steps >= 1 && steps <= 12 && ld >= -4 && ld <= 9 {
-			bw.writeHuff(huffEncLine, int(steps-1)*14+int(ld+4))
+		if steps <= compactLineStepDirectMax {
+			bw.writeHuff(huffEncLine, int(steps-1))
 		} else {
-			bw.writeHuff(huffEncLine, compactLineStepEsc)
-			bw.writeQuant(huffEncQSmall, steps-1)
-			bw.writeQuant(huffEncQWide, zigzagEncode(ld))
+			bw.writeBucket10(huffEncLine, compactLineStepDirectMax, steps-(compactLineStepDirectMax+1))
 		}
+		bw.writeLineDelta(int64(le.Line) - curLine)
 		curPC = le.PCOff
 		curLine = int64(le.Line)
 	}
@@ -530,6 +520,7 @@ func encodeCompactInlBits(bw *compactBitWriter, nodes []compactInlNode, ranges [
 	bw.writeQuant(huffEncQSmall, uint64(len(nodes)))
 	curCF := initFile
 	prevCL := initLine
+	nextName := uint32(0)
 	for i, nd := range nodes {
 		pm := 0
 		if nd.parent >= 0 {
@@ -543,7 +534,12 @@ func encodeCompactInlBits(bw *compactBitWriter, nodes []compactInlNode, ranges [
 		if nd.callFileIdx == curCF {
 			sameFile = 1
 		}
-		bw.writeHuff(huffEncNode, pm*2+sameFile)
+		isNext := 0
+		if nd.nameIdx == nextName {
+			isNext = 1
+			nextName++
+		}
+		bw.writeHuff(huffEncNode, (pm*2+sameFile)*2+isNext)
 		if pm == 2 {
 			bw.writeQuant(huffEncQSmall, uint64(i-1-int(nd.parent)))
 		}
@@ -551,8 +547,10 @@ func encodeCompactInlBits(bw *compactBitWriter, nodes []compactInlNode, ranges [
 			bw.writeQuant(huffEncQSmall, uint64(nd.callFileIdx))
 			curCF = nd.callFileIdx
 		}
-		bw.writeQuant(huffEncQSmall, uint64(nd.nameIdx))
-		bw.writeQuant(huffEncQWide, zigzagEncode(int64(nd.callLine)-prevCL))
+		if isNext == 0 {
+			bw.writeQuant(huffEncQSmall, uint64(nd.nameIdx))
+		}
+		bw.writeLineDelta(int64(nd.callLine) - prevCL)
 		prevCL = int64(nd.callLine)
 	}
 
@@ -582,12 +580,22 @@ func encodeCompactInlBits(bw *compactBitWriter, nodes []compactInlNode, ranges [
 		default:
 			nm = 4
 		}
-		if gap <= 3 && rlen >= 1 && rlen <= 6 {
-			bw.writeHuff(huffEncRng, nm*24+int(gap)*6+int(rlen-1))
+		hasGap := 0
+		if gap > 0 {
+			hasGap = 1
+		}
+		bw.writeHuff(huffEncRng, nm*2+hasGap)
+		if gap > 0 {
+			if gap <= compactGapDirectMax {
+				bw.writeHuff(huffEncGap, int(gap-1))
+			} else {
+				bw.writeBucket10(huffEncGap, compactGapDirectMax, uint64(gap-(compactGapDirectMax+1)))
+			}
+		}
+		if rlen <= compactRlenDirectMax {
+			bw.writeHuff(huffEncRlen, int(rlen-1))
 		} else {
-			bw.writeHuff(huffEncRng, compactRngFastMax+nm)
-			bw.writeQuant(huffEncQSmall, uint64(gap))
-			bw.writeQuant(huffEncQSmall, uint64(rlen-1))
+			bw.writeBucket10(huffEncRlen, compactRlenDirectMax, uint64(rlen-(compactRlenDirectMax+1)))
 		}
 		if nm == 4 {
 			bw.writeQuant(huffEncQSmall, uint64(rg.nodeIdx))

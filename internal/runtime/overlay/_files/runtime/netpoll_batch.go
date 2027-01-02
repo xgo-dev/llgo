@@ -464,7 +464,7 @@ func netpollSpinNonBlock(mp *mState, pp *pState, np int32) *g {
 				continue
 			}
 			if round == 2 || round == 5 {
-				fg, wn, _ := netpollPollDispatch(0, mp, true)
+				fg, wn, _ := rtInvokeNetpollPollDispatchHook(0, mp, true)
 				lastGen = rtAtomicLoadRelaxed32(&rtNetpollGen)
 				if fg != nil {
 					if wn > 0 {
@@ -514,7 +514,7 @@ func netpollPollNonBlock(mp *mState) *g {
 		return nil
 	}
 	if rtMultiM == 0 || rtAtomicLoadRelaxed32(&rtNetpollBusyPad.busy) == 0 {
-		firstG, wakeN, _ := netpollPollDispatch(0, mp, pp != nil)
+		firstG, wakeN, _ := rtInvokeNetpollPollDispatchHook(0, mp, pp != nil)
 		if wakeN > 0 {
 			rtPollWakeCount(wakeN)
 		}
@@ -525,7 +525,7 @@ func netpollPollNonBlock(mp *mState) *g {
 	if rtMultiM == 0 || pp == nil || !mp.inWorkerLoop || !pRunqEmpty(pp) || !rtPollHasWaiters() {
 		return nil
 	}
-	return netpollSpinNonBlock(mp, pp, rtNumProcs())
+	return rtInvokeNetpollSpinNonBlockHook(mp, pp, rtNumProcs())
 }
 
 // netpollPoll polls the OS netpoller, enqueues all unblocked goroutines with
@@ -534,7 +534,7 @@ func netpollPollNonBlock(mp *mState) *g {
 //
 //go:nosplit
 func netpollPoll(delayNs int64) int {
-	_, wakeN, n := netpollPollDispatch(delayNs, rtCurrentM(), false)
+	_, wakeN, n := rtInvokeNetpollPollDispatchHook(delayNs, rtCurrentM(), false)
 	if wakeN > 0 {
 		rtWakePN(wakeN)
 	}
@@ -555,7 +555,7 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 	var delayNs int64 = -1
 	var pollUntil uint64
 	if rtAtomicLoadRelaxed64(&rtTimerActiveMask) != 0 {
-		nextDeadline := rtNextTimerDeadlineNs()
+		nextDeadline := rtInvokeNextTimerDeadlineHook()
 		if nextDeadline > 0 {
 			pollUntil = uint64(nextDeadline)
 		}
@@ -577,7 +577,7 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 		if pollUntil != 0 {
 			rtAtomicStoreRelaxed64(&rtNetpollBusyPad.pollUntil, pollUntil)
 		}
-		firstG, wakeN, _ = netpollPollDispatch(delayNs, mp, true)
+		firstG, wakeN, _ = rtInvokeNetpollPollDispatchHook(delayNs, mp, true)
 		if pollUntil != 0 {
 			rtAtomicStoreRelaxed64(&rtNetpollBusyPad.pollUntil, 0)
 		}
@@ -646,7 +646,7 @@ func rtWorkerNetpollBlock(mp *mState, done *uint32) (*g, bool) {
 			}
 		}
 		if mp.p != nil || rtAtomicLoadRelaxed64(&rtExtWaiters) != 0 {
-			if rtTimersPoll(osNanotime()) > 0 {
+			if rtInvokeTimersPollHook(osNanotime()) > 0 {
 				clearFlushed = true
 			}
 		}

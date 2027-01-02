@@ -1,4 +1,4 @@
-//go:build llgo && !freestanding && !darwin && !(linux && (amd64 || arm64))
+//go:build llgo && !freestanding && !wasm && !darwin && !(linux && (amd64 || arm64))
 
 package runtime
 

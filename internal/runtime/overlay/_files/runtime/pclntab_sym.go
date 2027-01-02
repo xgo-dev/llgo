@@ -1,4 +1,4 @@
-//go:build llgo && (!freestanding || ((darwin || linux || windows) && !embedded && !wasm))
+//go:build llgo && !wasm && (!freestanding || ((darwin || linux || windows) && !embedded))
 
 package runtime
 
@@ -15,6 +15,7 @@ const (
 	pclnFlagWrapper      uint32 = 1 << 4
 	pclnFlagCoroBoundary uint32 = 1 << 5
 	pclnFlagOutline      uint32 = 1 << 6
+	pclnFlagCompactV4    uint32 = 1 << 7
 
 	pclnFnSizeMask uint32 = 0x00ffffff
 	pclnFlagsShift        = 24
@@ -333,7 +334,7 @@ func rtPCLNInternFrameName(ref *pclnFrameRef) string {
 	if !ref.isInl {
 		return rtPCLNInternFuncName(ref.payBase)
 	}
-	entryAddr, tag, restPtr, ok := pclnInlEntryAt(ref.inlsBase, ref.numInl, ref.inlNameIdx)
+	entryAddr, tag, restPtr, ok := pclnInlEntryAt(ref.inlsBase, ref.numInl, ref.inlAllPool, ref.inlNameIdx)
 	if !ok {
 		return ""
 	}
@@ -360,7 +361,7 @@ func rtPCLNInternFrameFile(ref *pclnFrameRef) string {
 }
 
 func rtPCLNEntryName(e *pclnRawEntry) string {
-	if e == nil || e.payload == nil {
+	if e == nil || e.payload == nil || e.flags&(pclnFlagCompact|pclnFlagCompactV4) != (pclnFlagCompact|pclnFlagCompactV4) {
 		return ""
 	}
 	return rtPCLNInternFuncName(uintptr(e.payload))
