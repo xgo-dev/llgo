@@ -18,6 +18,7 @@ import (
 	"net/netip"
 	"os"
 	"runtime"
+	"sync"
 	"syscall"
 	"time"
 	_ "unsafe"
@@ -72,6 +73,11 @@ func llgoNetResolve(host *uint8, hostLen int32, ip *uint32) int32
 
 // netFD is the bare-metal counterpart of GOROOT's fd_posix.go netFD.
 type netFD struct {
+	// mu serializes lwIP socket operations and deadline state on this fd.
+	// lwIP's netconn/socket API is not safe for concurrent calls without
+	// LWIP_NETCONN_FULLDUPLEX, while net.Conn allows concurrent Read, Write,
+	// Close and SetDeadline.
+	mu          sync.Mutex
 	pfd         poll.FD
 	family      int
 	sotype      int
@@ -319,6 +325,10 @@ func lwipErrno(code int32) error {
 		return os.ErrDeadlineExceeded
 	case lwipEHOSTUNREACH:
 		return syscall.EHOSTUNREACH
+	case lwipEINPROGRESS:
+		return syscall.EINPROGRESS
+	case lwipEALREADY:
+		return syscall.EALREADY
 	case lwipEISCONN:
 		return syscall.EISCONN
 	case lwipENOTCONN:
@@ -552,6 +562,8 @@ func (fd *netFD) Close() error {
 	if fd == nil {
 		return ErrClosed
 	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
 	sfd := fd.pfd.Sysfd
 	if sfd < 0 {
 		return ErrClosed
@@ -577,7 +589,12 @@ func (fd *netFD) Close() error {
 }
 
 func (fd *netFD) shutdown(how int) error {
-	if fd == nil || fd.pfd.Sysfd < 0 {
+	if fd == nil {
+		return ErrClosed
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if fd.pfd.Sysfd < 0 {
 		return ErrClosed
 	}
 	if e := llgoNetShutdown(int32(fd.pfd.Sysfd), int32(how)); e != 0 {
@@ -587,7 +604,12 @@ func (fd *netFD) shutdown(how int) error {
 }
 
 func (fd *netFD) SetDeadline(t time.Time) error {
-	if fd == nil || fd.pfd.Sysfd < 0 {
+	if fd == nil {
+		return ErrClosed
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if fd.pfd.Sysfd < 0 {
 		return ErrClosed
 	}
 	if st := lwipSlot(fd.pfd.Sysfd); st != nil {
@@ -598,7 +620,12 @@ func (fd *netFD) SetDeadline(t time.Time) error {
 }
 
 func (fd *netFD) SetReadDeadline(t time.Time) error {
-	if fd == nil || fd.pfd.Sysfd < 0 {
+	if fd == nil {
+		return ErrClosed
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if fd.pfd.Sysfd < 0 {
 		return ErrClosed
 	}
 	if st := lwipSlot(fd.pfd.Sysfd); st != nil {
@@ -608,7 +635,12 @@ func (fd *netFD) SetReadDeadline(t time.Time) error {
 }
 
 func (fd *netFD) SetWriteDeadline(t time.Time) error {
-	if fd == nil || fd.pfd.Sysfd < 0 {
+	if fd == nil {
+		return ErrClosed
+	}
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if fd.pfd.Sysfd < 0 {
 		return ErrClosed
 	}
 	if st := lwipSlot(fd.pfd.Sysfd); st != nil {
@@ -618,59 +650,77 @@ func (fd *netFD) SetWriteDeadline(t time.Time) error {
 }
 
 func (fd *netFD) Read(p []byte) (int, error) {
-	if fd == nil || fd.pfd.Sysfd < 0 {
+	if fd == nil {
 		return 0, ErrClosed
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	sfd := int32(fd.pfd.Sysfd)
 	for {
+		fd.mu.Lock()
+		if fd.pfd.Sysfd < 0 {
+			fd.mu.Unlock()
+			return 0, ErrClosed
+		}
+		sfd := int32(fd.pfd.Sysfd)
 		var dl time.Time
 		if st := lwipSlot(int(sfd)); st != nil {
 			if !st.open {
+				fd.mu.Unlock()
 				return 0, ErrClosed
 			}
 			dl = st.readDeadline
 		}
 		if !dl.IsZero() && !time.Now().Before(dl) {
+			fd.mu.Unlock()
 			return 0, os.ErrDeadlineExceeded
 		}
 		var n int32
 		e := llgoNetRecv(sfd, &p[0], int32(len(p)), &n)
 		if e == 0 {
+			fd.mu.Unlock()
 			if n == 0 && fd.sotype == syscall.SOCK_STREAM {
 				return 0, io.EOF
 			}
 			return int(n), nil
 		}
 		if e != lwipEAGAIN {
+			fd.mu.Unlock()
 			return 0, lwipErrno(e)
 		}
-		if _, err := lwipPollOnce(sfd, 0, dl); err != nil {
-			return 0, err
+		_, perr := lwipPollOnce(sfd, 0, dl)
+		fd.mu.Unlock()
+		if perr != nil {
+			return 0, perr
 		}
 	}
 }
 
 func (fd *netFD) Write(p []byte) (int, error) {
-	if fd == nil || fd.pfd.Sysfd < 0 {
+	if fd == nil {
 		return 0, ErrClosed
 	}
 	if len(p) == 0 {
 		return 0, nil
 	}
-	sfd := int32(fd.pfd.Sysfd)
 	total := 0
 	for total < len(p) {
+		fd.mu.Lock()
+		if fd.pfd.Sysfd < 0 {
+			fd.mu.Unlock()
+			return total, ErrClosed
+		}
+		sfd := int32(fd.pfd.Sysfd)
 		var dl time.Time
 		if st := lwipSlot(int(sfd)); st != nil {
 			if !st.open {
+				fd.mu.Unlock()
 				return total, ErrClosed
 			}
 			dl = st.writeDeadline
 		}
 		if !dl.IsZero() && !time.Now().Before(dl) {
+			fd.mu.Unlock()
 			return total, os.ErrDeadlineExceeded
 		}
 		var n int32
@@ -678,47 +728,60 @@ func (fd *netFD) Write(p []byte) (int, error) {
 		if e == 0 {
 			total += int(n)
 			if fd.sotype == syscall.SOCK_DGRAM {
+				fd.mu.Unlock()
 				return total, nil
 			}
 			if n == 0 {
 				runtime.Gosched()
 			}
+			fd.mu.Unlock()
 			continue
 		}
 		if e != lwipEAGAIN {
+			fd.mu.Unlock()
 			return total, lwipErrno(e)
 		}
-		if _, err := lwipPollOnce(sfd, 1, dl); err != nil {
-			return total, err
+		_, perr := lwipPollOnce(sfd, 1, dl)
+		fd.mu.Unlock()
+		if perr != nil {
+			return total, perr
 		}
 	}
 	return total, nil
 }
 
 func (fd *netFD) readFromInet4(p []byte, from *syscall.SockaddrInet4) (int, error) {
-	if fd == nil || fd.pfd.Sysfd < 0 {
+	if fd == nil {
 		return 0, ErrClosed
 	}
-	sfd := int32(fd.pfd.Sysfd)
 	var bufPtr *uint8
 	if len(p) > 0 {
 		bufPtr = &p[0]
 	}
 	for {
+		fd.mu.Lock()
+		if fd.pfd.Sysfd < 0 {
+			fd.mu.Unlock()
+			return 0, ErrClosed
+		}
+		sfd := int32(fd.pfd.Sysfd)
 		var dl time.Time
 		if st := lwipSlot(int(sfd)); st != nil {
 			if !st.open {
+				fd.mu.Unlock()
 				return 0, ErrClosed
 			}
 			dl = st.readDeadline
 		}
 		if !dl.IsZero() && !time.Now().Before(dl) {
+			fd.mu.Unlock()
 			return 0, os.ErrDeadlineExceeded
 		}
 		var ip uint32
 		var port, n int32
 		e := llgoNetRecvFrom(sfd, bufPtr, int32(len(p)), &ip, &port, &n)
 		if e == 0 {
+			fd.mu.Unlock()
 			if from != nil {
 				from.Addr = lwipWordToIPv4(ip)
 				from.Port = int(port)
@@ -726,10 +789,13 @@ func (fd *netFD) readFromInet4(p []byte, from *syscall.SockaddrInet4) (int, erro
 			return int(n), nil
 		}
 		if e != lwipEAGAIN {
+			fd.mu.Unlock()
 			return 0, lwipErrno(e)
 		}
-		if _, err := lwipPollOnce(sfd, 0, dl); err != nil {
-			return 0, err
+		_, perr := lwipPollOnce(sfd, 0, dl)
+		fd.mu.Unlock()
+		if perr != nil {
+			return 0, perr
 		}
 	}
 }
@@ -744,39 +810,50 @@ func (fd *netFD) readFrom(p []byte) (int, syscall.Sockaddr, error) {
 }
 
 func (fd *netFD) writeToInet4(p []byte, sa *syscall.SockaddrInet4) (int, error) {
-	if fd == nil || fd.pfd.Sysfd < 0 {
+	if fd == nil {
 		return 0, ErrClosed
 	}
 	if sa == nil {
 		return 0, syscall.EINVAL
 	}
-	sfd := int32(fd.pfd.Sysfd)
 	ip := uint32(sa.Addr[0]) | uint32(sa.Addr[1])<<8 | uint32(sa.Addr[2])<<16 | uint32(sa.Addr[3])<<24
 	var bufPtr *uint8
 	if len(p) > 0 {
 		bufPtr = &p[0]
 	}
 	for {
+		fd.mu.Lock()
+		if fd.pfd.Sysfd < 0 {
+			fd.mu.Unlock()
+			return 0, ErrClosed
+		}
+		sfd := int32(fd.pfd.Sysfd)
 		var dl time.Time
 		if st := lwipSlot(int(sfd)); st != nil {
 			if !st.open {
+				fd.mu.Unlock()
 				return 0, ErrClosed
 			}
 			dl = st.writeDeadline
 		}
 		if !dl.IsZero() && !time.Now().Before(dl) {
+			fd.mu.Unlock()
 			return 0, os.ErrDeadlineExceeded
 		}
 		var n int32
 		e := llgoNetSendTo(sfd, bufPtr, int32(len(p)), ip, int32(sa.Port), &n)
 		if e == 0 {
+			fd.mu.Unlock()
 			return int(n), nil
 		}
 		if e != lwipEAGAIN {
+			fd.mu.Unlock()
 			return 0, lwipErrno(e)
 		}
-		if _, err := lwipPollOnce(sfd, 1, dl); err != nil {
-			return 0, err
+		_, perr := lwipPollOnce(sfd, 1, dl)
+		fd.mu.Unlock()
+		if perr != nil {
+			return 0, perr
 		}
 	}
 }
@@ -790,19 +867,26 @@ func (fd *netFD) writeTo(p []byte, sa syscall.Sockaddr) (int, error) {
 }
 
 func (fd *netFD) accept() (*netFD, error) {
-	if fd == nil || fd.pfd.Sysfd < 0 {
+	if fd == nil {
 		return nil, ErrClosed
 	}
-	sfd := int32(fd.pfd.Sysfd)
 	for {
+		fd.mu.Lock()
+		if fd.pfd.Sysfd < 0 {
+			fd.mu.Unlock()
+			return nil, ErrClosed
+		}
+		sfd := int32(fd.pfd.Sysfd)
 		var dl time.Time
 		if st := lwipSlot(int(sfd)); st != nil {
 			if !st.open {
+				fd.mu.Unlock()
 				return nil, ErrClosed
 			}
 			dl = st.readDeadline
 		}
 		if !dl.IsZero() && !time.Now().Before(dl) {
+			fd.mu.Unlock()
 			return nil, os.ErrDeadlineExceeded
 		}
 		var connFD int32
@@ -811,6 +895,7 @@ func (fd *netFD) accept() (*netFD, error) {
 			if st := lwipSlot(int(connFD)); st != nil {
 				*st = lwipFDState{open: true}
 			}
+			fd.mu.Unlock()
 			return &netFD{
 				pfd:         poll.FD{Sysfd: int(connFD)},
 				family:      syscall.AF_INET,
@@ -822,10 +907,13 @@ func (fd *netFD) accept() (*netFD, error) {
 			}, nil
 		}
 		if e != lwipEAGAIN {
+			fd.mu.Unlock()
 			return nil, lwipErrno(e)
 		}
-		if _, err := lwipPollOnce(sfd, 0, dl); err != nil {
-			return nil, err
+		_, perr := lwipPollOnce(sfd, 0, dl)
+		fd.mu.Unlock()
+		if perr != nil {
+			return nil, perr
 		}
 	}
 }
@@ -1008,6 +1096,9 @@ func (c *UDPConn) writeTo(b []byte, addr *UDPAddr) (int, error) {
 func (c *UDPConn) writeToAddrPort(b []byte, addr netip.AddrPort) (int, error) {
 	if c.fd.isConnected {
 		return 0, ErrWriteToConnected
+	}
+	if !addr.Addr().Is4() && !addr.Addr().Is4In6() {
+		return 0, syscall.EAFNOSUPPORT
 	}
 	a4 := addr.Addr().As4()
 	sa := syscall.SockaddrInet4{Port: int(addr.Port())}

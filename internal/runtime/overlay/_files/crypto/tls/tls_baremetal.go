@@ -123,6 +123,8 @@ func (c *Config) Clone() *Config {
 	return &n
 }
 
+var errTLSUnsupported = errors.New("crypto/tls: TLS not supported on bare metal")
+
 type Conn struct {
 	net.Conn
 	config            *Config
@@ -131,20 +133,26 @@ type Conn struct {
 	handshakeErr      error
 }
 
-func Client(c net.Conn, config *Config) *Conn              { return &Conn{Conn: c, config: config, isClient: true} }
-func Server(c net.Conn, config *Config) *Conn              { return &Conn{Conn: c, config: config} }
-func (c *Conn) Handshake() error                           { return errors.New("crypto/tls: TLS not supported on bare metal") }
-func (c *Conn) HandshakeContext(ctx context.Context) error { return c.Handshake() }
-func (c *Conn) ConnectionState() ConnectionState           { return ConnectionState{} }
-func (c *Conn) NetConn() net.Conn                          { return c.Conn }
+func Client(c net.Conn, config *Config) *Conn { return &Conn{Conn: c, config: config, isClient: true} }
+func Server(c net.Conn, config *Config) *Conn { return &Conn{Conn: c, config: config} }
+func (c *Conn) Handshake() error              { return errTLSUnsupported }
+func (c *Conn) HandshakeContext(ctx context.Context) error {
+	return c.Handshake()
+}
+func (c *Conn) ConnectionState() ConnectionState { return ConnectionState{} }
+func (c *Conn) NetConn() net.Conn                { return c.Conn }
 func (c *Conn) CloseWrite() error {
 	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
 	}
 	return nil
 }
-func (c *Conn) Read(b []byte) (int, error)         { return c.Conn.Read(b) }
-func (c *Conn) Write(b []byte) (int, error)        { return c.Conn.Write(b) }
+func (c *Conn) Read(b []byte) (int, error) {
+	return 0, errTLSUnsupported
+}
+func (c *Conn) Write(b []byte) (int, error) {
+	return 0, errTLSUnsupported
+}
 func (c *Conn) Close() error                       { return c.Conn.Close() }
 func (c *Conn) LocalAddr() net.Addr                { return c.Conn.LocalAddr() }
 func (c *Conn) RemoteAddr() net.Addr               { return c.Conn.RemoteAddr() }
@@ -152,7 +160,7 @@ func (c *Conn) SetDeadline(t time.Time) error      { return c.Conn.SetDeadline(t
 func (c *Conn) SetReadDeadline(t time.Time) error  { return c.Conn.SetReadDeadline(t) }
 func (c *Conn) SetWriteDeadline(t time.Time) error { return c.Conn.SetWriteDeadline(t) }
 func Dial(network, addr string, config *Config) (*Conn, error) {
-	return nil, errors.New("crypto/tls: TLS not supported on bare metal")
+	return nil, errTLSUnsupported
 }
 
 type Dialer struct {
@@ -162,13 +170,13 @@ type Dialer struct {
 }
 
 func (d *Dialer) Dial(network, addr string) (net.Conn, error) {
-	return nil, errors.New("crypto/tls: TLS not supported on bare metal")
+	return nil, errTLSUnsupported
 }
 func (d *Dialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	return nil, errors.New("crypto/tls: TLS not supported on bare metal")
+	return nil, errTLSUnsupported
 }
 func DialWithDialer(dialer *net.Dialer, network, addr string, config *Config) (*Conn, error) {
-	return nil, errors.New("crypto/tls: TLS not supported on bare metal")
+	return nil, errTLSUnsupported
 }
 
 type listener struct {
@@ -177,11 +185,7 @@ type listener struct {
 }
 
 func (l *listener) Accept() (net.Conn, error) {
-	c, err := l.Listener.Accept()
-	if err != nil {
-		return nil, err
-	}
-	return Server(c, l.config), nil
+	return nil, errTLSUnsupported
 }
 func NewListener(l net.Listener, config *Config) net.Listener {
 	return &listener{Listener: l, config: config}
@@ -194,10 +198,10 @@ func Listen(network, laddr string, config *Config) (net.Listener, error) {
 	return NewListener(l, config), nil
 }
 func LoadX509KeyPair(certFile, keyFile string) (Certificate, error) {
-	return Certificate{}, errors.New("crypto/tls: TLS not supported on bare metal")
+	return Certificate{}, errTLSUnsupported
 }
 func X509KeyPair(certPEMBlock, keyPEMBlock []byte) (Certificate, error) {
-	return Certificate{}, errors.New("crypto/tls: TLS not supported on bare metal")
+	return Certificate{}, errTLSUnsupported
 }
 
 type RecordHeaderError struct {
