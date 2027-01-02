@@ -25,7 +25,16 @@ func TestMemStatsLastGC(t *testing.T) {
 		t.Fatalf("MemStats.LastGC = %d out of expected wall-clock window [%d, %d]", ms1.LastGC, before-slack, after1+slack)
 	}
 
-	time.Sleep(2 * time.Millisecond)
+	// Wait for at least one wall-clock tick past ms1.LastGC (Windows
+	// GetSystemTimeAsFileTime ticks every ~15.625ms, so a fixed 2ms sleep
+	// can observe the same wall-clock timestamp).
+	deadline := time.Now().Add(250 * time.Millisecond)
+	for {
+		time.Sleep(2 * time.Millisecond)
+		if time.Now().UnixNano() > int64(ms1.LastGC) || time.Now().After(deadline) {
+			break
+		}
+	}
 	runtime.GC()
 	var ms2 runtime.MemStats
 	runtime.ReadMemStats(&ms2)

@@ -4,11 +4,14 @@ package http_test
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestClientTransportRejectsUnsolicitedBufferedBytes(t *testing.T) {
@@ -18,7 +21,12 @@ func TestClientTransportRejectsUnsolicitedBufferedBytes(t *testing.T) {
 	}
 	defer ln.Close()
 
+	type connCloseResult struct {
+		n   int
+		err error
+	}
 	var accepted atomic.Int32
+	conn1Closed := make(chan connCloseResult, 1)
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -41,6 +49,13 @@ func TestClientTransportRejectsUnsolicitedBufferedBytes(t *testing.T) {
 					_, _ = io.WriteString(conn,
 						"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfirst"+
 							"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\npoison")
+					// Keep the socket open until Transport's readLoop detects the
+					// unsolicited buffered bytes and closes the client side so
+					// the second GET does not race ahead of readLoop's Peek(1).
+					_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+					var scratch [1]byte
+					rn, rerr := conn.Read(scratch[:])
+					conn1Closed <- connCloseResult{n: rn, err: rerr}
 				} else {
 					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond")
 				}
@@ -61,6 +76,14 @@ func TestClientTransportRejectsUnsolicitedBufferedBytes(t *testing.T) {
 	r1.Body.Close()
 	if err != nil || string(b1) != "first" {
 		t.Fatalf("first body=%q err=%v", string(b1), err)
+	}
+	select {
+	case res := <-conn1Closed:
+		if res.n != 0 || res.err == nil || errors.Is(res.err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected Transport to close poisoned conn, got read=(%d, %v)", res.n, res.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for Transport to close poisoned connection")
 	}
 
 	r2, err := client.Get(url)
