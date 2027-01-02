@@ -21,6 +21,7 @@ const (
 	pclnHdrNameShared byte = 1 << 7
 
 	pclnPoolFlagWide byte = 1 << 0
+	pclnPoolFlagV4   byte = 1 << 1
 	pclnPoolBlockSz       = 32
 
 	pclnLineStepDirectMax = 16

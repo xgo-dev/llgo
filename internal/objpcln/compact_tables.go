@@ -15,6 +15,7 @@ const (
 	compactHdrNameShared byte = 1 << 7 // when NamePfx: full name is pool entry (no rest)
 
 	compactPoolFlagWide byte = 1 << 0 // uint32 block offsets instead of uint16
+	compactPoolFlagV4   byte = 1 << 1 // v4 32-entry restart blocks + v4 static dictionary
 	compactPoolBlockSz       = 32
 
 	// Factored line opcodes (36 symbols):

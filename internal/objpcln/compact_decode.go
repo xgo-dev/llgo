@@ -24,6 +24,9 @@ func resolveCompactPoolEntry(poolAddr uint64, idx uint64, readAtVM func(uint64) 
 	le := binary.LittleEndian
 	rootRel := int32(le.Uint32(buf[0:4]))
 	flags := buf[4]
+	if flags&compactPoolFlagV4 == 0 || flags&^(compactPoolFlagWide|compactPoolFlagV4) != 0 {
+		return "", errors.New("objpcln: compact v4 pool has invalid flags")
+	}
 	count, n := binary.Uvarint(buf[5:])
 	if n <= 0 || idx >= count {
 		return "", errors.New("objpcln: compact pool index out of range")
@@ -131,9 +134,16 @@ func DecodeCompactPoolStrings(poolBytes, rootCString []byte) ([]string, error) {
 			return nil, false
 		}
 	}
+	isV4 := poolBytes[4]&compactPoolFlagV4 != 0
 	out := make([]string, count)
 	for i := range count {
-		s, err := resolveCompactPoolEntry(poolVA, i, readAt)
+		var s string
+		var err error
+		if isV4 {
+			s, err = resolveCompactPoolEntry(poolVA, i, readAt)
+		} else {
+			s, err = resolveCompactPoolEntryV3(poolVA, i, readAt)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -142,9 +152,13 @@ func DecodeCompactPoolStrings(poolBytes, rootCString []byte) ([]string, error) {
 	return out, nil
 }
 
-// DecodeCompactPayload decodes a canonical compact PCLN payload at virtual
-// address payAddr using readAtVM to resolve the CGU/container compactPool.
+// DecodeCompactPayload decodes a canonical compact PCLN payload (v4 when
+// FlagCompactV4 is set, or legacy v3 otherwise) at virtual address payAddr
+// using readAtVM to resolve the CGU/container compactPool.
 func DecodeCompactPayload(payAddr uint64, raw []byte, flags uint32, readAtVM func(uint64) ([]byte, bool)) (*DecodedPayload, error) {
+	if flags&FlagCompactV4 == 0 {
+		return decodeCompactPayloadV3(payAddr, raw, flags, readAtVM)
+	}
 	if len(raw) == 0 {
 		return nil, errors.New("objpcln: empty compact payload")
 	}

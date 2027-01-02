@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -47,7 +48,7 @@ func TestResolveRuntimeCapabilityMatrix(t *testing.T) {
 		gc             string
 		sched          string
 		wantFamily     TargetFamily
-		wantGC         GCProfile
+		wantGC         gc.Profile
 		wantGCName     string
 		wantSched      SchedMode
 		wantSchedName  string
@@ -58,31 +59,31 @@ func TestResolveRuntimeCapabilityMatrix(t *testing.T) {
 		wantShadowRoot bool
 		wantWB         bool
 	}{
-		{"linux_default", linuxAMD64, "", "", TargetFamilyHosted, GCProfilePrecise, "precise", SchedMultiM, "stackless", true, false, false, "sched_m", true, true},
-		{"linux_precise_stackless", linuxAMD64, "precise", "stackless", TargetFamilyHosted, GCProfilePrecise, "precise", SchedMultiM, "stackless", true, false, false, "sched_m", true, true},
-		{"darwin_default", darwinARM64, "", "", TargetFamilyHosted, GCProfilePrecise, "precise", SchedMultiM, "stackless", true, false, false, "sched_m", true, true},
-		{"windows_default", windowsAMD64, "", "", TargetFamilyHosted, GCProfilePrecise, "precise", SchedMultiM, "stackless", true, false, false, "sched_m", true, true},
+		{"linux_default", linuxAMD64, "", "", TargetFamilyHosted, gc.ProfilePrecise, "precise", SchedMultiM, "stackless", true, false, false, "sched_m", true, true},
+		{"linux_precise_stackless", linuxAMD64, "precise", "stackless", TargetFamilyHosted, gc.ProfilePrecise, "precise", SchedMultiM, "stackless", true, false, false, "sched_m", true, true},
+		{"darwin_default", darwinARM64, "", "", TargetFamilyHosted, gc.ProfilePrecise, "precise", SchedMultiM, "stackless", true, false, false, "sched_m", true, true},
+		{"windows_default", windowsAMD64, "", "", TargetFamilyHosted, gc.ProfilePrecise, "precise", SchedMultiM, "stackless", true, false, false, "sched_m", true, true},
 
-		{"wasip1_default", wasiWasm, "", "", TargetFamilyWasm, GCProfileLinear, "linear", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
-		{"wasip1_precise", wasiWasm, "precise", "", TargetFamilyWasm, GCProfilePrecise, "precise", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, true},
-		{"wasip1_linear", wasiWasm, "linear", "", TargetFamilyWasm, GCProfileLinear, "linear", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
-		{"wasip1_compact", wasiWasm, "compact", "cooperative", TargetFamilyWasm, GCProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
-		{"js_default", jsWasm, "", "", TargetFamilyWasm, GCProfileLinear, "linear", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
-		{"js_precise", jsWasm, "precise", "stackless", TargetFamilyWasm, GCProfilePrecise, "precise", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, true},
-		{"js_linear", jsWasm, "linear", "stackless", TargetFamilyWasm, GCProfileLinear, "linear", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
+		{"wasip1_default", wasiWasm, "", "", TargetFamilyWasm, gc.ProfileLinear, "linear", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
+		{"wasip1_precise", wasiWasm, "precise", "", TargetFamilyWasm, gc.ProfilePrecise, "precise", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, true},
+		{"wasip1_linear", wasiWasm, "linear", "", TargetFamilyWasm, gc.ProfileLinear, "linear", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
+		{"wasip1_compact", wasiWasm, "compact", "cooperative", TargetFamilyWasm, gc.ProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
+		{"js_default", jsWasm, "", "", TargetFamilyWasm, gc.ProfileLinear, "linear", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
+		{"js_precise", jsWasm, "precise", "stackless", TargetFamilyWasm, gc.ProfilePrecise, "precise", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, true},
+		{"js_linear", jsWasm, "linear", "stackless", TargetFamilyWasm, gc.ProfileLinear, "linear", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
 
-		{"cm4_preset_default", cm4Preset, "", "", TargetFamilyEmbedded, GCProfileNoGC, "nogc", SchedNone, "none", false, true, true, "sched_none", false, false},
-		{"cm4_preset_nogc_coop", cm4Preset, "none", "cooperative", TargetFamilyEmbedded, GCProfileNoGC, "nogc", SchedCooperative, "cooperative", true, true, false, "sched_coop", false, false},
-		{"cm4_preset_tiny_coop", cm4Preset, "compact", "cooperative", TargetFamilyEmbedded, GCProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
-		{"cm4_preset_precise_coop", cm4Preset, "precise", "cooperative", TargetFamilyEmbedded, GCProfilePrecise, "precise", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, true},
-		{"cm4_board_default", cm4Board, "", "", TargetFamilyEmbedded, GCProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
-		{"cm4_board_override_nogc_none", cm4Board, "none", "none", TargetFamilyEmbedded, GCProfileNoGC, "nogc", SchedNone, "none", false, true, true, "sched_none", false, false},
-		{"esp32_default", esp32Board, "", "", TargetFamilyEmbedded, GCProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
-		{"esp32c3_default", esp32c3Board, "", "", TargetFamilyEmbedded, GCProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
-		{"esp32c3_override_nogc_none", esp32c3Board, "none", "none", TargetFamilyEmbedded, GCProfileNoGC, "nogc", SchedNone, "none", false, true, true, "sched_none", false, false},
-		{"k210_default_tracing_gc_omitted_sched", k210Board, "", "", TargetFamilyEmbedded, GCProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
-		{"gba_default_both_omitted", gbaBoard, "", "", TargetFamilyEmbedded, GCProfileNoGC, "nogc", SchedNone, "none", false, true, true, "sched_none", false, false},
-		{"cm_qemu_nogc_tasks", cmQemuBoard, "", "", TargetFamilyEmbedded, GCProfileNoGC, "nogc", SchedCooperative, "cooperative", true, true, false, "sched_coop", false, false},
+		{"cm4_preset_default", cm4Preset, "", "", TargetFamilyEmbedded, gc.ProfileNoGC, "nogc", SchedNone, "none", false, true, true, "sched_none", false, false},
+		{"cm4_preset_nogc_coop", cm4Preset, "none", "cooperative", TargetFamilyEmbedded, gc.ProfileNoGC, "nogc", SchedCooperative, "cooperative", true, true, false, "sched_coop", false, false},
+		{"cm4_preset_tiny_coop", cm4Preset, "compact", "cooperative", TargetFamilyEmbedded, gc.ProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
+		{"cm4_preset_precise_coop", cm4Preset, "precise", "cooperative", TargetFamilyEmbedded, gc.ProfilePrecise, "precise", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, true},
+		{"cm4_board_default", cm4Board, "", "", TargetFamilyEmbedded, gc.ProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
+		{"cm4_board_override_nogc_none", cm4Board, "none", "none", TargetFamilyEmbedded, gc.ProfileNoGC, "nogc", SchedNone, "none", false, true, true, "sched_none", false, false},
+		{"esp32_default", esp32Board, "", "", TargetFamilyEmbedded, gc.ProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
+		{"esp32c3_default", esp32c3Board, "", "", TargetFamilyEmbedded, gc.ProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
+		{"esp32c3_override_nogc_none", esp32c3Board, "none", "none", TargetFamilyEmbedded, gc.ProfileNoGC, "nogc", SchedNone, "none", false, true, true, "sched_none", false, false},
+		{"k210_default_tracing_gc_omitted_sched", k210Board, "", "", TargetFamilyEmbedded, gc.ProfileTiny, "tiny", SchedCooperative, "cooperative", true, false, false, "sched_coop", true, false},
+		{"gba_default_both_omitted", gbaBoard, "", "", TargetFamilyEmbedded, gc.ProfileNoGC, "nogc", SchedNone, "none", false, true, true, "sched_none", false, false},
+		{"cm_qemu_nogc_tasks", cmQemuBoard, "", "", TargetFamilyEmbedded, gc.ProfileNoGC, "nogc", SchedCooperative, "cooperative", true, true, false, "sched_coop", false, false},
 	}
 
 	for _, tc := range supported {

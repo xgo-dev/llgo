@@ -5,10 +5,20 @@ import (
 	"errors"
 )
 
-// ValidateCompactPool checks that the compactPool starting at poolOff within
-// region is completely in-bounds and structurally valid, returning its entry
-// count.
+// ValidateCompactPool checks that the compactPool (v4 or legacy v3) starting
+// at poolOff within region is completely in-bounds and structurally valid,
+// returning its entry count.
 func ValidateCompactPool(region []byte, poolOff uint64) (uint64, error) {
+	if poolOff >= uint64(len(region)) || uint64(len(region))-poolOff < 6 {
+		return 0, errors.New("objpcln: truncated compact pool")
+	}
+	if region[poolOff+4]&compactPoolFlagV4 == 0 {
+		return validateCompactPoolV3(region, poolOff)
+	}
+	return validateCompactPoolV4(region, poolOff)
+}
+
+func validateCompactPoolV4(region []byte, poolOff uint64) (uint64, error) {
 	if poolOff >= uint64(len(region)) || uint64(len(region))-poolOff < 6 {
 		return 0, errors.New("objpcln: truncated compact pool")
 	}
@@ -25,7 +35,7 @@ func ValidateCompactPool(region []byte, poolOff uint64) (uint64, error) {
 		}
 	}
 	flags := buf[4]
-	if flags&^compactPoolFlagWide != 0 {
+	if flags&compactPoolFlagV4 == 0 || flags&^(compactPoolFlagWide|compactPoolFlagV4) != 0 {
 		return 0, errors.New("objpcln: unknown compact pool flags")
 	}
 	count, n := binary.Uvarint(buf[5:])
@@ -91,9 +101,13 @@ func ValidateCompactPool(region []byte, poolOff uint64) (uint64, error) {
 }
 
 // ValidateCompactPayload strictly validates an untrusted canonical compact
-// payload slice at payOff within region (used by external .pclntab validation).
+// payload slice (v4 when FlagCompactV4 is set, or legacy v3 otherwise) at
+// payOff within region (used by external .pclntab validation).
 // validatedPools caches validated poolOff -> entryCount across entries.
 func ValidateCompactPayload(region []byte, payOff, payLen uint64, flags uint32, validatedPools map[uint64]uint64) error {
+	if flags&FlagCompactV4 == 0 {
+		return validateCompactPayloadV3(region, payOff, payLen, flags, validatedPools)
+	}
 	if payOff > uint64(len(region)) || payLen > uint64(len(region))-payOff || payLen == 0 {
 		return errors.New("objpcln: compact payload out of bounds")
 	}
@@ -145,10 +159,13 @@ func ValidateCompactPayload(region []byte, payOff, payLen uint64, flags uint32, 
 			return errors.New("objpcln: compact poolRel out of bounds")
 		}
 		pOff := uint64(poolPos)
+		if pOff+5 > uint64(len(region)) || region[pOff+4]&compactPoolFlagV4 == 0 {
+			return errors.New("objpcln: compact v4 payload references non-v4 pool")
+		}
 		cnt, ok := validatedPools[pOff]
 		if !ok {
 			var err error
-			cnt, err = ValidateCompactPool(region, pOff)
+			cnt, err = validateCompactPoolV4(region, pOff)
 			if err != nil {
 				return err
 			}

@@ -14,7 +14,7 @@ import (
 // Binary layout:
 //
 //	+0: int32   rootRel   (PC-rel from pool+0 to NUL-terminated root C-string, or 0)
-//	+4: byte    poolFlags (bit 0 = wideOff: uint32 block offsets instead of uint16)
+//	+4: byte    poolFlags (bit 0 = wideOff: uint32 block offsets instead of uint16; bit 1 = v4)
 //	+5: ULEB128 count     (number of entries)
 //	    if count > 32: (numBlocks-1) little-endian uint16/uint32 offsets from blocksBase
 //	    blocksBase: count entries in sorted order (32 entries per restart block):
@@ -40,22 +40,42 @@ func pclnHashTag(prefix, key string) string {
 	return prefix + hex.EncodeToString(sum[:12])
 }
 
+func isWindowsAbsPath(p string) bool {
+	return len(p) >= 3 && ((p[0] >= 'A' && p[0] <= 'Z') || (p[0] >= 'a' && p[0] <= 'z')) && p[1] == ':' && p[2] == '/'
+}
+
 func splitDirSrcRoot(path string) (root, rel string, ok bool) {
-	if idx := strings.Index(path, "/src/"); idx >= 6 && idx+5 < len(path) {
+	minIdx := 6
+	if isWindowsAbsPath(path) {
+		minIdx = 2
+	}
+	if idx := strings.Index(path, "/src/"); idx >= minIdx && idx+5 < len(path) {
 		return path[:idx+4], path[idx+5:], true
 	}
 	return "", "", false
 }
 
+var compactRootMarkers = [...]string{"/internal/", "/cmd/", "/pkg/", "/vendor/", "/arena/", "/test/", "/runtime/"}
+
 // pickCompactRoot chooses a canonical multi-CGU directory root (/src, /pkg/mod,
-// or workspace root preceding /internal/, /cmd/, /pkg/, /vendor/, etc.) that
-// maximizes byte savings across unique file paths while keeping __llgo_pcln_str
-// small and linker-mergeable across CGUs.
+// or workspace root preceding /internal/, /cmd/, /pkg/, /vendor/, etc.) across
+// Unix and Windows drive-letter paths in a single linear pass over seenFiles,
+// keeping __llgo_pcln_str small and linker-mergeable across CGUs.
 func pickCompactRoot(seenFiles map[string]struct{}) string {
-	cands := make(map[string]struct{})
+	cands := make(map[string]struct{}, 8)
+	dirCounts := make(map[string]int, len(seenFiles)*2)
 	for fp := range seenFiles {
-		if !strings.HasPrefix(fp, "/") {
+		winAbs := isWindowsAbsPath(fp)
+		if !strings.HasPrefix(fp, "/") && !winAbs {
 			continue
+		}
+		// Count every proper directory prefix once per file in O(len(fp))
+		// so candidate scoring matches exact HasPrefix(fp, cand+"/") counts
+		// without rescanning seenFiles per candidate.
+		for i := 1; i < len(fp); i++ {
+			if fp[i] == '/' {
+				dirCounts[fp[:i]]++
+			}
 		}
 		if root, _, ok := splitDirSrcRoot(fp); ok {
 			cands[root] = struct{}{}
@@ -65,22 +85,22 @@ func pickCompactRoot(seenFiles map[string]struct{}) string {
 			cands[fp[:idx+8]] = struct{}{}
 			continue
 		}
-		for _, mark := range []string{"/internal/", "/cmd/", "/pkg/", "/vendor/", "/arena/", "/test/", "/runtime/"} {
-			if idx := strings.Index(fp, mark); idx >= 6 {
-				cands[fp[:idx]] = struct{}{}
+		minMark := 6
+		if winAbs {
+			minMark = 2
+		}
+		for _, mark := range compactRootMarkers {
+			if idx := strings.Index(fp, mark); idx >= minMark {
+				if cand := fp[:idx]; cand[len(cand)-1] != '/' {
+					cands[cand] = struct{}{}
+				}
 			}
 		}
 	}
 	var best string
 	bestScore := 0
 	for cand := range cands {
-		cnt := 0
-		pfx := cand + "/"
-		for fp := range seenFiles {
-			if strings.HasPrefix(fp, pfx) {
-				cnt++
-			}
-		}
+		cnt := dirCounts[cand]
 		if cnt == 0 {
 			continue
 		}
@@ -305,7 +325,7 @@ func buildCompactPool(funcs []*FuncRecord, shareAllInl bool) *compactPool {
 		prev = s
 	}
 
-	var flags byte
+	flags := compactPoolFlagV4
 	wideOff := numBlocks > 1 && blockOffs[numBlocks-1] > 0xffff
 	if wideOff {
 		flags |= compactPoolFlagWide

@@ -224,3 +224,120 @@ func TestO2NonLoopLoopCalleeAndThinWrapperTailGuard(t *testing.T) {
 		t.Fatalf("expected suspending tail call bigSusp to stay out-of-line in thin wrapper WrapA:\n%s", irW)
 	}
 }
+
+func TestO2ErrorHelperForwardingValidateAndEarlierBlockPhi(t *testing.T) {
+	pkg := goir.NewPackage("example.com/errphi", 8, 8)
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	strT := pkg.AddBasicType(goir.TypeString)
+	errMethodSig := pkg.AddFuncType(nil, []goir.TypeID{strT}, directive.CallConvGo, false)
+	errT := pkg.AddInterfaceType("error", []goir.MethodDesc{{Name: "Error", SigID: errMethodSig}})
+	errStructT := pkg.AddStructType("myErr", []goir.FieldDesc{{Name: "code", TypeID: i64}})
+	errPtrT := pkg.AddPointerType(errStructT)
+	errSig := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{errT}, directive.CallConvGo, false)
+	helperSig := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	callerSig := pkg.AddFuncType([]goir.TypeID{i64, i64}, []goir.TypeID{i64, errT}, directive.CallConvGo, false)
+
+	// External validator that may return nil or non-nil error.
+	symValidate := pkg.AddSymbol("example.com/errphi.validate")
+	fbVal := pkg.NewFuncBuilder("example.com/errphi.validate", errSig)
+	fbVal.SetPolicy(goir.PolicyNoInline)
+	vb := fbVal.NewBlock()
+	vb.Set(goir.Ret(vb.AddConstNil(errT).ID()))
+	pkg.AddFunc(fbVal)
+
+	// Helper returning validate(x+1): NOT proven always-non-nil; must remain
+	// inlineable at non-cold sites!
+	fbCheck := pkg.NewFuncBuilder("example.com/errphi.checkWrap", errSig)
+	cb := fbCheck.NewBlock()
+	xp := cb.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, fbCheck.Param(0), cb.AddConstInt(i64, 1).ID())
+	ev, _ := cb.AddCall(fbCheck.InitMem(), symValidate, []goir.TypeID{errT}, xp.ID())
+	cb.Set(goir.Ret(ev[0].ID()))
+	pkg.AddFunc(fbCheck)
+
+	// Medium allocating helper (~22 ops + heap alloc): allowed on normal paths,
+	// blocked only if a block is classified as cold.
+	fbAlloc := pkg.NewFuncBuilder("example.com/errphi.allocWork", helperSig)
+	ba := fbAlloc.NewBlock()
+	p, am1 := ba.AddMemOp(goir.OpHeapAlloc, fbAlloc.InitMem(), 0, 0, errStructT, []goir.TypeID{errPtrT})
+	acc := fbAlloc.Param(0)
+	c1 := ba.AddConstInt(i64, 1).ID()
+	for range 16 {
+		acc = ba.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, acc, c1).ID()
+	}
+	_, _ = ba.AddMemOp(goir.OpStore, am1.ID(), 0, 0, 0, nil, p[0].ID(), acc)
+	ba.Set(goir.Ret(acc))
+	pkg.AddFunc(fbAlloc)
+
+	symCheck := pkg.AddSymbol("example.com/errphi.checkWrap")
+	symAlloc := pkg.AddSymbol("example.com/errphi.allocWork")
+
+	// Two callers so both checkWrap and allocWork are multi-use:
+	//   b0: if x < 0 -> bMakeErr else bNilErr
+	//   bMakeErr: constructs non-nil error -> bMerge
+	//   bNilErr:  const nil error -> bMerge
+	//   bMerge:   errPhi = Phi(nonNil, nil)  <-- defined in bMerge, NOT bExit!
+	//             if y < 0 -> bLeft else bRight
+	//   bLeft:    calls allocWork + checkWrap -> bExit
+	//   bRight:   calls allocWork -> bExit
+	//   bExit:    valPhi = Phi(rL, rR); Ret(valPhi, errPhi)
+	// Because errPhi is defined in bMerge (NOT bExit), bExit's preds (bLeft,
+	// bRight) must NOT be paired with errPhi's operands, so bLeft stays hot.
+	for _, cname := range []string{"example.com/errphi.DriverA", "example.com/errphi.DriverB"} {
+		fc := pkg.NewFuncBuilder(cname, callerSig)
+		b0 := fc.NewBlock()
+		bMakeErr := fc.NewBlock()
+		bNilErr := fc.NewBlock()
+		bMerge := fc.NewBlock()
+		bLeft := fc.NewBlock()
+		bRight := fc.NewBlock()
+		bExit := fc.NewBlock()
+
+		c0 := b0.AddConstInt(i64, 0).ID()
+		cond1 := b0.AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, fc.Param(0), c0)
+		b0.Set(goir.If(cond1.ID(), bMakeErr.BlockID(), bNilErr.BlockID()))
+
+		ep, em1 := bMakeErr.AddMemOp(goir.OpHeapAlloc, fc.InitMem(), 0, 0, errStructT, []goir.TypeID{errPtrT})
+		nonNilErr := bMakeErr.AddOp(goir.OpMakeIface, errT, ssa.NoValue, 0, 0, errPtrT, ep[0].ID())
+		bMakeErr.Set(goir.Plain(bMerge.BlockID()))
+
+		nilErr := bNilErr.AddConstNil(errT)
+		bNilErr.Set(goir.Plain(bMerge.BlockID()))
+
+		errPhi := bMerge.AddPhi(errT, nonNilErr.ID(), nilErr.ID())
+		memPhi := bMerge.AddPhi(pkg.MemType(), em1.ID(), fc.InitMem())
+		cond2 := bMerge.AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, fc.Param(1), c0)
+		bMerge.Set(goir.If(cond2.ID(), bLeft.BlockID(), bRight.BlockID()))
+
+		rL, lm1 := bLeft.AddCall(memPhi.ID(), symAlloc, []goir.TypeID{i64}, fc.Param(0))
+		_, _ = bLeft.AddCall(lm1.ID(), symCheck, []goir.TypeID{errT}, rL[0].ID())
+		bLeft.Set(goir.Plain(bExit.BlockID()))
+
+		rR, _ := bRight.AddCall(memPhi.ID(), symAlloc, []goir.TypeID{i64}, fc.Param(1))
+		bRight.Set(goir.Plain(bExit.BlockID()))
+
+		valPhi := bExit.AddPhi(i64, rL[0].ID(), rR[0].ID())
+		bExit.Set(goir.Ret(valPhi.ID(), errPhi.ID()))
+		pkg.AddFunc(fc)
+	}
+
+	pkg.Freeze()
+	sum := goir.ComputeSummary(pkg)
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{sum}, [32]byte{13})
+	work := pkg.Derive()
+	if err := inline.Run(work, facts, inline.Options{MaxCost: inline.DefaultMaxCost}); err != nil {
+		t.Fatalf("inline.Run(-O2): %v", err)
+	}
+	if err := work.Verify(); err != nil {
+		t.Fatalf("work.Verify: %v", err)
+	}
+	irA := work.Func("example.com/errphi.DriverA").String()
+	// checkWrap returns validate(...) (not proven non-nil) -> MUST inline!
+	if strings.Contains(irA, "example.com/errphi.checkWrap") {
+		t.Fatalf("expected checkWrap returning validate(arg) to inline (not falsely classified as non-nil error ctor):\n%s", irA)
+	}
+	// allocWork in bLeft and bRight MUST both inline because errPhi belongs to bMerge, not bExit!
+	if strings.Contains(irA, "example.com/errphi.allocWork") {
+		t.Fatalf("expected allocWork in bLeft/bRight to inline (earlier-block errPhi must not mark bLeft cold):\n%s", irA)
+	}
+}

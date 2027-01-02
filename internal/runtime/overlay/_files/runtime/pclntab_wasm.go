@@ -23,6 +23,7 @@ const (
 	pclnFlagWrapper      uint32 = 1 << 4
 	pclnFlagCoroBoundary uint32 = 1 << 5
 	pclnFlagOutline      uint32 = 1 << 6
+	pclnFlagCompactV4    uint32 = 1 << 7
 )
 
 type (

@@ -317,7 +317,7 @@ func encodeCompactPayloadWithPool(f *FuncRecord, pool *compactPool) CompactPaylo
 		pcShift = 0
 	}
 
-	flags := (f.Flags &^ (FlagCompact | FlagPCShift2)) | FlagCompact
+	flags := (f.Flags &^ (FlagCompact | FlagCompactV4 | FlagPCShift2)) | FlagCompact | FlagCompactV4
 	if pcShift == 2 {
 		flags |= FlagPCShift2
 	}

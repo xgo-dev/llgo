@@ -5,7 +5,7 @@ package runtime
 import "unsafe"
 
 // Strict untrusted-input bounds validator for external <executable>.pclntab
-// compact string pools and canonical compact v3 function payloads.
+// compact string pools and canonical compact v4 function payloads.
 
 func extSkipDictStrChecked(p, end uintptr) (uintptr, bool) {
 	n, next, ok := extReadULEB128Checked(p, end)
@@ -45,7 +45,7 @@ func extValidateCompactPool(regionBase, regionEnd, poolAddr uintptr) (uint64, bo
 		}
 	}
 	flags := *(*byte)(unsafe.Pointer(poolAddr + 4))
-	if flags&^pclnPoolFlagWide != 0 {
+	if flags&pclnPoolFlagV4 == 0 || flags&^(pclnPoolFlagWide|pclnPoolFlagV4) != 0 {
 		return 0, false
 	}
 	count, p, ok := extReadULEB128Checked(poolAddr+5, regionEnd)
@@ -117,7 +117,7 @@ func extValidateCompactPool(regionBase, regionEnd, poolAddr uintptr) (uint64, bo
 }
 
 func extValidateCompactPayload(regionBase, regionEnd, payBase, payLen uintptr, flags uint32, cachedPoolAddr *uintptr, cachedPoolCount *uint64) bool {
-	if flags&pclnFlagCompact == 0 || payLen == 0 || payBase < regionBase || payLen > regionEnd-payBase {
+	if flags&(pclnFlagCompact|pclnFlagCompactV4) != (pclnFlagCompact|pclnFlagCompactV4) || payLen == 0 || payBase < regionBase || payLen > regionEnd-payBase {
 		return false
 	}
 	end := payBase + payLen

@@ -4,7 +4,7 @@ package runtime
 
 import "unsafe"
 
-// Single canonical zero-allocation, non-unwinding compact .llgo_pcln v3
+// Single canonical zero-allocation, non-unwinding compact .llgo_pcln v4
 // decoder shared by runtime.Callers/FuncForPC/CallersFrames (full runtime)
 // and fatal panic traceback printing (full and freestanding native builds).
 // Every buffer/table access uses unchecked pointer arithmetic so the entire
@@ -518,7 +518,7 @@ func pclnScanLinesBits(br *pclnBitReader, pcOff uint64, pcShift uint, needEnd bo
 //go:nosplit
 //go:nowritebarrierrec
 func pclnExpandCore(e pclnRawEntry, queryPC uintptr, needInl bool, nodesBuf *[pclnInlStackCap]pclnInlNode, out *[pclnMaxInlineDepth]pclnFrameRef) int {
-	if e.payload == nil || queryPC < e.fnAddr {
+	if e.payload == nil || queryPC < e.fnAddr || e.flags&(pclnFlagCompact|pclnFlagCompactV4) != (pclnFlagCompact|pclnFlagCompactV4) {
 		return 0
 	}
 	pcOff := uint64(queryPC - e.fnAddr)

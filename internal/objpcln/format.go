@@ -22,6 +22,7 @@ const (
 	FlagWrapper      uint32 = 1 << 4 // compiler-synthesized wrapper transparent to direct-defer recover()
 	FlagCoroBoundary uint32 = 1 << 5 // runtime coroutine entry boundary (rtCoroRunInitial / rtCoroRunResume)
 	FlagOutline      uint32 = 1 << 6 // compiler-synthesized $outline#N / .init$pN helper sharing parent Go function identity
+	FlagCompactV4    uint32 = 1 << 7 // compact payload & pool use v4 factored bitstream and 32-entry restart blocks
 
 	// Compact read-only embedded .llgo_pcln entry layout:
 	//   +0: int32  fnRel        (PC-relative offset from entry+0 to function entry)

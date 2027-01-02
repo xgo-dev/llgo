@@ -71,9 +71,47 @@ func isErrorInterfaceType(t goir.Type) bool {
 		t.NumMethods() == 1 && t.Method(0).Name == "Error"
 }
 
+func isKnownNonNilErrorCtorSym(sym string) bool {
+	return sym == "errors.New" || sym == "fmt.Errorf"
+}
+
+// isProvenNonNilErrorVal reports whether v is positively proven to be a
+// non-nil `error` interface value (concrete OpMakeIface, a known always-non-nil
+// stdlib constructor such as errors.New / fmt.Errorf, or a Convert of one).
+// Arbitrary calls (e.g. `return validate(arg)`), parameters, loads, and Phis
+// return false.
+func isProvenNonNilErrorVal(fn goir.Func, v goir.Value, depth int) bool {
+	if !v.Valid() || depth > 4 {
+		return false
+	}
+	switch v.Op() {
+	case goir.OpMakeIface:
+		if v.NumArgs() == 0 {
+			return false
+		}
+		dt, ok := v.AuxTypeHandle()
+		if !ok || !dt.Valid() {
+			dt = v.Arg(0).Type()
+		}
+		return dt.Valid() && dt.Kind() != goir.TypeInterface
+	case goir.OpConvert:
+		return v.NumArgs() > 0 && isProvenNonNilErrorVal(fn, v.Arg(0), depth+1)
+	case goir.OpSelectN:
+		if v.AuxInt() != 0 || v.NumArgs() == 0 {
+			return false
+		}
+		src := v.Arg(0)
+		return src.Valid() && src.Op() == goir.OpCall && isKnownNonNilErrorCtorSym(src.SymName())
+	case goir.OpCall:
+		return isKnownNonNilErrorCtorSym(v.SymName())
+	default:
+		return false
+	}
+}
+
 // isAlwaysNonNilErrorFunc reports whether fn returns a single `error`
-// interface value and has no live BlockRet returning a nil/zero error
-// (e.g. fmt.Errorf, errors.New, custom error constructors).
+// interface value and every live BlockRet is positively proven to construct a
+// non-nil error (e.g. fmt.Errorf, errors.New, custom error constructors).
 func isAlwaysNonNilErrorFunc(fn goir.Func, liveBlks []bool) bool {
 	sig := fn.Sig()
 	if !sig.Valid() || sig.NumResults() != 1 || !isErrorInterfaceType(sig.Result(0)) {
@@ -90,7 +128,7 @@ func isAlwaysNonNilErrorFunc(fn goir.Func, liveBlks []bool) bool {
 		}
 		sawRet = true
 		ev := fn.Value(b.Control(0))
-		if ev.Op() == goir.OpConstNil || ev.Op() == goir.OpConstZero || ev.Op() == goir.OpPhi {
+		if !isProvenNonNilErrorVal(fn, ev, 0) {
 			return false
 		}
 	}
@@ -130,7 +168,7 @@ func classifyCallerColdBlocks(fn goir.Func, liveBlks []bool, loopInfo goir.LoopI
 			continue
 		}
 		if ev.Op() == goir.OpPhi {
-			if ev.NumArgs() == b.NumPreds() {
+			if ev.BlockID() == b.BlockID() && ev.NumArgs() == b.NumPreds() {
 				for pi := range b.NumPreds() {
 					pred := b.Pred(pi)
 					if int(pred) < 0 || int(pred) >= n || !liveBlks[pred] {
@@ -156,6 +194,14 @@ func classifyCallerColdBlocks(fn goir.Func, liveBlks []bool, loopInfo goir.LoopI
 					if onlyToRet {
 						errCold[pred] = true
 						queue = append(queue, pred)
+					}
+				}
+			} else {
+				for ai := range ev.NumArgs() {
+					av := fn.Value(ev.ArgID(ai))
+					if av.Op() == goir.OpConstNil || av.Op() == goir.OpConstZero {
+						hasNilErrRet = true
+						break
 					}
 				}
 			}
