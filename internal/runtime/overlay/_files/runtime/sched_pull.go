@@ -266,7 +266,7 @@ func rtCoroRunResume(mp *mState, t *tlsState, gp *g) {
 	mp.scratchResumeStatus = coroDone
 	mp.scratchResumeIsRoot = true
 	defer ehCatchGoexit()
-	root := gp.rootFrame
+	root := (&gp.coro).rootFrame
 	hdr := (*coroFrameHeader)(root)
 	if hdr.resume == 0 {
 		return
@@ -343,7 +343,7 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 			doneGP.gcFrame = nil
 			doneGP.status = gDead
 		} else {
-			gp.rootFrame = susp
+			gp.coro.rootFrame = susp
 			if cframeHasHeader() {
 				cframeSetParent(susp, nil)
 			}
@@ -358,14 +358,14 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 				}
 			}
 		}
-	} else if gp.rootFrame != nil {
+	} else if (&gp.coro).rootFrame != nil {
 		rtCoroRunResume(mp, t, gp)
 		status := mp.scratchResumeStatus
 		susp := t.suspFrame
 		t.suspFrame = nil
 		if gp.hasFlag(gFlagGoexitForceKill) || (status == coroDone && susp == nil) {
-			root := gp.rootFrame
-			gp.rootFrame = nil
+			root := (&gp.coro).rootFrame
+			gp.coro.rootFrame = nil
 			rtFreeCoroChain(root)
 			rtFreeCoroChain(susp)
 			c.done = true
@@ -375,8 +375,8 @@ func rtCoroStepOnce(mp *mState, t *tlsState, c *coro, caller *g) {
 			doneGP.status = gDead
 		} else {
 			if status == coroDone && susp != nil {
-				oldRoot := gp.rootFrame
-				gp.rootFrame = susp
+				oldRoot := (&gp.coro).rootFrame
+				gp.coro.rootFrame = susp
 				if cframeHasHeader() {
 					cframeSetParent(susp, nil)
 				}

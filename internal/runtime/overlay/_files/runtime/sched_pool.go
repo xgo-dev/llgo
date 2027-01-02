@@ -255,144 +255,6 @@ func rtAllocGOnM(mp *mState) *g {
 //go:nosplit
 func rtAllocG() *g { return rtAllocGOnM(rtCurrentM()) }
 
-// gcScanGAuxRoots shades auxiliary pointers and inline waiter structs on gp.
-//
-//go:nosplit
-func gcScanGAuxRoots(gp *g) {
-	if gp.fn != nil {
-		gcShade(gp.fn)
-	}
-	if gp.profLabels != nil {
-		gcShade(gp.profLabels)
-	}
-	if gp.timer != nil {
-		gcShade(unsafe.Pointer(gp.timer))
-	}
-	if gp.isCoro && gp.role == gRoleNormal {
-		if c := (*rtGAlloc)(unsafe.Pointer(gp)).coroOwner; c != nil {
-			gcShade(unsafe.Pointer(c))
-		}
-	}
-	if gp.hasFlag(gFlagInlineSudog) {
-		sg := &gp.inlineWait
-		gcShade(sg.elem)
-		gcShade(unsafe.Pointer(sg.ch))
-		gcShade(unsafe.Pointer(sg.next))
-		gcShade(unsafe.Pointer(sg.prev))
-	} else if gp.hasFlag(gFlagInlineSema) {
-		w := (*semaWaiter)(unsafe.Pointer(&gp.inlineWait))
-		if w.addr != nil {
-			gcShade(unsafe.Pointer(w.addr))
-		}
-		if w.next != nil {
-			gcShade(unsafe.Pointer(w.next))
-		}
-	} else if gp.hasFlag(gFlagInlineNotify) {
-		gcScanInlineNotify(gp)
-	} else if gp.hasFlag(gFlagHasArg) && gp.inlineWait.elem != nil {
-		gcShade(gp.inlineWait.elem)
-	}
-	if gp.hasFlag(gFlagInlineLeaf) {
-		if gp.inlineLeaf.frame.sg != nil {
-			gcShade(unsafe.Pointer(gp.inlineLeaf.frame.sg))
-		}
-		if gp.hasFlag(gFlagInlineSudog) {
-			gcShadeRangeWords(unsafe.Pointer(&gp.inlineLeaf.buf[0]), unsafe.Sizeof(gp.inlineLeaf.buf))
-		}
-	}
-}
-
-//go:nosplit
-func gcScanOneG(gp *g) {
-	if gp == nil {
-		return
-	}
-	if gp.role == gRoleNormal {
-		gcShade(unsafe.Pointer(gp))
-	}
-	if gp.status == gDead || gp.status == gIdle {
-		return
-	}
-	if gp.gcFrame != nil {
-		gcScanShadowStack(gp.gcFrame)
-	}
-	if gp.rootFrame != nil {
-		gcScanCoroFrameChain(gp.rootFrame)
-	}
-	if ch := rtGDStackGet(gp); ch != nil && ch.top != nil {
-		gcScanDStackFrames(ch.top)
-	}
-	gcScanGAuxRoots(gp)
-}
-
-// gcCollectSchedStackObjs trims dead Gs and registers stack objects before STW mark.
-//
-//go:nosplit
-func gcCollectSchedStackObjs() {
-	rtTrimGPoolSTW()
-	if rtSched.mainInited && rtSched.mainG.status != gDead && rtSched.mainG.status != gIdle && rtSched.mainG.gcFrame != nil {
-		gcCollectShadowStackObjs(rtSched.mainG.gcFrame)
-	}
-	for i := uint32(0); i < rtAllGLen; i++ {
-		gp := rtAllGAt(i)
-		if gp != nil && gp.status != gDead && gp.status != gIdle && gp.gcFrame != nil {
-			gcCollectShadowStackObjs(gp.gcFrame)
-		}
-	}
-	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		var activeGC *shadowFrame
-		var activeCurG unsafe.Pointer
-		if t := mp.tls; t != nil {
-			activeGC = t.gcFrame
-			activeCurG = t.curG
-		}
-		var extGPtr unsafe.Pointer
-		if mp.extNode != nil {
-			node := (*gcExtThreadNode)(mp.extNode)
-			extGPtr = unsafe.Pointer(&node.extG)
-			if node.extG.status != gIdle && activeCurG != extGPtr && node.extG.gcFrame != nil {
-				gcCollectShadowStackObjs(node.extG.gcFrame)
-			}
-		}
-		if mp.cbStack == nil {
-			continue
-		}
-		st := (*rtCBStack)(mp.cbStack)
-		if st.depth == 0 {
-			continue
-		}
-		walkedShadow := activeGC != nil
-		lastCurG := activeCurG
-		for i := st.depth; i > 0; i-- {
-			f := cbStackAt(st, i-1)
-			if !walkedShadow && f.shadowTop != nil {
-				gcCollectShadowStackObjs(f.shadowTop)
-				walkedShadow = true
-			}
-			if f.curG != nil && f.curG != activeCurG && f.curG != lastCurG && f.curG != extGPtr {
-				gp := (*g)(f.curG)
-				if gp.gcFrame != nil && gp.gcFrame != activeGC {
-					gcCollectShadowStackObjs(gp.gcFrame)
-				}
-				lastCurG = f.curG
-			}
-		}
-	}
-}
-
-// gcScanSchedRoots scans all scheduler-owned goroutines and their coro chains.
-//
-//go:nosplit
-func gcScanSchedRoots() {
-	if rtSched.mainInited {
-		gcScanOneG(&rtSched.mainG)
-	}
-	for i := uint32(0); i < rtAllGLen; i++ {
-		gcScanOneG(rtAllGAt(i))
-	}
-	gcScanSelectRoots()
-}
-
 //go:noinline
 //go:nosplit
 func rtResetGInlineSlow(gp *g) {
@@ -426,7 +288,7 @@ func rtResetGInlineSlow(gp *g) {
 //
 //go:nosplit
 func rtResetGInlineFields(gp *g) {
-	gp.rootFrame, gp.activeFrame = nil, nil
+	gp.coro.rootFrame, gp.coro.activeFrame = nil, nil
 	if (gp.flags & gFlagResetSlowMask) != 0 {
 		rtResetGInlineSlow(gp)
 	}
@@ -472,7 +334,7 @@ func rtFreeGOnP(pp *pState, gp *g) {
 	if gp.timer != nil {
 		rtDetachGTimer(gp)
 	}
-	gp.gcFrame, gp.rootFrame, gp.activeFrame, gp.m = nil, nil, nil, nil
+	gp.gcFrame, gp.coro.rootFrame, gp.coro.activeFrame, gp.m = nil, nil, nil, nil
 	gp.fn, gp.profLabels = nil, nil
 	rtDStackReleaseAll(gp)
 	rtClearGAllocMeta(gp)

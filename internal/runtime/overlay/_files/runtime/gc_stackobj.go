@@ -265,10 +265,7 @@ func gcCollectAllStackObjs() {
 		if t := mp.tls; t != nil {
 			gcCollectShadowStackObjs(t.gcFrame)
 			if t.curG != nil {
-				gp := (*gcGPrefix)(t.curG)
-				if gp.gcFrame != nil && gp.gcFrame != t.gcFrame {
-					gcCollectShadowStackObjs(gp.gcFrame)
-				}
+				rtCollectActiveGStackObjs(t.curG, t.gcFrame)
 			}
 		}
 		scannedAnyM = true
@@ -276,10 +273,7 @@ func gcCollectAllStackObjs() {
 	if !scannedAnyM {
 		gcCollectShadowStackObjs(gTLS.gcFrame)
 		if gTLS.curG != nil {
-			gp := (*gcGPrefix)(gTLS.curG)
-			if gp.gcFrame != nil && gp.gcFrame != gTLS.gcFrame {
-				gcCollectShadowStackObjs(gp.gcFrame)
-			}
+			rtCollectActiveGStackObjs(gTLS.curG, gTLS.gcFrame)
 		}
 	}
 	gcCollectSchedStackObjs()

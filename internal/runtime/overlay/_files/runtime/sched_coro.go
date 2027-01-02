@@ -624,7 +624,7 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 				gp.gcFrame = nil
 				rtFinishGOnM(mp, gp)
 			} else if susp != nil {
-				gp.rootFrame = susp
+				gp.coro.rootFrame = susp
 				if cframeHasHeader() {
 					cframeSetParent(susp, nil)
 				}
@@ -636,7 +636,7 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 				gp.gcFrame = nil
 				rtFinishGOnM(mp, gp)
 			}
-		} else if gp.rootFrame != nil {
+		} else if (&gp.coro).rootFrame != nil {
 			chainMax := 1
 			if gp.gcFrame == nil {
 				chainMax = maxHops - hops
@@ -657,14 +657,14 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 					chainedNext = true
 					break
 				}
-				af := gp.activeFrame
+				af := (&gp.coro).activeFrame
 				susp := t.suspFrame
 				if susp != nil {
 					t.suspFrame = nil
 				}
 				if gp.hasFlag(gFlagGoexitForceKill) {
-					root := gp.rootFrame
-					gp.rootFrame, gp.activeFrame = nil, nil
+					root := (&gp.coro).rootFrame
+					gp.coro.rootFrame, gp.coro.activeFrame = nil, nil
 					rtClearRetBuf(mp)
 					rtFreeCoroChain(root)
 					rtFreeCoroChain(susp)
@@ -680,12 +680,12 @@ func rtRunCoroChain(mp *mState, gp *g, done *uint32) bool {
 					continue
 				}
 				if status == coroDone && susp != nil {
-					rtStepGHandleDoneSusp(mp, t, gp, af, susp, af == gp.rootFrame)
+					rtStepGHandleDoneSusp(mp, t, gp, af, susp, af == (&gp.coro).rootFrame)
 					break
 				}
 				if status == coroDone {
-					root := gp.rootFrame
-					gp.rootFrame, gp.activeFrame = nil, nil
+					root := (&gp.coro).rootFrame
+					gp.coro.rootFrame, gp.coro.activeFrame = nil, nil
 					rtClearRetBuf(mp)
 					rtFreeCoroChain(root)
 					gp.gcFrame = nil

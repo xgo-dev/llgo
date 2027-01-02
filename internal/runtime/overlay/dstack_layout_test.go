@@ -44,7 +44,7 @@ func TestDStackLayoutMatchesRuntimeGo(t *testing.T) {
 	keepTypes := map[string]bool{
 		"shadowFrame": true, "mState": true, "tlsState": true,
 		"coroFrameHeader": true, "sudog": true, "leafChanSendFrame": true,
-		"gInlineLeaf": true, "g": true,
+		"gCoroState": true, "gInlineLeaf": true, "g": true,
 		"rtGAlloc": true, "dstackFrame": true, "dstackChunk": true,
 	}
 	var typeDecls []ast.Decl
