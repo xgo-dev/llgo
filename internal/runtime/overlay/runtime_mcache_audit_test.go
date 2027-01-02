@@ -1,9 +1,12 @@
 package overlay_test
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -13,16 +16,99 @@ import (
 	"github.com/xgo-dev/llgo/target"
 )
 
-// TestRuntimeMCacheTLABAndUnlockedScavengeAudit enforces the structural
-// invariants of the lock-free per-M TLAB fast path and unlocked GC page
-// scavenging across all GC runtime overlay files:
-//  1. Zero osFreePages / osScavengePages / osAllocPages calls while holding gcHeapLock.
-//  2. Zero osFreePages / osScavengePages calls inside STW gcSweepAll.
-//  3. gcAllocObject fast path is lock-free, atomic-free, and never touches
-//     gcHeapLock, gcPhase, gcLiveBytes, gcNextTarget, or gcSTWRequested.
-//  4. Worker retirement (rtWorkerLoop) flushes & releases mp.mcache via gcFlushAndReleaseMCache.
-//  5. debugFreeOSMemory routes through gcScavengeAllIdleUnlocked.
-func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
+func walkLockDepth(lockName string, stmts []ast.Stmt, held int, visit func(ast.Node, int)) int {
+	lockFn, unlockFn := lockName+".lock", lockName+".unlock"
+	for _, st := range stmts {
+		switch s := st.(type) {
+		case *ast.ExprStmt:
+			if ce, ok := s.X.(*ast.CallExpr); ok {
+				switch astCallName(ce.Fun) {
+				case lockFn:
+					held++
+					continue
+				case unlockFn:
+					if held > 0 {
+						held--
+					}
+					continue
+				}
+			}
+		case *ast.IfStmt:
+			before := held
+			if s.Init != nil {
+				visit(s.Init, before)
+			}
+			visit(s.Cond, before)
+			bodyHeld := walkLockDepth(lockName, s.Body.List, before, visit)
+			if s.Else != nil {
+				if eb, ok := s.Else.(*ast.BlockStmt); ok {
+					walkLockDepth(lockName, eb.List, before, visit)
+				} else if ei, ok := s.Else.(*ast.IfStmt); ok {
+					walkLockDepth(lockName, []ast.Stmt{ei}, before, visit)
+				}
+			}
+			if len(s.Body.List) > 0 {
+				if _, isRet := s.Body.List[len(s.Body.List)-1].(*ast.ReturnStmt); isRet {
+					held = before
+					continue
+				}
+			}
+			held = bodyHeld
+			continue
+		case *ast.ForStmt:
+			walkLockDepth(lockName, s.Body.List, held, visit)
+			continue
+		}
+		visit(st, held)
+	}
+	return held
+}
+
+func parseOverlayFileFuncs(byName map[string]string, name string) (map[string]*ast.FuncDecl, error) {
+	src := byName[name]
+	if src == "" {
+		return nil, fmt.Errorf("missing overlay source %s", name)
+	}
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, name, src, parser.ParseComments)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", name, err)
+	}
+	out := make(map[string]*ast.FuncDecl)
+	for _, d := range f.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Body != nil {
+			out[fn.Name.Name] = fn
+		}
+	}
+	return out, nil
+}
+
+func astFuncHasIdent(fn *ast.FuncDecl, name string) bool {
+	found := false
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok && id.Name == name {
+			found = true
+			return false
+		}
+		return true
+	})
+	return found
+}
+
+func astFuncHasDirective(fn *ast.FuncDecl, dir string) bool {
+	if fn.Doc == nil {
+		return false
+	}
+	for _, c := range fn.Doc.List {
+		if strings.TrimSpace(c.Text) == dir {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveRuntimeSources(t *testing.T) map[string]string {
+	t.Helper()
 	ps, err := overlay.Resolve("runtime", overlay.Config{
 		Target:  &target.Spec{GOOS: "darwin", GOARCH: "arm64"},
 		GoMinor: 27,
@@ -34,99 +120,45 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	for _, sf := range ps.Sources {
 		byName[sf.Name] = string(sf.Src)
 	}
+	return byName
+}
 
-	callName := func(expr ast.Expr) string {
-		switch x := expr.(type) {
-		case *ast.Ident:
-			return x.Name
-		case *ast.SelectorExpr:
-			if id, ok := x.X.(*ast.Ident); ok {
-				return id.Name + "." + x.Sel.Name
-			}
-			return x.Sel.Name
-		}
-		return ""
-	}
+// TestRuntimeMCacheTLABAndUnlockedScavengeAudit enforces the structural
+// invariants of the lock-free per-M TLAB fast path and unlocked GC page
+// scavenging across all GC runtime overlay files:
+//  1. Zero osFreePages / osScavengePages / osAllocPages calls while holding gcHeapLock.
+//  2. Zero osFreePages / osScavengePages calls inside STW gcSweepAll.
+//  3. gcAllocObject fast path is lock-free, atomic-free, and never touches
+//     gcHeapLock, gcPhase, gcLiveBytes, gcNextTarget, or gcSTWRequested.
+//  4. Worker retirement (rtWorkerLoop) flushes & releases mp.mcache via gcFlushAndReleaseMCache.
+//  5. debugFreeOSMemory routes through gcScavengeAllIdleUnlocked.
+func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
+	byName := resolveRuntimeSources(t)
+
 	osSysCalls := map[string]bool{
 		"osFreePages":     true,
 		"osScavengePages": true,
 		"osAllocPages":    true,
 	}
 
-	var auditLockedOS func(file, fn string, stmts []ast.Stmt, held int) int
-	auditLockedOS = func(file, fn string, stmts []ast.Stmt, held int) int {
-		for _, st := range stmts {
-			switch s := st.(type) {
-			case *ast.ExprStmt:
-				if ce, ok := s.X.(*ast.CallExpr); ok {
-					switch callName(ce.Fun) {
-					case "gcHeapLock.lock":
-						held++
-						continue
-					case "gcHeapLock.unlock":
-						if held > 0 {
-							held--
-						}
-						continue
-					}
-				}
-			case *ast.IfStmt:
-				before := held
-				if held > 0 {
-					ast.Inspect(s.Cond, func(n ast.Node) bool {
-						if ce, ok := n.(*ast.CallExpr); ok && osSysCalls[callName(ce.Fun)] {
-							t.Errorf("%s:%s calls %s while holding gcHeapLock", file, fn, callName(ce.Fun))
-						}
-						return true
-					})
-				}
-				bodyHeld := auditLockedOS(file, fn, s.Body.List, before)
-				if s.Else != nil {
-					if eb, ok := s.Else.(*ast.BlockStmt); ok {
-						auditLockedOS(file, fn, eb.List, before)
-					} else if ei, ok := s.Else.(*ast.IfStmt); ok {
-						auditLockedOS(file, fn, []ast.Stmt{ei}, before)
-					}
-				}
-				if len(s.Body.List) > 0 {
-					if _, isRet := s.Body.List[len(s.Body.List)-1].(*ast.ReturnStmt); isRet {
-						held = before
-						continue
-					}
-				}
-				held = bodyHeld
-				continue
-			case *ast.ForStmt:
-				auditLockedOS(file, fn, s.Body.List, held)
-				continue
+	auditLockedOS := func(file, fn string, stmts []ast.Stmt, held int) int {
+		return walkLockDepth("gcHeapLock", stmts, held, func(node ast.Node, d int) {
+			if d == 0 {
+				return
 			}
-			if held > 0 {
-				ast.Inspect(st, func(n ast.Node) bool {
-					if ce, ok := n.(*ast.CallExpr); ok && osSysCalls[callName(ce.Fun)] {
-						t.Errorf("%s:%s calls %s while holding gcHeapLock (depth=%d)", file, fn, callName(ce.Fun), held)
-					}
-					return true
-				})
-			}
-		}
-		return held
+			ast.Inspect(node, func(n ast.Node) bool {
+				if ce, ok := n.(*ast.CallExpr); ok && osSysCalls[astCallName(ce.Fun)] {
+					t.Errorf("%s:%s calls %s while holding gcHeapLock (depth=%d)", file, fn, astCallName(ce.Fun), d)
+				}
+				return true
+			})
+		})
 	}
 
 	parseFileFuncs := func(name string) map[string]*ast.FuncDecl {
-		src := byName[name]
-		if src == "" {
-			t.Fatalf("missing overlay source %s", name)
-		}
-		fset := token.NewFileSet()
-		f, perr := parser.ParseFile(fset, name, src, parser.ParseComments)
+		out, perr := parseOverlayFileFuncs(byName, name)
 		if perr != nil {
-			t.Fatalf("parse %s: %v", name, perr)
-		}
-		out := make(map[string]*ast.FuncDecl)
-		for _, d := range f.Decls {
-			if fn, ok := d.(*ast.FuncDecl); ok && fn.Body != nil {
-				out[fn.Name.Name] = fn
-			}
+			t.Fatal(perr)
 		}
 		return out
 	}
@@ -147,50 +179,36 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		t.Fatal("gc_sweep.go missing gcStartSweepSTW")
 	} else {
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if ce, ok := n.(*ast.CallExpr); ok && osSysCalls[callName(ce.Fun)] {
-				t.Errorf("gc_sweep.go:gcStartSweepSTW must not call %s inside STW", callName(ce.Fun))
+			if ce, ok := n.(*ast.CallExpr); ok && osSysCalls[astCallName(ce.Fun)] {
+				t.Errorf("gc_sweep.go:gcStartSweepSTW must not call %s inside STW", astCallName(ce.Fun))
 			}
 			return true
 		})
 	}
 
 	// 3. Unified gcAllocObject fast path must stay lock-free, atomic-free, and
-	// free of global counter/phase/STW/rtSingleMainM touches, reading the
-	// owning M's TLAB directly via register-pinned gTLS.mcache.
+	// free of global counter/STW/rtSingleMainM touches, reading the owning M's
+	// TLAB directly via register-pinned gTLS.mcache.
 	mcacheFuncs := parseFileFuncs("gc_mcache.go")
 	if mcacheFuncs["gcAllocObjectMultiM"] != nil {
 		t.Errorf("gc_mcache.go must retire legacy gcAllocObjectMultiM wrapper")
-	}
-	forbid := map[string]bool{
-		"gcHeapLock": true, "gcStatsLock": true, "tlabSeq": true,
-		"gcPhase": true, "gcLiveBytes": true, "gcNextTarget": true,
-		"gcSTWRequested": true, "rtAtomicLoad32": true, "rtSingleMainM": true,
-		"mprofNextSample": true, "mprofRate": true, "tlabCharged": true,
-		"gcMProfCharge": true, "gcMProfSample": true, "gcMProfSize": true,
-		"gcMProfTLABScale": true, "gcMProfExpRand": true, "gcMProfBacktrace": true,
-		"gcMProfLock": true,
 	}
 	fn := mcacheFuncs["gcAllocObject"]
 	if fn == nil {
 		t.Fatal("gc_mcache.go missing gcAllocObject")
 	}
-	foundGTLS, foundMCache := false, false
-	ast.Inspect(fn.Body, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok {
-			if forbid[id.Name] {
-				t.Errorf("gc_mcache.go:gcAllocObject fast path must not touch %s", id.Name)
-			}
-			if id.Name == "gTLS" {
-				foundGTLS = true
-			}
-			if id.Name == "mcache" {
-				foundMCache = true
-			}
+	for _, bad := range []string{
+		"gcHeapLock", "gcStatsLock", "tlabSeq", "gcPhase", "gcLiveBytes", "gcNextTarget",
+		"gcSTWRequested", "rtAtomicLoad32", "rtSingleMainM", "mprofNextSample", "mprofRate",
+		"tlabCharged", "gcMProfCharge", "gcMProfSample", "gcMProfSize", "gcMProfTLABScale",
+		"gcMProfExpRand", "gcMProfBacktrace", "gcMProfLock",
+	} {
+		if astFuncHasIdent(fn, bad) {
+			t.Errorf("gc_mcache.go:gcAllocObject fast path must not touch %s", bad)
 		}
-		return true
-	})
-	if !foundGTLS || !foundMCache {
-		t.Fatalf("gc_mcache.go:gcAllocObject must read gTLS.mcache directly (gTLS=%v mcache=%v)", foundGTLS, foundMCache)
+	}
+	if !astFuncHasIdent(fn, "gTLS") || !astFuncHasIdent(fn, "mcache") {
+		t.Fatal("gc_mcache.go:gcAllocObject must read gTLS.mcache directly")
 	}
 
 	// 3b. gcAllocLarge must recycle from gcIdleLarge and zero outside gcHeapLock,
@@ -200,13 +218,10 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		t.Fatal("gc_heap.go missing gcAllocLarge")
 	} else {
 		sawPop, sawZeroUnlocked := false, false
-		checkCall := func(node ast.Node, held int) {
-			if node == nil {
-				return
-			}
+		walkLockDepth("gcHeapLock", fn.Body.List, 0, func(node ast.Node, held int) {
 			ast.Inspect(node, func(n ast.Node) bool {
 				if ce, ok := n.(*ast.CallExpr); ok {
-					switch callName(ce.Fun) {
+					switch astCallName(ce.Fun) {
 					case "gcPopIdleLargeLocked":
 						sawPop = true
 						if held == 0 {
@@ -222,165 +237,55 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 				}
 				return true
 			})
-		}
-		var checkLargeLock func(stmts []ast.Stmt, held int) int
-		checkLargeLock = func(stmts []ast.Stmt, held int) int {
-			for _, st := range stmts {
-				switch s := st.(type) {
-				case *ast.ExprStmt:
-					if ce, ok := s.X.(*ast.CallExpr); ok {
-						switch callName(ce.Fun) {
-						case "gcHeapLock.lock":
-							held++
-							continue
-						case "gcHeapLock.unlock":
-							if held > 0 {
-								held--
-							}
-							continue
-						}
-					}
-				case *ast.IfStmt:
-					before := held
-					checkCall(s.Init, before)
-					checkCall(s.Cond, before)
-					bodyHeld := checkLargeLock(s.Body.List, before)
-					if s.Else != nil {
-						if eb, ok := s.Else.(*ast.BlockStmt); ok {
-							checkLargeLock(eb.List, before)
-						} else if ei, ok := s.Else.(*ast.IfStmt); ok {
-							checkLargeLock([]ast.Stmt{ei}, before)
-						}
-					}
-					if len(s.Body.List) > 0 {
-						if _, isRet := s.Body.List[len(s.Body.List)-1].(*ast.ReturnStmt); isRet {
-							held = before
-							continue
-						}
-					}
-					held = bodyHeld
-					continue
-				}
-				checkCall(st, held)
-			}
-			return held
-		}
-		checkLargeLock(fn.Body.List, 0)
+		})
 		if !sawPop || !sawZeroUnlocked {
 			t.Fatalf("gc_heap.go:gcAllocLarge must recycle via gcPopIdleLargeLocked and zero outside gcHeapLock (pop=%v zero=%v)", sawPop, sawZeroUnlocked)
 		}
 	}
-	if fn := sweepFuncs["gcDrainNativeIdleSpans"]; fn == nil {
-		t.Fatal("gc_sweep.go missing gcDrainNativeIdleSpans")
-	} else {
-		foundDrainLarge := false
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && id.Name == "gcDrainIdleLargeLocked" {
-				foundDrainLarge = true
-			}
-			return true
-		})
-		if !foundDrainLarge {
-			t.Fatal("gc_sweep.go:gcDrainNativeIdleSpans must call gcDrainIdleLargeLocked")
-		}
+	if fn := sweepFuncs["gcDrainNativeIdleSpans"]; fn == nil || !astFuncHasIdent(fn, "gcDrainIdleLargeLocked") {
+		t.Fatal("gc_sweep.go:gcDrainNativeIdleSpans must call gcDrainIdleLargeLocked")
 	}
 
 	// 4. Worker retirement must flush & release mp.mcache.
-	schedMFuncs := parseFileFuncs("sched_m.go")
-	foundRetireFlush := false
-	ast.Inspect(schedMFuncs["rtWorkerLoop"].Body, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok && id.Name == "gcFlushAndReleaseMCache" {
-			foundRetireFlush = true
-		}
-		return true
-	})
-	if !foundRetireFlush {
+	if fn := parseFileFuncs("sched_m.go")["rtWorkerLoop"]; fn == nil || !astFuncHasIdent(fn, "gcFlushAndReleaseMCache") {
 		t.Fatal("sched_m.go:rtWorkerLoop must call gcFlushAndReleaseMCache on worker retirement")
 	}
 
 	// 5. debugFreeOSMemory must route through gcScavengeAllIdleUnlocked.
-	pprofFuncs := parseFileFuncs("pprof_trace_signal.go")
-	foundUnlocked := false
-	ast.Inspect(pprofFuncs["debugFreeOSMemory"].Body, func(n ast.Node) bool {
-		if id, ok := n.(*ast.Ident); ok && id.Name == "gcScavengeAllIdleUnlocked" {
-			foundUnlocked = true
-		}
-		return true
-	})
-	if !foundUnlocked {
+	if fn := parseFileFuncs("pprof_trace_signal.go")["debugFreeOSMemory"]; fn == nil || !astFuncHasIdent(fn, "gcScavengeAllIdleUnlocked") {
 		t.Fatal("pprof_trace_signal.go:debugFreeOSMemory must call gcScavengeAllIdleUnlocked")
 	}
 
 	// 6. MemStats / TLAB seqlock + gcStatsLock synchronization invariants.
 	stwFuncs := parseFileFuncs("gc_stw.go")
-	hasIdent := func(fn *ast.FuncDecl, name string) bool {
-		found := false
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && id.Name == name {
-				found = true
-			}
-			return true
-		})
-		return found
-	}
-
-	if fn := stwFuncs["gcReadMStats"]; fn == nil {
-		t.Fatal("gc_stw.go missing gcReadMStats")
-	} else {
-		for _, want := range []string{"tlabSeq", "rtAtomicLoadSeq32", "rtAtomicFence", "gcEstimateUnusedTLAB"} {
-			if !hasIdent(fn, want) {
-				t.Errorf("gc_stw.go:gcReadMStats must use %s for torn-free ARM64 seqlock reads", want)
-			}
-		}
-	}
-
-	if fn := mcacheFuncs["gcCommitTLABRefill"]; fn == nil {
-		t.Fatal("gc_mcache.go missing gcCommitTLABRefill")
-	} else {
-		for _, want := range []string{"tlabSeq", "rtAtomicStoreSeq32", "rtAtomicFence"} {
-			if !hasIdent(fn, want) {
-				t.Errorf("gc_mcache.go:gcCommitTLABRefill must use %s around local counter + TLAB publication", want)
-			}
-		}
-		if hasIdent(fn, "gcStatsLock") {
-			t.Errorf("gc_mcache.go:gcCommitTLABRefill must not acquire gcStatsLock directly while tlabSeq is odd")
-		}
-	}
-
+	coreFuncs := parseFileFuncs("core.go")
 	for _, tc := range []struct {
 		file, name string
 		funcs      map[string]*ast.FuncDecl
+		want       []string
+		forbid     []string
+		why        string
 	}{
-		{"gc_mcache.go", "gcFlushTLABBin", mcacheFuncs},
-		{"gc_stw.go", "gcFlushLocalCounters", stwFuncs},
-		{"gc_stw.go", "rtReadGCAllStats", stwFuncs},
+		{"gc_stw.go", "gcReadMStats", stwFuncs, []string{"tlabSeq", "rtAtomicLoadSeq32", "rtAtomicFence", "gcEstimateUnusedTLAB"}, nil, "torn-free ARM64 seqlock reads"},
+		{"gc_mcache.go", "gcCommitTLABRefill", mcacheFuncs, []string{"tlabSeq", "rtAtomicStoreSeq32", "rtAtomicFence"}, []string{"gcStatsLock"}, "local counter + TLAB publication without acquiring gcStatsLock while tlabSeq is odd"},
+		{"gc_mcache.go", "gcFlushTLABBin", mcacheFuncs, []string{"gcStatsLock", "tlabCharged"}, nil, "gcStatsLock counter transfer and tlabCharged mprof tail credit"},
+		{"gc_stw.go", "gcFlushLocalCounters", stwFuncs, []string{"gcStatsLock"}, nil, "gcStatsLock counter transfer"},
+		{"gc_stw.go", "rtReadGCAllStats", stwFuncs, []string{"gcStatsLock"}, []string{"gcSTWCheck", "gcSTWPark", "gcStopTheWorld"}, "coherent gcStatsLock snapshot without STW"},
+		{"core.go", "rtCollectMemSnapshot", coreFuncs, []string{"rtReadGCAllStats"}, []string{"localAllocs"}, "single coherent snapshot via rtReadGCAllStats"},
 	} {
 		fn := tc.funcs[tc.name]
 		if fn == nil {
 			t.Fatalf("%s missing %s", tc.file, tc.name)
 		}
-		if !hasIdent(fn, "gcStatsLock") {
-			t.Errorf("%s:%s must serialize counter transfers/reads under gcStatsLock", tc.file, tc.name)
-		}
-	}
-
-	if fn := stwFuncs["rtReadGCAllStats"]; fn != nil {
-		for _, forbid := range []string{"gcSTWCheck", "gcSTWPark", "gcStopTheWorld"} {
-			if hasIdent(fn, forbid) {
-				t.Errorf("gc_stw.go:rtReadGCAllStats must not call %s (ReadMemStats callers do not root *MemStats across STW)", forbid)
+		for _, w := range tc.want {
+			if !astFuncHasIdent(fn, w) {
+				t.Errorf("%s:%s must use %s (%s)", tc.file, tc.name, w, tc.why)
 			}
 		}
-	}
-
-	coreFuncs := parseFileFuncs("core.go")
-	if fn := coreFuncs["rtCollectMemSnapshot"]; fn == nil {
-		t.Fatal("core.go missing rtCollectMemSnapshot")
-	} else {
-		if !hasIdent(fn, "rtReadGCAllStats") {
-			t.Errorf("core.go:rtCollectMemSnapshot must use rtReadGCAllStats for a single coherent snapshot")
-		}
-		if hasIdent(fn, "localAllocs") {
-			t.Errorf("core.go:rtCollectMemSnapshot must not read mp.localAllocs directly outside gcReadMStats")
+		for _, b := range tc.forbid {
+			if astFuncHasIdent(fn, b) {
+				t.Errorf("%s:%s must not touch %s (%s)", tc.file, tc.name, b, tc.why)
+			}
 		}
 	}
 
@@ -394,50 +299,19 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 	if fn := mprofFuncs["gcMProfCharge"]; fn == nil {
 		t.Fatal("pprof_sampling.go missing gcMProfCharge")
 	} else {
-		forbidCharge := map[string]bool{
-			"rtAtomicXadd64": true, "rtAtomicStore64": true, "rtAtomicCas64": true,
-			"gcMProfLock": true, "ehBacktrace": true, "gcMProfSample": true,
-		}
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && forbidCharge[id.Name] {
-				t.Errorf("pprof_sampling.go:gcMProfCharge must stay lock-free/atomic-free and off the sample stack (found %s)", id.Name)
+		for _, bad := range []string{"rtAtomicXadd64", "rtAtomicStore64", "rtAtomicCas64", "gcMProfLock", "ehBacktrace", "gcMProfSample"} {
+			if astFuncHasIdent(fn, bad) {
+				t.Errorf("pprof_sampling.go:gcMProfCharge must stay lock-free/atomic-free and off the sample stack (found %s)", bad)
 			}
-			return true
-		})
+		}
 	}
 	if fn := mprofFuncs["gcMProfBacktrace"]; fn == nil {
 		t.Fatal("pprof_sampling.go missing gcMProfBacktrace")
 	} else {
-		foundFP, foundBounds, foundText := false, false, false
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok {
-				switch id.Name {
-				case "rtFrameAddress":
-					foundFP = true
-				case "osThreadStackBounds":
-					foundBounds = true
-				case "gcMProfTextBounds":
-					foundText = true
-				}
+		for _, want := range []string{"rtFrameAddress", "osThreadStackBounds", "gcMProfTextBounds"} {
+			if !astFuncHasIdent(fn, want) {
+				t.Errorf("pprof_sampling.go:gcMProfBacktrace must validate FP walk with %s", want)
 			}
-			return true
-		})
-		if !foundFP || !foundBounds || !foundText {
-			t.Fatalf("pprof_sampling.go:gcMProfBacktrace must validate FP walk with rtFrameAddress, osThreadStackBounds, and gcMProfTextBounds (fp=%v bounds=%v text=%v)", foundFP, foundBounds, foundText)
-		}
-	}
-	if fn := mcacheFuncs["gcFlushTLABBin"]; fn == nil {
-		t.Fatal("gc_mcache.go missing gcFlushTLABBin")
-	} else {
-		foundCharged := false
-		ast.Inspect(fn.Body, func(n ast.Node) bool {
-			if id, ok := n.(*ast.Ident); ok && id.Name == "tlabCharged" {
-				foundCharged = true
-			}
-			return true
-		})
-		if !foundCharged {
-			t.Fatal("gc_mcache.go:gcFlushTLABBin must gate mprofNextSample tail credit on tlabCharged")
 		}
 	}
 	if fn := mprofFuncs["rtPprofMemProfileInternal"]; fn == nil {
@@ -447,69 +321,35 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		// outside gcMProfLock (never Go-heap make([]gcMProfBucket, ...), which
 		// self-samples and can livelock runtime/pprof.writeHeapInternal).
 		sawAlloc, sawFree := false, false
-		var checkMProfLock func(stmts []ast.Stmt, held int) int
-		checkMProfLock = func(stmts []ast.Stmt, held int) int {
-			for _, st := range stmts {
-				switch s := st.(type) {
-				case *ast.ExprStmt:
-					if ce, ok := s.X.(*ast.CallExpr); ok {
-						switch callName(ce.Fun) {
-						case "gcMProfLock.lock":
-							held++
-							continue
-						case "gcMProfLock.unlock":
-							if held > 0 {
-								held--
-							}
-							continue
-						}
-					}
-				case *ast.IfStmt:
-					before := held
-					bodyHeld := checkMProfLock(s.Body.List, before)
-					if len(s.Body.List) > 0 {
-						if _, isRet := s.Body.List[len(s.Body.List)-1].(*ast.ReturnStmt); isRet {
-							held = before
-							continue
-						}
-					}
-					held = bodyHeld
-					continue
-				case *ast.ForStmt:
-					checkMProfLock(s.Body.List, held)
-					continue
-				}
-				ast.Inspect(st, func(n ast.Node) bool {
-					ce, ok := n.(*ast.CallExpr)
-					if !ok {
-						return true
-					}
-					name := callName(ce.Fun)
-					if name == "osAllocPages" {
-						sawAlloc = true
-						if held > 0 {
-							t.Error("pprof_sampling.go:rtPprofMemProfileInternal calls osAllocPages while holding gcMProfLock")
-						}
-					}
-					if name == "osFreePages" {
-						sawFree = true
-						if held > 0 {
-							t.Error("pprof_sampling.go:rtPprofMemProfileInternal calls osFreePages while holding gcMProfLock")
-						}
-					}
-					if name == "make" && len(ce.Args) > 0 {
-						if st, ok := ce.Args[0].(*ast.ArrayType); ok {
-							if id, ok := st.Elt.(*ast.Ident); ok && id.Name == "gcMProfBucket" {
-								t.Error("pprof_sampling.go:rtPprofMemProfileInternal must not heap-allocate []gcMProfBucket")
-							}
-						}
-					}
+		walkLockDepth("gcMProfLock", fn.Body.List, 0, func(node ast.Node, held int) {
+			ast.Inspect(node, func(n ast.Node) bool {
+				ce, ok := n.(*ast.CallExpr)
+				if !ok {
 					return true
-				})
-			}
-			return held
-		}
-		checkMProfLock(fn.Body.List, 0)
+				}
+				name := astCallName(ce.Fun)
+				if name == "osAllocPages" {
+					sawAlloc = true
+					if held > 0 {
+						t.Error("pprof_sampling.go:rtPprofMemProfileInternal calls osAllocPages while holding gcMProfLock")
+					}
+				}
+				if name == "osFreePages" {
+					sawFree = true
+					if held > 0 {
+						t.Error("pprof_sampling.go:rtPprofMemProfileInternal calls osFreePages while holding gcMProfLock")
+					}
+				}
+				if name == "make" && len(ce.Args) > 0 {
+					if st, ok := ce.Args[0].(*ast.ArrayType); ok {
+						if id, ok := st.Elt.(*ast.Ident); ok && id.Name == "gcMProfBucket" {
+							t.Error("pprof_sampling.go:rtPprofMemProfileInternal must not heap-allocate []gcMProfBucket")
+						}
+					}
+				}
+				return true
+			})
+		})
 		if !sawAlloc || !sawFree {
 			t.Fatalf("pprof_sampling.go:rtPprofMemProfileInternal must snapshot via osAllocPages/osFreePages (alloc=%v free=%v)", sawAlloc, sawFree)
 		}
@@ -541,7 +381,7 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 				return true
 			}
 			ce, ok := be.X.(*ast.CallExpr)
-			return ok && callName(ce.Fun) == "gcMProfRate"
+			return ok && astCallName(ce.Fun) == "gcMProfRate"
 		}
 		var walkGuarded func(n ast.Node, guarded bool)
 		walkGuarded = func(n ast.Node, guarded bool) {
@@ -555,7 +395,7 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 				var rateVar string
 				if as, ok := x.Init.(*ast.AssignStmt); ok && len(as.Lhs) == 1 && len(as.Rhs) == 1 {
 					if id, ok := as.Lhs[0].(*ast.Ident); ok {
-						if ce, ok := as.Rhs[0].(*ast.CallExpr); ok && callName(ce.Fun) == "gcMProfRate" {
+						if ce, ok := as.Rhs[0].(*ast.CallExpr); ok && astCallName(ce.Fun) == "gcMProfRate" {
 							rateVar = id.Name
 						}
 					}
@@ -564,7 +404,7 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 				walkGuarded(x.Else, guarded)
 				return
 			case *ast.CallExpr:
-				if name := callName(x.Fun); mprofCalls[name] && !guarded {
+				if name := astCallName(x.Fun); mprofCalls[name] && !guarded {
 					t.Errorf("gc_mcache.go:gcAllocObjectSlow calls %s outside a MemProfileRate > 0 guard", name)
 				}
 			}
@@ -587,15 +427,7 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		if fn == nil {
 			t.Fatalf("pprof_sampling.go missing %s", coldName)
 		}
-		hasNoinline := false
-		if fn.Doc != nil {
-			for _, c := range fn.Doc.List {
-				if strings.TrimSpace(c.Text) == "//go:noinline" {
-					hasNoinline = true
-				}
-			}
-		}
-		if !hasNoinline {
+		if !astFuncHasDirective(fn, "//go:noinline") {
 			t.Errorf("pprof_sampling.go:%s must be marked //go:noinline to keep MemProfileRate==0 allocation path spill-free", coldName)
 		}
 	}
@@ -607,68 +439,231 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 		t.Error("pprof_sampling.go:gcMProfSweep first guard must return immediately when gcMProfObjLen == 0")
 	}
 
-	// 8. gcSynctestSweep and gcMProfSweep must run AFTER gcProcessFinalizers
-	// and BEFORE gcSweepAll (never inside weakSweepClear / weakSweepClearImpl)
-	// so finalizer-resurrected objects keep their bubble/profile records and
-	// dead synctest entries are swept even when package weak is unused.
-	weakFuncs := parseFileFuncs("weak_ptr.go")
-	if fn := weakFuncs["weakSweepClearImpl"]; fn == nil {
-		t.Fatal("weak_ptr.go missing weakSweepClearImpl")
-	} else {
-		for _, bad := range []string{"gcMProfSweep", "gcSynctestSweep"} {
-			if hasIdent(fn, bad) {
-				t.Errorf("weak_ptr.go:weakSweepClearImpl must not call %s", bad)
-			}
-		}
+	// 8. Unified 6-step GC mark-termination hook ordering, directives, and timing invariants.
+	for _, msg := range auditGCMarkTermHooks(byName) {
+		t.Error(msg)
 	}
-	hookFuncs := parseFileFuncs("hooks_demand.go")
-	if fn := hookFuncs["weakSweepClear"]; fn == nil {
-		t.Fatal("hooks_demand.go missing weakSweepClear")
-	} else {
-		for _, bad := range []string{"gcMProfSweep", "gcSynctestSweep"} {
-			if hasIdent(fn, bad) {
-				t.Errorf("hooks_demand.go:weakSweepClear must not call %s", bad)
-			}
-		}
+}
+
+var gcMarkTermHookSteps = []string{
+	"gcDrainMarkStack",
+	"weakSweepClear",
+	"gcProcessFinalizers",
+	"gcSynctestSweep",
+	"gcStackObjReset",
+	"gcMProfSweep",
+}
+
+func isSetGCPhaseSweepCall(ce *ast.CallExpr) bool {
+	return astCallName(ce.Fun) == "rtAtomicStoreSeq32" &&
+		len(ce.Args) == 2 &&
+		isAddrOfIdent(ce.Args[0], "gcPhase") &&
+		isIdentName(ce.Args[1], "gcPhaseSweep")
+}
+
+func isSweepStartNanotimeStmt(st ast.Stmt) bool {
+	as, ok := st.(*ast.AssignStmt)
+	if !ok || len(as.Lhs) != 1 || len(as.Rhs) != 1 || !isIdentName(as.Lhs[0], "sweepStart") {
+		return false
 	}
-	multiMFuncs := parseFileFuncs("gc_collect_multim.go")
-	concMarkFuncs := parseFileFuncs("gc_mark_concurrent.go")
-	for _, spec := range []struct {
-		file  string
-		funcs map[string]*ast.FuncDecl
-		name  string
-	}{
-		{"gc_sweep.go", sweepFuncs, "rtGCEndMarkAndSweepImpl"},
-		{"gc_collect_multim.go", multiMFuncs, "gcCollectMultiM"},
-		{"gc_mark_concurrent.go", concMarkFuncs, "gcFinishConcurrentMarkSTW"},
+	ce, ok := as.Rhs[0].(*ast.CallExpr)
+	return ok && astCallName(ce.Fun) == "osNanotime" && len(ce.Args) == 0
+}
+
+func auditGCMarkTermHooks(byName map[string]string) []string {
+	var errs []string
+	parse := func(name string) map[string]*ast.FuncDecl {
+		funcs, err := parseOverlayFileFuncs(byName, name)
+		if err != nil {
+			errs = append(errs, err.Error())
+			return nil
+		}
+		return funcs
+	}
+
+	for _, spec := range []struct{ file, fn string }{
+		{"weak_ptr.go", "weakSweepClearImpl"},
+		{"hooks_demand.go", "weakSweepClear"},
 	} {
+		funcs := parse(spec.file)
+		if funcs == nil {
+			continue
+		}
+		fn := funcs[spec.fn]
+		if fn == nil {
+			errs = append(errs, fmt.Sprintf("%s missing %s", spec.file, spec.fn))
+			continue
+		}
+		for _, bad := range []string{"gcMProfSweep", "gcSynctestSweep", "gcFinishMarkAndSweepHooks"} {
+			if astFuncHasIdent(fn, bad) {
+				errs = append(errs, fmt.Sprintf("%s:%s must not call %s", spec.file, spec.fn, bad))
+			}
+		}
+	}
+
+	sweepFuncs := parse("gc_sweep.go")
+	if sweepFuncs != nil {
+		helper := sweepFuncs["gcFinishMarkAndSweepHooks"]
+		if helper == nil {
+			errs = append(errs, "gc_sweep.go missing gcFinishMarkAndSweepHooks")
+		} else {
+			for _, dir := range []string{"//go:nosplit", "//go:nowritebarrierrec"} {
+				if !astFuncHasDirective(helper, dir) {
+					errs = append(errs, fmt.Sprintf("gc_sweep.go:gcFinishMarkAndSweepHooks must carry %s", dir))
+				}
+			}
+			var gotSteps []string
+			exactStmts := len(helper.Body.List) == len(gcMarkTermHookSteps)
+			for _, st := range helper.Body.List {
+				es, ok := st.(*ast.ExprStmt)
+				if !ok {
+					exactStmts = false
+					continue
+				}
+				ce, ok := es.X.(*ast.CallExpr)
+				if !ok || len(ce.Args) != 0 {
+					exactStmts = false
+					continue
+				}
+				gotSteps = append(gotSteps, astCallName(ce.Fun))
+			}
+			if !exactStmts || !slices.Equal(gotSteps, gcMarkTermHookSteps) {
+				errs = append(errs, fmt.Sprintf("gc_sweep.go:gcFinishMarkAndSweepHooks must execute exact steps %v, got %v", gcMarkTermHookSteps, gotSteps))
+			}
+		}
+	}
+
+	rawSteps := make(map[string]bool, len(gcMarkTermHookSteps))
+	for _, s := range gcMarkTermHookSteps {
+		rawSteps[s] = true
+	}
+
+	multiMFuncs := parse("gc_collect_multim.go")
+	concMarkFuncs := parse("gc_mark_concurrent.go")
+	for _, spec := range []struct {
+		file       string
+		funcs      map[string]*ast.FuncDecl
+		name       string
+		checkTimer bool
+	}{
+		{"gc_sweep.go", sweepFuncs, "rtGCEndMarkAndSweepImpl", false},
+		{"gc_collect_multim.go", multiMFuncs, "gcCollectMultiM", false},
+		{"gc_mark_concurrent.go", concMarkFuncs, "gcFinishConcurrentMarkSTW", true},
+	} {
+		if spec.funcs == nil {
+			continue
+		}
 		fn := spec.funcs[spec.name]
 		if fn == nil {
-			t.Fatalf("%s missing %s", spec.file, spec.name)
+			errs = append(errs, fmt.Sprintf("%s missing %s", spec.file, spec.name))
+			continue
 		}
-		finPos, synctestPos, mprofPos, sweepPos := token.NoPos, token.NoPos, token.NoPos, token.NoPos
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			if ce, ok := n.(*ast.CallExpr); ok {
-				switch callName(ce.Fun) {
-				case "gcProcessFinalizers":
-					finPos = ce.Pos()
-				case "gcSynctestSweep":
-					synctestPos = ce.Pos()
-				case "gcMProfSweep":
-					mprofPos = ce.Pos()
-				case "gcStartSweepSTW":
-					sweepPos = ce.Pos()
+				if cn := astCallName(ce.Fun); rawSteps[cn] {
+					errs = append(errs, fmt.Sprintf("%s:%s must not duplicate raw mark-termination call %s directly", spec.file, spec.name, cn))
 				}
 			}
 			return true
 		})
-		if finPos == token.NoPos || synctestPos == token.NoPos || sweepPos == token.NoPos || synctestPos <= finPos || synctestPos >= sweepPos {
-			t.Errorf("%s:%s must call gcSynctestSweep after gcProcessFinalizers and before gcStartSweepSTW (fin=%v synctest=%v sweep=%v)", spec.file, spec.name, finPos, synctestPos, sweepPos)
+		hooksIdx, sweepStartIdx, setSweepIdx, sweepIdx := -1, -1, -1, -1
+		hooksCnt, sweepStartCnt, setSweepCnt, sweepCnt := 0, 0, 0, 0
+		for i, st := range fn.Body.List {
+			if isSweepStartNanotimeStmt(st) {
+				sweepStartIdx = i
+				sweepStartCnt++
+				continue
+			}
+			es, ok := st.(*ast.ExprStmt)
+			if !ok {
+				continue
+			}
+			ce, ok := es.X.(*ast.CallExpr)
+			if !ok {
+				continue
+			}
+			switch {
+			case astCallName(ce.Fun) == "gcFinishMarkAndSweepHooks" && len(ce.Args) == 0:
+				hooksIdx = i
+				hooksCnt++
+			case isSetGCPhaseSweepCall(ce):
+				setSweepIdx = i
+				setSweepCnt++
+			case astCallName(ce.Fun) == "gcStartSweepSTW" && len(ce.Args) == 0:
+				sweepIdx = i
+				sweepCnt++
+			}
 		}
-		if finPos == token.NoPos || mprofPos == token.NoPos || sweepPos == token.NoPos || mprofPos <= finPos || mprofPos >= sweepPos {
-			t.Errorf("%s:%s must call gcMProfSweep after gcProcessFinalizers and before gcStartSweepSTW (fin=%v mprof=%v sweep=%v)", spec.file, spec.name, finPos, mprofPos, sweepPos)
+		if hooksCnt != 1 || setSweepCnt != 1 || sweepCnt != 1 || !(hooksIdx < setSweepIdx && setSweepIdx < sweepIdx) {
+			errs = append(errs, fmt.Sprintf("%s:%s must call gcFinishMarkAndSweepHooks once strictly before rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep) and gcStartSweepSTW (hooks=%d[%d] setSweep=%d[%d] sweep=%d[%d])",
+				spec.file, spec.name, hooksIdx, hooksCnt, setSweepIdx, setSweepCnt, sweepIdx, sweepCnt))
+		}
+		if spec.checkTimer && (sweepStartCnt != 1 || !(hooksIdx < sweepStartIdx && sweepStartIdx < setSweepIdx && setSweepIdx < sweepIdx)) {
+			errs = append(errs, fmt.Sprintf("%s:%s must run sweepStart := osNanotime() strictly after gcFinishMarkAndSweepHooks and before rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep) and gcStartSweepSTW (hooks=%d sweepStart=%d[%d] setSweep=%d sweep=%d)",
+				spec.file, spec.name, hooksIdx, sweepStartIdx, sweepStartCnt, setSweepIdx, sweepIdx))
 		}
 	}
+	return errs
+}
+
+func TestRuntimeGCMarkTermHooksAuditMutations(t *testing.T) {
+	base := resolveRuntimeSources(t)
+	if errs := auditGCMarkTermHooks(base); len(errs) != 0 {
+		t.Fatalf("baseline auditGCMarkTermHooks failed:\n%s", strings.Join(errs, "\n"))
+	}
+
+	mustMutate := func(t *testing.T, src, old, rep string) string {
+		t.Helper()
+		if !strings.Contains(src, old) {
+			t.Fatalf("mutation target %q not found", old)
+		}
+		return strings.Replace(src, old, rep, 1)
+	}
+	assertRejects := func(t *testing.T, mut map[string]string, wantSubstrs ...string) {
+		t.Helper()
+		errs := auditGCMarkTermHooks(mut)
+		if len(errs) == 0 {
+			t.Fatal("expected auditGCMarkTermHooks to reject mutated source")
+		}
+		joined := strings.Join(errs, "\n")
+		if strings.Contains(joined, "parse ") {
+			t.Fatalf("mutated source failed to parse:\n%s", joined)
+		}
+		for _, sub := range wantSubstrs {
+			if !strings.Contains(joined, sub) {
+				t.Errorf("expected error containing %q, got:\n%s", sub, joined)
+			}
+		}
+	}
+
+	for _, tc := range []struct{ file, fn string }{
+		{"gc_sweep.go", "rtGCEndMarkAndSweepImpl"},
+		{"gc_collect_multim.go", "gcCollectMultiM"},
+		{"gc_mark_concurrent.go", "gcFinishConcurrentMarkSTW"},
+	} {
+		t.Run("Mutant1_RemoveHelperFrom_"+tc.fn, func(t *testing.T) {
+			mut := maps.Clone(base)
+			mut[tc.file] = mustMutate(t, mut[tc.file], "\tgcFinishMarkAndSweepHooks()\n", "")
+			assertRejects(t, mut, tc.file+":"+tc.fn, "gcFinishMarkAndSweepHooks")
+		})
+	}
+
+	t.Run("Mutant2_MoveMProfSweepAfterStartSweep", func(t *testing.T) {
+		mut := maps.Clone(base)
+		s := mustMutate(t, mut["gc_sweep.go"], "\tgcMProfSweep()\n", "")
+		s = mustMutate(t, s, "\trtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)\n\tgcStartSweepSTW()\n",
+			"\trtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)\n\tgcStartSweepSTW()\n\tgcMProfSweep()\n")
+		mut["gc_sweep.go"] = s
+		assertRejects(t, mut, "gcFinishMarkAndSweepHooks must execute exact steps", "must not duplicate raw mark-termination call gcMProfSweep")
+	})
+
+	t.Run("Mutant3_MoveSweepStartBeforeHooks", func(t *testing.T) {
+		mut := maps.Clone(base)
+		mut["gc_mark_concurrent.go"] = mustMutate(t, mut["gc_mark_concurrent.go"],
+			"\tgcFinishMarkAndSweepHooks()\n\tsweepStart := osNanotime()\n",
+			"\tsweepStart := osNanotime()\n\tgcFinishMarkAndSweepHooks()\n")
+		assertRejects(t, mut, "gc_mark_concurrent.go:gcFinishConcurrentMarkSTW", "sweepStart := osNanotime()")
+	})
 }
 
 func extractMProfIRFunc(ir, sym string) (string, bool) {

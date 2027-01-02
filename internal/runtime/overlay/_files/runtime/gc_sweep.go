@@ -521,18 +521,27 @@ func rtGCEndMarkAndSweep() {
 	gcSweepAllRemaining()
 }
 
+// gcFinishMarkAndSweepHooks drains residual mark work and runs the ordered
+// post-mark cleanup hooks inside STW right before entering sweep.
+//
 //go:nosplit
 //go:nowritebarrierrec
-func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
-	if rtAtomicLoad32(&gcInProgress) == 0 || rtAtomicLoad32(&gcPhase) != gcPhaseMark {
-		return
-	}
+func gcFinishMarkAndSweepHooks() {
 	gcDrainMarkStack()
 	weakSweepClear()
 	gcProcessFinalizers()
 	gcSynctestSweep()
 	gcStackObjReset()
 	gcMProfSweep()
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
+	if rtAtomicLoad32(&gcInProgress) == 0 || rtAtomicLoad32(&gcPhase) != gcPhaseMark {
+		return
+	}
+	gcFinishMarkAndSweepHooks()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	gcStartSweepSTW()
 	extraMarks := gcMarkDetachExtraChunks()

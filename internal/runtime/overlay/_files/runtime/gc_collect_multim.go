@@ -184,12 +184,7 @@ func gcCollectMultiM(fromExplicit bool) {
 	}
 	gcMarkReset()
 	gcScanAllRoots()
-	gcDrainMarkStack()
-	weakSweepClear()
-	gcProcessFinalizers()
-	gcSynctestSweep()
-	gcStackObjReset()
-	gcMProfSweep()
+	gcFinishMarkAndSweepHooks()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	gcStartSweepSTW()
 	extraMarks := gcMarkDetachExtraChunks()
