@@ -22,6 +22,7 @@ type saveBufEdgeKey struct {
 type saveBufDeadPlan struct {
 	killBeforePos       map[ssa.BlockID]map[int][]int // origB -> inst pos -> frame slotIdxs
 	killAfterKeepAlive  map[ssa.BlockID]map[int][]int // origB -> KeepAlive pos -> frame slotIdxs
+	killAfterSite       map[int][]int                 // siteIdx -> frame slotIdxs killed right after site remat/sync
 	killBeforeTerm      map[ssa.BlockID][]int         // origB -> frame slotIdxs cleared before terminator
 	singlePredKills     map[ssa.BlockID][]int         // origB (1 unique reachable pred) -> cleared at seg0 entry
 	killOnEdge          map[ssa.BlockID][][]int       // origB -> succIdx -> frame slotIdxs (critical edges only)
@@ -41,6 +42,13 @@ func (d *saveBufDeadPlan) afterKeepAliveKills(origB ssa.BlockID, pos int) []int 
 		return nil
 	}
 	return d.killAfterKeepAlive[origB][pos]
+}
+
+func (d *saveBufDeadPlan) afterSiteKills(siteIdx int) []int {
+	if d == nil || d.killAfterSite == nil {
+		return nil
+	}
+	return d.killAfterSite[siteIdx]
 }
 
 func (d *saveBufDeadPlan) beforeTermKills(origB ssa.BlockID) []int {
@@ -74,6 +82,25 @@ func (d *saveBufDeadPlan) hasEdgeKillFrom(origB ssa.BlockID) bool {
 
 func (d *saveBufDeadPlan) hasIncomingEdgeKillAt(origB ssa.BlockID) bool {
 	return d != nil && d.hasIncomingEdgeKill[origB]
+}
+
+// buildSitePosMap indexes suspend sites by (block, callPos) so both
+// saveBuf interference coloring and dead-slot clearing treat site.LiveAcross
+// (including bases kept live solely for post-resume rematerialization) as
+// live across the suspend call.
+func buildSitePosMap(p *funcPlan) map[ssa.BlockID]map[int]int {
+	if p == nil || len(p.sites) == 0 {
+		return nil
+	}
+	m := make(map[ssa.BlockID]map[int]int, len(p.sites))
+	for si := range p.sites {
+		s := &p.sites[si]
+		if m[s.block] == nil {
+			m[s.block] = make(map[int]int)
+		}
+		m[s.block][s.callPos] = si
+	}
+	return m
 }
 
 func isKeepAliveOp(pkg *goir.Package, v goir.Value) bool {
@@ -173,6 +200,7 @@ func buildSaveBufDeadPlan(pkg *goir.Package, fn goir.Func, p *funcPlan) *saveBuf
 		return slotToClearIdx[si]
 	}
 
+	siteAtPos := buildSitePosMap(p)
 	rpo := p.dt.RPO()
 	nBlocks := fn.NumBlocks()
 	slotLiveIn := make([]bitvec.BitVec, nBlocks)
@@ -189,6 +217,7 @@ func buildSaveBufDeadPlan(pkg *goir.Package, fn goir.Func, p *funcPlan) *saveBuf
 		d := bitvec.New(int32(nClear))
 		pd := bitvec.New(int32(nClear))
 		ob := fn.Block(bid)
+		blkSites := siteAtPos[bid]
 		for pos := range ob.NumValues() {
 			vid := ob.ValueID(pos)
 			v := fn.Value(vid)
@@ -212,6 +241,15 @@ func buildSaveBufDeadPlan(pkg *goir.Package, fn goir.Func, p *funcPlan) *saveBuf
 			for ai := range v.NumArgs() {
 				if ci := clearIdxOfVal(v.ArgID(ai)); ci >= 0 && !d.Get(int32(ci)) {
 					u.Set(int32(ci))
+				}
+			}
+			if blkSites != nil {
+				if si, isSite := blkSites[pos]; isSite {
+					for _, lv := range fl.Sites[si].LiveAcross {
+						if ci := clearIdxOfVal(lv); ci >= 0 && !d.Get(int32(ci)) {
+							u.Set(int32(ci))
+						}
+					}
 				}
 			}
 			if ci := clearIdxOfVal(vid); ci >= 0 {
@@ -274,7 +312,8 @@ func buildSaveBufDeadPlan(pkg *goir.Package, fn goir.Func, p *funcPlan) *saveBuf
 		ob := fn.Block(bid)
 		curLive.Copy(slotLiveOut[bid])
 		curNeed.Clear()
-		if ob.Kind() != goir.BlockRet && ob.Kind() != goir.BlockExit && ob.Kind() != goir.BlockUnreachable {
+		isTerminal := ob.Kind() == goir.BlockRet || ob.Kind() == goir.BlockExit || ob.Kind() == goir.BlockUnreachable
+		if !isTerminal {
 			for si := range ob.NumSuccs() {
 				succ := ob.Succ(si)
 				if int(succ) >= nBlocks || !p.reachable[succ] {
@@ -295,29 +334,30 @@ func buildSaveBufDeadPlan(pkg *goir.Package, fn goir.Func, p *funcPlan) *saveBuf
 		// or on live->dead outgoing edges, not inside this block before term.
 		curNeed.AndNot(curNeed, curLive)
 
-		if ob.Kind() != goir.BlockRet && ob.Kind() != goir.BlockExit && ob.Kind() != goir.BlockUnreachable {
-			seenStamp++
-			for ci := range ob.NumControls() {
-				k := clearIdxOfVal(ob.Control(ci))
-				if k < 0 || seenArg[k] == seenStamp {
-					continue
-				}
-				seenArg[k] = seenStamp
-				if !curLive.Get(int32(k)) {
-					curLive.Set(int32(k))
-					if curNeed.Get(int32(k)) {
-						if record {
-							if plan.killBeforeTerm == nil {
-								plan.killBeforeTerm = make(map[ssa.BlockID][]int)
-							}
-							plan.killBeforeTerm[bid] = append(plan.killBeforeTerm[bid], clearSlots[k])
+		// Terminator controls (including BlockRet return values and BlockExit
+		// payloads!) are ALWAYS live uses before the terminator.
+		seenStamp++
+		for ci := range ob.NumControls() {
+			k := clearIdxOfVal(ob.Control(ci))
+			if k < 0 || seenArg[k] == seenStamp {
+				continue
+			}
+			seenArg[k] = seenStamp
+			if !curLive.Get(int32(k)) {
+				curLive.Set(int32(k))
+				if !isTerminal && curNeed.Get(int32(k)) {
+					if record {
+						if plan.killBeforeTerm == nil {
+							plan.killBeforeTerm = make(map[ssa.BlockID][]int)
 						}
-						curNeed.Unset(int32(k))
+						plan.killBeforeTerm[bid] = append(plan.killBeforeTerm[bid], clearSlots[k])
 					}
+					curNeed.Unset(int32(k))
 				}
 			}
 		}
 
+		blkSites := siteAtPos[bid]
 		for pos := ob.NumValues() - 1; pos >= 0; pos-- {
 			vid := ob.ValueID(pos)
 			v := fn.Value(vid)
@@ -331,6 +371,33 @@ func buildSaveBufDeadPlan(pkg *goir.Package, fn goir.Func, p *funcPlan) *saveBuf
 			if k := clearIdxOfVal(vid); k >= 0 {
 				curLive.Unset(int32(k))
 				curNeed.Unset(int32(k))
+			}
+			// Values in site.LiveAcross (including bases kept live solely for
+			// post-resume rematerialization in emitChildDone) are live ACROSS
+			// the suspend call at pos and must never be cleared before pos.
+			if blkSites != nil {
+				if si, isSite := blkSites[pos]; isSite {
+					seenStamp++
+					for _, lv := range fl.Sites[si].LiveAcross {
+						k := clearIdxOfVal(lv)
+						if k < 0 || seenArg[k] == seenStamp {
+							continue
+						}
+						seenArg[k] = seenStamp
+						if !curLive.Get(int32(k)) {
+							curLive.Set(int32(k))
+							if curNeed.Get(int32(k)) {
+								if record {
+									if plan.killAfterSite == nil {
+										plan.killAfterSite = make(map[int][]int)
+									}
+									plan.killAfterSite[si] = append(plan.killAfterSite[si], clearSlots[k])
+								}
+								curNeed.Unset(int32(k))
+							}
+						}
+					}
+				}
 			}
 			if goirMaySafepoint(pkg, fn, ob, pos, v) {
 				for k := range nClear {
@@ -466,8 +533,8 @@ func buildSaveBufDeadPlan(pkg *goir.Package, fn goir.Func, p *funcPlan) *saveBuf
 	}
 
 	if len(plan.killBeforePos) == 0 && len(plan.killAfterKeepAlive) == 0 &&
-		len(plan.killBeforeTerm) == 0 && len(plan.singlePredKills) == 0 &&
-		len(plan.killOnEdge) == 0 {
+		len(plan.killAfterSite) == 0 && len(plan.killBeforeTerm) == 0 &&
+		len(plan.singlePredKills) == 0 && len(plan.killOnEdge) == 0 {
 		return nil
 	}
 	return plan
@@ -515,4 +582,47 @@ func (sb *saveBufState) edgeMem(targetNID, slot int) (ssa.ValueID, bool) {
 	}
 	v, ok := sb.edgeMemOverride[saveBufEdgeKey{targetNID: targetNID, slot: slot}]
 	return v, ok
+}
+
+// isSaveBufOrigPhi reports whether original OpPhi vid either produces a
+// saveBuf-backed value or consumes at least one saveBuf-backed argument.
+func isSaveBufOrigPhi(fn goir.Func, plan *funcPlan, vid ssa.ValueID) bool {
+	if !isSpillTrackedValue(fn, vid, plan.uncondRemat) {
+		return false
+	}
+	if plan.isSaveBufVal(vid) {
+		return true
+	}
+	v := fn.Value(vid)
+	for ai := range v.NumArgs() {
+		if plan.isSaveBufVal(v.ArgID(ai)) {
+			return true
+		}
+	}
+	return false
+}
+
+// visitSaveBufSuccPhiArgs invokes fnArg for every incoming argument of a
+// saveBuf-managed original OpPhi across all outgoing edges of node n.
+func visitSaveBufSuccPhiArgs(fn goir.Func, plan *funcPlan, nodes []*resumeNode, n *resumeNode, fnArg func(ssa.ValueID) error) error {
+	for _, edge := range n.succs {
+		tn := nodes[edge.to]
+		if tn.kind != rnSeg || tn.segIdx != 0 || edge.origPredIdx < 0 {
+			continue
+		}
+		tb := fn.Block(tn.origB)
+		for pos := range tb.NumValues() {
+			pvid := tb.ValueID(pos)
+			pv := fn.Value(pvid)
+			if pv.Op() != goir.OpPhi {
+				break
+			}
+			if edge.origPredIdx < pv.NumArgs() && isSaveBufOrigPhi(fn, plan, pvid) {
+				if err := fnArg(pv.ArgID(edge.origPredIdx)); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
 }

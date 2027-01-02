@@ -166,3 +166,172 @@ func TestSaveBufClearsDeadPtrSlotsBeforeGC(t *testing.T) {
 		}
 	}
 }
+
+// TestSaveBufRetainsBlockRetAndRematBase verifies two critical soundness
+// invariants of saveBuf.ptrBuf dead-slot clearing:
+//  1. A saveBuf pointer returned via BlockRet after a trailing call (e.g.
+//     rows.initContextClose(); return rows) MUST stay live in $sbPtr$frame
+//     across the trailing call so BlockRet never loads nil.
+//  2. A base pointer whose last direct use is OpFieldAddr(base, 0) where the
+//     derived field pointer is rematerialized across a suspend site MUST NOT
+//     be cleared in $sbPtr$frame before the suspend site, and IS cleared once
+//     the site completes before a subsequent runtime.GC().
+func TestSaveBufRetainsBlockRetAndRematBase(t *testing.T) {
+	pkg := goir.NewPackage("example.com/sbsound", 8, 8)
+	i64T := pkg.AddBasicType(goir.TypeInt64)
+	pairT := pkg.AddStructType("example.com/sbsound.Pair", []goir.FieldDesc{
+		{Name: "a", TypeID: i64T},
+		{Name: "b", TypeID: i64T},
+	})
+	ptrPair := pkg.AddPointerType(pairT)
+	ptrI64 := pkg.AddPointerType(i64T)
+
+	sigVoid := pkg.AddFuncType(nil, nil, directive.CallConvGo, false)
+	sigUsePair := pkg.AddFuncType([]goir.TypeID{ptrPair}, nil, directive.CallConvGo, false)
+	sigUseI64Ptr := pkg.AddFuncType([]goir.TypeID{ptrI64}, nil, directive.CallConvGo, false)
+
+	yieldSym := pkg.AddSymbol("example.com/sbsound.yield")
+	gcSym := pkg.AddSymbol("runtime.GC")
+	initCloseSym := pkg.AddSymbol("example.com/sbsound.initClose")
+	useFieldSym := pkg.AddSymbol("example.com/sbsound.useField")
+	pkg.AddFunc(pkg.NewFuncBuilder("example.com/sbsound.yield", sigVoid))
+	pkg.AddFunc(pkg.NewFuncBuilder("runtime.GC", sigVoid))
+	pkg.AddFunc(pkg.NewFuncBuilder("example.com/sbsound.initClose", sigUsePair))
+	pkg.AddFunc(pkg.NewFuncBuilder("example.com/sbsound.useField", sigUseI64Ptr))
+
+	// param 0: retRows (*Pair, passed to initClose then returned via BlockRet)
+	// param 1: rematBase (*Pair, last direct use is FieldAddr(&rematBase.b) before yield,
+	//          rematerialized across yield, used by useField, then dead before runtime.GC)
+	// params 2..23: filler i64 values live across 4 yields to force saveBuf.
+	params := []goir.TypeID{ptrPair, ptrPair}
+	for range 26 {
+		params = append(params, i64T)
+	}
+	sigFn := pkg.AddFuncType(params, []goir.TypeID{ptrPair}, directive.CallConvGo, false)
+	fb := pkg.NewFuncBuilder("example.com/sbsound.QueryAndRemat", sigFn)
+	b0 := fb.NewBlock()
+
+	retRows := fb.Param(0)
+	rematBase := fb.Param(1)
+	fillers := make([]ssa.ValueID, 26)
+	for i := range fillers {
+		fillers[i] = fb.Param(2 + i)
+	}
+
+	m := fb.InitMem()
+	// Derive two field pointers from rematBase before the yields so
+	// pruneCondRemat consolidates them onto rematBase in site.LiveAcross and
+	// puts both FieldAddrs in site.rematValues (no direct use of rematBase after!).
+	fa := b0.AddOp(goir.OpFieldAddr, ptrI64, ssa.NoValue, 0, 0, 0, rematBase).ID()
+	fbField := b0.AddOp(goir.OpFieldAddr, ptrI64, ssa.NoValue, 1, 0, 0, rematBase).ID()
+
+	for step := range 4 {
+		for i := range fillers {
+			c := b0.AddConstInt(i64T, int64(step*10+i+1))
+			fillers[i] = b0.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, fillers[i], c.ID()).ID()
+		}
+		_, mNext := b0.AddCall(m, yieldSym, nil)
+		m = mNext.ID()
+	}
+	// Use both rematerialized field pointers after all yields, then run GC.
+	_, mU1 := b0.AddCall(m, useFieldSym, nil, fa)
+	_, mU2 := b0.AddCall(mU1.ID(), useFieldSym, nil, fbField)
+	_, mGC := b0.AddCall(mU2.ID(), gcSym, nil)
+	// Final call takes retRows right before BlockRet returns retRows.
+	sum := fillers[0]
+	for i := 1; i < len(fillers); i++ {
+		sum = b0.AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, sum, fillers[i]).ID()
+	}
+	rField := b0.AddOp(goir.OpFieldAddr, ptrI64, ssa.NoValue, 0, 0, 0, retRows).ID()
+	_, mSt := b0.AddMemOp(goir.OpStore, mGC.ID(), 0, 0, 0, nil, rField, sum)
+	_, mInit := b0.AddCall(mSt.ID(), initCloseSym, nil, retRows)
+	_ = mInit
+	b0.Set(goir.Ret(retRows))
+	pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	facts := makeFacts("example.com/sbsound",
+		goir.FuncSummary{Sym: "example.com/sbsound.yield", LocalSuspend: true},
+		goir.FuncSummary{Sym: "example.com/sbsound.QueryAndRemat", LocalSuspend: true},
+	)
+	out, err := coro.Lower(pkg, facts, coro.Options{
+		Mode:         coro.ModeStackless,
+		OptimizeSize: true,
+	})
+	if err != nil {
+		t.Fatalf("coro.Lower: %v", err)
+	}
+	fn := out.Func("example.com/sbsound.QueryAndRemat")
+	if !fn.Valid() {
+		t.Fatalf("missing QueryAndRemat")
+	}
+	var ptrBufAlloc ssa.ValueID
+	var retRowsField int64 = -1
+	var rematBaseField int64 = -1
+	for bi := range fn.NumBlocks() {
+		b := fn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpSelectN && v.Type().Kind() == goir.TypePointer &&
+				strings.HasSuffix(v.Type().Elem().Name(), "$sbPtr$frame") {
+				ptrBufAlloc = v.ID()
+			}
+		}
+	}
+	if ptrBufAlloc == ssa.NoValue {
+		t.Fatalf("expected $sbPtr$frame saveBuf alloc in QueryAndRemat:\n%s", fn.String())
+	}
+	// Identify which $sbPtr$frame field stores Param(0) (retRows) vs Param(1) (rematBase).
+	for bi := range fn.NumBlocks() {
+		b := fn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpStore && v.NumArgs() >= 2 &&
+				v.Arg(0).Op() == goir.OpFieldAddr && v.Arg(0).ArgID(0) == ptrBufAlloc &&
+				v.Arg(1).Op() == goir.OpParam {
+				switch v.Arg(1).AuxInt() {
+				case 0:
+					retRowsField = v.Arg(0).AuxInt()
+				case 1:
+					rematBaseField = v.Arg(0).AuxInt()
+				}
+			}
+		}
+	}
+	if retRowsField < 0 || rematBaseField < 0 || retRowsField == rematBaseField {
+		t.Fatalf("could not identify distinct retRows/rematBase fields in $sbPtr$frame: ret=%d remat=%d\n%s",
+			retRowsField, rematBaseField, fn.String())
+	}
+
+	// 1. retRowsField MUST NEVER be zeroed (it is returned by BlockRet after initClose).
+	// 2. rematBaseField MUST NOT be zeroed before the yields (entry segment), and
+	//    MUST be cleared after the final yield before runtime.GC (sync + childDone).
+	rematNilStores := 0
+	for bi := range fn.NumBlocks() {
+		b := fn.Block(ssa.BlockID(bi))
+		sawYieldInBlk := false
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op() == goir.OpCall && out.Symbol(v.AuxSym()) == "example.com/sbsound.yield" {
+				sawYieldInBlk = true
+			}
+			if v.Op() == goir.OpStore && v.NumArgs() >= 2 &&
+				v.Arg(0).Op() == goir.OpFieldAddr && v.Arg(0).ArgID(0) == ptrBufAlloc &&
+				v.Arg(1).Op() == goir.OpConstNil {
+				fIdx := v.Arg(0).AuxInt()
+				if fIdx == retRowsField {
+					t.Fatalf("retRows field %d in $sbPtr$frame was prematurely zeroed before BlockRet:\n%s", fIdx, fn.String())
+				}
+				if fIdx == rematBaseField {
+					if sawYieldInBlk {
+						t.Fatalf("rematBase field %d was cleared inside yield block before suspend check:\n%s", fIdx, fn.String())
+					}
+					rematNilStores++
+				}
+			}
+		}
+	}
+	if rematNilStores == 0 {
+		t.Fatalf("expected rematBase field %d to be cleared after final yield before runtime.GC:\n%s", rematBaseField, fn.String())
+	}
+}

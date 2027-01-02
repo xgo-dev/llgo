@@ -161,6 +161,11 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 		m = mNext
 		e.bindLocal(nid, rv, newID)
 	}
+	if e.saveBuf != nil {
+		if kills := e.plan.saveBufDead.afterSiteKills(si); len(kills) > 0 {
+			m = e.saveBuf.emitZeroSlots(e.fb, blk, m, kills)
+		}
+	}
 
 	e.absGoIR[e.ssa.memOut[nid]] = m
 	e.nodeVisited[nid] = true
@@ -368,8 +373,12 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 
 		bResusp := e.fb.AddBlock()
 		contEdge := n.succs[0]
+		var afterSiteKills []int
+		if e.saveBuf != nil {
+			afterSiteKills = e.plan.saveBufDead.afterSiteKills(n.endSiteIdx)
+		}
 
-		if len(endSiteSyncVals) > 0 {
+		if len(endSiteSyncVals) > 0 || len(afterSiteKills) > 0 {
 			bSyncStore := e.fb.AddBlock()
 			e.fb.SetBlock(blk, goir.If(isSusp, bResusp, bSyncStore))
 			mSync := curMem
@@ -377,6 +386,9 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 				if val, ok := endSiteSyncVals[rp]; ok {
 					mSync = e.saveBuf.emitStoreVal(e.fb, bSyncStore, mSync, rp, val)
 				}
+			}
+			if len(afterSiteKills) > 0 {
+				mSync = e.saveBuf.emitZeroSlots(e.fb, bSyncStore, mSync, afterSiteKills)
 			}
 			e.absGoIR[e.ssa.memOut[nid]] = mSync
 			e.nodeVisited[nid] = true

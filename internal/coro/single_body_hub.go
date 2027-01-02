@@ -40,12 +40,14 @@ func (p *funcPlan) enableSaveBufLayout(pkg *goir.Package, fn goir.Func, opts Opt
 		liveIn[bid] = bitvec.New(int32(nSpill))
 		liveOut[bid] = bitvec.New(int32(nSpill))
 	}
+	siteAtPos := buildSitePosMap(p)
 	useBlk := make([]bitvec.BitVec, nBlocks)
 	defBlk := make([]bitvec.BitVec, nBlocks)
 	for _, bid := range rpo {
 		u := bitvec.New(int32(nSpill))
 		d := bitvec.New(int32(nSpill))
 		b := fn.Block(bid)
+		blkSites := siteAtPos[bid]
 		for pos := range b.NumValues() {
 			vid := b.ValueID(pos)
 			v := fn.Value(vid)
@@ -58,6 +60,15 @@ func (p *funcPlan) enableSaveBufLayout(pkg *goir.Package, fn goir.Func, opts Opt
 			for ai := range v.NumArgs() {
 				if idx, ok := valToIdx[v.ArgID(ai)]; ok && !d.Get(int32(idx)) {
 					u.Set(int32(idx))
+				}
+			}
+			if blkSites != nil {
+				if si, isSite := blkSites[pos]; isSite {
+					for _, lv := range fl.Sites[si].LiveAcross {
+						if idx, ok := valToIdx[lv]; ok && !d.Get(int32(idx)) {
+							u.Set(int32(idx))
+						}
+					}
 				}
 			}
 			if idx, ok := valToIdx[vid]; ok {
@@ -157,6 +168,7 @@ func (p *funcPlan) enableSaveBufLayout(pkg *goir.Package, fn goir.Func, opts Opt
 	curLive := bitvec.New(int32(nSpill))
 	for _, bid := range rpo {
 		b := fn.Block(bid)
+		blkSites := siteAtPos[bid]
 		curLive.Copy(liveOut[bid])
 		for ci := range b.NumControls() {
 			if idx, ok := valToIdx[b.Control(ci)]; ok {
@@ -178,6 +190,15 @@ func (p *funcPlan) enableSaveBufLayout(pkg *goir.Package, fn goir.Func, opts Opt
 					addInterf(idx, int(other))
 				}
 				curLive.Unset(int32(idx))
+			}
+			if blkSites != nil {
+				if si, isSite := blkSites[pos]; isSite {
+					for _, lv := range fl.Sites[si].LiveAcross {
+						if idx, ok := valToIdx[lv]; ok {
+							curLive.Set(int32(idx))
+						}
+					}
+				}
 			}
 			for ai := range v.NumArgs() {
 				if idx, ok := valToIdx[v.ArgID(ai)]; ok {
@@ -439,49 +460,6 @@ func newSaveBufState(
 		}
 	}
 	return sb, curMem
-}
-
-// isSaveBufOrigPhi reports whether original OpPhi vid either produces a
-// saveBuf-backed value or consumes at least one saveBuf-backed argument.
-func isSaveBufOrigPhi(fn goir.Func, plan *funcPlan, vid ssa.ValueID) bool {
-	if !isSpillTrackedValue(fn, vid, plan.uncondRemat) {
-		return false
-	}
-	if plan.isSaveBufVal(vid) {
-		return true
-	}
-	v := fn.Value(vid)
-	for ai := range v.NumArgs() {
-		if plan.isSaveBufVal(v.ArgID(ai)) {
-			return true
-		}
-	}
-	return false
-}
-
-// visitSaveBufSuccPhiArgs invokes fnArg for every incoming argument of a
-// saveBuf-managed original OpPhi across all outgoing edges of node n.
-func visitSaveBufSuccPhiArgs(fn goir.Func, plan *funcPlan, nodes []*resumeNode, n *resumeNode, fnArg func(ssa.ValueID) error) error {
-	for _, edge := range n.succs {
-		tn := nodes[edge.to]
-		if tn.kind != rnSeg || tn.segIdx != 0 || edge.origPredIdx < 0 {
-			continue
-		}
-		tb := fn.Block(tn.origB)
-		for pos := range tb.NumValues() {
-			pvid := tb.ValueID(pos)
-			pv := fn.Value(pvid)
-			if pv.Op() != goir.OpPhi {
-				break
-			}
-			if edge.origPredIdx < pv.NumArgs() && isSaveBufOrigPhi(fn, plan, pvid) {
-				if err := fnArg(pv.ArgID(edge.origPredIdx)); err != nil {
-					return err
-				}
-			}
-		}
-	}
-	return nil
 }
 
 func (sb *saveBufState) bufFieldPtr(fb *goir.FuncBuilder, blk ssa.BlockID, slotIdx int) ssa.ValueID {
