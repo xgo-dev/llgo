@@ -68,8 +68,34 @@ func hasEmbeddedStructFieldForRecv(t gotypes.Type) bool {
 // reflectdata can lazily synthesize LinkOnceODR forwarding wrappers only when
 // the struct is reflect-visible, avoiding eager wrapper explosion across large
 // importing packages.
+const maxPromotedFixpointIters = 16
+
+func (b *pkgBuilder) finalizePromotedMethods() error {
+	namedDone := 0
+	anonDone := 0
+	var seenAnon map[string]bool
+	for range maxPromotedFixpointIters {
+		prevInst := len(b.instQueue)
+		prevBoxed := len(b.boxedTargets)
+		prevNamed := len(b.types.loweredNamed)
+		prevAnon := len(b.loweredEmbedAnon)
+		b.synthesizeBoxedPromotedMethods()
+		namedDone, anonDone, seenAnon = b.declareEmbeddedStructPromotedTargets(namedDone, anonDone, seenAnon)
+		if err := b.drainInstQueue(prevInst); err != nil {
+			return err
+		}
+		b.types.drainPending()
+		if len(b.instQueue) == prevInst &&
+			len(b.boxedTargets) == prevBoxed &&
+			len(b.types.loweredNamed) == prevNamed &&
+			len(b.loweredEmbedAnon) == prevAnon {
+			return nil
+		}
+	}
+	return nil
+}
+
 func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
-	defer b.declareEmbeddedStructPromotedTargets()
 	if len(b.boxedTargets) == 0 {
 		return
 	}
@@ -130,7 +156,7 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 		for i := range mset.Len() {
 			sel := mset.At(i)
 			fn, ok := sel.Obj().(*gotypes.Func)
-			if !ok || fn == nil {
+			if !ok || fn == nil || containsUninstantiatedTypeParam(fn.Type(), nil) {
 				continue
 			}
 			if b.isNoInterfaceFunc(fn) {
@@ -174,7 +200,7 @@ func (b *pkgBuilder) synthesizeBoxedPromotedMethods() {
 			for i := range mset.Len() {
 				sel := mset.At(i)
 				fn, ok := sel.Obj().(*gotypes.Func)
-				if !ok || fn == nil || b.isNoInterfaceFunc(fn) {
+				if !ok || fn == nil || b.isNoInterfaceFunc(fn) || containsUninstantiatedTypeParam(fn.Type(), nil) {
 					continue
 				}
 				if len(sel.Index()) <= 1 {
@@ -264,7 +290,7 @@ func (b *pkgBuilder) ensurePromotedMethodTarget(fn *gotypes.Func) {
 		return
 	}
 	fnSig, ok := fn.Type().(*gotypes.Signature)
-	if !ok || fnSig == nil || fnSig.Recv() == nil {
+	if !ok || fnSig == nil || fnSig.Recv() == nil || fnSig.TypeParams().Len() > 0 {
 		return
 	}
 	recvT := gotypes.Unalias(fnSig.Recv().Type())
@@ -287,66 +313,94 @@ func (b *pkgBuilder) ensurePromotedMethodTarget(fn *gotypes.Func) {
 	b.ensureExternalPromotedMethodDecl(fn)
 }
 
-// declareEmbeddedStructPromotedTargets emits bodyless external declarations for
-// promoted concrete methods of package-declared named structs already lowered
-// into b.pkg, without materializing eager wrapper bodies during IR build. When
-// reflect is linked and the struct is reflect-visible, reflectdata populates
-// complete authoritative UncommonType method tables (and lazy LinkOnceODR
-// wrappers when callable) in the declaring package.
-func (b *pkgBuilder) declareEmbeddedStructPromotedTargets() {
-	if b.rawPkg == nil || b.rawPkg.Scope() == nil || b.pkg.PkgPath() == "runtime" {
+func (b *pkgBuilder) recordLoweredAnonStruct(st *gotypes.Struct) {
+	if st == nil || !hasEmbeddedStructField(st) || containsUninstantiatedTypeParam(st, nil) {
 		return
 	}
-	scope := b.rawPkg.Scope()
-	for _, name := range scope.Names() {
-		tn, ok := scope.Lookup(name).(*gotypes.TypeName)
-		if !ok || tn == nil || tn.IsAlias() {
+	b.loweredEmbedAnon = append(b.loweredEmbedAnon, st)
+}
+
+func (b *pkgBuilder) declareStructPromotedTargets(t gotypes.Type) {
+	ptrT := gotypes.NewPointer(t)
+	_, isAnonStruct := t.(*gotypes.Struct)
+	for _, recvT := range []gotypes.Type{t, ptrT} {
+		mset := gotypes.NewMethodSet(recvT)
+		if mset == nil {
 			continue
 		}
-		named, ok := tn.Type().(*gotypes.Named)
-		if !ok || named == nil || named.TypeParams().Len() > 0 || !hasEmbeddedStructField(named) {
-			continue
+		if isAnonStruct && recvT == ptrT && mset.Len() > 0 {
+			// Ensure *struct{...} is present in b.pkg.types so reflectdata
+			// populates PtrToThis and pointer-receiver promoted methods even
+			// when only the value struct type is referenced statically.
+			if id, ok := b.types.anonInFlight[t]; ok {
+				b.types.ptrTo(id)
+			} else {
+				b.types.ptrTo(b.types.lower(t))
+			}
 		}
-		key := canonicalTypeName(named, b.localNamedScope)
-		if _, lowered := b.types.namedByKey[key]; !lowered {
-			continue
-		}
-		for _, recvT := range []gotypes.Type{named, gotypes.NewPointer(named)} {
-			mset := gotypes.NewMethodSet(recvT)
-			if mset == nil {
+		for i := range mset.Len() {
+			sel := mset.At(i)
+			if len(sel.Index()) <= 1 {
 				continue
 			}
-			for i := range mset.Len() {
-				sel := mset.At(i)
-				if len(sel.Index()) <= 1 {
-					continue
-				}
-				fn, ok := sel.Obj().(*gotypes.Func)
-				if !ok || fn == nil || b.isNoInterfaceFunc(fn) || containsUninstantiatedTypeParam(fn.Type(), nil) {
-					continue
-				}
-				b.ensureExternalPromotedMethodDecl(fn)
+			fn, ok := sel.Obj().(*gotypes.Func)
+			if !ok || fn == nil || b.isNoInterfaceFunc(fn) || containsUninstantiatedTypeParam(fn.Type(), nil) {
+				continue
 			}
-		}
-		if st, ok := named.Underlying().(*gotypes.Struct); ok && st != nil {
-			b.declareAmbiguousEmbeddedShadowTargets(st)
+			b.ensurePromotedMethodTarget(fn)
 		}
 	}
-	// For lowered foreign named structs with embedded fields, declare any
-	// direct method (value or pointer receiver) that overrides or shadows a
-	// method of an embedded field, so reflectdata never synthesizes a bogus
-	// promoted wrapper for it even when the foreign struct is not directly
-	// boxed in b.pkg. Non-overriding direct methods on unboxed foreign structs
-	// (such as reflect.Value) are skipped to avoid unrelated external decls.
-	for _, named := range b.types.loweredNamed {
-		if named == nil || named.NumMethods() == 0 || containsUninstantiatedTypeParam(named, nil) {
+	if st, ok := t.Underlying().(*gotypes.Struct); ok && st != nil {
+		b.declareAmbiguousEmbeddedShadowTargets(st)
+	}
+}
+
+// declareEmbeddedStructPromotedTargets emits promoted concrete method targets
+// (and ambiguous shadow declarations) for all lowered structs with embedded
+// fields that may emit RTTI in b.pkg: package-owned named structs, instantiated
+// generic named structs, and anonymous structs (including type aliases to
+// anonymous structs). When reflect is linked and a struct is reflect-visible,
+// reflectdata populates complete UncommonType method tables consistently across
+// packages so LinkOnceODR descriptors never lose promoted methods or miss
+// cross-package ambiguity.
+func (b *pkgBuilder) declareEmbeddedStructPromotedTargets(namedStart, anonStart int, seenAnon map[string]bool) (int, int, map[string]bool) {
+	if b.rawPkg == nil || b.rawPkg.Scope() == nil || b.pkg.PkgPath() == "runtime" {
+		return namedStart, anonStart, seenAnon
+	}
+	// Snapshot newly lowered slices so parameter/result types lowered while
+	// declaring method targets are processed cleanly on the next fixed-point pass.
+	namedEnd := len(b.types.loweredNamed)
+	anonEnd := len(b.loweredEmbedAnon)
+	var namedSnap []*gotypes.Named
+	if namedStart < namedEnd {
+		namedSnap = slices.Clone(b.types.loweredNamed[namedStart:namedEnd])
+	}
+	var anonSnap []*gotypes.Struct
+	if anonStart < anonEnd {
+		anonSnap = slices.Clone(b.loweredEmbedAnon[anonStart:anonEnd])
+	}
+
+	for _, named := range namedSnap {
+		if named == nil || containsUninstantiatedTypeParam(named, nil) || !hasEmbeddedStructField(named) {
 			continue
 		}
-		if obj := named.Obj(); obj != nil && obj.Pkg() == b.rawPkg {
+		isLocal := named.Obj() != nil && named.Obj().Pkg() == b.rawPkg
+		isInstGeneric := named.TypeArgs().Len() > 0
+		if isLocal || isInstGeneric {
+			b.declareStructPromotedTargets(named)
+		}
+		// For lowered foreign or instantiated generic named structs with
+		// embedded fields, declare any direct method (value or pointer
+		// receiver) that overrides or shadows a method of an embedded field,
+		// so reflectdata never synthesizes a bogus promoted wrapper for it
+		// even when the struct is not directly boxed in b.pkg. Non-overriding
+		// direct methods on unboxed structs (such as reflect.Value or
+		// atomic.Pointer[T] embedding noCopy) are skipped.
+		if (isLocal && !isInstGeneric) || named.NumMethods() == 0 {
 			continue
 		}
 		st, ok := named.Underlying().(*gotypes.Struct)
-		if !ok || st == nil || !hasEmbeddedStructField(named) {
+		if !ok || st == nil {
 			continue
 		}
 		embKeys := collectEmbeddedMethodKeys(st)
@@ -359,10 +413,30 @@ func (b *pkgBuilder) declareEmbeddedStructPromotedTargets() {
 				continue
 			}
 			if embKeys[promotedMethodKey(fn)] {
-				b.ensureExternalPromotedMethodDecl(fn)
+				if isInstGeneric {
+					b.ensurePromotedMethodTarget(fn)
+				} else {
+					b.ensureExternalPromotedMethodDecl(fn)
+				}
 			}
 		}
 	}
+
+	for _, st := range anonSnap {
+		if st == nil || containsUninstantiatedTypeParam(st, nil) {
+			continue
+		}
+		key := canonicalTypeName(st, b.localNamedScope)
+		if seenAnon == nil {
+			seenAnon = make(map[string]bool, len(anonSnap))
+		}
+		if seenAnon[key] {
+			continue
+		}
+		seenAnon[key] = true
+		b.declareStructPromotedTargets(st)
+	}
+	return namedEnd, anonEnd, seenAnon
 }
 
 type promotedMKey struct {
@@ -417,7 +491,7 @@ func collectEmbeddedMethodKeys(st *gotypes.Struct) map[promotedMKey]bool {
 		}
 		for mi := range mset.Len() {
 			fn, ok := mset.At(mi).Obj().(*gotypes.Func)
-			if !ok || fn == nil {
+			if !ok || fn == nil || containsUninstantiatedTypeParam(fn.Type(), nil) {
 				continue
 			}
 			if keys == nil {
@@ -603,7 +677,7 @@ func (b *pkgBuilder) ensureExternalPromotedMethodDecl(fn *gotypes.Func) {
 		return
 	}
 	fnSig, ok := fn.Type().(*gotypes.Signature)
-	if !ok || fnSig == nil || fnSig.Recv() == nil {
+	if !ok || fnSig == nil || fnSig.Recv() == nil || fnSig.TypeParams().Len() > 0 {
 		return
 	}
 	if _, isIface := gotypes.Unalias(fnSig.Recv().Type()).Underlying().(*gotypes.Interface); isIface {
