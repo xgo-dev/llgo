@@ -916,10 +916,7 @@ void *llgo_osal_task_stack_alloc(unsigned long size) {
      * while the flash cache can be off (NVS/OTA writes), and the OSAL
      * context-switch path touches the stack without going through the
      * cache. */
-    void *p = osal_arena_malloc_sram((size_t)size);
-    extern int ets_printf(const char *, ...);
-    ets_printf("[ARN] stack req=%u p=%p\n", (unsigned)size, p);
-    return p;
+    return osal_arena_malloc_sram((size_t)size);
 }
 
 /* Backing storage for the synthetic task TCB we hand to Bluedroid. The
