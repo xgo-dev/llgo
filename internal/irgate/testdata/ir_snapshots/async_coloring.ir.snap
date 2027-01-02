@@ -1399,57 +1399,33 @@ bb86:
   br label %bb33
 }
 
-define internal i32 @"main.AsyncReflectCall$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) personality ptr @__llgo_eh_personality {
+define internal i32 @"main.AsyncReflectCall$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = alloca [8 x i8], align 8
-  %v1 = load ptr, ptr %arg0, align 8
-  %v2 = getelementptr i8, ptr %arg1, i64 24
-  %v3 = load ptr, ptr %v2, align 8
-  store ptr %v3, ptr %v0, align 8
-  %v4 = getelementptr inbounds i8, ptr %arg0, i64 8
-  store ptr %arg1, ptr %v4, align 8
-  %v5 = notail call i64 @"main.AsyncReflectCall"(ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
-  %v6 = getelementptr i8, ptr %arg3, i64 60
-  %v7 = load i32, ptr %v6, align 4
-  %v8 = icmp ne i32 %v7, 0
-  %v9 = call i1 @"llvm.expect.i1"(i1 %v8, i1 false)
-  br i1 %v9, label %bb7, label %bb5
+  %v0 = getelementptr inbounds i8, ptr %arg0, i64 8
+  store ptr %arg1, ptr %v0, align 8
+  %v1 = notail call i64 @"main.AsyncReflectCall"(ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+  %v2 = getelementptr i8, ptr %arg3, i64 60
+  %v3 = load i32, ptr %v2, align 4
+  %v4 = icmp ne i32 %v3, 0
+  %v5 = call i1 @"llvm.expect.i1"(i1 %v4, i1 false)
+  br i1 %v5, label %bb6, label %bb5
 bb1:
   ret i32 1
 bb2:
-  %v10 = icmp ne ptr %arg2, null
-  br i1 %v10, label %bb3, label %bb4
+  %v6 = icmp ne ptr %arg2, null
+  br i1 %v6, label %bb3, label %bb4
 bb3:
-  store i64 %v5, ptr %arg2, align 8
+  store i64 %v1, ptr %arg2, align 8
   br label %bb4
 bb4:
   ret i32 0
 bb5:
-  %v11 = getelementptr inbounds i8, ptr %arg1, i64 0
-  %v12 = load ptr, ptr %v11, align 8
-  %v13 = icmp ne ptr %v12, null
-  br i1 %v13, label %bb1, label %bb2
+  %v7 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v8 = load ptr, ptr %v7, align 8
+  %v9 = icmp ne ptr %v8, null
+  br i1 %v9, label %bb1, label %bb2
 bb6:
-  %v14 = phi ptr [ %v15, %bb8 ], [ %v16, %bb9 ]
-  store ptr %v1, ptr %arg0, align 8
-  %v17 = load ptr, ptr %v0, align 8
-  store ptr null, ptr %v0, align 8
-  call void @"runtime.dstackUnwindIncluding"(ptr %v17, ptr swiftself nonnull dereferenceable(64) %arg3) noinline nounwind
-  call void @"runtime.ehSetUnwind"(ptr %v14, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret i32 2
-bb7:
-  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg3) cold noinline
-          to label %bb9 unwind label %bb8
-bb8:
-  %v18 = landingpad { ptr, i32 }
-          cleanup
-          catch ptr null
-  %v19 = extractvalue { ptr, i32 } %v18, 0
-  %v15 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v19, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
-  br label %bb6
-bb9:
-  %v16 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
-  br label %bb6
 }
 
 define hidden i64 @"main.PureReflectCall"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) personality ptr @__llgo_eh_personality {
@@ -2880,57 +2856,33 @@ bb99:
   br label %bb43
 }
 
-define internal i32 @"main.AsyncReflectMethodByName$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) personality ptr @__llgo_eh_personality {
+define internal i32 @"main.AsyncReflectMethodByName$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
 bb0:
-  %v0 = alloca [8 x i8], align 8
-  %v1 = load ptr, ptr %arg0, align 8
-  %v2 = getelementptr i8, ptr %arg1, i64 32
-  %v3 = load ptr, ptr %v2, align 8
-  store ptr %v3, ptr %v0, align 8
-  %v4 = getelementptr inbounds i8, ptr %arg0, i64 8
-  store ptr %arg1, ptr %v4, align 8
-  %v5 = notail call i64 @"main.AsyncReflectMethodByName"(ptr null, ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
-  %v6 = getelementptr i8, ptr %arg3, i64 60
-  %v7 = load i32, ptr %v6, align 4
-  %v8 = icmp ne i32 %v7, 0
-  %v9 = call i1 @"llvm.expect.i1"(i1 %v8, i1 false)
-  br i1 %v9, label %bb7, label %bb5
+  %v0 = getelementptr inbounds i8, ptr %arg0, i64 8
+  store ptr %arg1, ptr %v0, align 8
+  %v1 = notail call i64 @"main.AsyncReflectMethodByName"(ptr null, ptr null, i64 undef, ptr swiftself nonnull dereferenceable(64) %arg3) noinline
+  %v2 = getelementptr i8, ptr %arg3, i64 60
+  %v3 = load i32, ptr %v2, align 4
+  %v4 = icmp ne i32 %v3, 0
+  %v5 = call i1 @"llvm.expect.i1"(i1 %v4, i1 false)
+  br i1 %v5, label %bb6, label %bb5
 bb1:
   ret i32 1
 bb2:
-  %v10 = icmp ne ptr %arg2, null
-  br i1 %v10, label %bb3, label %bb4
+  %v6 = icmp ne ptr %arg2, null
+  br i1 %v6, label %bb3, label %bb4
 bb3:
-  store i64 %v5, ptr %arg2, align 8
+  store i64 %v1, ptr %arg2, align 8
   br label %bb4
 bb4:
   ret i32 0
 bb5:
-  %v11 = getelementptr inbounds i8, ptr %arg1, i64 0
-  %v12 = load ptr, ptr %v11, align 8
-  %v13 = icmp ne ptr %v12, null
-  br i1 %v13, label %bb1, label %bb2
+  %v7 = getelementptr inbounds i8, ptr %arg1, i64 0
+  %v8 = load ptr, ptr %v7, align 8
+  %v9 = icmp ne ptr %v8, null
+  br i1 %v9, label %bb1, label %bb2
 bb6:
-  %v14 = phi ptr [ %v15, %bb8 ], [ %v16, %bb9 ]
-  store ptr %v1, ptr %arg0, align 8
-  %v17 = load ptr, ptr %v0, align 8
-  store ptr null, ptr %v0, align 8
-  call void @"runtime.dstackUnwindIncluding"(ptr %v17, ptr swiftself nonnull dereferenceable(64) %arg3) noinline nounwind
-  call void @"runtime.ehSetUnwind"(ptr %v14, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
   ret i32 2
-bb7:
-  invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg3) cold noinline
-          to label %bb9 unwind label %bb8
-bb8:
-  %v18 = landingpad { ptr, i32 }
-          cleanup
-          catch ptr null
-  %v19 = extractvalue { ptr, i32 } %v18, 0
-  %v15 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v19, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
-  br label %bb6
-bb9:
-  %v16 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
-  br label %bb6
 }
 
 define hidden i64 @"main.PureReflectMethodByName"(ptr %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) personality ptr @__llgo_eh_personality {

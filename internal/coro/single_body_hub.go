@@ -417,8 +417,11 @@ func newSaveBufState(
 		return tid, allocRes[0].ID(), bulkOK, span, firstFrm
 	}
 
-	sb.ptrBufTID, sb.ptrBufPtr, sb.ptrBulkCopy, sb.ptrBulkSpan, sb.ptrFirstFrame = makeStruct(fn.Sym()+"$sbPtr", sb.ptrSlots)
-	sb.nonPtrBufTID, sb.nonPtrBufPtr, sb.nonPtrBulkCopy, sb.nonPtrBulkSpan, sb.nonPtrFirstFrm = makeStruct(fn.Sym()+"$sbVal", sb.nonPtrSlots)
+	// Suffix synthetic saveBuf mirror structs with "$frame" so reflectdata
+	// skips full reflect RTTI/typelinks (nonPtrBuf emits 0 bytes of RTTI;
+	// ptrBuf uses a content-addressed 48-byte GC-only rtti.llgo.gc.<hash>).
+	sb.ptrBufTID, sb.ptrBufPtr, sb.ptrBulkCopy, sb.ptrBulkSpan, sb.ptrFirstFrame = makeStruct(fn.Sym()+"$sbPtr$frame", sb.ptrSlots)
+	sb.nonPtrBufTID, sb.nonPtrBufPtr, sb.nonPtrBulkCopy, sb.nonPtrBulkSpan, sb.nonPtrFirstFrm = makeStruct(fn.Sym()+"$sbVal$frame", sb.nonPtrSlots)
 
 	// Index original user OpPhis that either produce a saveBuf value or consume
 	// at least one saveBuf argument so they are wired via saveBuf loads in preds.

@@ -252,6 +252,11 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueI
 							changed = true
 						}
 					}
+				case goir.OpIfaceType:
+					if v.NumArgs() >= 1 && baseIface[v.ArgID(0)] {
+						basePtr[vid] = true
+						changed = true
+					}
 				case goir.OpConvert:
 					if v.NumArgs() >= 1 && isPtrLike(v) && isPtrLike(v.Arg(0)) && basePtr[v.ArgID(0)] {
 						basePtr[vid] = true
@@ -337,6 +342,27 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueI
 		}
 	}
 
+	isKnownNonNilIface := func(vid ssa.ValueID, curBlk ssa.BlockID, curPos int) bool {
+		if int(vid) < 0 || int(vid) >= nVals {
+			return false
+		}
+		if domIface[vid] {
+			return true
+		}
+		v := fn.Value(vid)
+		if v.Op() == goir.OpSelectN && v.AuxInt() == 0 && v.NumArgs() >= 1 && v.Arg(0).Op() == goir.OpLoad {
+			ld := v.Arg(0)
+			if ld.NumArgs() >= 1 && singleStore != nil {
+				if info, ok := singleStore[ld.ArgID(0)]; ok {
+					if (info.stBlk == curBlk && info.stPos < curPos) || (info.stBlk != curBlk && dt.Dominates(info.stBlk, curBlk)) {
+						return int(info.src) < nVals && domIface[info.src]
+					}
+				}
+			}
+		}
+		return false
+	}
+
 	var isKnownNonNilPtr func(vid ssa.ValueID, curBlk ssa.BlockID, curPos, depth int) bool
 	isKnownNonNilPtr = func(vid ssa.ValueID, curBlk ssa.BlockID, curPos, depth int) bool {
 		if depth > 8 || int(vid) < 0 || int(vid) >= nVals {
@@ -355,6 +381,10 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueI
 			if v.NumArgs() >= 1 && v.Arg(0).Type().Kind() != goir.TypeSlice {
 				return isKnownNonNilPtr(v.ArgID(0), curBlk, curPos, depth+1)
 			}
+		case goir.OpIfaceType:
+			if v.NumArgs() >= 1 && isIfaceVal(v.Arg(0)) {
+				return isKnownNonNilIface(v.ArgID(0), curBlk, curPos)
+			}
 		case goir.OpConvert:
 			if v.NumArgs() >= 1 && isPtrLike(v) && isPtrLike(v.Arg(0)) {
 				return isKnownNonNilPtr(v.ArgID(0), curBlk, curPos, depth+1)
@@ -367,27 +397,6 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueI
 						if (info.stBlk == curBlk && info.stPos < curPos) || (info.stBlk != curBlk && dt.Dominates(info.stBlk, curBlk)) {
 							return isKnownNonNilPtr(info.src, curBlk, curPos, depth+1)
 						}
-					}
-				}
-			}
-		}
-		return false
-	}
-
-	isKnownNonNilIface := func(vid ssa.ValueID, curBlk ssa.BlockID, curPos int) bool {
-		if int(vid) < 0 || int(vid) >= nVals {
-			return false
-		}
-		if domIface[vid] {
-			return true
-		}
-		v := fn.Value(vid)
-		if v.Op() == goir.OpSelectN && v.AuxInt() == 0 && v.NumArgs() >= 1 && v.Arg(0).Op() == goir.OpLoad {
-			ld := v.Arg(0)
-			if ld.NumArgs() >= 1 && singleStore != nil {
-				if info, ok := singleStore[ld.ArgID(0)]; ok {
-					if (info.stBlk == curBlk && info.stPos < curPos) || (info.stBlk != curBlk && dt.Dominates(info.stBlk, curBlk)) {
-						return int(info.src) < nVals && domIface[info.src]
 					}
 				}
 			}
@@ -487,15 +496,29 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueI
 				if v.NumArgs() >= 1 && v.Arg(0).Type().Kind() != goir.TypeSlice && isKnownNonNilPtr(v.ArgID(0), bid, pos, 0) {
 					markPtr(vid)
 				}
+			case goir.OpIfaceType:
+				if v.NumArgs() >= 1 && isIfaceVal(v.Arg(0)) && isKnownNonNilIface(v.ArgID(0), bid, pos) {
+					markPtr(vid)
+				}
+			case goir.OpMakeIface:
+				if v.NumArgs() >= 1 && isIfaceVal(v) && isIfaceVal(v.Arg(0)) && isKnownNonNilIface(v.ArgID(0), bid, pos) {
+					markIface(vid)
+				}
 			case goir.OpConvert:
 				if v.NumArgs() >= 1 && isPtrLike(v) && isPtrLike(v.Arg(0)) && isKnownNonNilPtr(v.ArgID(0), bid, pos, 0) {
 					markPtr(vid)
 				}
 			case goir.OpSelectN:
-				if v.AuxInt() == 0 && v.NumArgs() >= 1 && v.Arg(0).Op() == goir.OpLoad {
-					if isPtrLike(v) && isKnownNonNilPtr(vid, bid, pos, 0) {
-						markPtr(vid)
-					} else if isIfaceVal(v) && isKnownNonNilIface(vid, bid, pos) {
+				if v.AuxInt() == 0 && v.NumArgs() >= 1 {
+					src := v.Arg(0)
+					if src.Op() == goir.OpLoad {
+						if isPtrLike(v) && isKnownNonNilPtr(vid, bid, pos, 0) {
+							markPtr(vid)
+						} else if isIfaceVal(v) && isKnownNonNilIface(vid, bid, pos) {
+							markIface(vid)
+						}
+					} else if src.Op() == goir.OpMakeIface && src.NumArgs() >= 1 && isIfaceVal(v) &&
+						isIfaceVal(src.Arg(0)) && isKnownNonNilIface(src.ArgID(0), bid, pos) {
 						markIface(vid)
 					}
 				}

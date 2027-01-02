@@ -22,7 +22,8 @@ type StackRange struct {
 	Offset   int64
 	Size     int64
 	RTTISym  string
-	NoDemand bool // Never downgrade to demand-scanned (e.g. NotInHeap local whose &slot is not a GC root)
+	NoDemand bool // Never downgrade to demand-scanned (e.g. NotInHeap local)
+	SkipZero bool // Every member slot is already proven overwritten before first read/safepoint
 }
 
 // Types supplies the pre-interned LIR physical types and target word/address
@@ -55,9 +56,8 @@ type Input struct {
 }
 
 // IsNoHeapArgTrapCall reports whether v is a non-returning runtime trap call
-// whose arguments carry zero live Go-heap pointers, allowing a !HasDefer
-// function to pop its GC shadow frame immediately before calling the trap
-// instead of emitting a BlockInvoke + cleanup landingpad + LSDA entry.
+// carrying zero live Go-heap pointers, allowing a !HasDefer function to pop
+// its shadow frame before the trap instead of emitting BlockInvoke/LSDA.
 func IsNoHeapArgTrapCall(v *lir.Value) bool {
 	return v != nil && v.Op == lir.OpCall && rtcontract.HasAttr(v.AuxSym, rtcontract.AttrNoHeapArgTrap)
 }
@@ -79,23 +79,9 @@ func PushHelperName(physSlots int32) string {
 	}
 }
 
-// Apply runs Stage 6.4 precise-shadow GC lowering and single-dominating TLS
-// hoisting on cgu.Funcs[fnIdx]:
-//  1. When caps.NeedsShadowRoots is true, runs liveness.Analyze on preFn.
-//  2. Computes the minimal dominating cold-branch shrink-wrapped push region R
-//     so safepoint-free hot fast paths perform ZERO TLS lookups and ZERO
-//     gcPush/gcPop operations, and trims trailing safepoint-free exit blocks.
-//  3. Hoists at most one dominating runtime.tlsPtr() call per function needing
-//     TLS (reusing Param(0) directly for $resume functions).
-//  4. Emits 2-operand runtime.gcPush*(tls, frame) and balanced LIFO
-//     runtime.gcPop(tls, frame) on normal exit paths (BlockRet, OpResume,
-//     pre-popped unreachable traps, and cold-region exit edges) while spilling
-//     exact live base GC roots before every safepoint. Non-deferring functions
-//     never synthesize cleanup BlockInvoke/OpLandingPad/OpResume wrappers:
-//     DWARF stack walking never triggers GC, and every reachable OpLandingPad
-//     immediately restores tls.gcFrame (to frameVal when active, or to the
-//     entry-saved caller shadowTop otherwise), atomically dropping all unwound
-//     non-deferring callee frames in a single store.
+// Apply runs precise-shadow GC lowering and dominating TLS hoisting on
+// cgu.Funcs[fnIdx], shrink-wrapping push regions and emitting balanced LIFO
+// gcPush*/gcPop frames while keeping non-deferring unwind landingpads sound.
 func Apply(
 	cgu *lir.CGU,
 	fnIdx int,
@@ -379,12 +365,12 @@ func Apply(
 		)
 	}
 	var rangePlan *rangeLivenessPlan
-	var rangeInStates [][]rangeState
+	var rangeInStates [][]physRangeState
 	var edgeRangeSyncs [][]rangeSyncOp
 	if needShadow && sp.maxRangeCount > 0 {
 		rangePlan = analyzeStackRangeLiveness(cgu, preFn, rpo, reachable, &in, activeRanges)
 		rangePlan.pruneRedundantZeroSlots(&sp)
-		rangeInStates, edgeRangeSyncs = initRegionRangePlans(preFn, rpo, reachable, &in, &sp, rangePlan)
+		rangeInStates, edgeRangeSyncs = initRegionRangePlans(preFn, dt, rpo, reachable, &in, &sp, rangePlan)
 	}
 	shadowEmit := newShadowFrameEmitter(
 		cgu, preFn, postFn, types, sfLayout, valMap, physSlots, activeRanges, logicalBaseSlot, getExtractPaths,
@@ -451,8 +437,8 @@ func Apply(
 		deferLPadBlk = postFn.AddBlock()
 		ex := postFn.AddValue(deferLPadBlk, lir.OpLandingPad, types.PtrT, 0, "__llgo_eh_personality")
 		if sp.regionOf[in.DeferDrainBlk] != r.id {
-			shadowEmit.tlsVal = r.tlsVal
-			shadowEmit.emitPop(deferLPadBlk)
+			prev := postFn.AddValue(deferLPadBlk, lir.OpLoad, types.PtrT, types.AddrSize, "", frameVal)
+			_ = postFn.AddValue(deferLPadBlk, lir.OpStore, types.VoidT, types.AddrSize, "", r.tlsVal, prev)
 		} else {
 			_ = postFn.AddValue(deferLPadBlk, lir.OpStore, types.VoidT, types.AddrSize, "", r.tlsVal, frameVal)
 		}
@@ -595,13 +581,14 @@ func Apply(
 				shadowEmit.tlsVal = curReg.tlsVal
 				shadowEmit.emitPop(curBlk)
 			} else if curReg != nil {
+				coldTrap := isTerminalColdTrapSafepoint(preFn, ob, vi, pv.ID)
 				if physSlots > 0 {
 					if sm, isSP := plan.Maps[pv.ID]; isSP {
-						shadowEmit.emitSafepointSpills(curBlk, sm)
+						shadowEmit.emitSafepointSpills(curBlk, sm, coldTrap)
 					}
 				}
-				if len(curReg.ranges) > 0 && in.RootInput.Safepoints[pv.ID] {
-					shadowEmit.emitSafepointRanges(curBlk, pv.ID)
+				if len(curReg.physRanges) > 0 && in.RootInput.Safepoints[pv.ID] {
+					shadowEmit.emitSafepointRanges(curBlk, pv.ID, coldTrap)
 				}
 				if pv.Op == lir.OpResume {
 					shadowEmit.tlsVal = curReg.tlsVal

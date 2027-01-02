@@ -4,10 +4,102 @@ import (
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
+	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-const sizeCoalesceWBMaxSpan int64 = 256
+const (
+	sizeCoalesceWBMaxSpan         int64 = 256
+	sizeCoalesceStaticPairMaxSpan int64 = 64
+)
+
+func (fl *funcLowerer) useCompactSinglePtrWB() bool {
+	return fl.pl.opts.InlineRuntimeHooks && !fl.pl.opts.DisableOpt &&
+		(fl.pl.opts.OptimizeSize || fl.pl.opts.MinSize) &&
+		!fl.isCurGoBlockInLoop() &&
+		fl.pl.pkg.PkgPath() != "runtime" &&
+		TargetSupportsPreserveMostCC(fl.pl.opts.Target)
+}
+
+func (fl *funcLowerer) emitFreshPostOnlyStore(v goir.Value, dstPtr, srcVal ssa.ValueID, valT goir.Type, align int64) {
+	if isLargeAggregate(valT) {
+		sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
+		mm := fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
+		fl.setValDebug(mm, v)
+		fl.emitFreshRangeWB(dstPtr, 0, valT.Size())
+		return
+	}
+	st := fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+	fl.setValDebug(st, v)
+	if fl.useCompactSinglePtrWB() {
+		if isSingleGoPtrKind(valT) {
+			wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "__llgo.pm.gcShadeCheck", srcVal)
+			fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
+			return
+		}
+		if _, path, ok := fl.tl.singlePtrLeaf(valT); ok {
+			if leafVal, ok := fl.extractPtrLeaf(srcVal, path); ok {
+				wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "__llgo.pm.gcShadeCheck", leafVal)
+				fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
+				return
+			}
+		}
+	}
+	fl.emitFreshRangeWB(dstPtr, 0, valT.Size())
+}
+
+// tryEmitCompactStaticWBStore shrinks non-fresh heap stores whose RHS is
+// provably static/nil under -Os/-Oz (non-loop):
+//   - single-pointer / single-pointer-leaf: 1-arg __llgo.pm.gcDelCheck(leafDst)
+//   - multi-pointer / large aggregate: pre-only Yuasa gcWriteBarrierRange
+func (fl *funcLowerer) tryEmitCompactStaticWBStore(v goir.Value, dstPtr, srcVal ssa.ValueID, valT goir.Type, align int64) bool {
+	if !fl.pl.opts.GCCaps.NeedsWriteBarrier || !valT.HasPointers() ||
+		fl.noWBSet[dstPtr] || fl.stackAllocSet[dstPtr] || fl.suppressWriteBarrier() ||
+		!(fl.pl.opts.OptimizeSize || fl.pl.opts.MinSize) || fl.isCurGoBlockInLoop() {
+		return false
+	}
+	if v.NumArgs() < 2 || !fl.isStaticNonHeapGoIRValue(v.Arg(1), nil) {
+		return false
+	}
+	if !isLargeAggregate(valT) && fl.useCompactSinglePtrWB() {
+		if isSingleGoPtrKind(valT) {
+			wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "__llgo.pm.gcDelCheck", dstPtr)
+			fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
+			st := fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+			fl.setValDebug(st, v)
+			return true
+		}
+		if byteOff, _, ok := fl.tl.singlePtrLeaf(valT); ok {
+			leafDst := dstPtr
+			if byteOff > 0 {
+				leafDst = fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, byteOff, "", dstPtr)
+			}
+			wb := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "__llgo.pm.gcDelCheck", leafDst)
+			fl.lirFn.Value(wb).AddFlags(lir.FlagNoUnwind)
+			st := fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+			fl.setValDebug(st, v)
+			return true
+		}
+	}
+	if isLargeAggregate(valT) || !isSingleGoPtrKind(valT) {
+		if !isLargeAggregate(valT) {
+			if _, _, single := fl.tl.singlePtrLeaf(valT); single {
+				return false
+			}
+		}
+		fl.emitFreshRangeWB(dstPtr, 0, valT.Size())
+		if isLargeAggregate(valT) {
+			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
+			mm := fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
+			fl.setValDebug(mm, v)
+		} else {
+			st := fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+			fl.setValDebug(st, v)
+		}
+		return true
+	}
+	return false
+}
 
 type freshMapKeyState struct {
 	strKeys map[string]bool
@@ -191,27 +283,34 @@ func resolveConstBaseOffset(v goir.Value) (ssa.ValueID, int64, bool) {
 	return ssa.NoValue, 0, false
 }
 
-// planSizeCoalescedWBs coalesces non-loop straight-line runs of K >= 3
-// non-fresh pointer-bearing stores targeting constant offsets of the same base
-// pointer (tight span <= 256B, within [0, 4096) so nil-base faults still occur
-// on the first store) into 1 pre + 1 post runtime.gcWriteBarrierRange under
-// -Os/-Oz only (zero -O2/-O3 codegen change).
+// planSizeCoalescedWBs coalesces non-loop straight-line runs of non-fresh
+// pointer-bearing stores targeting constant offsets of the same base pointer
+// under -Os/-Oz only (zero -O2/-O3 codegen change):
+//   - K >= 2 all-static/nil stores: 1 pre-only Yuasa runtime.gcWriteBarrierRange
+//   - K >= 3 mixed/dynamic stores: 1 pre + 1 post runtime.gcWriteBarrierRange
 func (fl *funcLowerer) planSizeCoalescedWBs(gb goir.Block) {
 	if !fl.pl.opts.GCCaps.NeedsWriteBarrier || fl.suppressWriteBarrier() ||
 		!(fl.pl.opts.OptimizeSize || fl.pl.opts.MinSize) || fl.isCurGoBlockInLoop() {
 		return
 	}
 	type runStore struct {
-		id  ssa.ValueID
-		pLo int64
-		pHi int64
+		id          ssa.ValueID
+		pLo         int64
+		pHi         int64
+		implicitNil bool
 	}
 	var runBase ssa.ValueID = ssa.NoValue
 	var run []runStore
+	allStatic := true
 	flush := func() {
-		if len(run) >= 3 && runBase != ssa.NoValue {
-			minOff, maxEnd := run[0].pLo, run[0].pHi
-			for _, rs := range run[1:] {
+		active := run
+		preOnly := allStatic && len(active) >= 2
+		if !preOnly && len(active) > 0 && active[0].implicitNil {
+			active = active[1:]
+		}
+		if (preOnly || len(active) >= 3) && runBase != ssa.NoValue {
+			minOff, maxEnd := active[0].pLo, active[0].pHi
+			for _, rs := range active[1:] {
 				if rs.pLo < minOff {
 					minOff = rs.pLo
 				}
@@ -220,25 +319,32 @@ func (fl *funcLowerer) planSizeCoalescedWBs(gb goir.Block) {
 				}
 			}
 			span := maxEnd - minOff
+			maxSpan := sizeCoalesceWBMaxSpan
+			if preOnly && len(active) == 2 {
+				maxSpan = sizeCoalesceStaticPairMaxSpan
+			}
 			ws := fl.tl.wordSize
-			if minOff >= 0 && span > 0 && span <= sizeCoalesceWBMaxSpan && maxEnd <= implicitNilPageBytes &&
+			if minOff >= 0 && span > 0 && span <= maxSpan && maxEnd <= implicitNilPageBytes &&
 				ws > 0 && minOff%ws == 0 && span%ws == 0 {
-				for _, rs := range run {
+				for _, rs := range active {
 					fl.markFreshSkipWB(rs.id)
 				}
 				rec := freshRangeWB{baseGoID: runBase, off: minOff, size: span}
 				if fl.freshRangePre == nil {
 					fl.freshRangePre = make(map[ssa.ValueID]freshRangeWB)
 				}
-				if fl.freshRangeFlush == nil {
-					fl.freshRangeFlush = make(map[ssa.ValueID]freshRangeWB)
+				fl.freshRangePre[active[0].id] = rec
+				if !preOnly {
+					if fl.freshRangeFlush == nil {
+						fl.freshRangeFlush = make(map[ssa.ValueID]freshRangeWB)
+					}
+					fl.freshRangeFlush[active[len(active)-1].id] = rec
 				}
-				fl.freshRangePre[run[0].id] = rec
-				fl.freshRangeFlush[run[len(run)-1].id] = rec
 			}
 		}
 		runBase = ssa.NoValue
 		run = run[:0]
+		allStatic = true
 	}
 
 	nVals := gb.NumValues()
@@ -267,9 +373,13 @@ func (fl *funcLowerer) planSizeCoalescedWBs(gb goir.Block) {
 				}
 				continue
 			}
-			if fl.freshSkipWB[w.ID()] || fl.freshPostOnlyWB[w.ID()] || fl.implicitNilGuard[w.ID()] {
+			if fl.freshSkipWB[w.ID()] || fl.freshPostOnlyWB[w.ID()] {
 				flush()
 				continue
+			}
+			isImpNil := fl.implicitNilGuard[w.ID()]
+			if isImpNil && len(run) > 0 {
+				flush()
 			}
 			if fl.freshRangeFlush != nil {
 				if _, has := fl.freshRangeFlush[w.ID()]; has {
@@ -287,8 +397,11 @@ func (fl *funcLowerer) planSizeCoalescedWBs(gb goir.Block) {
 			if runBase != ssa.NoValue && baseID != runBase {
 				flush()
 			}
+			if !fl.isStaticNonHeapGoIRValue(w.Arg(1), nil) {
+				allStatic = false
+			}
 			runBase = baseID
-			run = append(run, runStore{id: w.ID(), pLo: pLo, pHi: pHi})
+			run = append(run, runStore{id: w.ID(), pLo: pLo, pHi: pHi, implicitNil: isImpNil})
 			continue
 		}
 		if len(run) > 0 && !isPureNoTrapNoLoadForWBCoalesce(fl, w) {

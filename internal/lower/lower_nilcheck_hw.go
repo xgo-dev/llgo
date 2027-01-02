@@ -164,11 +164,16 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 		return ssa.NoValue, false
 	}
 	switch argV.Op() {
-	case goir.OpConstNil, goir.OpConstZero, goir.OpIfaceData:
+	case goir.OpConstNil, goir.OpConstZero:
 		return ssa.NoValue, false
+	case goir.OpIfaceData:
+		if isValueRecvWrapNilCheck(gb, pos, nilCheck, argV) {
+			return ssa.NoValue, false
+		}
 	}
 
 	derivedOff := map[ssa.ValueID]int64{ptrID: 0}
+	var freshLocalAllocs map[ssa.ValueID]bool
 	markDerivedNoInBounds := func() {
 		for id := range derivedOff {
 			fl.markGoNoInBounds(id)
@@ -267,6 +272,46 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 					(w.Type().IsNativeFunc() && sk == goir.TypeFunc) {
 					return ssa.NoValue, false
 				}
+			case goir.OpAlloc:
+				if allocT := fl.allocElemType(w); allocT.Valid() && allocT.Size() <= maxStackSlotBytes {
+					if !w.Type().IsTuple() {
+						if freshLocalAllocs == nil {
+							freshLocalAllocs = make(map[ssa.ValueID]bool, 4)
+						}
+						freshLocalAllocs[w.ID()] = true
+					}
+					continue
+				}
+				return ssa.NoValue, false
+			case goir.OpMemZero:
+				if w.NumArgs() == 1 && w.Arg(0).Type().Kind() != goir.TypeSlice && freshLocalAllocs != nil {
+					if root, ok := rootLocalAllocDataID(w.Arg(0)); ok && freshLocalAllocs[root] {
+						continue
+					}
+				}
+				return ssa.NoValue, false
+			case goir.OpSliceMake:
+				if w.NumArgs() == 3 {
+					continue
+				}
+				return ssa.NoValue, false
+			case goir.OpAtomic:
+				if w.NumArgs() >= 1 {
+					if off, ok := derivedOff[w.ArgID(0)]; ok {
+						resTypes := fl.dataResultTypes(w)
+						var sz int64
+						if w.NumArgs() == 1 && len(resTypes) == 1 {
+							sz = resTypes[0].Size()
+						} else if w.NumArgs() >= 2 && !w.Arg(1).Type().HasPointers() {
+							sz = w.Arg(1).Type().Size()
+						}
+						if sz > 0 && off >= 0 && off+sz <= implicitNilPageBytes {
+							markDerivedNoInBounds()
+							return w.ID(), true
+						}
+					}
+				}
+				return ssa.NoValue, false
 			case goir.OpStore:
 				if w.NumArgs() >= 2 {
 					if off, ok := derivedOff[w.ArgID(0)]; ok {
@@ -275,6 +320,11 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 						if sz > 0 && !isLargeAggregate(valT) && off >= 0 && off+sz <= implicitNilPageBytes {
 							markDerivedNoInBounds()
 							return w.ID(), true
+						}
+					}
+					if freshLocalAllocs != nil {
+						if root, ok := rootLocalAllocDataID(w.Arg(0)); ok && freshLocalAllocs[root] {
+							continue
 						}
 					}
 				}
@@ -325,10 +375,19 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 				if isSignedIntKind(rhs.Type().Kind()) && !(rhs.Op() == goir.OpConstInt && rhs.AuxInt() >= 0) {
 					return ssa.NoValue, false
 				}
+			case goir.OpSelectN:
+				if w.AuxInt() == 0 && w.NumArgs() > 0 && w.Arg(0).Op() == goir.OpAlloc {
+					if allocT := fl.allocElemType(w.Arg(0)); allocT.Valid() && allocT.Size() <= maxStackSlotBytes {
+						if freshLocalAllocs == nil {
+							freshLocalAllocs = make(map[ssa.ValueID]bool, 4)
+						}
+						freshLocalAllocs[w.ID()] = true
+					}
+				}
 			case goir.OpConstInt, goir.OpConstFloat, goir.OpConstString,
 				goir.OpConstNil, goir.OpConstZero, goir.OpUndef,
 				goir.OpGlobalAddr, goir.OpFuncAddr,
-				goir.OpSelectN, goir.OpMakeTuple,
+				goir.OpMakeTuple,
 				goir.OpSliceLen, goir.OpSliceCap, goir.OpSlicePtr, goir.OpSliceSub,
 				goir.OpStringLen, goir.OpStringPtr,
 				goir.OpIfaceType, goir.OpIfaceData,
@@ -460,6 +519,41 @@ func (fl *funcLowerer) findGuaranteedZeroPageIfaceCall(
 	return ssa.NoValue, false
 }
 
+func isValueRecvWrapNilCheck(gb goir.Block, pos int, nilCheck, arg goir.Value) bool {
+	if arg.NumArgs() < 1 || !arg.Type().Valid() || arg.Type().Kind() != goir.TypePointer ||
+		!arg.Type().Elem().Valid() || !arg.Arg(0).Type().Valid() || arg.Arg(0).Type().Kind() != goir.TypeInterface {
+		return false
+	}
+	if nilCheck.AuxSym() != 0 || arg.Arg(0).Type().NumMethods() == 1 {
+		return true
+	}
+	recvName := arg.Type().Elem().Name()
+	if recvName == "" {
+		return false
+	}
+	recvPrefix := "(" + recvName + ")."
+	loadTupleID, loadedID := ssa.NoValue, arg.ID()
+	limit := min(pos+12, gb.NumValues())
+	for fj := pos + 1; fj < limit; fj++ {
+		fv := gb.Value(fj)
+		switch fv.Op() {
+		case goir.OpLoad:
+			if fv.NumArgs() >= 1 && fv.ArgID(0) == arg.ID() {
+				loadTupleID, loadedID = fv.ID(), fv.ID()
+			}
+		case goir.OpSelectN:
+			if fv.AuxInt() == 0 && loadTupleID != ssa.NoValue && fv.NumArgs() >= 1 && fv.ArgID(0) == loadTupleID {
+				loadedID = fv.ID()
+			}
+		case goir.OpCall:
+			if fv.NumArgs() >= 1 && fv.ArgID(0) == loadedID && strings.HasPrefix(fv.SymName(), recvPrefix) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // markImplicitNilGuardVolatile marks the single lowered memory operation that
 // absorbs an elided nil check with lir.FlagVolatile so LLVM cannot DCE it,
 // sink it past branches, fold null dereferences to poison, or mark a
@@ -476,6 +570,11 @@ func (fl *funcLowerer) markImplicitNilGuardVolatile(goOp goir.Op, beforeVals int
 		case goir.OpStore:
 			if op == lir.OpStore || op == lir.OpAtomicStore || op == lir.OpMemmove {
 				fl.lirFn.AddValueFlags(id, lir.FlagVolatile)
+			}
+		case goir.OpAtomic:
+			if op == lir.OpAtomicLoad || op == lir.OpAtomicStore || op == lir.OpAtomicRMW || op == lir.OpAtomicCmpXchg {
+				fl.lirFn.AddValueFlags(id, lir.FlagVolatile)
+				return
 			}
 		case goir.OpCallIndirect, goir.OpIfaceCall:
 			if op == lir.OpLoad {

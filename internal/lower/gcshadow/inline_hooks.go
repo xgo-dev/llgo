@@ -65,10 +65,19 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	}
 	wantHooks := make(map[string]bool)
 	wantLocalHooks := make(map[string]bool)
+	outlineGCShadow := (opts.OptimizeSize || opts.MinSize) && opts.OutlineDenseNonLoopWB && !defined["runtime.gcPop"]
 	domCache := opts.Cache
 	if domCache == nil && (opts.OptimizeSize || opts.OutlineDenseNonLoopWB) {
 		domCache = new(ssa.Cache)
 	}
+	type pmShadowSite struct {
+		fn     *lir.Func
+		v      *lir.Value
+		pmSym  string
+		isPush bool
+	}
+	var pmShadowCalls []pmShadowSite
+	wantPMShadow := make(map[string]bool)
 	var wbCalls []*lir.Value
 	var coalescedRuns []coalescedWBRun
 	var localHookCalls []*lir.Value
@@ -78,7 +87,8 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		}
 		if fn.Spec.Sym == "runtime.gcWriteBarrier" || fn.Spec.Sym == "runtime.gcWriteBarrierRange" ||
 			isLocalReplicableRuntimeHookSym(fn.Spec.Sym) ||
-			strings.HasPrefix(fn.Spec.Sym, "__llgo.inline.") {
+			strings.HasPrefix(fn.Spec.Sym, "__llgo.inline.") ||
+			strings.HasPrefix(fn.Spec.Sym, "__llgo.pm.") {
 			continue
 		}
 		invoked := make(map[ssa.ValueID]bool)
@@ -94,6 +104,7 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		for bi := range fn.NumBlocks() {
 			bid := ssa.BlockID(bi)
 			b := fn.Block(bid)
+			hasLPad := blockStartsWithLandingPad(fn, b)
 			for vi := range b.NumValues() {
 				vid := b.ValueID(vi)
 				if fn.ValOp(vid) != lir.OpCall || invoked[vid] {
@@ -109,6 +120,18 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 						fnWBBlks = append(fnWBBlks, bid)
 					}
 					continue
+				}
+				if outlineGCShadow {
+					if v.AuxSym == "runtime.gcPop" && !hasLPad {
+						pmShadowCalls = append(pmShadowCalls, pmShadowSite{fn: fn, v: v, pmSym: "__llgo.pm.gcPop"})
+						wantPMShadow["__llgo.pm.gcPop"] = true
+						continue
+					}
+					if pmSym, ok := pmPushSymFor(v.AuxSym); ok {
+						pmShadowCalls = append(pmShadowCalls, pmShadowSite{fn: fn, v: v, pmSym: pmSym, isPush: true})
+						wantPMShadow[pmSym] = true
+						continue
+					}
 				}
 				if defined[v.AuxSym] {
 					if !opts.MinSize && !v.HasFlag(lir.FlagCold) && isLocalReplicableRuntimeHookSym(v.AuxSym) &&
@@ -188,10 +211,28 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 			}
 		}
 	}
-	if len(wantHooks) == 0 && len(wantLocalHooks) == 0 {
+	if len(wantHooks) == 0 && len(wantLocalHooks) == 0 && len(pmShadowCalls) == 0 {
 		return nil
 	}
 
+	for _, site := range pmShadowCalls {
+		site.v.SetAuxSym(site.pmSym)
+		if site.isPush {
+			frm := site.v.ArgID(1)
+			site.fn.SetValueArgs(site.v.ID, frm)
+			if _, hasSig := site.fn.CallSig(site.v.ID); hasSig {
+				site.fn.SetCallSig(site.v.ID, lir.FuncSig{
+					CallConv: lir.CCGo,
+					Params:   []lir.ParamSpec{{TypeID: site.fn.ValTypeID(frm)}},
+				})
+			}
+		} else {
+			site.fn.SetValueArgs(site.v.ID)
+			if _, hasSig := site.fn.CallSig(site.v.ID); hasSig {
+				site.fn.SetCallSig(site.v.ID, lir.FuncSig{CallConv: lir.CCGo})
+			}
+		}
+	}
 	for _, v := range wbCalls {
 		v.SetAuxSym("__llgo.inline." + v.AuxSym[len("runtime."):])
 	}
@@ -243,7 +284,8 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	// explicit external global declaration whose TLSModel matches staticdata
 	// (TLSInitialExec on native OS targets, plain global on Wasm/baremetal).
 	if wantHooks["runtime.tlsPtr"] || wantHooks["runtime.getClosureCtx"] || wantHooks["runtime.setClosureCtx"] ||
-		wantHooks["runtime.coroSuspend"] || wantLocalHooks["runtime.coroSuspend"] || wantHooks["runtime.dstackPush"] {
+		wantHooks["runtime.coroSuspend"] || wantLocalHooks["runtime.coroSuspend"] || wantHooks["runtime.dstackPush"] ||
+		len(pmShadowCalls) > 0 {
 		hasGTLS := false
 		for i := range cgu.Globals {
 			if cgu.Globals[i].Sym == "runtime.gTLS" {
@@ -309,6 +351,19 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	tlsLayout := gc.TLSLayoutForTarget(wordSize, cgu.AddrSize)
 	sfLayout := gc.ShadowFrameLayoutForTarget(wordSize)
 	coroABI := gc.CoroFrameABIForTarget(wordSize, cgu.AddrSize)
+
+	if len(wantPMShadow) > 0 {
+		pmSyms := make([]string, 0, len(wantPMShadow))
+		for s := range wantPMShadow {
+			if !defined[s] {
+				pmSyms = append(pmSyms, s)
+			}
+		}
+		slices.Sort(pmSyms)
+		for _, pmSym := range pmSyms {
+			emitPMShadowHelper(getOrAddHookFunc, pmSym, sfLayout, wordSize, ptrAlign, voidT, ptrT, i32T, wordT)
+		}
+	}
 
 	for _, req := range reqs {
 		sym := req.origSym

@@ -26,7 +26,7 @@ type slotSyncOp struct {
 
 type rangeSyncOp struct {
 	ri   int
-	want rangeState
+	want physRangeState
 }
 
 func buildPhiEdgeIndex(
@@ -465,8 +465,8 @@ func planColdEdgeRangeSyncs(
 	reachable []bool,
 	in *Input,
 	sp *shadowPlan,
-	inState [][]rangeState,
-	outState [][]rangeState,
+	inState [][]physRangeState,
+	outState [][]physRangeState,
 	existing [][]rangeSyncOp,
 ) ([][]rangeSyncOp, int) {
 	nBlocks := preFn.NumBlocks()
@@ -494,10 +494,10 @@ func planColdEdgeRangeSyncs(
 		}
 		nr := len(inState[succ])
 		for ri := range nr {
-			if inState[succ][ri] == rangeStrong || inState[succ][ri] == rangeDemand {
+			if inState[succ][ri].state == rangeStrong || inState[succ][ri].state == rangeDemand {
 				continue
 			}
-			want := rangeUninit
+			want := physRangeState{state: rangeUninit, member: -1}
 			okSync := true
 			var missPreds []ssa.BlockID
 			seenPred := make(map[ssa.BlockID]bool, sb.NumPreds())
@@ -512,22 +512,22 @@ func planColdEdgeRangeSyncs(
 					break
 				}
 				st := outState[pred][ri]
-				if isSyncablePlainPred(preFn, sp.regionOf, in, pred, succ) && (st == rangeDead || st == rangeUnknown) {
+				if isSyncablePlainPred(preFn, sp.regionOf, in, pred, succ) && (st.state == rangeDead || st.state == rangeUnknown) {
 					missPreds = append(missPreds, pred)
 					continue
 				}
-				if st != rangeStrong && st != rangeDemand {
+				if st.state != rangeStrong && st.state != rangeDemand {
 					okSync = false
 					break
 				}
-				if want == rangeUninit {
+				if want.state == rangeUninit {
 					want = st
 				} else if want != st {
 					okSync = false
 					break
 				}
 			}
-			if !okSync || want == rangeUninit || len(missPreds) == 0 {
+			if !okSync || want.state == rangeUninit || len(missPreds) == 0 {
 				continue
 			}
 			if syncs == nil {
@@ -569,12 +569,17 @@ func (e *shadowFrameEmitter) emitEdgeSyncs(blk ssa.BlockID, origBID ssa.BlockID)
 	if e.edgeRangeSyncs != nil && int(origBID) < len(e.edgeRangeSyncs) && e.curReg != nil {
 		rangesOff := e.sfLayout.SlotOffset(e.physSlots)
 		for _, op := range e.edgeRangeSyncs[origBID] {
-			if op.ri >= len(e.curReg.ranges) || e.curRangeState[op.ri] == op.want {
+			if op.ri >= len(e.curReg.physRanges) || e.curRangeState[op.ri] == op.want {
 				continue
 			}
-			sr := e.curReg.ranges[op.ri]
+			pr := &e.curReg.physRanges[op.ri]
+			if op.want.member < 0 || int(op.want.member) >= len(pr.members) {
+				continue
+			}
+			sr := pr.members[op.want.member]
+			cur := e.curRangeState[op.ri]
 			rrOff := rangesOff + int64(op.ri)*2*ty.WordSize
-			if e.curRangeState[op.ri] != rangeStrong && e.curRangeState[op.ri] != rangeDemand {
+			if (cur.state != rangeStrong && cur.state != rangeDemand) || cur.member != op.want.member {
 				basePtr := e.valMap[sr.Slot]
 				if sr.Offset > 0 {
 					basePtr = postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, sr.Offset, "", basePtr)
@@ -582,9 +587,9 @@ func (e *shadowFrameEmitter) emitEdgeSyncs(blk ssa.BlockID, origBID ssa.BlockID)
 				bDst := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, rrOff, "shadow.range.base", e.frameVal)
 				_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.AddrSize, "", bDst, basePtr)
 			}
-			if !e.curReg.rangeRTTIConst[op.ri] {
+			if !pr.rttiConst {
 				rttiPtr := postFn.AddValue(blk, lir.OpSymAddr, ty.PtrT, 0, sr.RTTISym)
-				if op.want == rangeDemand {
+				if op.want.state == rangeDemand {
 					rttiPtr = postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, 1, "shadow.range.demand", rttiPtr)
 				}
 				rDst := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, rrOff+ty.WordSize, "shadow.range.rtti", e.frameVal)

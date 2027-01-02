@@ -272,9 +272,9 @@ type funcLowerer struct {
 	curGoBlk                         ssa.BlockID
 	goLoopInfo                       goir.LoopInfo // Strongly-held per-function read-only loop handle for WB guard outlining
 	goLoopInfoReady                  bool
-	constGlobals                     map[string]bool              // Package Const globals for static non-heap WB elision
-	freshSkipWB                      map[ssa.ValueID]bool         // OpStore IDs skipping WB (static/coalesced fresh alloc)
-	freshPostOnlyWB                  map[ssa.ValueID]bool         // OpStore IDs needing only post-store Dijkstra range WB
+	constGlobals                     map[string]bool // Package Const globals for static non-heap WB elision
+	packRanges                       map[ssa.ValueID]packRangeMeta
+	freshSkipWB, freshPostOnlyWB     map[ssa.ValueID]bool         // OpStore IDs skipping WB or using post-only Dijkstra WB
 	freshRangePre, freshRangeFlush   map[ssa.ValueID]freshRangeWB // OpStore IDs emitting coalesced pre/post range WBs
 	elidedNilCheck, implicitNilGuard map[ssa.ValueID]bool         // Dominator-proved and HW-guarded nil checks/calls
 
@@ -443,13 +443,14 @@ func (fl *funcLowerer) run() error {
 		}
 	}
 
-	// 2. Detect single-use `append(s, make([]T, n)...)` fusion pairs, scan entry
-	// slots/defers/dstack, and run dominator + implicit-HW nil-check elision.
+	// 2. Detect append(s, make([]T, n)...) fusions, alloc entry slots/defers/dstack, elide nil checks.
 	fl.scanFusedAppendMakes(rpo)
 	if err := fl.scanAndAllocEntrySlots(b0, rpo); err != nil {
 		return err
 	}
-	fl.initDStackEntry(b0, rpo)
+	if !fl.isSingleBodyResumeTrampoline() {
+		fl.initDStackEntry(b0, rpo)
+	}
 	fl.elidedNilCheck, fl.implicitNilGuard = fl.computeElidedNilChecks(rpo)
 
 	// Initialize defer bitmask to 0 in b0 if the function uses defers.
@@ -460,8 +461,7 @@ func (fl *funcLowerer) run() error {
 	fl.emitEHWrapEnter(b0)
 
 	// 3. Lower reachable blocks in reverse postorder (RPO) so every dominating
-	// definition is lowered into fl.valMap before any dominated use. Unreachable
-	// blocks are terminated cleanly with BlockUnreachable.
+	// definition lowers into fl.valMap before any dominated use.
 	var visited []bool
 	if len(rpo) < fl.goFn.NumBlocks() {
 		visited = make([]bool, fl.goFn.NumBlocks())
@@ -532,8 +532,8 @@ func (fl *funcLowerer) run() error {
 		fl.lirFn.SetValueArgs(pp.lirPhi, args...)
 	}
 	fl.emitEHWrapLeaves()
-
 	fl.populateFuncDebugMeta()
+	fl.packStackRanges()
 	return nil
 }
 

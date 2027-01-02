@@ -81,7 +81,7 @@ func TestShadowFrameEmitterFallbackWhenDataflowSkipped(t *testing.T) {
 			{Slot: 2, Value: argB.ID},
 		},
 	}
-	em.emitSafepointSpills(pb0.BlockID(), sm)
+	em.emitSafepointSpills(pb0.BlockID(), sm, false)
 	if em.dynNSlots != 3 {
 		t.Fatalf("dynNSlots after spill = %d, want 3", em.dynNSlots)
 	}
