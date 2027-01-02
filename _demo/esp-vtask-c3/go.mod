@@ -1,4 +1,4 @@
-module github.com/xgo-dev/llgo/_demo/esp-vtask-c3
+module github.com/xgo-dev/llgo/pkg/esp/esp-vtask-c3
 
 go 1.24
 
