@@ -180,7 +180,7 @@ func (e *emitter) espDromEnabled() bool {
 		return false
 	}
 	tags := e.opts.Target.BuildTags
-	return slices.Contains(tags, "esp32c3flash") || slices.Contains(tags, "esp32s3.flash")
+	return slices.Contains(tags, "esp32c3flash") || slices.Contains(tags, "esp32s3") || slices.Contains(tags, "esp32s3.flash")
 }
 
 func (e *emitter) espDromValueOnly(typ lir.PhysType) bool {

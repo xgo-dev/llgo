@@ -207,6 +207,7 @@ void __wrap__exit(int code) {
     for (;;) { ESPRADIO_HALT_LOOP(); }
 }
 
+__attribute__((section(".wrap_exit")))
 void __wrap_exit(int code) {
     __wrap__exit(code);
 }

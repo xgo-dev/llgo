@@ -164,7 +164,7 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   `esp32s3`, `esp32s3-psram`, `esp32s31-flash` and `esp32s31-basic`. The full
   gate additionally builds the net/tls/sntp/ws, perf, opus, wakenet, audio,
   voice-loop, voice-net, ble-s3, wifi-ble-s3, ble-pair, sleep-s31,
-  softap-s3/c3/s31 and espnow probes across their targets (51 build
+  softap-s3/c3/s31 and espnow probes across their targets (52 build
   combinations total).
 - Emulator smoke: `llgo run -force-esp-clang -target=esp32c3-emu
   -emulator` on `_demo/esp-hello-dev` must print `hello esp baremetal`.

@@ -18,11 +18,12 @@ placeholder credentials):
 llgo build -force-esp-clang -target=esp32c3-flash-basic -tags nethttpomithttp2,wifiarena48k -obin -o app.bin .
 
 # ESP32-S3 with 8 MiB PSRAM (ROM-direct image at 0x0)
-llgo build -force-esp-clang -target=esp32s3-psram -tags nethttpomithttp2,wifiarena48k -obin -o app-s3.bin .
+llgo build -force-esp-clang -target=esp32s3-psram -tags nethttpomithttp2 -obin -o app-s3.bin .
 ```
 
-`-tags nethttpomithttp2,wifiarena48k` omits the HTTP/2 closure, which is not needed for
-the plain HTTP smoke and keeps the image/SRAM within budget. On S3, the
+`-tags nethttpomithttp2` omits the HTTP/2 closure, which is not needed for
+the plain HTTP smoke and keeps the image/SRAM within budget; C3 additionally
+uses `wifiarena48k` to give the Go heap the larger SRAM arena budget. On S3, the
 plain `esp32s3` target does not have enough internal SRAM for the full
 `net/http` closure; use `esp32s3-psram` (the same target used by the S3 WiFi
 probe). The C3 image is still larger than the default 1 MiB factory partition:
