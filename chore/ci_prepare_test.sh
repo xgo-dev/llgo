@@ -570,6 +570,69 @@ assert "-parallel 4 -run \"$PATTERN\"" in embed_wasm_run, (
 )
 print("PASS [compat.yml blocking, cache parity & embedded-wasm -parallel 4]: verified")
 
+# Verify executable parity suite invocations (ignoring comments, echo logs, and summary rows)
+# in ci_compat_extras.sh and ci_compat_targets.sh, and verify no stale -deadcodedrop note.
+def extract_exec_commands(text):
+    cmds = []
+    cur = ""
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not cur:
+            if not s or s.startswith("#"):
+                continue
+        if s.endswith("\\"):
+            cur += s[:-1].strip() + " "
+            continue
+        cur += s
+        line = cur.strip()
+        cur = ""
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith(("echo ", "printf ", "SUMMARY_ROWS+=")):
+            continue
+        cmds.append(" ".join(line.split()))
+    if cur.strip():
+        cmds.append(" ".join(cur.strip().split()))
+    return cmds
+
+assert extract_exec_commands("# test/sizebuild/runtest.py --target native\necho \"--target wasi\"\nSUMMARY_ROWS+=(\"dev/test_helloworld.sh\")\n") == [], (
+    "extract_exec_commands must ignore comments, echo logs, and SUMMARY_ROWS"
+)
+extras_raw = open(os.path.join(root, "chore/ci_compat_extras.sh"), encoding="utf-8").read()
+targets_raw = open(os.path.join(root, "chore/ci_compat_targets.sh"), encoding="utf-8").read()
+assert "-deadcodedrop" not in extras_raw, "ci_compat_extras.sh must not retain stale -deadcodedrop note"
+extras_cmds = extract_exec_commands(extras_raw)
+targets_cmds = extract_exec_commands(targets_raw)
+
+def assert_has_cmd(cmds, label, required_tokens):
+    for cmd in cmds:
+        if all(tok in cmd for tok in required_tokens):
+            return
+    raise AssertionError(f"{label} missing executable invocation matching {required_tokens!r}")
+
+for tokens in (
+    ('"$PYTHON_BIN"', '"$REPO_ROOT/test/sizebuild/runtest.py"', "--target native", "--llgo", "--cache-dir"),
+    ("LLGO_HELLO_EMBED=0", "bash", '"$REPO_ROOT/dev/test_helloworld.sh"', "1.24"),
+    ("bash", '"$REPO_ROOT/dev/test_std_buildmodes.sh"', "./test/std/strings", "./test/std/bytes"),
+    ("bash", '"$REPO_ROOT/dev/test_runtime_go_versions.sh"'),
+    ("bash", '"$REPO_ROOT/doc/_readme/scripts/check_std_cover.sh"'),
+    ("bash", '"$REPO_ROOT/test/debug/native/runtest.sh"'),
+    ("bash", '"$REPO_ROOT/dev/test_darwin_arm64_lto.sh"'),
+):
+    assert_has_cmd(extras_cmds, "ci_compat_extras.sh", tokens)
+
+for tokens in (
+    ("bash", '"$REPO_ROOT/dev/test_helloworld.sh"', "1.24"),
+    ('"$PYTHON_BIN"', '"$REPO_ROOT/test/sizebuild/runtest.py"', "--target emscripten", "--llgo", "--cache-dir"),
+    ('"$PYTHON_BIN"', '"$REPO_ROOT/test/sizebuild/runtest.py"', "--target wasi", "--llgo", "--cache-dir"),
+):
+    assert_has_cmd(targets_cmds, "ci_compat_targets.sh", tokens)
+
+assert '"${WASMTIME:-}"' in targets_raw and '"${WASMER:-}"' in targets_raw, (
+    "ci_compat_targets.sh WASI guard must honor explicit WASMTIME and WASMER env vars"
+)
+print("PASS [compat parity wiring]: executable invocations in ci_compat_extras.sh and ci_compat_targets.sh verified")
+
 # Verify compat-tsan Linux concurrency gate wiring and package list.
 tsan_job = compat_jobs["compat-tsan"]
 assert tsan_job["name"] == "Compatibility TSan concurrency (Linux)", f"unexpected compat-tsan name: {tsan_job.get('name')!r}"

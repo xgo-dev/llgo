@@ -12,6 +12,8 @@
 #   5. _demo/embed/test_esp32c3_startup.sh (newlib __libc_init_array, BIN segment, float regressions)
 #   6. _demo/embed/test-esp-serial-startup.sh (chello, gc-runtime, int64slice on esp32c3 + esp32)
 #   7. test/debug/embedded/runtest.py (Cortex-M QEMU live GDB/LLDB + explicit -load + DWARF verify)
+#   8. dev/test_helloworld.sh 1.24 (native CGo + cortex-m3 embedded smoke)
+#   9. test/sizebuild/runtest.py (emscripten + emscripten-memory64, plus wasi when wasmtime/wasmer is installed)
 
 set -euo pipefail
 
@@ -271,6 +273,59 @@ if [[ "$SKIP_DEBUG" -eq 0 ]] && command -v qemu-system-arm >/dev/null 2>&1 && \
   fi
 else
   echo "==> [compat-targets] 7. SKIP test/debug/embedded/runtest.py (skipped or qemu/llvm tools missing)"
+fi
+
+# 8. dev/test_helloworld.sh 1.24 (native CGo + cortex-m3 embedded smoke)
+T0="$(date +%s)"
+echo "==> [compat-targets] 8. dev/test_helloworld.sh 1.24"
+LLGO="$LLGO_ABS" bash "$REPO_ROOT/dev/test_helloworld.sh" 1.24
+SEC=$(( $(date +%s) - T0 ))
+SUMMARY_ROWS+=("| dev/test_helloworld.sh (1.24) | native + cortex-m3 | ${SEC}s |")
+echo "==> [compat-targets] dev/test_helloworld.sh passed (${SEC}s)"
+
+# 9. test/sizebuild/runtest.py Wasm targets (emscripten + wasi)
+PYTHON_BIN=""
+for py in python3 python; do
+  if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys' >/dev/null 2>&1; then
+    PYTHON_BIN="$py"
+    break
+  fi
+done
+if [[ -n "$PYTHON_BIN" ]]; then
+  SIZE_CACHE="${LLGO_CACHE:-$TMP_WORK/sizebuild-cache}"
+  T0="$(date +%s)"
+  echo "==> [compat-targets] 9a. test/sizebuild/runtest.py --target emscripten"
+  "$PYTHON_BIN" "$REPO_ROOT/test/sizebuild/runtest.py" \
+    --target emscripten \
+    --llgo "$LLGO_ABS" \
+    --cache-dir "$SIZE_CACHE"
+  SEC=$(( $(date +%s) - T0 ))
+  SUMMARY_ROWS+=("| test/sizebuild/runtest.py (emscripten) | 32/64-bit | ${SEC}s |")
+  echo "==> [compat-targets] test/sizebuild emscripten passed (${SEC}s)"
+
+  HAS_WASI_RUNNER=0
+  if [[ -n "${WASMTIME:-}" ]]; then
+    HAS_WASI_RUNNER=1
+  elif command -v wasmtime >/dev/null 2>&1; then
+    HAS_WASI_RUNNER=1
+  elif [[ -n "${WASMER:-}" ]] && command -v "$WASMER" >/dev/null 2>&1; then
+    HAS_WASI_RUNNER=1
+  elif command -v wasmer >/dev/null 2>&1; then
+    HAS_WASI_RUNNER=1
+  fi
+  if [[ "$HAS_WASI_RUNNER" -eq 1 ]]; then
+    T0="$(date +%s)"
+    echo "==> [compat-targets] 9b. test/sizebuild/runtest.py --target wasi"
+    "$PYTHON_BIN" "$REPO_ROOT/test/sizebuild/runtest.py" \
+      --target wasi \
+      --llgo "$LLGO_ABS" \
+      --cache-dir "$SIZE_CACHE"
+    SEC=$(( $(date +%s) - T0 ))
+    SUMMARY_ROWS+=("| test/sizebuild/runtest.py (wasi) | -Oz/-Os/LTO + probes | ${SEC}s |")
+    echo "==> [compat-targets] test/sizebuild wasi passed (${SEC}s)"
+  else
+    echo "==> [compat-targets] 9b. SKIP test/sizebuild/runtest.py --target wasi (no wasmtime/wasmer runner configured)"
+  fi
 fi
 
 TOTAL=$(( $(date +%s) - START_TS ))
