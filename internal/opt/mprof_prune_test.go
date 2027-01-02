@@ -245,3 +245,90 @@ func TestPruneMemProfileRetainsTransitiveUnmodeledRefs(t *testing.T) {
 		t.Fatal("fail-safe transitive retention dropped runtime.gcMProfLock referenced by retained helper")
 	}
 }
+
+func TestPruneMemProfileOpNotPreservesIntegerBitwiseComplement(t *testing.T) {
+	p := goir.NewPackage("runtime", 8, 8)
+	boolT := p.AddBasicType(goir.TypeBool)
+	intT := p.AddBasicType(goir.TypeInt)
+	addFunc := func(sym string, params, results []goir.TypeID, build func(fb *goir.FuncBuilder, b0 ssa.BlockID)) {
+		sig := p.AddFuncType(params, results, directive.CallConvGo, false)
+		fb := p.NewFuncBuilder(sym, sig)
+		b0 := fb.AddBlock()
+		build(fb, b0)
+		p.AddFunc(fb)
+	}
+
+	// Hook definitions.
+	addFunc("runtime.gcMProfEnabled", nil, []goir.TypeID{boolT}, func(fb *goir.FuncBuilder, b0 ssa.BlockID) {
+		fb.SetBlock(b0, goir.Ret(fb.AddConstInt(b0, boolT, 1)))
+	})
+	addFunc("runtime.gcMProfRate", nil, []goir.TypeID{intT}, func(fb *goir.FuncBuilder, b0 ssa.BlockID) {
+		fb.SetBlock(b0, goir.Ret(fb.AddConstInt(b0, intT, 512*1024)))
+	})
+	addFunc("runtime.gcMProfSample", nil, nil, func(fb *goir.FuncBuilder, b0 ssa.BlockID) {
+		fb.SetBlock(b0, goir.Ret())
+	})
+
+	// Integer unary bitwise complement ^gcMProfRate(): OpNot on TypeInt must NOT
+	// fold as boolean negation to 1.
+	addFunc("runtime.bitNotRate", nil, []goir.TypeID{intT}, func(fb *goir.FuncBuilder, b0 ssa.BlockID) {
+		rateVals, _ := fb.Block(b0).AddCall(fb.InitMem(), p.InternSymbol("runtime.gcMProfRate"), []goir.TypeID{intT})
+		inv := fb.Block(b0).AddOp(goir.OpNot, intT, ssa.NoValue, 0, 0, 0, rateVals[0].ID())
+		fb.SetBlock(b0, goir.Ret(inv.ID()))
+	})
+
+	// Boolean logical negation !gcMProfEnabled(): OpNot on TypeBool MUST fold
+	// to true and prune the unreachable profiling branch.
+	addFunc("runtime.boolNotEnabled", nil, []goir.TypeID{intT}, func(fb *goir.FuncBuilder, b0 ssa.BlockID) {
+		bnTrue := fb.AddBlock()
+		bnFalse := fb.AddBlock()
+		enVals, enMem := fb.Block(b0).AddCall(fb.InitMem(), p.InternSymbol("runtime.gcMProfEnabled"), []goir.TypeID{boolT})
+		neg := fb.Block(b0).AddOp(goir.OpNot, boolT, ssa.NoValue, 0, 0, 0, enVals[0].ID())
+		fb.SetBlock(b0, goir.If(neg.ID(), bnTrue, bnFalse))
+		fb.SetBlock(bnTrue, goir.Ret(fb.AddConstInt(bnTrue, intT, 11)))
+		_, _ = fb.Block(bnFalse).AddCall(enMem.ID(), p.InternSymbol("runtime.gcMProfSample"), nil)
+		fb.SetBlock(bnFalse, goir.Ret(fb.AddConstInt(bnFalse, intT, 22)))
+	})
+
+	p.Freeze()
+
+	pruned, err := opt.Run(p, nil, opt.Options{
+		DisableMemProfile: true,
+		CheckIR:           true,
+	})
+	if err != nil {
+		t.Fatalf("opt.Run(DisableMemProfile=true): %v", err)
+	}
+
+	// Verify integer OpNot survived with operand 0 and never folded to 1.
+	fnBit := pruned.Func("runtime.bitNotRate")
+	if !fnBit.IsDefined() || fnBit.NumBlocks() != 1 {
+		t.Fatalf("bitNotRate unexpected shape: defined=%v blocks=%d", fnBit.IsDefined(), fnBit.NumBlocks())
+	}
+	retVal := fnBit.Value(fnBit.BlockAt(0).Control(0))
+	if retVal.Op() != goir.OpNot {
+		t.Fatalf("integer ^gcMProfRate() wrongly folded to %v (auxInt=%d), want OpNot", retVal.Op(), retVal.AuxInt())
+	}
+	if retVal.Type().Kind() != goir.TypeInt {
+		t.Fatalf("bitNotRate OpNot type = %v, want TypeInt", retVal.Type().Kind())
+	}
+	arg := retVal.Arg(0)
+	if arg.Op() != goir.OpConstInt || arg.AuxInt() != 0 {
+		t.Fatalf("bitNotRate OpNot arg = %v(%d), want OpConstInt(0)", arg.Op(), arg.AuxInt())
+	}
+
+	// Verify boolean !gcMProfEnabled() folded and pruned the dead gcMProfSample branch.
+	fnBoolRes := pruned.Func("runtime.boolNotEnabled")
+	if !fnBoolRes.IsDefined() || fnBoolRes.NumBlocks() != 2 {
+		t.Fatalf("boolNotEnabled expected 2 surviving blocks (entry->true), got defined=%v blocks=%d", fnBoolRes.IsDefined(), fnBoolRes.NumBlocks())
+	}
+	if b0 := fnBoolRes.BlockAt(0); b0.Kind() != goir.BlockPlain {
+		t.Fatalf("boolNotEnabled entry block kind = %v, want BlockPlain", b0.Kind())
+	}
+	if v := fnBoolRes.Value(fnBoolRes.BlockAt(1).Control(0)); v.Op() != goir.OpConstInt || v.AuxInt() != 11 {
+		t.Fatalf("boolNotEnabled returned %v(%d), want 11", v.Op(), v.AuxInt())
+	}
+	if pruned.Func("runtime.gcMProfSample").IsDefined() {
+		t.Fatal("dead runtime.gcMProfSample was not pruned after folding boolean !gcMProfEnabled()")
+	}
+}

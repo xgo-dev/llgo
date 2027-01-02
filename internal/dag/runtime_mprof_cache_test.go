@@ -436,4 +436,126 @@ func main() {
 			t.Fatalf("run direct failed: err=%v out=%q", err, string(out))
 		}
 	})
+
+	t.Run("corrupt_l2pkg_blob_repaired_on_rebuild", func(t *testing.T) {
+		spec, be1 := requireHostClangBackend(t)
+		cacheDir := filepath.Join(t.TempDir(), "corrupt-repair-cache")
+		ctx := context.Background()
+
+		// Build #1: cold plain build at -O2 populates runtime L2 + llgo-disk-l2pkg-v1.
+		drv1, err := NewDriver(DriverConfig{
+			Backend:   be1,
+			CacheDir:  cacheDir,
+			ClangPath: be1.ClangPath(),
+		})
+		if err != nil {
+			t.Fatalf("NewDriver(1): %v", err)
+		}
+		defer drv1.Close()
+
+		plainCfg1 := build.Config{
+			Dir:        plainDir,
+			Target:     spec,
+			CacheDir:   cacheDir,
+			OptLevel:   build.OptO2,
+			OutputPath: filepath.Join(t.TempDir(), "plain1"),
+			Jobs:       4,
+		}
+		if _, _, err := drv1.BuildWithMetrics(ctx, plainCfg1, "."); err != nil {
+			t.Fatalf("Build #1 (plain -O2): %v", err)
+		}
+
+		// Discover runtime l2Key and overwrite llgo-disk-l2pkg-v1 with corrupt bytes
+		// (dc.Has(key) remains true, exercising the corrupt-entry overwrite path).
+		dc, err := drv1.effectiveDiskCache(cacheDir)
+		if err != nil {
+			t.Fatalf("effectiveDiskCache: %v", err)
+		}
+		prep, err := drv1.prepareFrontendAndIPA(ctx, plainCfg1, []string{"."}, dc, drv1.newSessionScheduler(2), &BuildMetrics{}, nil)
+		if err != nil {
+			t.Fatalf("prepareFrontendAndIPA: %v", err)
+		}
+		rtL2Key := prep.l2ByPkg["runtime"].l2Key
+		l2pkgKey := deriveDiskKey("llgo-disk-l2pkg-v1", rtL2Key)
+		if !dc.Has(l2pkgKey) {
+			t.Fatal("expected llgo-disk-l2pkg-v1 to exist after Build #1")
+		}
+		if _, err := dc.PutBytes(l2pkgKey, []byte("LL2Pcorrupt-flate-payload")); err != nil {
+			t.Fatalf("corrupt PutBytes: %v", err)
+		}
+
+		// Build #2: fresh Driver building pprof at -Os forces materializeGoIR("runtime").
+		// Must reject the corrupt blob, recompile runtime once, succeed, and atomically
+		// repair llgo-disk-l2pkg-v1 on disk.
+		_, be2 := requireHostClangBackend(t)
+		drv2, err := NewDriver(DriverConfig{
+			Backend:   be2,
+			CacheDir:  cacheDir,
+			ClangPath: be2.ClangPath(),
+		})
+		if err != nil {
+			t.Fatalf("NewDriver(2): %v", err)
+		}
+		defer drv2.Close()
+		counts2 := installParseCounter(t, drv2)
+
+		profBin2 := filepath.Join(t.TempDir(), "prof2-repair")
+		if _, _, err := drv2.BuildWithMetrics(ctx, build.Config{
+			Dir:        profDir,
+			Target:     spec,
+			CacheDir:   cacheDir,
+			OptLevel:   build.OptOs,
+			OutputPath: profBin2,
+			Jobs:       4,
+		}, "."); err != nil {
+			t.Fatalf("Build #2 (pprof -Os repair): %v", err)
+		}
+		if _, samp2 := countRuntimeOverlayParses(counts2()); samp2 != 1 {
+			t.Fatalf("Build #2 expected 1 fallback runtime parse after corruption, got %d", samp2)
+		}
+		out, err := exec.Command(profBin2).CombinedOutput()
+		if err != nil || !strings.HasPrefix(strings.TrimSpace(string(out)), "PROF-OK:") {
+			t.Fatalf("run prof2-repair failed: err=%v out=%q", err, string(out))
+		}
+
+		// Build #3: brand-new Driver building plain at -Os forces materializeGoIR("runtime")
+		// from disk L2. Must hit the REPAIRED llgo-disk-l2pkg-v1 with ZERO runtime parses.
+		_, be3 := requireHostClangBackend(t)
+		drv3, err := NewDriver(DriverConfig{
+			Backend:   be3,
+			CacheDir:  cacheDir,
+			ClangPath: be3.ClangPath(),
+		})
+		if err != nil {
+			t.Fatalf("NewDriver(3): %v", err)
+		}
+		defer drv3.Close()
+		counts3 := installParseCounter(t, drv3)
+
+		plainBin3 := filepath.Join(t.TempDir(), "plain3-hit")
+		plainTrace3 := filepath.Join(t.TempDir(), "plain3.trace.json")
+		if _, _, err := drv3.BuildWithMetrics(ctx, build.Config{
+			Dir:        plainDir,
+			Target:     spec,
+			CacheDir:   cacheDir,
+			OptLevel:   build.OptOs,
+			OutputPath: plainBin3,
+			DebugTrace: plainTrace3,
+			Jobs:       4,
+		}, "."); err != nil {
+			t.Fatalf("Build #3 (plain -Os after repair): %v", err)
+		}
+		max3, samp3 := countRuntimeOverlayParses(counts3())
+		if max3 != 0 || samp3 != 0 {
+			t.Fatalf("Build #3 expected 0/0 runtime parses after repair, got max=%d pprof_sampling=%d", max3, samp3)
+		}
+		tr3 := countTraceSpans(t, plainTrace3, "stage1:runtime", "stage2:runtime")
+		if tr3["stage1:runtime"] != 0 || tr3["stage2:runtime"] != 0 {
+			t.Fatalf("Build #3 expected 0/0 frontend runtime spans after repair, got %v", tr3)
+		}
+		out, err = exec.Command(plainBin3).CombinedOutput()
+		if err != nil || strings.TrimSpace(string(out)) != "PLAIN-OK:1:256" {
+			t.Fatalf("run plain3-hit failed: err=%v out=%q", err, string(out))
+		}
+	})
 }

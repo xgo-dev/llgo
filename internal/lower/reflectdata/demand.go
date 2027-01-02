@@ -13,7 +13,74 @@ func (e *emitter) isPrunedMemProfileType(t goir.Type) bool {
 	if !e.opts.DisableMemProfile || e.pkg.PkgPath() != "runtime" || !t.Valid() {
 		return false
 	}
-	return strings.HasPrefix(t.Name(), "runtime.gcMProf")
+	if cached, ok := e.prunedMProfCache[t.ID()]; ok {
+		return cached
+	}
+	if e.prunedMProfCache == nil {
+		e.prunedMProfCache = make(map[goir.TypeID]bool)
+	}
+	seen := make(map[goir.TypeID]bool)
+	queue := []goir.Type{t}
+	seen[t.ID()] = true
+	push := func(ch goir.Type) {
+		if !ch.Valid() || seen[ch.ID()] {
+			return
+		}
+		seen[ch.ID()] = true
+		queue = append(queue, ch)
+	}
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if cached, ok := e.prunedMProfCache[cur.ID()]; ok {
+			if cached {
+				e.prunedMProfCache[t.ID()] = true
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(cur.Name(), "runtime.gcMProf") {
+			e.prunedMProfCache[cur.ID()] = true
+			e.prunedMProfCache[t.ID()] = true
+			return true
+		}
+		switch cur.Kind() {
+		case goir.TypePointer, goir.TypeSlice, goir.TypeArray, goir.TypeChan, goir.TypeVector:
+			push(cur.Elem())
+		case goir.TypeMap:
+			push(cur.Key())
+			push(cur.Elem())
+		case goir.TypeStruct:
+			for i := range cur.NumFields() {
+				push(cur.FieldType(i))
+			}
+		case goir.TypeInterface:
+			for i := range cur.NumMethods() {
+				push(cur.MethodSig(i))
+			}
+		case goir.TypeFunc:
+			for i := range cur.NumParams() {
+				push(cur.Param(i))
+			}
+			for i := range cur.NumResults() {
+				push(cur.Result(i))
+			}
+		}
+		for _, m := range e.concreteMethodsFor(cur) {
+			if m.sig != 0 {
+				push(e.pkg.Type(m.sig))
+			}
+		}
+		if cur.Kind() != goir.TypePointer {
+			if pt, ok := e.ptrToType[e.typeDesc(cur)]; ok {
+				push(pt)
+			}
+		}
+	}
+	for id := range seen {
+		e.prunedMProfCache[id] = false
+	}
+	return false
 }
 
 func (e *emitter) useDemandDriven() bool {

@@ -252,7 +252,7 @@ func buildMProfSCCPPlan(fn goir.Func) mprofSCCPPlan {
 			}
 			return cur
 		case goir.OpNot:
-			if v.NumArgs() == 1 {
+			if v.NumArgs() == 1 && v.Type().Kind() == goir.TypeBool {
 				arg := lat[v.ArgID(0)]
 				if arg.kind == mprofLatConst {
 					if arg.val == 0 {

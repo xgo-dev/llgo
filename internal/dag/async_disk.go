@@ -146,7 +146,7 @@ func enqueueSaveDiskL1L2(w *asyncDiskWriter, dc *DiskCache, l1Key, l2Key [32]byt
 		}
 	})
 	if runtimeFullPkg != nil {
-		enqueueSaveDiskL2FullPkg(w, dc, l2Key, runtimeFullPkg)
+		enqueueSaveDiskL2FullPkg(w, dc, l2Key, runtimeFullPkg, false)
 	}
 }
 
@@ -185,13 +185,13 @@ func enqueueSaveDiskL2ExportIR(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte
 	})
 }
 
-func enqueueSaveDiskL2FullPkg(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte, pkg *goir.Package) {
+func enqueueSaveDiskL2FullPkg(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte, pkg *goir.Package, overwrite bool) {
 	if dc == nil || pkg == nil || !pkg.IsFrozen() {
 		return
 	}
 	w.Go(func() {
-		if fullRaw := encodeDiskL2FullPkg(dc, l2Key, pkg); len(fullRaw) > 0 {
-			saveDiskL2FullPkgBytes(dc, l2Key, fullRaw)
+		if fullRaw := encodeDiskL2FullPkg(dc, l2Key, pkg, overwrite); len(fullRaw) > 0 {
+			saveDiskL2FullPkgBytes(dc, l2Key, fullRaw, overwrite)
 		}
 	})
 }

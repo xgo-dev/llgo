@@ -274,6 +274,7 @@ type emitter struct {
 	demandQueue          []goir.Type
 	demandHead           int
 	demandQueued         map[goir.TypeID]bool
+	prunedMProfCache     map[goir.TypeID]bool
 	foreignCalledPkgs    map[string]bool
 	typelinkOwned        map[goir.TypeID]bool
 	explicitRTTIAuxUsed  map[goir.TypeID]bool

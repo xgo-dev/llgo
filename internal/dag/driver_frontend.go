@@ -650,8 +650,11 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 		l2.pkgMu.Unlock()
 		return p, nil
 	}
+	l2pkgCorrupt := false
 	if pkgPath == "runtime" && !cfg.ForceRebuild {
-		if p, ok := loadDiskL2FullPkg(diskCache, l2.l2Key); ok {
+		var ok bool
+		var p *goir.Package
+		if p, ok, l2pkgCorrupt = loadDiskL2FullPkg(diskCache, l2.l2Key); ok {
 			l2.pkg = p
 			l2.pkgMu.Unlock()
 			return p, nil
@@ -684,7 +687,7 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 	l2.pkgMu.Unlock()
 	enqueueSaveDiskL2ExportIR(prep.diskWriter, diskCache, l2Key, pkg, l2)
 	if pkgPath == "runtime" {
-		enqueueSaveDiskL2FullPkg(prep.diskWriter, diskCache, l2Key, pkg)
+		enqueueSaveDiskL2FullPkg(prep.diskWriter, diskCache, l2Key, pkg, l2pkgCorrupt || cfg.ForceRebuild)
 	}
 	return pkg, nil
 }

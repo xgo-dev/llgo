@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -65,16 +66,17 @@ func computeRuntimeMemProfilePruned(cfg build.Config, spec *target.Spec, prep *p
 }
 
 // encodeDiskL2FullPkg serializes a frozen frontend *goir.Package for on-disk L2
-// caching when not already present in dc. Used for package "runtime" so
+// caching when not already present in dc (or when overwrite is true to replace
+// an unreadable or forced-rebuild entry). Used for package "runtime" so
 // alternating builds with different midend/lowering configs (such as plain vs pprof)
 // share ONE single frontend compilation and load the frozen GoIR
 // directly from disk without reparsing or re-typechecking runtime.
-func encodeDiskL2FullPkg(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) []byte {
+func encodeDiskL2FullPkg(dc *DiskCache, l2Key [32]byte, pkg *goir.Package, overwrite bool) []byte {
 	if dc == nil || pkg == nil {
 		return nil
 	}
 	key := deriveDiskKey("llgo-disk-l2pkg-v1", l2Key)
-	if dc.Has(key) {
+	if !overwrite && dc.Has(key) {
 		return nil
 	}
 	raw, err := goir.EncodePackage(pkg)
@@ -84,12 +86,12 @@ func encodeDiskL2FullPkg(dc *DiskCache, l2Key [32]byte, pkg *goir.Package) []byt
 	return raw
 }
 
-func saveDiskL2FullPkgBytes(dc *DiskCache, l2Key [32]byte, raw []byte) bool {
+func saveDiskL2FullPkgBytes(dc *DiskCache, l2Key [32]byte, raw []byte, overwrite bool) bool {
 	if dc == nil || len(raw) == 0 {
 		return false
 	}
 	key := deriveDiskKey("llgo-disk-l2pkg-v1", l2Key)
-	if dc.Has(key) {
+	if !overwrite && dc.Has(key) {
 		return true
 	}
 	var buf bytes.Buffer
@@ -110,27 +112,41 @@ func saveDiskL2FullPkgBytes(dc *DiskCache, l2Key [32]byte, raw []byte) bool {
 	return err == nil
 }
 
-func loadDiskL2FullPkg(dc *DiskCache, l2Key [32]byte) (*goir.Package, bool) {
+func removeLocalCorruptBlob(dc *DiskCache, path string) {
+	if dc == nil || path == "" || dc.Dir() == "" {
+		return
+	}
+	rel, err := filepath.Rel(dc.Dir(), path)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return
+	}
+	_ = os.Remove(path)
+}
+
+func loadDiskL2FullPkg(dc *DiskCache, l2Key [32]byte) (pkg *goir.Package, ok bool, corrupt bool) {
 	if dc == nil {
-		return nil, false
+		return nil, false, false
 	}
 	ref, hit, err := dc.Get(deriveDiskKey("llgo-disk-l2pkg-v1", l2Key))
 	if err != nil || !hit {
-		return nil, false
+		return nil, false, false
 	}
 	data, err := os.ReadFile(ref.Path)
 	if err != nil || len(data) <= len(diskL2FullPkgMagic) || !bytes.HasPrefix(data, diskL2FullPkgMagic[:]) {
-		return nil, false
+		removeLocalCorruptBlob(dc, ref.Path)
+		return nil, false, true
 	}
 	zr := flate.NewReader(bytes.NewReader(data[len(diskL2FullPkgMagic):]))
 	raw, err := io.ReadAll(zr)
 	_ = zr.Close()
 	if err != nil || len(raw) == 0 {
-		return nil, false
+		removeLocalCorruptBlob(dc, ref.Path)
+		return nil, false, true
 	}
-	pkg, err := goir.DecodePackage(raw)
+	pkg, err = goir.DecodePackage(raw)
 	if err != nil {
-		return nil, false
+		removeLocalCorruptBlob(dc, ref.Path)
+		return nil, false, true
 	}
-	return pkg, true
+	return pkg, true, false
 }
