@@ -8,8 +8,8 @@
  * the controller's SRAM-only packed-pointer allocations and vendor task
  * stacks exhaust 128 KiB, causing small btdm allocations to fail. */
 /* The radio layout keeps the full 144 KiB OSAL/coex window; the shared
- * 32K stack would overlap .wifiarena in SRAM, so radio builds use a 20K
- * stack (still 2.5x the original 8K stack; BT/BLE/WiFi callbacks fit). */
-STACK_SIZE = 20K;
+ * 16K stack fits with the bounded nested C->Go stepping (validated with
+ * WiFi+BLE+classic coex) and leaves more SRAM for the Go heap. */
+STACK_SIZE = 16K;
 S31_OSAL_ARENA_RESERVE = 86016;
 INCLUDE "targets/esp32s31-f-flash.memory.ld"

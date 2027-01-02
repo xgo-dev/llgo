@@ -120,28 +120,27 @@ func TestESPS3StackBudgetForNestedCallbacks(t *testing.T) {
 	}
 }
 
-// S31 flash images share the same stackless runtime; the 8K default was too
-// small for nested C->Go callback steps. Keep the broadcast 32K budget.
+// S31 flash images share the same stackless runtime; bounded nested C->Go
+// stepping lets the default stack drop back to 16K.
 func TestESPS31StackBudgetForNestedCallbacks(t *testing.T) {
 	body, err := os.ReadFile(filepath.Join("..", "targets", "esp32s31-flash.app.elf.ld"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(body), "PROVIDE(STACK_SIZE = 32K);") {
-		t.Errorf("esp32s31-flash.app.elf.ld does not provide STACK_SIZE = 32K")
+	if !strings.Contains(string(body), "PROVIDE(STACK_SIZE = 16K);") {
+		t.Errorf("esp32s31-flash.app.elf.ld does not provide STACK_SIZE = 16K")
 	}
 }
 
-// S31 radio targets keep the full 144 KiB OSAL/coex arena, so the shared
-// 32K stack would overlap .wifiarena; they override the stack to 20K.
+// S31 radio targets keep the full 144 KiB OSAL/coex arena and use 16K stack.
 func TestESPS31RadioStackFitsArena(t *testing.T) {
 	for _, name := range []string{"esp32s31-f-flash-radio.memory.ld", "esp32s31-flash-radio.memory.ld"} {
 		body, err := os.ReadFile(filepath.Join("..", "targets", name))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(body), "STACK_SIZE = 20K;") {
-			t.Errorf("%s does not set STACK_SIZE = 20K", name)
+		if !strings.Contains(string(body), "STACK_SIZE = 16K;") {
+			t.Errorf("%s does not set STACK_SIZE = 16K", name)
 		}
 		if !strings.Contains(string(body), "S31_OSAL_ARENA_RESERVE = 86016;") {
 			t.Errorf("%s does not keep S31_OSAL_ARENA_RESERVE = 86016", name)

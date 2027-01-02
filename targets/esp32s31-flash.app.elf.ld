@@ -19,11 +19,12 @@
 # exactly the byte count the writer stores per section.
 
 /* The stackless Go scheduler runs synchronous C->Go callback steps on the
- * current machine stack while goroutines block in C waits (lwIP/OSAL). The old
- * 8K default left no headroom even for one nested step; match the 32K S3
- * stack budget. This costs 24K of SRAM heap window; PSRAM remains the spill
- * heap for radio/voice builds. */
-PROVIDE(STACK_SIZE = 32K);
+ * current machine stack while goroutines block in C waits (lwIP/OSAL).
+ * Nested steps now run only vendor proxies (bounded nested C->Go stepping),
+ * so 16K is sufficient on S31 (validated with HTTP concurrency and radio
+ * coexistence) and recovers 16K of SRAM heap window vs the 32K budget.
+ * PSRAM remains the spill heap for radio/voice builds. */
+PROVIDE(STACK_SIZE = 16K);
 
 /* Optional internal-SRAM arena for the S31 OSAL/Bluedroid stack. Programs
  * that do not link the radio leave the .wifiarena input section empty and
