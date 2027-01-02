@@ -231,9 +231,9 @@ func TestMinimalRuntimeCrossBuildCacheSoundnessE2E(t *testing.T) {
 }
 
 // TestSpeculativeMemProfileDirectCallSoundnessE2E verifies that a program
-// calling runtime.MemProfile directly (without importing runtime/pprof) cleanly
-// falls back from the speculative pruned runtime overlay to the full MemProfile
-// overlay and executes accurately.
+// calling runtime.MemProfile directly (without importing runtime/pprof) keeps
+// full MemProfile instrumentation from the single shared frontend runtime GoIR
+// and executes accurately.
 func TestSpeculativeMemProfileDirectCallSoundnessE2E(t *testing.T) {
 	spec, be := requireHostClangBackend(t)
 

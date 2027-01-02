@@ -9,6 +9,13 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 )
 
+func (e *emitter) isPrunedMemProfileType(t goir.Type) bool {
+	if !e.opts.DisableMemProfile || e.pkg.PkgPath() != "runtime" || !t.Valid() {
+		return false
+	}
+	return strings.HasPrefix(t.Name(), "runtime.gcMProf")
+}
+
 func (e *emitter) useDemandDriven() bool {
 	return e.opts.DemandDriven
 }
@@ -305,7 +312,7 @@ func (e *emitter) emitDemandTypes() error {
 	pkgPath := e.pkg.PkgPath()
 	for i := range e.pkg.NumTypes() {
 		t := e.pkg.Type(goir.TypeID(i))
-		if !isDataType(t) || isInternalAuxType(t) {
+		if !isDataType(t) || isInternalAuxType(t) || e.isPrunedMemProfileType(t) {
 			continue
 		}
 		if e.opts.OpenWorldTypelinks {

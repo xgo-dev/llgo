@@ -1,4 +1,4 @@
-//go:build llgo && !freestanding && !llgo_mprof_pruned && go1.27
+//go:build llgo && !freestanding && go1.27
 
 package runtime
 

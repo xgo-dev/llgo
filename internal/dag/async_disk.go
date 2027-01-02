@@ -111,9 +111,10 @@ func enqueueSaveDiskL1L2(w *asyncDiskWriter, dc *DiskCache, l1Key, l2Key [32]byt
 		rec = snapshotDiskL2Index(l2)
 	}
 	// Encode compact export IR upfront so asyncDiskWriter holds only []byte
-	// (never *goir.Package) and l2.releaseFullPkg() can drop full GoIR
-	// immediately after lowering without waiting for background disk I/O.
+	// (never *goir.Package) for general packages and l2.releaseFullPkg() can
+	// drop full GoIR immediately after lowering without waiting for disk I/O.
 	var exportRaw []byte
+	var runtimeFullPkg *goir.Package
 	if pkg != nil {
 		var already bool
 		exportRaw, already = encodeDiskL2ExportIR(dc, l2Key, pkg)
@@ -123,6 +124,12 @@ func enqueueSaveDiskL1L2(w *asyncDiskWriter, dc *DiskCache, l1Key, l2Key [32]byt
 			} else if len(exportRaw) > 0 {
 				l2.setExportRaw(exportRaw)
 			}
+		}
+		if pkg.PkgPath() == "runtime" && pkg.IsFrozen() {
+			// Offload full frozen runtime GoIR encoding onto the async disk
+			// worker pool so front:runtime unblocks downstream packages without
+			// paying full-package serialization on the critical path.
+			runtimeFullPkg = pkg
 		}
 	}
 	w.Go(func() {
@@ -138,6 +145,9 @@ func enqueueSaveDiskL1L2(w *asyncDiskWriter, dc *DiskCache, l1Key, l2Key [32]byt
 			}
 		}
 	})
+	if runtimeFullPkg != nil {
+		enqueueSaveDiskL2FullPkg(w, dc, l2Key, runtimeFullPkg)
+	}
 }
 
 func enqueueSaveDiskL2Summary(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte, raw []byte, l2 *l2Entry) {
@@ -171,6 +181,17 @@ func enqueueSaveDiskL2ExportIR(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte
 	w.Go(func() {
 		if saved, readable := saveDiskL2ExportIRBytes(dc, l2Key, exportRaw); saved && l2 != nil {
 			l2.markExportSaved(readable)
+		}
+	})
+}
+
+func enqueueSaveDiskL2FullPkg(w *asyncDiskWriter, dc *DiskCache, l2Key [32]byte, pkg *goir.Package) {
+	if dc == nil || pkg == nil || !pkg.IsFrozen() {
+		return
+	}
+	w.Go(func() {
+		if fullRaw := encodeDiskL2FullPkg(dc, l2Key, pkg); len(fullRaw) > 0 {
+			saveDiskL2FullPkgBytes(dc, l2Key, fullRaw)
 		}
 	})
 }

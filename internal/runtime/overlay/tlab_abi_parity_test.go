@@ -216,14 +216,13 @@ func TestTLABABIRuntimeLayoutParity(t *testing.T) {
 		}
 	}
 
-	// 3. Verify gcMProfDirectMaxRate matches across all MemProfile overlay variants.
+	// 3. Verify gcMProfDirectMaxRate matches across hosted and freestanding runtime overlays.
 	for _, cfg := range []struct {
 		name string
 		cfg  overlay.Config
 		file string
 	}{
-		{"enabled", overlay.Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, GoMinor: 27}, "pprof_sampling.go"},
-		{"pruned", overlay.Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, GoMinor: 27, DisableMemProfile: true}, "pprof_mprof_pruned.go"},
+		{"hosted", overlay.Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, GoMinor: 27}, "pprof_sampling.go"},
 		{"freestanding", overlay.Config{Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}, GoMinor: 27, Freestanding: true}, "pprof_mprof_stub.go"},
 	} {
 		rps, rerr := overlay.Resolve("runtime", cfg.cfg)
