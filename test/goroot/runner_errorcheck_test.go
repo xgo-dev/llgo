@@ -6,6 +6,7 @@ import (
 	"go/token"
 	"os"
 	"path"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -74,7 +75,7 @@ func checkExpectedErrorsForFiles(output string, sources []diagnosticSource) erro
 		if err != nil {
 			return err
 		}
-		sourceLines[normalizeDiagnosticPath(source.short)] = strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+		sourceLines[normalizeDiagnosticPath(source.short)] = strings.Split(string(data), "\n")
 	}
 	pathResolver := newDiagnosticPathResolver(sources)
 	lexicalLocations := make(map[string]bool)
@@ -243,11 +244,23 @@ func normalizeGoTypesDiagnosticMessage(message string) string {
 	return message
 }
 
+func isWindowsDiagnosticPath(value string) bool {
+	if len(value) >= 3 && value[1] == ':' && (value[2] == '\\' || value[2] == '/') {
+		c := value[0]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return strings.HasPrefix(value, `\\`)
+}
+
 func normalizeDiagnosticPath(value string) string {
-	// Normalize both Windows backslash and POSIX forward-slash paths
-	// consistently across host OSes so cross-platform unit tests and
-	// Windows diagnostics match cleanly on Unix hosts as well.
-	return path.Clean(strings.ReplaceAll(value, "\\", "/"))
+	// Normalize explicit Windows drive/UNC diagnostic paths across host OSes
+	// while preserving literal backslashes in Unix filenames.
+	if isWindowsDiagnosticPath(value) {
+		return path.Clean(strings.ReplaceAll(value, "\\", "/"))
+	}
+	return filepath.ToSlash(filepath.Clean(value))
 }
 
 func diagnosticPathsEqual(left, right string) bool {
@@ -392,7 +405,7 @@ func wantedErrors(fullPath, shortPath string) ([]wantedError, error) {
 	}
 	cache := make(map[string]*regexp.Regexp)
 	var out []wantedError
-	for index, sourceLine := range strings.Split(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n") {
+	for index, sourceLine := range strings.Split(string(src), "\n") {
 		lineNumber := index + 1
 		if strings.Contains(sourceLine, "////") {
 			continue

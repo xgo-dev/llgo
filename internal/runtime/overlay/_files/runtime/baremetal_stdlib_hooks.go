@@ -79,9 +79,6 @@ func bmGodebugSetNewInc(fn func(string) func()) { _ = fn }
 //go:linkname bmGodebugRegisterMetric internal/godebug.registerMetric
 func bmGodebugRegisterMetric(name string, read func() uint64) { _, _ = name, read }
 
-//go:linkname bmGodebugWrite internal/godebug.write
-func bmGodebugWrite(fd uintptr, p unsafe.Pointer, n int32) int32 { return osWriteFD(fd, p, n) }
-
 //go:linkname bmSynctestRun internal/synctest.Run
 func bmSynctestRun(f func()) {
 	if f != nil {

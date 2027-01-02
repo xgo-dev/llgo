@@ -334,7 +334,11 @@ if [[ -n "$PYTHON_BIN" ]]; then
     --llgo "$LLGO_ABS" \
     --cache-dir "$SIZE_CACHE"
   SEC=$(( $(date +%s) - T0 ))
-  SUMMARY_ROWS+=("| test/sizebuild/runtest.py (cortex-m-mps2) | -Oz ELF + QEMU | ${SEC}s |")
+  MPS2_SCOPE="-Oz ELF"
+  if command -v qemu-system-arm >/dev/null 2>&1; then
+    MPS2_SCOPE="-Oz ELF + QEMU"
+  fi
+  SUMMARY_ROWS+=("| test/sizebuild/runtest.py (cortex-m-mps2) | ${MPS2_SCOPE} | ${SEC}s |")
   echo "==> [compat-targets] test/sizebuild cortex-m-mps2 passed (${SEC}s)"
 
   T0="$(date +%s)"
