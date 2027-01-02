@@ -41,7 +41,7 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `internal/espsr` | S31 f-flash, S3 (archives) | Prebuilt esp-sr/wakenet/esp-dl archives, headers, build scripts and MANIFEST; dev weak shims and `_sbrk` pool keep allocations off the Go heap |
 | `bmperf` | C3, S3, S31 | Bare-metal cycle counter and spin helpers |
 | `internal/flash` | C3, S3, S31 | Cache-safe SPI flash read/write/erase (ROM primitives in sibling C) and ESP-IDF partition table lookup |
-| `ota` | C3 flash, S31 f-flash | OTA application update: partition/otadata handling, streaming image validation (chip, flash mode, checksum, SHA-256) and HTTP(S) download via `pkg/esp/net`/`tls`; host-testable fake flash and connections |
+| `ota` | C3 flash, S31 f-flash, S3 psram/flash | OTA application update: partition/otadata handling, streaming image validation (chip, flash mode, checksum, SHA-256) and HTTP(S) download via `pkg/esp/net`/`tls`; host-testable fake flash and connections |
 | `espnow` | C3 flash, S31 flash, S3 | ESP-NOW peer/send/receive binding over the vendor `libespnow.a` stack; static C ring + Go pump, host-testable state machine; S31 starts the shared wifi poller for TXQ service; S3 uses the shared Xtensa glue (C3↔S3 hardware exchange verified) |
 | `ble` | C3 flash, S31 (`esp32s31-f-flash-radio`), S3 | BLE central/peripheral API (scan, connect, GATT client/server, advertising); C3 and S3 use NimBLE, S31 uses Bluedroid, host-testable state machines; host builds use the honest stub |
 | `bt` | S31 (`esp32s31-f-flash-radio`) | Classic Bluetooth Bluedroid API: lifecycle, SPP server data channel, GAP discovery and event mailbox; shares the S31 BTDM/Bluedroid stack with `ble`; host-testable state machines |
@@ -73,7 +73,12 @@ socket ABI and the wall-clock anchor. C3, S31 and S3 have end-to-end
 TCP/UDP/TLS/SNTP/WS hardware validation (S3 STA on both esp32s3 and
 esp32s3-psram; its emu gate is part of dev/check_esp_dev.sh). `ota` builds on
 `internal/flash` for partition/otadata and image validation and uses
-`net`/`tls` for downloads. Bluetooth is ported for C3 (NimBLE), S31
+`net`/`tls` for downloads; C3/S31/S3 OTA updates are hardware-validated
+(S3 uses `esp32s3-psram-flash` and stages the image in PSRAM before flash
+programming). S3 peripheral hardware bring-up on the 585A board covers
+GPIO, I2C scan, SPI, UART, TWAI self-test, temp, touch, PCNT, DAC, LEDC,
+RMT, ADC, ULP-RISC-V, core1, PM frequency scaling, NVS, FS, light/deep
+sleep and WDT status. Bluetooth is ported for C3 (NimBLE), S31
 (Bluedroid BLE and classic BT profiles), and S3 (NimBLE BLE).
 
 `sleep` and `pm` carry the register tables, the sleep flow and the policy
