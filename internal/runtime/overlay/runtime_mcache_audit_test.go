@@ -614,6 +614,7 @@ func TestRuntimeGCMarkTermHooksAuditMutations(t *testing.T) {
 
 	mustMutate := func(t *testing.T, src, old, rep string) string {
 		t.Helper()
+		src = strings.ReplaceAll(src, "\r\n", "\n")
 		if !strings.Contains(src, old) {
 			t.Fatalf("mutation target %q not found", old)
 		}
