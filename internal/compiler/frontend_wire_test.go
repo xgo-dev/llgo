@@ -181,11 +181,58 @@ func TestCompilePackageLazyExports(t *testing.T) {
 		t.Fatalf("local lookup %v: %v", reads, err)
 	}
 	reads = nil
-	b, err := subprocess(t).CompilePackage(t.Context(), req)
+	child := subprocess(t)
+	b, err := child.CompilePackage(t.Context(), req)
 	if err != nil || !reflect.DeepEqual(reads, []string{"dep", "sub"}) {
 		t.Fatalf("subprocess lookup %v: %v", reads, err)
 	}
 	if len(req.DepExports) != 1 || a.ExportHash != b.ExportHash || !a.Package.Func("p.X").IsNoRace() || !b.Package.Func("p.X").IsNoRace() {
 		t.Fatal("frontend modified its inputs, changed exports, or dropped //go:norace")
+	}
+
+	// Explicit packagefile lists can contain the entire build graph. Growing
+	// an unused export should cost only the control frames for lazy reads.
+	explicit := &CompileRequest{
+		PkgPath: req.PkgPath, Target: spec, Files: req.Files,
+		DepExports: map[string][]byte{"dep": depExp, "sub": subExp, "generated": genExp, "unused": unusedExp},
+	}
+	sent := func() int64 {
+		t.Helper()
+		var stats ExecStats
+		out, err := child.CompilePackage(WithExecStats(t.Context(), &stats), explicit)
+		if err != nil || out.ExportHash != a.ExportHash || len(explicit.DepExports) != 4 {
+			t.Fatalf("explicit dependency mismatch: %v", err)
+		}
+		return stats.BytesSent.Load()
+	}
+	small := sent()
+	explicit.DepExports["unused"] = exportSrc("unused", "package unused\nconst X = \""+strings.Repeat("x", 256<<10)+"\"\n", nil)
+	// Allow one small request/response frame per actual dependency.
+	if large := sent(); large > small+1024 {
+		t.Fatalf("unused export increased IPC from %d to %d bytes", small, large)
+	}
+
+	// Explicit exports take priority over both lookup and direct file access.
+	// Combining the lists must not mutate the caller's sorted slice.
+	paths := []string{"dep", "unused", "spare"}
+	explicit.SetDepExportLookup(paths[:2], func(path string) ([]byte, bool) {
+		t.Fatalf("lookup for shadowed or unused export %q", path)
+		return nil, false
+	})
+	explicit.SetDepExportFileLookup(func(path string) (ExportFileRef, bool) {
+		t.Fatalf("file lookup for shadowed export %q", path)
+		return ExportFileRef{}, false
+	})
+	sent()
+	if !reflect.DeepEqual(paths, []string{"dep", "unused", "spare"}) {
+		t.Fatalf("mutated dependency paths: %v", paths)
+	}
+
+	// Empty packagefiles are present but malformed, not missing.
+	explicit.DepExports["generated"] = nil
+	_, want := local.CompilePackage(t.Context(), explicit)
+	_, got := child.CompilePackage(t.Context(), explicit)
+	if want == nil || got == nil || want.Error() != got.Error() {
+		t.Fatalf("empty explicit export: local %v, exec %v", want, got)
 	}
 }

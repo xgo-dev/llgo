@@ -259,6 +259,11 @@ func (imp *exportImporter) resolveVendoredBlobPath(path string) (string, bool) {
 	if path == "" || strings.HasPrefix(path, "vendor/") || strings.Contains(path, "/vendor/") {
 		return "", false
 	}
+	// Lazy imports only populate blobs as they are read. Choosing among
+	// those alone would make vendor resolution depend on import order.
+	if len(imp.knownPaths) != 0 {
+		return imp.resolveVendoredKnownPath(path)
+	}
 	if _, ok := imp.blobs["vendor/"+path]; ok {
 		return "vendor/" + path, true
 	}
@@ -271,10 +276,7 @@ func (imp *exportImporter) resolveVendoredBlobPath(path string) (string, bool) {
 			}
 		}
 	}
-	if best != "" {
-		return best, true
-	}
-	return imp.resolveVendoredKnownPath(path)
+	return best, best != ""
 }
 
 func (imp *exportImporter) importLocked(path string, owner *importOwner, stack map[string]bool) (retPkg *gotypes.Package, retErr error) {

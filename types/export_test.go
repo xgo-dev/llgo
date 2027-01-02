@@ -735,3 +735,31 @@ func Check() (ext.Token, ext.TokenAlias, foo.Item) {
 		t.Fatalf("fallback + blob identity check failed: %v (diags: %v)", err, appPkg.Diagnostics())
 	}
 }
+
+func TestLazyVendoredExportOrder(t *testing.T) {
+	// Resolving an unqualified import must use the complete list, even
+	// after loading a longer vendor path explicitly.
+	spec, err := target.Resolve("linux", "amd64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{"other/vendor/x", "vendor/x"}
+	blobs := make(map[string][]byte)
+	for _, path := range paths {
+		pkg, _, err := checkFilesForTest(t, spec, directive.ScopeUser, nil, path, map[string]string{"x.go": "package x; const X = 1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		blobs[path] = pkg.ExportData()
+	}
+	imp := ImporterFromExportDataLazy(paths, func(path string) ([]byte, bool) {
+		data, ok := blobs[path]
+		return data, ok
+	}, nil)
+	if _, err := imp.Import("other/vendor/x"); err != nil {
+		t.Fatal(err)
+	}
+	if pkg, err := imp.Import("x"); err != nil || pkg.Path() != "vendor/x" {
+		t.Fatalf("import x: got %v, %v, want vendor/x", pkg, err)
+	}
+}
