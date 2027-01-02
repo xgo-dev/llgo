@@ -305,7 +305,7 @@ func (b *pkgBuilder) drainInstQueue(start int) error {
 		}
 		inst := b.instQueue[i]
 		i++
-		if b.pkg.Func(inst.sym).Valid() {
+		if b.pkg.Func(inst.sym).IsDefined() {
 			continue
 		}
 		if err := b.buildGenericInst(inst); err != nil {
@@ -376,7 +376,7 @@ func (b *pkgBuilder) enqueueBoxedGenericMethods(concreteGoT gotypes.Type) {
 		}
 		orig := fn.Origin()
 		origSig, _ := orig.Type().(*gotypes.Signature)
-		if origSig == nil || origSig.RecvTypeParams().Len() == 0 {
+		if origSig == nil || origSig.RecvTypeParams().Len() == 0 || origSig.TypeParams().Len() > 0 {
 			continue
 		}
 		instSig, ok := fn.Type().(*gotypes.Signature)

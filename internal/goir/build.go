@@ -448,14 +448,12 @@ func (b *pkgBuilder) build() error {
 	}
 
 	// 6.5. Synthesize promoted method wrappers for boxed structs with embedded
-	// fields (and declare promoted targets for lowered structs), then drain
-	// any generic promoted method targets and forward-declared types.
-	prevInst := len(b.instQueue)
-	b.synthesizeBoxedPromotedMethods()
-	if err := b.drainInstQueue(prevInst); err != nil {
+	// fields (and declare promoted targets for lowered structs), iterating to
+	// a fixed point so embedded structs and boxing sites discovered while
+	// draining late generic instantiations are also processed.
+	if err := b.finalizePromotedMethods(); err != nil {
 		return err
 	}
-	b.types.drainPending()
 
 	// 6.6. Validate direct //go:nosplit blocking/suspend prohibitions.
 	if err := b.validateDirectNoSplitSuspend(); err != nil {

@@ -6,8 +6,9 @@ import (
 
 // TestE2E_PromotedAliasAnonStruct_Issue2844 verifies issue #2844 and
 // cross-package promoted methods on aliases to anonymous structs (including
-// embedded generics, reflect.PointerTo without static *T, and ambiguous
-// embedded method shadows) at both -O0 and default optimization.
+// embedded generics, shadow/body ordering, late fixed-point returned structs,
+// reflect.PointerTo without static *T, diamond shared-ancestor ambiguity, and
+// independent named generic structs) at both -O0 and default optimization.
 func TestE2E_PromotedAliasAnonStruct_Issue2844(t *testing.T) {
 	t.Parallel()
 	requireClang(t)
@@ -25,10 +26,33 @@ type Conflict struct{}
 
 func (Conflict) Dup() int { return 99 }
 
+type GenConflict struct{}
+
+func (GenConflict) GenDup() int { return 88 }
+
+type GenBase struct{ N int }
+
+func (g GenBase) BaseVal() int  { return g.N + 100 }
+func (g GenBase) Override() int { return g.N + 1 }
+
 type Box[T any] struct{ X T }
 
 func (b Box[T]) Get() T     { return b.X }
 func (b *Box[T]) GetPtr() T { return b.X }
+
+type First[T any] struct{ V T }
+
+func (f First[T]) Next() struct{ Box[T] } {
+	return struct{ Box[T] }{Box: Box[T]{X: f.V}}
+}
+
+type DiamondLeaf struct{ K int }
+
+func (d DiamondLeaf) LeafVal() int { return d.K + 7 }
+
+type DiamondCommon struct{ DiamondLeaf }
+type DiamondA struct{ DiamondCommon }
+type DiamondB struct{ DiamondCommon }
 `)
 	writeTestFile(t, modDir, "pkga/pkga.go", `package pkga
 
@@ -38,25 +62,50 @@ type LocalConflict struct{}
 
 func (LocalConflict) Dup() int { return 11 }
 
+type LocalGenConflict struct{}
+
+func (LocalGenConflict) GenDup() int { return 22 }
+
+type LocalGet struct{}
+
+func (LocalGet) Get() int { return -1 }
+
 type Alias = struct{ pkg0.S }
+type BadBoxAlias = struct {
+	LocalGet
+	pkg0.Box[int]
+}
 type AliasGen = struct{ pkg0.Box[int] }
 type AliasAmb = struct {
 	LocalConflict
 	pkg0.Conflict
 }
+type FirstAlias = struct{ pkg0.First[string] }
+type DiamondAlias = struct {
+	pkg0.DiamondA
+	pkg0.DiamondB
+}
+type SingleDiamondA = struct{ pkg0.DiamondA }
 
 type GenAmb[T any] struct {
-	LocalConflict
-	pkg0.Conflict
+	LocalGenConflict
+	pkg0.GenConflict
+	pkg0.GenBase
 	Extra T
 }
 
+func (g GenAmb[T]) Override() int { return g.GenBase.N + 500 }
+
 type Wrapper struct {
-	A    Alias
-	Anon struct{ pkg0.S }
-	AG   AliasGen
-	Amb  AliasAmb
-	GA   GenAmb[int]
+	A       Alias
+	Anon    struct{ pkg0.S }
+	BadBox  BadBoxAlias
+	AG      AliasGen
+	Amb     AliasAmb
+	GA      GenAmb[int]
+	First   FirstAlias
+	Diamond DiamondAlias
+	Single  SingleDiamondA
 }
 
 var GlobalW Wrapper
@@ -96,14 +145,12 @@ func TestIssue2844ReproAndCrossPkg(t *testing.T) {
 	if !reflect.ValueOf(layoutMetadata).MethodByName("PM").IsValid() {
 		t.Fatal("(*T)(nil).MethodByName(PM) invalid")
 	}
-	// Value-only boxing: PointerTo(T) must still expose pointer-receiver PM.
 	var valOnly any = T{I: 8}
 	ptLocal := reflect.PointerTo(reflect.TypeOf(valOnly))
 	if _, ok := ptLocal.MethodByName("PM"); !ok {
 		t.Fatalf("PointerTo(T) missing PM (NumMethod=%d)", ptLocal.NumMethod())
 	}
 
-	// Cross-package unboxed aliases held inside pkga.Wrapper.
 	wt := reflect.TypeOf(pkga.GlobalW)
 	for _, idx := range []int{0, 1} {
 		ft := wt.Field(idx).Type
@@ -125,7 +172,6 @@ func TestIssue2844ReproAndCrossPkg(t *testing.T) {
 		}
 	}
 
-	// Direct GlobalA must not be poisoned by pkga's LinkOnceODR descriptor.
 	av := reflect.ValueOf(&pkga.GlobalA)
 	if !av.MethodByName("Ptr").IsValid() {
 		t.Fatalf("&pkga.GlobalA missing Ptr (NumMethod=%d)", av.Type().NumMethod())
@@ -134,8 +180,12 @@ func TestIssue2844ReproAndCrossPkg(t *testing.T) {
 		t.Fatalf("GlobalA.Ptr() = %d, want 20", got)
 	}
 
-	// Embedded foreign generic Box[int] inside unboxed AliasGen (value-only).
-	agt := wt.Field(2).Type
+	// BadBox (field 2) must reject ambiguous Get without suppressing Box[int].Get on AG (field 3).
+	badBoxT := wt.Field(2).Type
+	if _, ok := badBoxT.MethodByName("Get"); ok {
+		t.Fatal("BadBoxAlias wrongly promoted ambiguous Get")
+	}
+	agt := wt.Field(3).Type
 	gm, gok := agt.MethodByName("Get")
 	if !gok {
 		t.Fatalf("AliasGen missing Get (NumMethod=%d)", agt.NumMethod())
@@ -152,15 +202,57 @@ func TestIssue2844ReproAndCrossPkg(t *testing.T) {
 		t.Fatalf("*AliasGen.GetPtr() = %d, want 0", got)
 	}
 
-	// Ambiguous embedded methods must not be promoted on AliasAmb or GenAmb[int].
-	for _, idx := range []int{3, 4} {
-		at := wt.Field(idx).Type
-		if _, ok := at.MethodByName("Dup"); ok {
-			t.Fatalf("Field(%d) wrongly promoted ambiguous method Dup", idx)
-		}
-		if _, ok := reflect.PointerTo(at).MethodByName("Dup"); ok {
-			t.Fatalf("*Field(%d) wrongly promoted ambiguous method Dup", idx)
-		}
+	// AliasAmb (field 4) must omit ambiguous Dup.
+	ambT := wt.Field(4).Type
+	if _, ok := ambT.MethodByName("Dup"); ok {
+		t.Fatal("AliasAmb wrongly promoted ambiguous Dup")
+	}
+
+	// GenAmb[int] (field 5): independent GenDup ambiguity + callable promoted BaseVal & overriding Override.
+	gaVal := reflect.ValueOf(pkga.GlobalW).Field(5)
+	if gaVal.MethodByName("GenDup").IsValid() {
+		t.Fatal("GenAmb[int] wrongly promoted ambiguous GenDup")
+	}
+	if reflect.PointerTo(gaVal.Type()).NumMethod() == 0 {
+		t.Fatal("*GenAmb[int] has 0 methods")
+	}
+	if _, ok := reflect.PointerTo(gaVal.Type()).MethodByName("GenDup"); ok {
+		t.Fatal("*GenAmb[int] wrongly promoted ambiguous GenDup")
+	}
+	if got := int(gaVal.MethodByName("BaseVal").Call(nil)[0].Int()); got != 100 {
+		t.Fatalf("GenAmb[int].BaseVal() = %d, want 100", got)
+	}
+	if got := int(gaVal.MethodByName("Override").Call(nil)[0].Int()); got != 500 {
+		t.Fatalf("GenAmb[int].Override() = %d, want 500", got)
+	}
+
+	// Fixed-point late generic return (field 6): First[string].Next() returns struct{ Box[string] }.
+	firstVal := reflect.New(wt.Field(6).Type).Elem()
+	firstVal.Field(0).Field(0).SetString("hello")
+	nextM := firstVal.MethodByName("Next")
+	if !nextM.IsValid() {
+		t.Fatal("FirstAlias missing Next")
+	}
+	retBox := nextM.Call(nil)[0]
+	retGet := retBox.MethodByName("Get")
+	if !retGet.IsValid() {
+		t.Fatalf("returned struct{Box[string]} missing Get (NumMethod=%d)", retBox.Type().NumMethod())
+	}
+	if got := retGet.Call(nil)[0].String(); got != "hello" {
+		t.Fatalf("returned struct{Box[string]}.Get() = %q, want hello", got)
+	}
+
+	// Diamond shared-ancestor ambiguity (field 7) vs unambiguous single path (field 8).
+	diamT := wt.Field(7).Type
+	if _, ok := diamT.MethodByName("LeafVal"); ok {
+		t.Fatal("DiamondAlias wrongly promoted ambiguous LeafVal")
+	}
+	if _, ok := reflect.PointerTo(diamT).MethodByName("LeafVal"); ok {
+		t.Fatal("*DiamondAlias wrongly promoted ambiguous LeafVal")
+	}
+	singleVal := reflect.ValueOf(pkga.GlobalW).Field(8)
+	if got := int(singleVal.MethodByName("LeafVal").Call(nil)[0].Int()); got != 7 {
+		t.Fatalf("SingleDiamondA.LeafVal() = %d, want 7", got)
 	}
 }
 `)
