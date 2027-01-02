@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -93,15 +92,15 @@ func (m SchedMode) OverlayTag() string {
 // directly so compiler codegen and runtime source selection can never drift.
 type RuntimeCapability struct {
 	Family           TargetFamily
-	GCProfile        gc.Profile
-	GCName           string        // Canonical GC profile name: "precise", "linear", "tiny", "nogc"
-	GCCaps           gc.GCModeCaps // Authoritative lowering capability bits
-	SchedMode        SchedMode     // Authoritative scheduler model
-	SchedName        string        // Canonical scheduler name: "stackless", "cooperative", "none"
-	NeedsCoroSplit   bool          // True when stackless coroutine splitting is required
-	OverlayNoGC      bool          // Drives runtime overlay tag "gc_nogc" (alloc_bump.go vs gc_mark.go)
-	OverlaySchedNone bool          // Drives runtime overlay tag "sched_none" (sched_baremetal.go vs sched.go)
-	OverlaySchedTag  string        // "sched_none" | "sched_coop" | "sched_m"
+	GCProfile        GCProfile
+	GCName           string     // Canonical GC profile name: "precise", "linear", "tiny", "nogc"
+	GCCaps           GCModeCaps // Authoritative lowering capability bits
+	SchedMode        SchedMode  // Authoritative scheduler model
+	SchedName        string     // Canonical scheduler name: "stackless", "cooperative", "none"
+	NeedsCoroSplit   bool       // True when stackless coroutine splitting is required
+	OverlayNoGC      bool       // Drives runtime overlay tag "gc_nogc" (alloc_bump.go vs gc_mark.go)
+	OverlaySchedNone bool       // Drives runtime overlay tag "sched_none" (sched_baremetal.go vs sched.go)
+	OverlaySchedTag  string     // "sched_none" | "sched_coop" | "sched_m"
 }
 
 func targetLabel(spec *target.Spec) string {
@@ -120,23 +119,23 @@ func targetLabel(spec *target.Spec) string {
 	return TargetFamilyFor(spec).String()
 }
 
-func parseRawGCProfile(raw string) (gc.Profile, string, bool, error) {
+func parseRawGCProfile(raw string) (GCProfile, string, bool, error) {
 	name := strings.ToLower(strings.TrimSpace(raw))
 	switch name {
 	case "":
-		return gc.ProfilePrecise, "", false, nil
+		return GCProfilePrecise, "", false, nil
 	case "precise":
-		return gc.ProfilePrecise, "precise", true, nil
+		return GCProfilePrecise, "precise", true, nil
 	case "linear":
-		return gc.ProfileLinear, "linear", true, nil
+		return GCProfileLinear, "linear", true, nil
 	case "tiny", "compact", "conservative":
-		return gc.ProfileTiny, "tiny", true, nil
+		return GCProfileTiny, "tiny", true, nil
 	case "nogc", "none", "bump", "leaking":
-		return gc.ProfileNoGC, "nogc", true, nil
+		return GCProfileNoGC, "nogc", true, nil
 	case "bdwgc", "arena":
-		return gc.ProfilePrecise, "", false, fmt.Errorf("GC profile %q is not yet implemented by the runtime (supported: precise, linear, tiny, nogc)", name)
+		return GCProfilePrecise, "", false, fmt.Errorf("GC profile %q is not yet implemented by the runtime (supported: precise, linear, tiny, nogc)", name)
 	default:
-		return gc.ProfilePrecise, "", false, fmt.Errorf("unsupported GC profile %q", name)
+		return GCProfilePrecise, "", false, fmt.Errorf("unsupported GC profile %q", name)
 	}
 }
 
@@ -177,27 +176,27 @@ func ValidateRuntimeModeSyntax(explicitGC, explicitSched string) error {
 	return nil
 }
 
-func validateGCForFamily(family TargetFamily, spec *target.Spec, prof gc.Profile, gcName string) error {
+func validateGCForFamily(family TargetFamily, spec *target.Spec, prof GCProfile, gcName string) error {
 	switch family {
 	case TargetFamilyHosted:
 		switch prof {
-		case gc.ProfilePrecise:
+		case GCProfilePrecise:
 			return nil
-		case gc.ProfileNoGC:
+		case GCProfileNoGC:
 			return fmt.Errorf("GC profile %q is not supported on hosted target %s (bump/nogc allocator is only implemented for embedded targets; supported: precise)", gcName, targetLabel(spec))
 		default:
 			return fmt.Errorf("GC profile %q is not supported on hosted target %s (concurrent native GC requires write barriers; supported: precise)", gcName, targetLabel(spec))
 		}
 	case TargetFamilyWasm:
 		switch prof {
-		case gc.ProfilePrecise, gc.ProfileLinear, gc.ProfileTiny:
+		case GCProfilePrecise, GCProfileLinear, GCProfileTiny:
 			return nil
 		default:
 			return fmt.Errorf("GC profile %q is not supported on wasm target %s (bump/nogc allocator is only implemented for embedded targets; supported: precise, linear, tiny)", gcName, targetLabel(spec))
 		}
 	case TargetFamilyEmbedded:
 		switch prof {
-		case gc.ProfileNoGC, gc.ProfileTiny, gc.ProfilePrecise:
+		case GCProfileNoGC, GCProfileTiny, GCProfilePrecise:
 			return nil
 		default:
 			return fmt.Errorf("GC profile %q is not supported on embedded target %s (supported: nogc, tiny, precise)", gcName, targetLabel(spec))
@@ -209,29 +208,29 @@ func validateGCForFamily(family TargetFamily, spec *target.Spec, prof gc.Profile
 
 // ResolveGCProfile resolves and validates the GC profile for spec (with
 // explicitGC taking precedence over spec.GC and target-family defaults).
-func ResolveGCProfile(spec *target.Spec, explicitGC string) (gc.Profile, string, error) {
+func ResolveGCProfile(spec *target.Spec, explicitGC string) (GCProfile, string, error) {
 	rawGC := strings.TrimSpace(explicitGC)
 	if rawGC == "" && spec != nil {
 		rawGC = strings.TrimSpace(spec.GC)
 	}
 	prof, gcName, hasExplicit, err := parseRawGCProfile(rawGC)
 	if err != nil {
-		return gc.ProfilePrecise, "", err
+		return GCProfilePrecise, "", err
 	}
 	family := TargetFamilyFor(spec)
 	if !hasExplicit {
 		switch family {
 		case TargetFamilyEmbedded:
-			return gc.ProfileNoGC, "nogc", nil
+			return GCProfileNoGC, "nogc", nil
 		case TargetFamilyWasm:
-			return gc.ProfileLinear, "linear", nil
+			return GCProfileLinear, "linear", nil
 		default:
-			return gc.ProfilePrecise, "precise", nil
+			return GCProfilePrecise, "precise", nil
 		}
 	}
 	if spec != nil && !spec.IsEmpty() {
 		if err := validateGCForFamily(family, spec, prof, gcName); err != nil {
-			return gc.ProfilePrecise, "", err
+			return GCProfilePrecise, "", err
 		}
 	}
 	return prof, gcName, nil
@@ -276,7 +275,7 @@ func ResolveSchedMode(spec *target.Spec, explicitSched string) (SchedMode, error
 			// Bare-metal targets with an explicit tracing GC (such as k210 or
 			// riscv64) and an omitted scheduler default to cooperative; targets
 			// with nogc/omitted GC default to sched_none.
-			if gcProf, _, gcErr := ResolveGCProfile(spec, ""); gcErr == nil && gcProf != gc.ProfileNoGC {
+			if gcProf, _, gcErr := ResolveGCProfile(spec, ""); gcErr == nil && gcProf != GCProfileNoGC {
 				return SchedCooperative, nil
 			}
 			return SchedNone, nil
@@ -307,11 +306,11 @@ func ResolveRuntimeCapability(spec *target.Spec, explicitGC, explicitSched strin
 	if !hasGC {
 		switch family {
 		case TargetFamilyEmbedded:
-			gcProf, gcName = gc.ProfileNoGC, "nogc"
+			gcProf, gcName = GCProfileNoGC, "nogc"
 		case TargetFamilyWasm:
-			gcProf, gcName = gc.ProfileLinear, "linear"
+			gcProf, gcName = GCProfileLinear, "linear"
 		default:
-			gcProf, gcName = gc.ProfilePrecise, "precise"
+			gcProf, gcName = GCProfilePrecise, "precise"
 		}
 	}
 	if err := validateGCForFamily(family, spec, gcProf, gcName); err != nil {
@@ -346,7 +345,7 @@ func ResolveRuntimeCapability(spec *target.Spec, explicitGC, explicitSched strin
 		case schedStackless:
 			schedMode = SchedCooperative
 		default:
-			if gcProf == gc.ProfileNoGC {
+			if gcProf == GCProfileNoGC {
 				schedMode = SchedNone
 			} else {
 				schedMode = SchedCooperative
@@ -356,7 +355,7 @@ func ResolveRuntimeCapability(spec *target.Spec, explicitGC, explicitSched strin
 		return RuntimeCapability{}, fmt.Errorf("unsupported target family %v", family)
 	}
 
-	if family == TargetFamilyEmbedded && gcProf != gc.ProfileNoGC && schedMode == SchedNone {
+	if family == TargetFamilyEmbedded && gcProf != GCProfileNoGC && schedMode == SchedNone {
 		return RuntimeCapability{}, fmt.Errorf(
 			"GC profile %q cannot be combined with scheduler mode %q on embedded target %s (tracing GC requires cooperative/stackless scheduler; use -scheduler=cooperative or -gc=nogc)",
 			gcName, schedMode.String(), targetLabel(spec),
@@ -371,7 +370,7 @@ func ResolveRuntimeCapability(spec *target.Spec, explicitGC, explicitSched strin
 		SchedMode:        schedMode,
 		SchedName:        schedMode.String(),
 		NeedsCoroSplit:   schedMode.NeedsCoroSplit(),
-		OverlayNoGC:      gcProf == gc.ProfileNoGC,
+		OverlayNoGC:      gcProf == GCProfileNoGC,
 		OverlaySchedNone: schedMode == SchedNone,
 		OverlaySchedTag:  schedMode.OverlayTag(),
 	}, nil

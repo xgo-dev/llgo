@@ -16,10 +16,10 @@ import (
 //	+0: int32   rootRel   (PC-rel from pool+0 to NUL-terminated root C-string, or 0)
 //	+4: byte    poolFlags (bit 0 = wideOff: uint32 block offsets instead of uint16)
 //	+5: ULEB128 count     (number of entries)
-//	    if count > 16: (numBlocks-1) little-endian uint16/uint32 offsets from blocksBase
-//	    blocksBase: count entries in sorted order (16 entries per restart block):
-//	      i%16 == 0: [ULEB128(encLen)][dict-encoded bytes]
-//	      i%16 != 0: [byte lcp][ULEB128(encLen)][dict-encoded bytes]
+//	    if count > 32: (numBlocks-1) little-endian uint16/uint32 offsets from blocksBase
+//	    blocksBase: count entries in sorted order (32 entries per restart block):
+//	      i%32 == 0: [ULEB128(encLen)][dict-encoded bytes]
+//	      i%32 != 0: [byte lcp][ULEB128(encLen)][dict-encoded bytes]
 //
 // Entries starting with 0x01 represent root-relative file paths: decoding
 // replaces the leading 0x01 with (root + "/"), or "/" when root == "/".
@@ -47,8 +47,57 @@ func splitDirSrcRoot(path string) (root, rel string, ok bool) {
 	return "", "", false
 }
 
-// splitSymPrefix splits a formatted Go symbol into a reusable prefix and suffix
-// joined by '.':
+// pickCompactRoot chooses a canonical multi-CGU directory root (/src, /pkg/mod,
+// or workspace root preceding /internal/, /cmd/, /pkg/, /vendor/, etc.) that
+// maximizes byte savings across unique file paths while keeping __llgo_pcln_str
+// small and linker-mergeable across CGUs.
+func pickCompactRoot(seenFiles map[string]struct{}) string {
+	cands := make(map[string]struct{})
+	for fp := range seenFiles {
+		if !strings.HasPrefix(fp, "/") {
+			continue
+		}
+		if root, _, ok := splitDirSrcRoot(fp); ok {
+			cands[root] = struct{}{}
+			continue
+		}
+		if idx := strings.Index(fp, "/pkg/mod/"); idx >= 1 && idx+9 < len(fp) {
+			cands[fp[:idx+8]] = struct{}{}
+			continue
+		}
+		for _, mark := range []string{"/internal/", "/cmd/", "/pkg/", "/vendor/", "/arena/", "/test/", "/runtime/"} {
+			if idx := strings.Index(fp, mark); idx >= 6 {
+				cands[fp[:idx]] = struct{}{}
+			}
+		}
+	}
+	var best string
+	bestScore := 0
+	for cand := range cands {
+		cnt := 0
+		pfx := cand + "/"
+		for fp := range seenFiles {
+			if strings.HasPrefix(fp, pfx) {
+				cnt++
+			}
+		}
+		if cnt == 0 {
+			continue
+		}
+		score := cnt * len(cand)
+		if strings.HasSuffix(cand, "/src") || strings.HasSuffix(cand, "/pkg/mod") {
+			score += cnt * 8
+		}
+		if score > bestScore || (score == bestScore && cand < best) {
+			best = cand
+			bestScore = score
+		}
+	}
+	return best
+}
+
+// splitSymPrefix splits a formatted Go symbol into its tightest reusable prefix
+// and suffix joined by '.':
 //   - "pkg/path.(*Type).Method" -> ("pkg/path.(*Type)", "Method")
 //   - "rtti.eq.Foo"             -> ("rtti.eq", "Foo")
 //   - "rtti.thunk.Foo"          -> ("rtti.thunk", "Foo")
@@ -57,6 +106,13 @@ func splitSymPrefix(sym string) (string, string) {
 	if idx := strings.LastIndex(sym, ")."); idx > 0 && idx+2 < len(sym) {
 		return sym[:idx+1], sym[idx+2:]
 	}
+	return splitPkgPrefix(sym)
+}
+
+// splitPkgPrefix splits a formatted Go symbol at the package-path boundary
+// (ignoring method receivers), providing a shared fallback prefix when a
+// receiver type has only one method in the CGU.
+func splitPkgPrefix(sym string) (string, string) {
 	if strings.HasPrefix(sym, "rtti.eq.") && len(sym) > len("rtti.eq.") {
 		return "rtti.eq", sym[len("rtti.eq."):]
 	}
@@ -98,48 +154,65 @@ func (p *compactPool) lookup(s string) (uint32, bool) {
 	return idx, ok
 }
 
+// lookupSymPrefix looks up sym in p as a full shared name, then by receiver
+// prefix, then by package prefix.
+func (p *compactPool) lookupSymPrefix(sym string) (idx uint32, rest string, isShared, inPool bool) {
+	if sym == "" {
+		return 0, "", false, false
+	}
+	if i, ok := p.lookup(sym); ok {
+		return i, "", true, true
+	}
+	if rp, rr := splitSymPrefix(sym); len(rp) >= 5 && rr != "" {
+		if i, ok := p.lookup(rp); ok {
+			return i, rr, false, true
+		}
+	}
+	if pp, pr := splitPkgPrefix(sym); len(pp) >= 5 && pr != "" {
+		if i, ok := p.lookup(pp); ok {
+			return i, pr, false, true
+		}
+	}
+	return 0, sym, false, false
+}
+
 // buildCompactPool constructs a sorted front-coded + dict-compressed string
 // pool for funcs. When shareAllInl is false (embedded per-CGU objects), only
-// multi-use names (count >= 2) enter the pool so single-use inlined names live
-// inside their owning function payload and dead-strip cleanly with it.
+// multi-use names and multi-use prefixes (count >= 2) enter the pool so
+// single-use names and single-method receiver prefixes stay inside their
+// owning function payload and dead-strip cleanly with it.
 func buildCompactPool(funcs []*FuncRecord, shareAllInl bool) *compactPool {
 	if len(funcs) == 0 {
 		return &compactPool{}
 	}
 
-	// Pick the dominant /src/ root directory across unique file paths.
-	rootCounts := make(map[string]int)
 	seenFiles := make(map[string]struct{})
 	nameCounts := make(map[string]int, len(funcs))
-	for _, f := range funcs {
-		if f.GoName != "" {
-			nameCounts[f.GoName]++
+	recvCounts := make(map[string]int, len(funcs))
+	pkgCounts := make(map[string]int, len(funcs))
+	countSym := func(sym string) {
+		if sym == "" {
+			return
 		}
+		nameCounts[sym]++
+		if rp, rr := splitSymPrefix(sym); len(rp) >= 5 && rr != "" {
+			recvCounts[rp]++
+		}
+		if pp, pr := splitPkgPrefix(sym); len(pp) >= 5 && pr != "" {
+			pkgCounts[pp]++
+		}
+	}
+	for _, f := range funcs {
+		countSym(f.GoName)
 		for _, fp := range f.Files {
-			if _, ok := seenFiles[fp]; !ok {
-				seenFiles[fp] = struct{}{}
-				if root, _, ok := splitDirSrcRoot(fp); ok {
-					rootCounts[root]++
-				}
-			}
+			seenFiles[fp] = struct{}{}
 		}
 		for _, nm := range f.InlNames {
-			if nm != "" {
-				nameCounts[nm]++
-			}
+			countSym(nm)
 		}
 	}
 
-	var bestRoot string
-	bestRootCnt := 0
-	for root, cnt := range rootCounts {
-		if cnt > bestRootCnt || (cnt == bestRootCnt && root < bestRoot) {
-			bestRoot = root
-			bestRootCnt = cnt
-		}
-	}
-
-	p := &compactPool{Root: bestRoot}
+	p := &compactPool{Root: pickCompactRoot(seenFiles)}
 	strSet := make(map[string]struct{}, len(seenFiles)+len(funcs))
 	addStr := func(s string) {
 		strSet[s] = struct{}{}
@@ -152,8 +225,12 @@ func buildCompactPool(funcs []*FuncRecord, shareAllInl bool) *compactPool {
 			addStr(sym)
 			return
 		}
-		if pfx, rest := splitSymPrefix(sym); len(pfx) >= 5 && rest != "" {
-			addStr(pfx)
+		if rp, rr := splitSymPrefix(sym); len(rp) >= 5 && rr != "" && recvCounts[rp] >= 2 {
+			addStr(rp)
+			return
+		}
+		if pp, pr := splitPkgPrefix(sym); len(pp) >= 5 && pr != "" && pkgCounts[pp] >= 2 {
+			addStr(pp)
 		}
 	}
 

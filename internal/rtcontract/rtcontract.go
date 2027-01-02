@@ -202,6 +202,7 @@ var symTable = map[string]SymAttr{
 	"runtime.rtInvokeOptionalBoolHook":         AttrNonSuspendingIndirect,
 	"runtime.rtInvokeNetpollPollNonBlockHook":  AttrNonSuspendingIndirect,
 	"runtime.rtInvokeNetpollPollDispatchHook":  AttrNonSuspendingIndirect,
+	"runtime.rtInvokeNetpollSpinNonBlockHook":  AttrNonSuspendingIndirect,
 	"runtime.rtInvokeTimersPollHook":           AttrNonSuspendingIndirect,
 	"runtime.rtInvokeNextTimerDeadlineHook":    AttrNonSuspendingIndirect,
 	"runtime.rtRunSchedLoop":                   AttrNonSuspendingIndirect,

@@ -3,61 +3,28 @@
 // consumed by Stage 5 (coro), Stage 6 (lower/liveness), and runtime/overlay.
 package gc
 
-import "unsafe"
+import (
+	"unsafe"
+
+	"github.com/xgo-dev/llgo/internal/rtcontract"
+)
 
 // Profile selects the compile-time GC / memory-management backend.
-type Profile uint8
+// Defined in internal/rtcontract and aliased here so internal/rtcontract has
+// zero imports of internal/runtime/* while preserving full API compatibility.
+type Profile = rtcontract.GCProfile
 
 const (
-	ProfilePrecise Profile = iota // Default Native concurrent tri-color hybrid-WB
-	ProfileLinear                 // Wasm linear-memory precise GC
-	ProfileTiny                   // Embedded MCU 16B bitmap GC
-	ProfileNoGC                   // Zero-overhead monotonic bump allocator
-	ProfileBDWGC                  // Optional conservative Boehm-Demers-Weiser adapter
-	ProfileArena                  // Optional global/scoped region allocator
+	ProfilePrecise Profile = rtcontract.GCProfilePrecise // Default Native concurrent tri-color hybrid-WB
+	ProfileLinear  Profile = rtcontract.GCProfileLinear  // Wasm linear-memory precise GC
+	ProfileTiny    Profile = rtcontract.GCProfileTiny    // Embedded MCU 16B bitmap GC
+	ProfileNoGC    Profile = rtcontract.GCProfileNoGC    // Zero-overhead monotonic bump allocator
+	ProfileBDWGC   Profile = rtcontract.GCProfileBDWGC   // Optional conservative Boehm-Demers-Weiser adapter
+	ProfileArena   Profile = rtcontract.GCProfileArena   // Optional global/scoped region allocator
 )
 
 // GCModeCaps drives Stage 6.4 lowering so the compiler never hardcodes profile names.
-type GCModeCaps struct {
-	NeedsShadowRoots  bool // true: precise, linear, tiny; false: bdwgc, nogc, arena
-	NeedsWriteBarrier bool // true: precise (conc.);   false: bdwgc, stw, tiny, nogc, arena
-	NeedsTypeBitmap   bool // true: precise, linear, tiny; false: bdwgc (scan vs noscan only), nogc
-	NeedsThreadReg    bool // true: bdwgc (GC_register_my_thread / GC_pthread_create)
-	SupportsWeak      bool
-	SupportsFinalizer bool
-}
-
-func (p Profile) Caps() GCModeCaps {
-	switch p {
-	case ProfilePrecise:
-		return GCModeCaps{
-			NeedsShadowRoots:  true,
-			NeedsWriteBarrier: true,
-			NeedsTypeBitmap:   true,
-			SupportsWeak:      true,
-			SupportsFinalizer: true,
-		}
-	case ProfileLinear:
-		return GCModeCaps{
-			NeedsShadowRoots:  true,
-			NeedsTypeBitmap:   true,
-			SupportsWeak:      true,
-			SupportsFinalizer: true,
-		}
-	case ProfileTiny:
-		return GCModeCaps{
-			NeedsShadowRoots: true,
-			NeedsTypeBitmap:  true,
-		}
-	case ProfileBDWGC:
-		return GCModeCaps{
-			NeedsThreadReg:    true,
-			SupportsFinalizer: true,
-		}
-	default: // ProfileNoGC, ProfileArena
-		return GCModeCaps{}
-	}
-}
+type GCModeCaps = rtcontract.GCModeCaps
 
 // Coroutine Frame ABI Contract (shared and cross-tested with internal/coro).
 // Coroutine frames are Go-managed structs whose pointer-storage word stride is

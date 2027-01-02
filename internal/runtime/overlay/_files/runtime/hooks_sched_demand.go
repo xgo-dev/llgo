@@ -4,6 +4,27 @@ package runtime
 
 import "unsafe"
 
+// Immutable static *funcval address for multi-M worker netpoll spin helper,
+// registered lazily by rtRegisterMultiMHooks so single-M CLIs dead-strip
+// netpollSpinNonBlock and work-stealing helpers.
+var rtNetpollSpinNonBlockFV uintptr
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtFuncValNetpollSpinPtr(fn func(*mState, *pState, int32) *g) uintptr {
+	return *(*uintptr)(unsafe.Pointer(&fn))
+}
+
+//go:nosplit
+func rtInvokeNetpollSpinNonBlockHook(mp *mState, pp *pState, np int32) *g {
+	fv := rtLoadPC(&rtNetpollSpinNonBlockFV)
+	if fv == 0 {
+		return nil
+	}
+	fn := *(*func(*mState, *pState, int32) *g)(unsafe.Pointer(&fv))
+	return fn(mp, pp, np)
+}
+
 //go:nosplit
 //go:nowritebarrierrec
 func rtFuncValPinSlowPtr(fn func(*mState) int) unsafe.Pointer {
@@ -114,6 +135,9 @@ func rtRegisterMultiMHooks() {
 	rtSetOptionalHook(&gcHookChainCommitMultiM, rtFuncValChainCommitPtr(rtChainCommitAndPopMultiM))
 	rtSetOptionalHook(&gcHookLockedMParkWaitFlag, rtFuncValLockedMParkPtr(rtLockedMParkWaitFlag))
 	rtSetOptionalHook(&gcHookWaitForIdleP, rtFuncValWaitIdlePPtr(rtWaitForIdlePLoop))
+	if rtLoadPC(&rtNetpollSpinNonBlockFV) == 0 {
+		rtStorePC(&rtNetpollSpinNonBlockFV, rtFuncValNetpollSpinPtr(netpollSpinNonBlock))
+	}
 }
 
 //go:nosplit

@@ -135,6 +135,7 @@ type calleeProfile struct {
 	cost                 int32 // Effective inline cost (-O2 excludes cold panic blocks; -Os charges full CFG)
 	fullCost             int32 // Full CFG cost including cold panic blocks
 	callCount            int
+	hotCallCount         int
 	maySuspend           bool
 	hasDirectSuspend     bool
 	hasColdOrAlloc       bool
@@ -147,6 +148,8 @@ type calleeProfile struct {
 	hasIfaceBox          bool
 	hasIfaceCall         bool
 	hasLocalIfaceSrc     bool
+	alwaysNonNilError    bool
+	funcParamMask        uint64
 	guardedFuncParamMask uint64
 }
 
@@ -178,6 +181,7 @@ func analyzeCalleeProfile(fn goir.Func, facts *ipa.ProgramFacts, optimizeSize bo
 
 	hasRet := false
 	callCount := 0
+	hotCallCount := 0
 	for idx, bid := range rpo {
 		if !liveBlks[bid] {
 			continue
@@ -226,23 +230,29 @@ func analyzeCalleeProfile(fn goir.Func, facts *ipa.ProgramFacts, optimizeSize bo
 					info.hasIfaceBox = true
 				}
 			case goir.OpStore:
-				if v.NumArgs() >= 2 && v.Arg(1).Type().HasPointers() {
+				if !isCold && v.NumArgs() >= 2 && v.Arg(1).Type().HasPointers() {
 					info.hasWriteBarrier = true
 				}
 			case goir.OpSliceCopy:
-				if v.NumArgs() >= 1 {
+				if !isCold && v.NumArgs() >= 1 {
 					t := v.Arg(0).Type()
 					if t.Kind() == goir.TypeSlice && t.Elem().HasPointers() {
 						info.hasWriteBarrier = true
 					}
 				}
 			case goir.OpHeapAlloc:
-				info.hasHeapAlloc = true
+				if !isCold {
+					info.hasHeapAlloc = true
+				}
 			case goir.OpSliceAppend, goir.OpStringConcat, goir.OpMapDelete, goir.OpMapClear:
-				info.hasSizeAlloc = true
+				if !isCold {
+					info.hasSizeAlloc = true
+				}
 			case goir.OpMapAssign:
-				info.hasWriteBarrier = true
-				info.hasSizeAlloc = true
+				if !isCold {
+					info.hasWriteBarrier = true
+					info.hasSizeAlloc = true
+				}
 			case goir.OpSliceMake, goir.OpMapMake, goir.OpChanMake, goir.OpMakeClosure:
 				info.hasColdOrAlloc = true
 				info.hasContainerAlloc = true
@@ -262,6 +272,9 @@ func analyzeCalleeProfile(fn goir.Func, facts *ipa.ProgramFacts, optimizeSize bo
 				}
 			case goir.OpIfaceCall, goir.OpCallIndirect:
 				callCount++
+				if !isCold {
+					hotCallCount++
+				}
 				if op == goir.OpIfaceCall {
 					info.hasIfaceCall = true
 				}
@@ -270,6 +283,9 @@ func analyzeCalleeProfile(fn goir.Func, facts *ipa.ProgramFacts, optimizeSize bo
 				}
 			case goir.OpForeignCall:
 				callCount++
+				if !isCold {
+					hotCallCount++
+				}
 			case goir.OpCall:
 				sym := v.SymName()
 				if sym == "internal/abi.NoEscape" {
@@ -278,6 +294,9 @@ func analyzeCalleeProfile(fn goir.Func, facts *ipa.ProgramFacts, optimizeSize bo
 					c = 1
 				} else {
 					callCount++
+					if !isCold {
+						hotCallCount++
+					}
 					if goir.IsNoReturnTrapSym(sym) {
 						info.hasColdOrAlloc = true
 						info.hasPanicOrCold = true
@@ -300,6 +319,15 @@ func analyzeCalleeProfile(fn goir.Func, facts *ipa.ProgramFacts, optimizeSize bo
 		return calleeProfile{cost: -1, fullCost: -1}
 	}
 	info.callCount = callCount
+	info.hotCallCount = hotCallCount
+	info.alwaysNonNilError = isAlwaysNonNilErrorFunc(fn, liveBlks)
+	if sig := fn.Sig(); sig.Valid() {
+		for i := range min(sig.NumParams(), 64) {
+			if sig.Param(i).Kind() == goir.TypeFunc {
+				info.funcParamMask |= 1 << uint(i)
+			}
+		}
+	}
 	if callCount >= 2 {
 		info.hasColdOrAlloc = true
 	}
@@ -640,52 +668,17 @@ func siteInlineBudget(
 		return min(baseBudget, sizeOptLeafMaxCost)
 	}
 
-	// Unified -O2 hot/cold discipline:
-	//   - Loops, PGO-hot sites, single-use private helpers, and thin forwarding
-	//     wrappers keep 100% full -O2 budget.
-	if ctx.loopDepth > 0 || ctx.isPGOHot || singleUsePrivate || ctx.isThinWrapper {
-		return baseBudget
-	}
-
-	// Cold call sites (init(), Error(), ColdPanicBlocks, non-nil error-return
-	// blocks): never duplicate multi-use allocating/formatting/suspending code.
-	if ctx.isColdSite {
-		if info.hasColdOrAlloc || info.hasContainerAlloc || info.hasIfaceBox || info.maySuspend || info.fullCost > sizeSharedMaxCost {
-			return -1
-		}
-		return min(baseBudget, sizeSharedMaxCost)
-	}
-
-	// Repeated non-loop calls (>= 3 sites in the same caller): avoid multiplying
-	// panic/alloc/boxing/multi-call/suspending helpers across switch arms.
-	if ctx.nonLoopInCaller >= 3 {
-		if info.hasPanicOrCold ||
-			(info.fullCost > sizeSharedMaxCost && (info.hasContainerAlloc || info.hasIfaceBox || info.callCount >= 2 || (info.maySuspend && !isDevirtWrapper))) {
-			return -1
-		}
-	}
-
-	// Non-loop multi-use suspending callees: do not split a non-suspending
-	// caller into a doubled $resume coroutine or break tail-passthrough when
-	// the callee exceeds the tiny helper threshold.
-	if info.maySuspend && !isDevirtWrapper && info.fullCost > o2NonLoopSuspMaxFullCost {
-		if !funcMaySuspendQuick(caller, facts) || isTailReturnCall(caller, callVal) {
-			return -1
-		}
-	}
-
-	// Non-loop multi-use container/boxing helpers (makeslice, convT+call):
-	// cap full-CFG cost so formatting/builder helpers do not duplicate 2x-3x
-	// across cold/non-loop paths while keeping hot-loop and pure new(T)
-	// constructors completely unrestricted.
-	if !isDevirtWrapper && (info.hasContainerAlloc || (info.hasIfaceBox && info.callCount >= 1)) {
-		if info.fullCost > o2NonLoopAllocMaxFullCost {
-			return -1
-		}
-		return min(baseBudget, o2NonLoopAllocMaxFullCost)
-	}
-
-	return baseBudget
+	// Unified -O2 hot/cold discipline: hot loops, PGO-hot sites, and true
+	// zero-duplication single-use private helpers keep full -O2 budget;
+	// cold/non-loop duplication is bounded by o2NonLoopInlineBudget.
+	passesLocalClosure := info.funcParamMask != 0 &&
+		!info.hasPanicOrCold && !info.hasContainerAlloc && !info.hasSizeAlloc && !info.hasDirectSuspend &&
+		info.fullCost <= DefaultMaxCost &&
+		callPassesLocalClosure(caller, callVal, argOffset, info.funcParamMask)
+	return o2NonLoopInlineBudget(
+		caller, callVal, callee, info, ctx, baseBudget,
+		singleUsePrivate, isDevirtWrapper, isFastPathClosureGuard, passesLocalClosure, facts,
+	)
 }
 
 // singleUseLoopHelperBudget raises the speed-mode site budget for a

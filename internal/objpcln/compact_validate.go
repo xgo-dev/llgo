@@ -206,32 +206,45 @@ func ValidateCompactPayload(region []byte, payOff, payLen uint64, flags uint32, 
 
 	var numInl uint64
 	if hdr&compactHdrHasInl != 0 {
-		var err error
-		numInl, err = readU()
+		inlHdr, err := readU()
 		if err != nil {
 			return err
 		}
+		numInl = inlHdr >> 1
+		allPool := (inlHdr & 1) == 0
 		if numInl > uint64(len(raw)-p) {
 			return errors.New("objpcln: compact inline name count exceeds bounds")
 		}
-		for range numInl {
-			tag, err := readU()
-			if err != nil {
-				return err
-			}
-			if tag&1 == 0 {
-				if err := checkPoolIdx(tag >> 1); err != nil {
+		if allPool {
+			for range numInl {
+				idx, err := readU()
+				if err != nil {
 					return err
 				}
-				continue
-			}
-			if pfxPlus1 := tag >> 1; pfxPlus1 > 0 {
-				if err := checkPoolIdx(pfxPlus1 - 1); err != nil {
+				if err := checkPoolIdx(idx); err != nil {
 					return err
 				}
 			}
-			if err := skipDictStr(); err != nil {
-				return err
+		} else {
+			for range numInl {
+				tag, err := readU()
+				if err != nil {
+					return err
+				}
+				if tag&1 == 0 {
+					if err := checkPoolIdx(tag >> 1); err != nil {
+						return err
+					}
+					continue
+				}
+				if pfxPlus1 := tag >> 1; pfxPlus1 > 0 {
+					if err := checkPoolIdx(pfxPlus1 - 1); err != nil {
+						return err
+					}
+				}
+				if err := skipDictStr(); err != nil {
+					return err
+				}
 			}
 		}
 	}

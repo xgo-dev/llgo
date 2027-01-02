@@ -1,4 +1,4 @@
-//go:build llgo && (!freestanding || ((darwin || linux || windows) && !embedded && !wasm))
+//go:build llgo && !wasm && (!freestanding || ((darwin || linux || windows) && !embedded))
 
 package runtime
 
@@ -333,7 +333,7 @@ func rtPCLNInternFrameName(ref *pclnFrameRef) string {
 	if !ref.isInl {
 		return rtPCLNInternFuncName(ref.payBase)
 	}
-	entryAddr, tag, restPtr, ok := pclnInlEntryAt(ref.inlsBase, ref.numInl, ref.inlNameIdx)
+	entryAddr, tag, restPtr, ok := pclnInlEntryAt(ref.inlsBase, ref.numInl, ref.inlAllPool, ref.inlNameIdx)
 	if !ok {
 		return ""
 	}

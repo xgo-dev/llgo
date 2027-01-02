@@ -250,3 +250,104 @@ func TestPackUnpackEmbeddedSizeFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestCompactV4RootPrefixFallbackAndExtremeDeltas(t *testing.T) {
+	// 1. Canonical workspace root (/internal/) + single-method receiver prefix
+	//    falling back to shared package prefix + all-pool vs mixed inline names
+	//    + large steps/deltas/gaps/lengths (> 1022) + > 32 files.
+	files := make([]string, 36)
+	for i := range files {
+		files[i] = fmt.Sprintf("/workspace/project/internal/engine/file_%02d.go", i)
+	}
+	lines := []LineEntry{
+		{PCOff: 0, FileIdx: 0, Line: 2500},
+		{PCOff: 4, FileIdx: 0, Line: 2491},     // ld = -9 (bucket10 boundary)
+		{PCOff: 8, FileIdx: 0, Line: 2507},     // ld = +16 (bucket10 boundary)
+		{PCOff: 12, FileIdx: 0, Line: 900},     // ld = -1607 (EG0 negative)
+		{PCOff: 6000, FileIdx: 35, Line: 3200}, // steps = 1497 (EG0), file >= 32
+		{PCOff: 6004, FileIdx: 0, Line: 900},   // swap back to file 0
+		{PCOff: 6068, FileIdx: 35, Line: 3201}, // steps = 16 (direct boundary)
+		{PCOff: 6140, FileIdx: 35, Line: 3202}, // steps = 18 (bucket10)
+	}
+	funcs := []*FuncRecord{
+		{
+			GoName:   "example.com/engine.(*RareA).Run",
+			FnSize:   16384,
+			Files:    files,
+			InlNames: []string{"example.com/engine.SharedInl", "example.com/engine.(*RareB).Helper"},
+			Lines:    lines,
+			InlRanges: []InlinedSite{
+				{StartOff: 4, EndOff: 20, NameIdx: 0, CallFileIdx: 0, CallLine: 2500, ParentIdx: -1},
+				{StartOff: 5000, EndOff: 10000, NameIdx: 1, CallFileIdx: 35, CallLine: 100, ParentIdx: -1},
+			},
+		},
+		{
+			GoName:   "example.com/engine.SharedInl",
+			FnSize:   64,
+			Files:    files[:2],
+			InlNames: []string{"example.com/engine.SharedInl"},
+			Lines:    []LineEntry{{PCOff: 0, FileIdx: 0, Line: 10}},
+			InlRanges: []InlinedSite{
+				{StartOff: 0, EndOff: 28, NameIdx: 0, CallFileIdx: 0, CallLine: 10, ParentIdx: -1},
+			},
+		},
+		{
+			GoName: "example.com/engine.Other",
+			FnSize: 32,
+			Files:  files[:1],
+			Lines:  []LineEntry{{PCOff: 0, FileIdx: 0, Line: 42}},
+		},
+	}
+
+	batch := EncodeCompactBatch(funcs)
+	if batch.Pool.Root != "/workspace/project" {
+		t.Fatalf("Pool.Root = %q, want %q", batch.Pool.Root, "/workspace/project")
+	}
+	if _, ok := batch.Pool.lookup("example.com/engine.(*RareA)"); ok {
+		t.Fatalf("single-use receiver prefix example.com/engine.(*RareA) should not enter CGU pool")
+	}
+	if _, ok := batch.Pool.lookup("example.com/engine"); !ok {
+		t.Fatalf("shared package prefix example.com/engine should enter CGU pool")
+	}
+
+	payOffs, img := buildCompactVMImage(t, batch)
+	const baseVA uint64 = 0x200000
+	readAtVM := func(addr uint64) ([]byte, bool) {
+		if addr < baseVA || addr-baseVA >= uint64(len(img)) {
+			return nil, false
+		}
+		return img[addr-baseVA:], true
+	}
+	validatedPools := make(map[uint64]uint64)
+	for i, f := range funcs {
+		cp := batch.Payloads[i]
+		if err := ValidateCompactPayload(img, payOffs[i], uint64(len(cp.Bytes)), cp.Flags, validatedPools); err != nil {
+			t.Fatalf("func[%d] ValidateCompactPayload: %v", i, err)
+		}
+		got, err := DecodeCompactPayload(baseVA+payOffs[i], img[payOffs[i]:], cp.Flags, readAtVM)
+		if err != nil {
+			t.Fatalf("func[%d] DecodeCompactPayload: %v", i, err)
+		}
+		want, _, err := DecodePayload(EncodePayload(f))
+		if err != nil {
+			t.Fatalf("func[%d] DecodePayload(v1): %v", i, err)
+		}
+		tblGot := &SymbolTable{Entries: []SymbolEntry{{LinkedPC: 0x1000, FnSize: f.FnSize, Flags: cp.Flags, Payload: got}}}
+		tblWant := &SymbolTable{Entries: []SymbolEntry{{LinkedPC: 0x1000, FnSize: f.FnSize, Flags: f.Flags, Payload: want}}}
+		for _, off := range []uint32{0, 4, 8, 12, 20, 5000, 6000, 6004, 6068, 6140, 9996, 10000} {
+			if off >= f.FnSize {
+				continue
+			}
+			gf := tblGot.Resolve(0x1000 + uint64(off))
+			wf := tblWant.Resolve(0x1000 + uint64(off))
+			if len(gf) != len(wf) {
+				t.Fatalf("func[%d] off=%d frames=%d want %d", i, off, len(gf), len(wf))
+			}
+			for k := range gf {
+				if gf[k] != wf[k] {
+					t.Fatalf("func[%d] off=%d frame[%d]=%+v want %+v", i, off, k, gf[k], wf[k])
+				}
+			}
+		}
+	}
+}

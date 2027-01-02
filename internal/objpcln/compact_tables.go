@@ -2,9 +2,9 @@ package objpcln
 
 import "math/bits"
 
-// Canonical compact PCLN v3 constants, static 127-token dictionary, and 5
+// Canonical compact PCLN v4 constants, static 127-token dictionary, and 8
 // canonical Huffman tables (kept in exact byte-for-byte lockstep with
-// internal/runtime/overlay/_files/runtime/pclntab_decode.go).
+// internal/runtime/overlay/_files/runtime/pclntab_tables.go).
 const (
 	compactHdrHasPool    byte = 1 << 0 // int32 poolRel follows at payload+1..+4
 	compactHdrNamePfx    byte = 1 << 1 // name starts with pool prefix/shared index
@@ -15,16 +15,41 @@ const (
 	compactHdrNameShared byte = 1 << 7 // when NamePfx: full name is pool entry (no rest)
 
 	compactPoolFlagWide byte = 1 << 0 // uint32 block offsets instead of uint16
-	compactPoolBlockSz       = 16
+	compactPoolBlockSz       = 32
 
-	compactLineFastMax  = 168 // 12 steps (1..12) * 14 line deltas (-4..+9)
-	compactLineEnd      = 168
-	compactLineSwapAlt  = 169
-	compactLineSetFile0 = 170 // 170..176 => file 0..6
-	compactLineSetFileN = 177 // + QSmall(file - 7)
-	compactLineStepEsc  = 178 // + QSmall(steps - 1) + QWide(zigzag(ld))
+	// Factored line opcodes (36 symbols):
+	//   0..15:  exact steps 1..16 (+ LineDelta)
+	//   16..25: 17 + bucket10(op - 16) steps (+ LineDelta)
+	//   26:     END
+	//   27:     SWAP_ALT
+	//   28..34: SET_FILE 0..6
+	//   35:     SET_FILE_N (+ QSmall(file - 7))
+	compactLineStepDirectMax = 16
+	compactLineStepMax       = 26
+	compactLineEnd           = 26
+	compactLineSwapAlt       = 27
+	compactLineSetFile0      = 28
+	compactLineSetFileN      = 35
 
-	compactRngFastMax = 120 // 5 nidModes * 4 gaps (0..3) * 6 lens (1..6)
+	// LineDelta symbols (44 symbols):
+	//   0..23:  exact -8..+15
+	//   24..33: +16 + bucket10(sym - 24)
+	//   34..43: -9  - bucket10(sym - 34)
+	compactDeltaExactMin  = -8
+	compactDeltaExactMax  = 15
+	compactDeltaPosBase   = 24
+	compactDeltaNegBase   = 34
+	compactDeltaSyms      = 44
+	compactLineOpSyms     = 36
+	compactNodeSyms       = 12
+	compactRngSyms        = 10
+	compactGapDirectMax   = 6
+	compactGapSyms        = 16
+	compactRlenDirectMax  = 16
+	compactRlenSyms       = 26
+	compactBucketEG0Sym   = 9
+	compactBucketEG0Base  = 1022
+	compactLastLineCacheN = 32
 )
 
 var (
@@ -32,55 +57,33 @@ var (
 	compactQBits = [16]uint8{0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 0}
 )
 
-const pclnDictData = "teinal.(untime.(*terypinteretnalinternalinternal/totimerecrcrypcryptortr" +
-	"uncrypto/lenetruntimeeronhttphttporfiannet/enadartrthpsRenet/httpctolsed" +
-	"eli14ingfips140fips140atelompfips140/lectypeisrttirtti.riConflectxtshref" +
-	"lectckuncgomatextceroTypecoittringueReadUnConnabsynet/http/unklateostext" +
-	"/endritehttp2atrtti.thrtti.thunkrtti.thunk.(lsintratlsarsefuncmplatestin" +
-	"d.gorrErrIntemplateedparseangcrypto/tlsigkech.func$reollutValWrite/gUnw"
+const pclnDictData = "internal/.goinergithub.com.functereTypeoralontrFunccrypto/meitareadetledeloenanfips140at.(*UnwunckstErrti).cohttpasInrtmpicReapctriedyncolseueFieldshrochceuildtypesufiadLogsSizeKeyNewliAddveutgoislaakeraEnStabecCoNumgeosBy[[]64UnokupgcAppss(*ExhodDeg/igto//ffexSymfmt256llnt.STofanewipscIsemPogi.eqdibyNaksDispcrypulSuNo"
 
-const pclnDictOffLE = "\x00\x00\x02\x00\x04\x00\x06\x00\x08\x00\x0a\x00\x0c\x00\x0e\x00\x11\x00" +
-	"\x14\x00\x16\x00\x1b\x00\x1d\x00 \x00(\x001\x003\x007\x009\x00;\x00?\x00" +
-	"E\x00G\x00J\x00Q\x00S\x00V\x00]\x00_\x00a\x00c\x00e\x00i\x00k\x00m\x00o" +
-	"\x00s\x00u\x00w\x00y\x00{\x00}\x00\x7f\x00\x81\x00\x89\x00\x8b\x00\x8d" +
-	"\x00\x8f\x00\x91\x00\x93\x00\x95\x00\x98\x00\x9c\x00\x9f\x00\xa6\x00\xa9" +
-	"\x00\xab\x00\xad\x00\xb5\x00\xb9\x00\xbc\x00\xbe\x00\xc2\x00\xc7\x00\xc9" +
-	"\x00\xcc\x00\xd1\x00\xd3\x00\xd5\x00\xdc\x00\xde\x00\xe1\x00\xe3\x00\xe5" +
-	"\x00\xe9\x00\xeb\x00\xed\x00\xf1\x00\xf3\x00\xf5\x00\xfa\x00\xfc\x00\x00" +
-	"\x01\x02\x01\x06\x01\x08\x01\x0a\x01\x13\x01\x16\x01\x1a\x01\x1c\x01!" +
-	"\x01$\x01(\x01-\x01/\x016\x01@\x01L\x01N\x01Q\x01S\x01V\x01Z\x01^\x01d" +
-	"\x01f\x01i\x01l\x01n\x01q\x01s\x01{\x01}\x01\x82\x01\x85\x01\x8f\x01\x91" +
-	"\x01\x93\x01\x95\x01\x9a\x01\x9d\x01\xa0\x01\xa2\x01\xa5\x01\xaa\x01\xac" +
-	"\x01\xaf\x01"
+const pclnDictOffLE = "\x00\x00\x09\x00\x0c\x00\x0e\x00\x10\x00\x1a\x00\x1f\x00!\x00#\x00'\x00)\x00+\x00-\x00/\x003\x00:\x00<\x00>\x00@\x00C\x00E\x00G\x00I\x00K\x00M\x00O\x00V\x00X\x00[\x00^\x00`\x00b\x00d\x00g\x00i\x00k\x00m\x00q\x00s\x00u\x00w\x00y\x00{\x00}\x00\x7f\x00\x81\x00\x83\x00\x85\x00\x88\x00\x8a\x00\x8c\x00\x8e\x00\x93\x00\x95\x00\x97\x00\x99\x00\x9b\x00\x9f\x00\xa3\x00\xa5\x00\xa7\x00\xa9\x00\xab\x00\xad\x00\xb1\x00\xb4\x00\xb7\x00\xb9\x00\xbc\x00\xbe\x00\xc0\x00\xc2\x00\xc4\x00\xc6\x00\xc9\x00\xcb\x00\xcd\x00\xcf\x00\xd1\x00\xd3\x00\xd5\x00\xd8\x00\xda\x00\xdc\x00\xde\x00\xe1\x00\xe3\x00\xe5\x00\xe9\x00\xeb\x00\xee\x00\xf0\x00\xf2\x00\xf4\x00\xf7\x00\xf9\x00\xfb\x00\xfd\x00\xff\x00\x01\x01\x03\x01\x05\x01\x08\x01\x0b\x01\x0e\x01\x10\x01\x12\x01\x14\x01\x16\x01\x18\x01\x1b\x01\x1d\x01\x1f\x01!\x01#\x01%\x01'\x01*\x01,\x01.\x010\x012\x014\x016\x01:\x01<\x01>\x01@\x01"
 
-const pclnHuffLineCnt = "\x00\x00\x01\x01\x01\x04\x09\x09\x1a\x1d):"
+const pclnHuffLineCnt = "\x00\x00\x00\x01\x05\x0d\x08\x02\x03\x01\x01\x02"
+const pclnHuffLineSym = "\x1b\x11\x12\x13\x14\x1a\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x10\x1d\x0b\x0c\x0d\x0e\x0f\x15\x1c\x1e\x1f \x16!#\x22\x17\x18\x19"
 
-const pclnHuffLineSym = "\xb2\xa9\xa8\x05\x13!\xab\x07\x14\x22/=K\xaa\xac\xad\x03\x06\x15#0>Yg" +
-	"\xae\x02\x04\x11\x12\x16\x1f $.123?@LMNZ[hu\x83\x91\x9f\xaf\xb1\x08\x09" +
-	"\x0f\x10\x17\x18\x1e%&-4:<ABIJX\x5cfijvw\x84\x85\x92\xa0\xb0\x00\x01\x0a" +
-	"\x0d\x0e\x19\x1c\x1d'(*+,589;CDGHOPQTV]^kltxy\x82\x86\x93\x94\x95\xa1" +
-	"\xa2\xa3\x0b\x0c\x1a\x1b)67EFRSUW_`abcdemnopqrsz{|}~\x7f\x80\x81\x87\x88" +
-	"\x89\x8a\x8b\x8c\x8d\x8e\x8f\x90\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\xa4" +
-	"\xa5\xa6\xa7"
+const pclnHuffDeltaCnt = "\x00\x00\x01\x00\x04\x04\x10\x0d\x06"
+const pclnHuffDeltaSym = "\x09\x08\x0a\x0b\x0c\x0d\x1c\x1d\x1e\x07\x0e\x0f\x10\x11\x18\x19\x1a\x1b\x1f#$%&'(\x02\x03\x04\x05\x06\x12\x13\x14\x15\x16 \x22)\x00\x01\x17!*+"
 
-const pclnHuffNodeCnt = "\x00\x01\x01\x01\x01\x02\x00"
+const pclnHuffNodeCnt = "\x00\x01\x00\x02\x03\x01\x01\x01\x01\x02"
+const pclnHuffNodeSym = "\x03\x02\x0a\x08\x09\x0b\x05\x07\x01\x06\x00\x04"
 
-const pclnHuffNodeSym = "\x01\x05\x04\x02\x00\x03"
+const pclnHuffRngCnt = "\x00\x00\x02\x03\x01\x01\x01\x02"
+const pclnHuffRngSym = "\x03\x09\x01\x04\x08\x02\x05\x07\x00\x06"
 
-const pclnHuffRngCnt = "\x00\x00\x01\x02\x00\x03\x08\x13\x11\x13\x044"
+const pclnHuffGapCnt = "\x00\x00\x00\x04\x06\x03\x01\x02"
+const pclnHuffGapSym = "\x01\x08\x09\x0a\x00\x02\x06\x07\x0b\x0c\x03\x04\x05\x0d\x0e\x0f"
 
-const pclnHuffRngSym = "yx|\x06\x07z\x08\x0c\x0d\x0e\x180`{\x09\x0a\x0b\x0f\x13\x14\x19\x1a\x1b" +
-	"\x1e12Habcfgs\x10\x11\x12\x15\x1f $&*+3Idhlmr\x16\x17\x1c\x1d!%,456<=JTe" +
-	"ijnt'7Kp\x00\x01\x02\x03\x04\x05\x22#()-./89:;>?@ABCDEFGLMNOPQRSUVWXYZ[" +
-	"\x5c]^_koquvw"
+const pclnHuffRlenCnt = "\x00\x00\x00\x05\x02\x03\x08\x03\x01\x01\x01\x02"
+const pclnHuffRlenSym = "\x01\x02\x03\x04\x05\x00\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x10\x11\x12\x13\x0e\x0f\x14\x15\x16\x17\x18\x19"
 
-const pclnHuffQSmallCnt = "\x00\x00\x00\x04\x07\x01\x01\x01\x02"
+const pclnHuffQSmallCnt = "\x00\x00\x00\x03\x09\x01\x01\x02"
+const pclnHuffQSmallSym = "\x01\x02\x03\x00\x04\x05\x06\x08\x09\x0a\x0b\x0c\x07\x0d\x0e\x0f"
 
-const pclnHuffQSmallSym = "\x00\x01\x02\x0a\x03\x04\x05\x06\x08\x09\x0b\x07\x0c\x0d\x0e\x0f"
-
-const pclnHuffQWideCnt = "\x00\x00\x01\x02\x06\x03\x00\x04\x00"
-
-const pclnHuffQWideSym = "\x0f\x0b\x0c\x02\x08\x09\x0a\x0d\x0e\x00\x04\x06\x01\x03\x05\x07"
+const pclnHuffQWideCnt = "\x00\x01\x01\x01\x01\x01\x00\x02\x00\x07\x02"
+const pclnHuffQWideSym = "\x0f\x0e\x0d\x0c\x0b\x09\x0a\x00\x01\x02\x03\x04\x07\x08\x05\x06"
 
 type huffCode struct {
 	code uint16
@@ -92,8 +95,11 @@ var (
 	compactDictMaxLen int
 
 	huffEncLine   []huffCode
+	huffEncDelta  []huffCode
 	huffEncNode   []huffCode
 	huffEncRng    []huffCode
+	huffEncGap    []huffCode
+	huffEncRlen   []huffCode
 	huffEncQSmall []huffCode
 	huffEncQWide  []huffCode
 )
@@ -128,9 +134,12 @@ func init() {
 			compactDictMaxLen = len(tok)
 		}
 	}
-	huffEncLine = buildCanonicalEncoder(pclnHuffLineCnt, pclnHuffLineSym, 179)
-	huffEncNode = buildCanonicalEncoder(pclnHuffNodeCnt, pclnHuffNodeSym, 6)
-	huffEncRng = buildCanonicalEncoder(pclnHuffRngCnt, pclnHuffRngSym, 125)
+	huffEncLine = buildCanonicalEncoder(pclnHuffLineCnt, pclnHuffLineSym, compactLineOpSyms)
+	huffEncDelta = buildCanonicalEncoder(pclnHuffDeltaCnt, pclnHuffDeltaSym, compactDeltaSyms)
+	huffEncNode = buildCanonicalEncoder(pclnHuffNodeCnt, pclnHuffNodeSym, compactNodeSyms)
+	huffEncRng = buildCanonicalEncoder(pclnHuffRngCnt, pclnHuffRngSym, compactRngSyms)
+	huffEncGap = buildCanonicalEncoder(pclnHuffGapCnt, pclnHuffGapSym, compactGapSyms)
+	huffEncRlen = buildCanonicalEncoder(pclnHuffRlenCnt, pclnHuffRlenSym, compactRlenSyms)
 	huffEncQSmall = buildCanonicalEncoder(pclnHuffQSmallCnt, pclnHuffQSmallSym, 16)
 	huffEncQWide = buildCanonicalEncoder(pclnHuffQWideCnt, pclnHuffQWideSym, 16)
 }
@@ -260,6 +269,32 @@ func (w *compactBitWriter) writeQuant(tab []huffCode, v uint64) {
 	w.writeEG0(v - 262)
 }
 
+func (w *compactBitWriter) writeBucket10(tab []huffCode, symBase int, v uint64) {
+	for k := range compactBucketEG0Sym {
+		lim := (uint64(1) << (k + 2)) - 2
+		if v < lim {
+			base := (uint64(1) << (k + 1)) - 2
+			w.writeHuff(tab, symBase+k)
+			w.writeBits(v-base, uint8(k+1))
+			return
+		}
+	}
+	w.writeHuff(tab, symBase+compactBucketEG0Sym)
+	w.writeEG0(v - compactBucketEG0Base)
+}
+
+func (w *compactBitWriter) writeLineDelta(ld int64) {
+	if ld >= compactDeltaExactMin && ld <= compactDeltaExactMax {
+		w.writeHuff(huffEncDelta, int(ld-compactDeltaExactMin))
+		return
+	}
+	if ld > compactDeltaExactMax {
+		w.writeBucket10(huffEncDelta, compactDeltaPosBase, uint64(ld-(compactDeltaExactMax+1)))
+		return
+	}
+	w.writeBucket10(huffEncDelta, compactDeltaNegBase, uint64((compactDeltaExactMin-1)-ld))
+}
+
 func (w *compactBitWriter) flush() []byte {
 	if w.nbits > 0 {
 		w.buf = append(w.buf, w.cur)
@@ -346,4 +381,25 @@ func (r *compactBitReader) readQuant(cnt, sym string) uint64 {
 		return compactQBase[s] + r.readBits(compactQBits[s])
 	}
 	return 262 + r.readEG0()
+}
+
+func (r *compactBitReader) readBucket10(k int) uint64 {
+	if k < compactBucketEG0Sym {
+		return ((uint64(1) << (k + 1)) - 2) + r.readBits(uint8(k+1))
+	}
+	return compactBucketEG0Base + r.readEG0()
+}
+
+func (r *compactBitReader) readLineDelta() int64 {
+	s := r.readHuff(pclnHuffDeltaCnt, pclnHuffDeltaSym)
+	if r.err {
+		return 0
+	}
+	if s < compactDeltaPosBase {
+		return int64(s) + compactDeltaExactMin
+	}
+	if s < compactDeltaNegBase {
+		return (compactDeltaExactMax + 1) + int64(r.readBucket10(s-compactDeltaPosBase))
+	}
+	return (compactDeltaExactMin - 1) - int64(r.readBucket10(s-compactDeltaNegBase))
 }

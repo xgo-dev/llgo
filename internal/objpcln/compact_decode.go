@@ -253,42 +253,57 @@ func DecodeCompactPayload(payAddr uint64, raw []byte, flags uint32, readAtVM fun
 
 	var inlNames []string
 	if hdr&compactHdrHasInl != 0 {
-		numInl, uerr := readU()
+		inlHdr, uerr := readU()
 		if uerr != nil {
 			return nil, uerr
 		}
+		numInl := inlHdr >> 1
+		allPool := (inlHdr & 1) == 0
 		if numInl > uint64(len(raw)-p) {
 			return nil, errors.New("objpcln: compact inline name count exceeds bounds")
 		}
 		inlNames = make([]string, int(numInl))
-		for i := range inlNames {
-			tag, terr := readU()
-			if terr != nil {
-				return nil, terr
-			}
-			if tag&1 == 0 {
-				inlNames[i], err = poolGet(tag >> 1)
+		if allPool {
+			for i := range inlNames {
+				idx, ierr := readU()
+				if ierr != nil {
+					return nil, ierr
+				}
+				inlNames[i], err = poolGet(idx)
 				if err != nil {
 					return nil, err
 				}
-				continue
 			}
-			pfxPlus1 := tag >> 1
-			rest, derr := readDictStr()
-			if derr != nil {
-				return nil, derr
-			}
-			if pfxPlus1 == 0 {
-				inlNames[i] = rest
-			} else {
-				pfx, perr := poolGet(pfxPlus1 - 1)
-				if perr != nil {
-					return nil, perr
+		} else {
+			for i := range inlNames {
+				tag, terr := readU()
+				if terr != nil {
+					return nil, terr
 				}
-				if pfx != "" && rest != "" {
-					inlNames[i] = pfx + "." + rest
+				if tag&1 == 0 {
+					inlNames[i], err = poolGet(tag >> 1)
+					if err != nil {
+						return nil, err
+					}
+					continue
+				}
+				pfxPlus1 := tag >> 1
+				rest, derr := readDictStr()
+				if derr != nil {
+					return nil, derr
+				}
+				if pfxPlus1 == 0 {
+					inlNames[i] = rest
 				} else {
-					inlNames[i] = pfx + rest
+					pfx, perr := poolGet(pfxPlus1 - 1)
+					if perr != nil {
+						return nil, perr
+					}
+					if pfx != "" && rest != "" {
+						inlNames[i] = pfx + "." + rest
+					} else {
+						inlNames[i] = pfx + rest
+					}
 				}
 			}
 		}
@@ -343,26 +358,17 @@ func decodeCompactLinesBits(br *compactBitReader, numFiles int, pcShift uint) ([
 		curPC = uint32(br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym) << pcShift)
 	}
 	ln0 := br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym)
-	var f0 uint64
-	if numFiles > 1 {
-		f0 = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
-	}
 	if br.err {
 		return nil, 0, 0, errors.New("objpcln: truncated compact line header")
 	}
-	if numFiles > 0 && f0 >= uint64(numFiles) {
-		return nil, 0, 0, errors.New("objpcln: compact initial file index out of range")
-	}
-	initFile := uint32(f0)
+	initFile := uint32(0)
 	initLine := int64(ln0)
 	lines := []LineEntry{{PCOff: curPC, FileIdx: initFile, Line: uint32(initLine)}}
 
-	var lastLine [16]int32
+	var lastLine [compactLastLineCacheN]int32
 	curFile := initFile
 	curLine := initLine
-	if curFile < 16 {
-		lastLine[curFile] = int32(curLine)
-	}
+	lastLine[0] = int32(curLine)
 	altFile := ^uint32(0)
 	altLine := int64(0)
 
@@ -375,7 +381,7 @@ func decodeCompactLinesBits(br *compactBitReader, numFiles int, pcShift uint) ([
 			break
 		}
 		if op == compactLineSwapAlt {
-			if curFile < 16 {
+			if curFile < compactLastLineCacheN {
 				lastLine[curFile] = int32(curLine)
 			}
 			altFile, curFile = curFile, altFile
@@ -392,12 +398,12 @@ func decodeCompactLinesBits(br *compactBitReader, numFiles int, pcShift uint) ([
 			if br.err || (numFiles > 0 && f >= uint64(numFiles)) {
 				return nil, 0, 0, errors.New("objpcln: invalid compact file switch")
 			}
-			if curFile < 16 {
+			if curFile < compactLastLineCacheN {
 				lastLine[curFile] = int32(curLine)
 			}
 			altFile, altLine = curFile, curLine
 			curFile = uint32(f)
-			if curFile < 16 {
+			if curFile < compactLastLineCacheN {
 				curLine = int64(lastLine[curFile])
 			} else {
 				curLine = 0
@@ -405,16 +411,14 @@ func decodeCompactLinesBits(br *compactBitReader, numFiles int, pcShift uint) ([
 			continue
 		}
 		var steps uint64
-		var ld int64
-		if op < compactLineFastMax {
-			steps = uint64(op/14) + 1
-			ld = int64(op%14) - 4
+		if op < compactLineStepDirectMax {
+			steps = uint64(op) + 1
 		} else {
-			steps = 1 + br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
-			ld = zigzagDecode(br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym))
-			if br.err {
-				return nil, 0, 0, errors.New("objpcln: truncated compact line escape")
-			}
+			steps = (compactLineStepDirectMax + 1) + br.readBucket10(op-compactLineStepDirectMax)
+		}
+		ld := br.readLineDelta()
+		if br.err {
+			return nil, 0, 0, errors.New("objpcln: truncated compact line step")
 		}
 		curPC += uint32(steps << pcShift)
 		curLine += ld
@@ -431,13 +435,15 @@ func decodeCompactInlBits(br *compactBitReader, initFile uint32, initLine int64,
 	nodes := make([]compactInlNode, int(numNodes))
 	curCF := initFile
 	prevCL := initLine
+	nextName := uint32(0)
 	for i := range nodes {
 		tag := br.readHuff(pclnHuffNodeCnt, pclnHuffNodeSym)
 		if br.err {
 			return nil, errors.New("objpcln: truncated compact inline node")
 		}
-		pm := tag >> 1
-		sameFile := tag & 1
+		pm := tag >> 2
+		sameFile := (tag >> 1) & 1
+		isNext := tag & 1
 		var par int32
 		switch pm {
 		case 0:
@@ -461,8 +467,14 @@ func decodeCompactInlBits(br *compactBitReader, initFile uint32, initLine int64,
 			}
 			curCF = uint32(cf)
 		}
-		nameIdx := br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
-		ld := zigzagDecode(br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym))
+		var nameIdx uint64
+		if isNext != 0 {
+			nameIdx = uint64(nextName)
+			nextName++
+		} else {
+			nameIdx = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+		}
+		ld := br.readLineDelta()
 		if br.err || (numInlNames > 0 && nameIdx >= uint64(numInlNames)) {
 			return nil, errors.New("objpcln: invalid compact node fields")
 		}
@@ -496,17 +508,23 @@ func decodeCompactInlBits(br *compactBitReader, initFile uint32, initLine int64,
 		if br.err {
 			return nil, errors.New("objpcln: truncated compact inline range")
 		}
-		var nm int
-		var gap, rlen uint64
-		if op < compactRngFastMax {
-			nm = op / 24
-			rem := op % 24
-			gap = uint64(rem / 6)
-			rlen = uint64(rem%6) + 1
+		nm := op >> 1
+		hasGap := op & 1
+		var gap uint64
+		if hasGap != 0 {
+			gs := br.readHuff(pclnHuffGapCnt, pclnHuffGapSym)
+			if gs < compactGapDirectMax {
+				gap = uint64(gs) + 1
+			} else {
+				gap = (compactGapDirectMax + 1) + br.readBucket10(gs-compactGapDirectMax)
+			}
+		}
+		rs := br.readHuff(pclnHuffRlenCnt, pclnHuffRlenSym)
+		var rlen uint64
+		if rs < compactRlenDirectMax {
+			rlen = uint64(rs) + 1
 		} else {
-			nm = op - compactRngFastMax
-			gap = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
-			rlen = 1 + br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+			rlen = (compactRlenDirectMax + 1) + br.readBucket10(rs-compactRlenDirectMax)
 		}
 		var nid int32
 		switch nm {

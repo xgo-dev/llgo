@@ -1,4 +1,4 @@
-//go:build llgo && (!freestanding || ((darwin || linux || windows) && !embedded && !wasm))
+//go:build llgo && !wasm && (!freestanding || ((darwin || linux || windows) && !embedded))
 
 package runtime
 
@@ -17,6 +17,7 @@ type pclnInlNode struct {
 
 type pclnFrameRef struct {
 	isInl      bool
+	inlAllPool bool
 	payBase    uintptr
 	poolAddr   uintptr
 	filesBase  uintptr
@@ -265,9 +266,14 @@ func pclnFilePoolIdxAt(filesBase uintptr, numFiles uint64, idx uint32) (uint64, 
 
 //go:nosplit
 //go:nowritebarrierrec
-func pclnInlEntryAt(inlsBase uintptr, numInl uint64, idx uint32) (entryAddr uintptr, tag uint64, restPtr uintptr, ok bool) {
+func pclnInlEntryAt(inlsBase uintptr, numInl uint64, allPool bool, idx uint32) (entryAddr uintptr, tag uint64, restPtr uintptr, ok bool) {
 	if uint64(idx) >= numInl {
 		return 0, 0, 0, false
+	}
+	if allPool {
+		p := pclnSkipULEB128(inlsBase, uint64(idx))
+		pIdx, _ := pclnReadULEB128(p)
+		return p, pIdx << 1, 0, true
 	}
 	p := inlsBase
 	for i := uint32(0); i < idx; i++ {
@@ -309,7 +315,7 @@ func pclnFormatFrameName(dst *[pclnStrBufCap]byte, ref *pclnFrameRef) int {
 	if !ref.isInl {
 		return pclnFormatFuncName(dst, ref.payBase)
 	}
-	_, tag, restPtr, ok := pclnInlEntryAt(ref.inlsBase, ref.numInl, ref.inlNameIdx)
+	_, tag, restPtr, ok := pclnInlEntryAt(ref.inlsBase, ref.numInl, ref.inlAllPool, ref.inlNameIdx)
 	if !ok {
 		return 0
 	}
@@ -420,22 +426,41 @@ func (br *pclnBitReader) readQuant(cnt, sym string) uint64 {
 
 //go:nosplit
 //go:nowritebarrierrec
-func pclnScanLinesBits(br *pclnBitReader, numFiles, pcOff uint64, pcShift uint, needEnd bool) (initFile uint32, initLine int64, leafFile, leafLine uint32, hasLine bool) {
+func (br *pclnBitReader) readBucket10(k int) uint64 {
+	if k < pclnBucketEG0Sym {
+		return ((uint64(1) << uint(k+1)) - 2) + br.readBits(uint8(k+1))
+	}
+	return pclnBucketEG0Base + br.readEG0()
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func (br *pclnBitReader) readLineDelta() int64 {
+	s := br.readHuff(pclnHuffDeltaCnt, pclnHuffDeltaSym)
+	if br.err {
+		return 0
+	}
+	if s < pclnDeltaPosBase {
+		return int64(s) + pclnDeltaExactMin
+	}
+	if s < pclnDeltaNegBase {
+		return (pclnDeltaExactMax + 1) + int64(br.readBucket10(s-pclnDeltaPosBase))
+	}
+	return (pclnDeltaExactMin - 1) - int64(br.readBucket10(s-pclnDeltaNegBase))
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func pclnScanLinesBits(br *pclnBitReader, pcOff uint64, pcShift uint, needEnd bool) (initFile uint32, initLine int64, leafFile, leafLine uint32, hasLine bool) {
 	var curPC uint64
 	if br.readBit() == 1 {
 		curPC = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym) << pcShift
 	}
 	ln0 := br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym)
-	var f0 uint64
-	if numFiles > 1 {
-		f0 = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
-	}
-	initFile, initLine = uint32(f0), int64(ln0)
-	var lastLine [16]int32
+	initFile, initLine = 0, int64(ln0)
+	var lastLine [pclnLastLineCacheN]int32
 	curFile, curLine, altFile, altLine := initFile, initLine, ^uint32(0), int64(0)
-	if curFile < 16 {
-		*(*int32)(unsafe.Add(unsafe.Pointer(&lastLine), uintptr(curFile)*4)) = int32(curLine)
-	}
+	*(*int32)(unsafe.Pointer(&lastLine)) = int32(curLine)
 	done := curPC > pcOff
 	if !done {
 		hasLine, leafFile, leafLine = true, initFile, uint32(initLine)
@@ -447,7 +472,7 @@ func pclnScanLinesBits(br *pclnBitReader, numFiles, pcOff uint64, pcShift uint, 
 		}
 		if op == pclnLineSwapAlt {
 			if !done {
-				if curFile < 16 {
+				if curFile < pclnLastLineCacheN {
 					*(*int32)(unsafe.Add(unsafe.Pointer(&lastLine), uintptr(curFile)*4)) = int32(curLine)
 				}
 				altFile, curFile, altLine, curLine = curFile, altFile, curLine, altLine
@@ -462,26 +487,23 @@ func pclnScanLinesBits(br *pclnBitReader, numFiles, pcOff uint64, pcShift uint, 
 				f = uint32(7 + br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym))
 			}
 			if !done {
-				if curFile < 16 {
+				if curFile < pclnLastLineCacheN {
 					*(*int32)(unsafe.Add(unsafe.Pointer(&lastLine), uintptr(curFile)*4)) = int32(curLine)
 				}
 				altFile, altLine, curFile, curLine = curFile, curLine, f, 0
-				if curFile < 16 {
+				if curFile < pclnLastLineCacheN {
 					curLine = int64(*(*int32)(unsafe.Add(unsafe.Pointer(&lastLine), uintptr(curFile)*4)))
 				}
 			}
 			continue
 		}
 		var steps uint64
-		var ld int64
-		if op < pclnLineFastMax {
-			steps = uint64(op/14) + 1
-			ld = int64(op%14) - 4
+		if op < pclnLineStepDirectMax {
+			steps = uint64(op) + 1
 		} else {
-			steps = 1 + br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
-			zz := br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym)
-			ld = int64((zz >> 1) ^ -(zz & 1))
+			steps = (pclnLineStepDirectMax + 1) + br.readBucket10(op-pclnLineStepDirectMax)
 		}
+		ld := br.readLineDelta()
 		if !done {
 			if nextPC := curPC + (steps << pcShift); nextPC > pcOff {
 				done = true
@@ -525,16 +547,24 @@ func pclnExpandCore(e pclnRawEntry, queryPC uintptr, needInl bool, nodesBuf *[pc
 
 	var inlsBase uintptr
 	var numInl uint64
+	var inlAllPool bool
 	hasInl := hdr&pclnHdrHasInl != 0
 	if hasInl {
-		numInl, p = pclnReadULEB128(p)
+		var inlHdr uint64
+		inlHdr, p = pclnReadULEB128(p)
+		numInl = inlHdr >> 1
+		inlAllPool = (inlHdr & 1) == 0
 		inlsBase = p
-		for i := uint64(0); i < numInl; i++ {
-			tag, next := pclnReadULEB128(p)
-			if tag&1 != 0 {
-				next = pclnSkipDictStr(next)
+		if inlAllPool {
+			p = pclnSkipULEB128(p, numInl)
+		} else {
+			for i := uint64(0); i < numInl; i++ {
+				tag, next := pclnReadULEB128(p)
+				if tag&1 != 0 {
+					next = pclnSkipDictStr(next)
+				}
+				p = next
 			}
-			p = next
 		}
 	}
 
@@ -550,7 +580,7 @@ func pclnExpandCore(e pclnRawEntry, queryPC uintptr, needInl bool, nodesBuf *[pc
 		} else {
 			var ll uint32
 			var ok bool
-			initFile, initLine, leafFile, ll, ok = pclnScanLinesBits(&br, numFiles, pcOff, pcShift, needInl && hasInl)
+			initFile, initLine, leafFile, ll, ok = pclnScanLinesBits(&br, pcOff, pcShift, needInl && hasInl)
 			if ok {
 				leafLine, hasFile = int(ll), numFiles > 0
 			}
@@ -594,10 +624,12 @@ func pclnExpandCore(e pclnRawEntry, queryPC uintptr, needInl bool, nodesBuf *[pc
 	}
 
 	curCF, prevCL := initFile, initLine
+	nextName := uint32(0)
 	for i := uint64(0); i < numNodes; i++ {
 		tag := br.readHuff(pclnHuffNodeCnt, pclnHuffNodeSym)
-		pm := tag >> 1
-		sameFile := tag & 1
+		pm := tag >> 2
+		sameFile := (tag >> 1) & 1
+		isNext := tag & 1
 		par := int32(-1)
 		if pm == 1 {
 			par = int32(i) - 1
@@ -607,9 +639,14 @@ func pclnExpandCore(e pclnRawEntry, queryPC uintptr, needInl bool, nodesBuf *[pc
 		if sameFile == 0 {
 			curCF = uint32(br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym))
 		}
-		nIdx := uint32(br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym))
-		zz := br.readQuant(pclnHuffQWideCnt, pclnHuffQWideSym)
-		prevCL += int64((zz >> 1) ^ -(zz & 1))
+		var nIdx uint32
+		if isNext != 0 {
+			nIdx = nextName
+			nextName++
+		} else {
+			nIdx = uint32(br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym))
+		}
+		prevCL += br.readLineDelta()
 		*(*pclnInlNode)(unsafe.Add(nodesPtr, uintptr(i)*unsafe.Sizeof(pclnInlNode{}))) = pclnInlNode{
 			idx: int32(i), parent: par, nameIdx: nIdx, callFileIdx: curCF, cLine: uint32(prevCL),
 		}
@@ -620,17 +657,23 @@ func pclnExpandCore(e pclnRawEntry, queryPC uintptr, needInl bool, nodesBuf *[pc
 	prevNid, prev2Nid, matched := int32(-1), int32(-1), int32(-1)
 	for i := uint64(0); i < numRanges; i++ {
 		op := br.readHuff(pclnHuffRngCnt, pclnHuffRngSym)
-		var nm int
-		var gap, rlen uint64
-		if op < pclnRngFastMax {
-			nm = op / 24
-			rem := op % 24
-			gap = uint64(rem / 6)
-			rlen = uint64(rem%6) + 1
+		nm := op >> 1
+		hasGap := op & 1
+		var gap uint64
+		if hasGap != 0 {
+			gs := br.readHuff(pclnHuffGapCnt, pclnHuffGapSym)
+			if gs < pclnGapDirectMax {
+				gap = uint64(gs) + 1
+			} else {
+				gap = (pclnGapDirectMax + 1) + br.readBucket10(gs-pclnGapDirectMax)
+			}
+		}
+		rs := br.readHuff(pclnHuffRlenCnt, pclnHuffRlenSym)
+		var rlen uint64
+		if rs < pclnRlenDirectMax {
+			rlen = uint64(rs) + 1
 		} else {
-			nm = op - pclnRngFastMax
-			gap = br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
-			rlen = 1 + br.readQuant(pclnHuffQSmallCnt, pclnHuffQSmallSym)
+			rlen = (pclnRlenDirectMax + 1) + br.readBucket10(rs-pclnRlenDirectMax)
 		}
 		var nid int32
 		switch nm {
@@ -671,7 +714,7 @@ func pclnExpandCore(e pclnRawEntry, queryPC uintptr, needInl bool, nodesBuf *[pc
 			fIdx = curFile
 		}
 		*(*pclnFrameRef)(unsafe.Add(unsafe.Pointer(out), uintptr(count)*unsafe.Sizeof(pclnFrameRef{}))) = pclnFrameRef{
-			isInl: true, payBase: payBase, poolAddr: poolAddr,
+			isInl: true, inlAllPool: inlAllPool, payBase: payBase, poolAddr: poolAddr,
 			inlsBase: inlsBase, numInl: numInl, inlNameIdx: nd.nameIdx,
 			filesBase: filesBase, numFiles: numFiles, fileIdx: fIdx,
 			line: curLine, entry: e.fnAddr,

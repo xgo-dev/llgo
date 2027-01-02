@@ -42,6 +42,9 @@ func gcFinOnGExit(gpRaw unsafe.Pointer) {
 //
 //go:nosplit
 func gcFinQueuedSnapshot() uint64 {
+	if rtAtomicLoadPtr(&gcHookScheduleFinalizers) == nil {
+		return 0
+	}
 	gcFinLock.lock()
 	q := gcFinQueued
 	gcFinLock.unlock()
@@ -56,6 +59,9 @@ func gcFinQueuedSnapshot() uint64 {
 //
 //go:nosplit
 func gcWaitFinalizersAfterGC(prevQueued uint64) {
+	if rtAtomicLoadPtr(&gcHookScheduleFinalizers) == nil {
+		return
+	}
 	gcFinLock.lock()
 	target := gcFinQueued
 	done := gcFinDone
