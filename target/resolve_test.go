@@ -416,14 +416,51 @@ func TestFindTargetsDirResolution(t *testing.T) {
 		_ = target.ResolveLLGORootWith(nil)
 	})
 
-	// 6. Clear error message when targets/ cannot be located anywhere.
-	t.Run("not_found_error", func(t *testing.T) {
+	// 6. Embedded targets/ fallback when no on-disk root exists anywhere.
+	t.Run("embedded_fallback", func(t *testing.T) {
+		cacheDir := filepath.Join(t.TempDir(), "cache")
 		t.Setenv("LLGO_ROOT", "")
+		t.Setenv("LLGO_CACHE", cacheDir)
 		t.Chdir(t.TempDir())
 		restore := target.SetExecutablePathForTest(func() (string, error) {
 			return "", os.ErrNotExist
 		})
 		defer restore()
+
+		root := target.ResolveLLGORoot()
+		if !target.IsValidLLGORoot(root) {
+			t.Fatalf("ResolveLLGORoot() = %q, want valid materialized embedded root", root)
+		}
+		if !strings.HasPrefix(root, filepath.Join(cacheDir, "targets")+string(filepath.Separator)) {
+			t.Fatalf("ResolveLLGORoot() = %q, want path under %q", root, filepath.Join(cacheDir, "targets"))
+		}
+		gotDir, err := target.FindTargetsDirForTest()
+		if err != nil || gotDir != filepath.Join(root, "targets") {
+			t.Fatalf("FindTargetsDir = (%q, %v), want (%q, nil)", gotDir, err, filepath.Join(root, "targets"))
+		}
+		for _, name := range []string{"cortex-m-mps2", "riscv-qemu", "wasi"} {
+			spec, rerr := target.Resolve("", "", name)
+			if rerr != nil {
+				t.Fatalf("Resolve(%q) via embedded fallback failed: %v", name, rerr)
+			}
+			if spec.IsEmpty() {
+				t.Fatalf("Resolve(%q) via embedded fallback returned empty spec", name)
+			}
+		}
+	})
+
+	// 7. Clear error message when neither on-disk targets/ nor embedded fallback is available.
+	t.Run("not_found_error", func(t *testing.T) {
+		t.Setenv("LLGO_ROOT", "")
+		t.Chdir(t.TempDir())
+		restoreExe := target.SetExecutablePathForTest(func() (string, error) {
+			return "", os.ErrNotExist
+		})
+		defer restoreExe()
+		restoreEmb := target.SetEmbeddedTargetsFallbackForTest(func(string) (string, error) {
+			return "", os.ErrNotExist
+		})
+		defer restoreEmb()
 
 		if got := target.ResolveLLGORoot(); got != "" {
 			t.Fatalf("ResolveLLGORoot() = %q, want empty", got)

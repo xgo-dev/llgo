@@ -112,7 +112,14 @@ func digestTargetExtraIncludes(srcPath string, srcData []byte, rootDir string) [
 	return out
 }
 
-func resolveTargetExtraFile(rel, workDir string) (string, error) {
+func effectiveTargetLLGORoot(spec *target.Spec) string {
+	if root := strings.TrimSpace(spec.RootDir()); root != "" {
+		return root
+	}
+	return target.ResolveLLGORoot()
+}
+
+func resolveTargetExtraFile(rel, workDir, llgoRoot string) (string, error) {
 	rel = strings.TrimSpace(rel)
 	if rel == "" {
 		return "", fmt.Errorf("dag: empty target extra-file path")
@@ -129,7 +136,11 @@ func resolveTargetExtraFile(rel, workDir string) (string, error) {
 			return cand, nil
 		}
 	}
-	if root := target.ResolveLLGORoot(); root != "" {
+	root := strings.TrimSpace(llgoRoot)
+	if root == "" {
+		root = target.ResolveLLGORoot()
+	}
+	if root != "" {
 		cand := filepath.Join(root, rel)
 		if _, err := os.Stat(cand); err == nil {
 			return cand, nil
@@ -161,8 +172,9 @@ func (d *Driver) appendTargetExtraObjects(
 	if diskCache == nil {
 		diskCache = d.diskCache
 	}
+	llgoRoot := effectiveTargetLLGORoot(spec)
 	for _, ef := range spec.ExtraFiles {
-		srcPath, err := resolveTargetExtraFile(ef, cfg.Dir)
+		srcPath, err := resolveTargetExtraFile(ef, cfg.Dir, llgoRoot)
 		if err != nil {
 			return err
 		}
@@ -180,7 +192,7 @@ func (d *Driver) appendTargetExtraObjects(
 		if isCXX {
 			compilerPath = resolveClangXXFromConfig(d.clangPath, clangPath, native)
 		}
-		incDigest := digestTargetExtraIncludes(srcPath, srcData, target.ResolveLLGORoot())
+		incDigest := digestTargetExtraIncludes(srcPath, srcData, llgoRoot)
 		key := computeNativeUnitCacheKey(
 			compilerPath, spec, native, "target.extra", filepath.Dir(srcPath), filepath.Base(srcPath),
 			srcData, incDigest, nil, nil, isCXX, debugInfo, false,

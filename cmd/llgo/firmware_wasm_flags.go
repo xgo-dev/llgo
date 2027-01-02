@@ -580,7 +580,7 @@ func executeRunTarget(
 	stdout, stderr io.Writer,
 ) int {
 	spec := cfg.Target
-	llgoRoot := resolveEffectiveLLGORootInDir(fileEnv, wd)
+	llgoRoot := resolveEffectiveLLGORootInDirWithCache(fileEnv, wd, cfg.CacheDir)
 
 	useBrowser := fl.browser ||
 		(spec != nil && spec.IsWasm() && spec.GOOS == "js" &&

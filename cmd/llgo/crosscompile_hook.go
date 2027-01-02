@@ -18,11 +18,11 @@ import (
 )
 
 func crosscompileEnvConfig(cfg build.Config, fileEnv map[string]string, wd string) crosscompile.EnvConfig {
-	llgoRoot := resolveEffectiveLLGORootInDir(fileEnv, wd)
 	cacheDir := strings.TrimSpace(cfg.CacheDir)
 	if cacheDir == "" {
 		cacheDir = pickEnvValue("LLGO_CACHE", fileEnv, "")
 	}
+	llgoRoot := resolveEffectiveLLGORootInDirWithCache(fileEnv, wd, cacheDir)
 	return crosscompile.EnvConfig{
 		CacheDir: cacheDir,
 		LLGORoot: llgoRoot,

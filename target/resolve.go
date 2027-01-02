@@ -49,8 +49,10 @@ func hasPathSeparator(p string) bool {
 func resolveNamed(name, targetsDir string) (*Spec, error) {
 	isFile := strings.HasSuffix(name, ".json") || hasPathSeparator(name)
 	var baseDir string
+	var resolvedTargetsDir string
 	if targetsDir != "" {
 		baseDir = targetsDir
+		resolvedTargetsDir = targetsDir
 	} else if isFile {
 		baseDir = filepath.Dir(name)
 	} else {
@@ -62,6 +64,7 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 			}
 			return nil, err
 		}
+		resolvedTargetsDir = baseDir
 	}
 
 	if !isFile {
@@ -76,16 +79,45 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 	spec := &Spec{Name: strings.TrimSuffix(filepath.Base(name), ".json")}
 	visiting := make(map[string]bool)
 	applied := make(map[string]bool)
-	var load func(ref string) error
-	load = func(ref string) error {
+	var load func(ref, fromDir string) error
+	load = func(ref, fromDir string) error {
 		path := ref
 		if !strings.HasSuffix(path, ".json") && !hasPathSeparator(path) {
-			path = filepath.Join(baseDir, ref+".json")
+			var cand string
+			if fromDir != "" {
+				sibling := filepath.Join(fromDir, ref+".json")
+				if _, err := os.Stat(sibling); err == nil {
+					cand = sibling
+				}
+			}
+			if cand == "" {
+				cand = filepath.Join(baseDir, ref+".json")
+				if _, err := os.Stat(cand); err != nil && isFile && targetsDir == "" {
+					if fallbackDir, ferr := findTargetsDir(); ferr == nil {
+						alt := filepath.Join(fallbackDir, ref+".json")
+						if _, aerr := os.Stat(alt); aerr == nil {
+							cand = alt
+							if resolvedTargetsDir == "" {
+								resolvedTargetsDir = fallbackDir
+							}
+						}
+					}
+				}
+			}
+			path = cand
 		} else if !filepath.IsAbs(path) {
 			if _, err := os.Stat(path); err != nil {
-				alt := filepath.Join(baseDir, path)
-				if _, aerr := os.Stat(alt); aerr == nil {
-					path = alt
+				if fromDir != "" {
+					alt := filepath.Join(fromDir, path)
+					if _, aerr := os.Stat(alt); aerr == nil {
+						path = alt
+					}
+				}
+				if _, err := os.Stat(path); err != nil {
+					alt := filepath.Join(baseDir, path)
+					if _, aerr := os.Stat(alt); aerr == nil {
+						path = alt
+					}
 				}
 			}
 		}
@@ -110,8 +142,9 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 		if err != nil {
 			return fmt.Errorf("target: decode %s: %w", absPath, err)
 		}
+		parentFromDir := filepath.Dir(absPath)
 		for _, parent := range j.Inherits {
-			if err := load(parent); err != nil {
+			if err := load(parent, parentFromDir); err != nil {
 				return err
 			}
 		}
@@ -119,8 +152,16 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 		applied[absPath] = true
 		return nil
 	}
-	if err := load(name); err != nil {
+	if err := load(name, ""); err != nil {
 		return nil, err
+	}
+	if resolvedTargetsDir != "" {
+		if absTargets, err := filepath.Abs(resolvedTargetsDir); err == nil {
+			rootCand := filepath.Dir(filepath.Clean(absTargets))
+			if IsValidLLGORoot(rootCand) {
+				spec.rootDir = rootCand
+			}
+		}
 	}
 	if spec.Triple == "" && spec.GOOS != "" && spec.GOARCH != "" {
 		spec.Triple = defaultTriple(spec.GOOS, spec.GOARCH)
@@ -201,7 +242,8 @@ func findLLGORootFromExecutable(exe string) string {
 
 // ResolveLLGORoot locates the LLGo root directory (containing targets/wasi.json)
 // by checking LLGO_ROOT, the current executable's installation layout (following
-// symlinks), and finally walking upward from the current working directory.
+// symlinks), walking upward from the current working directory, and finally
+// falling back to the embedded targets/ cache.
 // Invalid LLGO_ROOT values are ignored so callers and target resolution agree.
 func ResolveLLGORoot() string {
 	return ResolveLLGORootWith(executablePath)
@@ -234,7 +276,7 @@ func ResolveLLGORootWith(exePath func() (string, error)) string {
 			cur = parent
 		}
 	}
-	return ""
+	return ResolveEmbeddedLLGORoot()
 }
 
 func findTargetsDir() (string, error) {
