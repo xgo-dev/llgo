@@ -454,6 +454,9 @@ func cloneInstruction(
 	if site := v.InlSite(); site != 0 {
 		newV.SetInlSite(site)
 	}
+	if sc := v.Scope(); sc != 0 {
+		newV.SetScope(sc)
+	}
 
 	nextMem := curMem
 	if v.IsMemory() {
@@ -648,6 +651,11 @@ func (c *coroCFGRewriter) finish(customRemap func(ssa.ValueID) ssa.ValueID) {
 	fn := c.rw.Src()
 	fb := c.rw.Builder()
 	fn.RemapResultSlots(fb, customRemap)
-	fn.RemapVars(fb, customRemap)
+	fn.RemapVarsWith(fb, customRemap, goir.RemapVarUpdateSimple(customRemap, func(b ssa.BlockID) ssa.BlockID {
+		if c.rw.Reachable(b) {
+			return c.rw.ExitBlock(b)
+		}
+		return ssa.NoBlock
+	}))
 	c.work.ReplaceFunc(fb)
 }

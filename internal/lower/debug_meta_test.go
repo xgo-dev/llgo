@@ -477,3 +477,174 @@ func TestLowerDebugContainerCrossPackageSameBasename(t *testing.T) {
 	}
 	_ = ssa.NoValue
 }
+
+func TestLowerLexicalScopesAndVarUpdates(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	const src = `package loweredbg
+
+func ScopeAndLoop(n int) int {
+	a := 1
+	if n > 0 {
+		b := 2
+		a = b + n
+	}
+	n = 7
+	for i := 0; i < n; i++ {
+		a += i
+	}
+	return a
+}
+`
+	pkg := buildGoIRFromSourceForLower(t, "example.com/loweredbg", src, spec)
+
+	fullCGU, err := lower.Run(pkg, nil, lower.Options{
+		Target:    spec,
+		GCCaps:    gc.ProfilePrecise.Caps(),
+		DebugInfo: true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run full debug: %v", err)
+	}
+	var sp *lir.DebugSubprogram
+	for i := range fullCGU.Debug.Subprograms {
+		if fullCGU.Debug.Subprograms[i].Sym == "example.com/loweredbg.ScopeAndLoop" {
+			sp = &fullCGU.Debug.Subprograms[i]
+			break
+		}
+	}
+	if sp == nil {
+		t.Fatal("missing ScopeAndLoop subprogram")
+	}
+	if len(sp.Scopes) < 2 {
+		t.Fatalf("ScopeAndLoop Scopes = %d, want >= 2 (if + for)", len(sp.Scopes))
+	}
+	var sawParamUpdate, sawScopedLocal bool
+	for _, dv := range sp.Vars {
+		if dv.Name == "n" && len(dv.Updates) > 0 {
+			sawParamUpdate = true
+		}
+		if dv.Name == "b" && dv.Scope > 0 {
+			sawScopedLocal = true
+		}
+	}
+	if !sawParamUpdate || !sawScopedLocal {
+		t.Fatalf("missing lowered update/scope metadata: paramUpdate=%v scopedLocal=%v vars=%+v",
+			sawParamUpdate, sawScopedLocal, sp.Vars)
+	}
+
+	// LineTablesOnly must omit lexical scopes and variable updates cleanly.
+	ltCGU, err := lower.Run(pkg, nil, lower.Options{
+		Target:         spec,
+		GCCaps:         gc.ProfilePrecise.Caps(),
+		DebugInfo:      true,
+		LineTablesOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run LineTablesOnly: %v", err)
+	}
+	for _, lsp := range ltCGU.Debug.Subprograms {
+		if len(lsp.Scopes) != 0 || len(lsp.Vars) != 0 {
+			t.Fatalf("LineTablesOnly subprogram %s unexpectedly kept %d scopes / %d vars",
+				lsp.Sym, len(lsp.Scopes), len(lsp.Vars))
+		}
+	}
+}
+
+func TestLowerEmptyBlockHoistedAllocAndGCStackPackingUpdates(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	const src = `package packdbg
+
+type Box struct {
+	Ptr *int
+	Val int
+}
+
+//go:noinline
+func safepoint() {}
+
+func CoalesceAndBranches(flag bool, x *int, q *Box) int {
+	a := Box{Ptr: x, Val: 1}
+	b := Box{Ptr: x, Val: 2}
+	p := &a
+	safepoint()
+	p = &b
+	res := a.Val + b.Val + p.Val
+	if flag {
+		p = q
+	}
+	return res
+}
+`
+	pkg := buildGoIRFromSourceForLower(t, "example.com/packdbg", src, spec)
+	cgu, err := lower.Run(pkg, nil, lower.Options{
+		Target:    spec,
+		GCCaps:    gc.ProfilePrecise.Caps(),
+		DebugInfo: true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+	var sp *lir.DebugSubprogram
+	for i := range cgu.Debug.Subprograms {
+		if cgu.Debug.Subprograms[i].Sym == "example.com/packdbg.CoalesceAndBranches" {
+			sp = &cgu.Debug.Subprograms[i]
+			break
+		}
+	}
+	if sp == nil {
+		t.Fatal("missing CoalesceAndBranches subprogram")
+	}
+	var pVar *lir.DebugVar
+	for i := range sp.Vars {
+		if sp.Vars[i].Name == "p" {
+			pVar = &sp.Vars[i]
+			break
+		}
+	}
+	if pVar == nil {
+		t.Fatalf("missing var p in %+v", sp.Vars)
+	}
+	// Verify GC stack-range coalescing (EliminateValues path, no defer) actually packed a & b,
+	// and that p retained both the remapped &b update and the empty-branch `if flag { p = q }` update.
+	var fn *lir.Func
+	for _, f := range cgu.Funcs {
+		if f.Spec.Sym == sp.Sym {
+			fn = f
+			break
+		}
+	}
+	var sawPacked bool
+	for vid := ssa.ValueID(1); int(vid) < fn.NumValues(); vid++ {
+		if fn.ValOp(vid) == lir.OpStackAlloc && fn.ValAuxSym(vid) == "gc_packed_ranges" {
+			sawPacked = true
+			break
+		}
+	}
+	if !sawPacked {
+		t.Fatalf("expected GC stack-range packing (gc_packed_ranges) in %s", sp.Sym)
+	}
+	var sawBlockEnd bool
+	for _, u := range pVar.Updates {
+		if fn.ValOp(u.ValueID) == lir.OpInvalid {
+			t.Fatalf("update ValueID %s points to invalidated slot after EliminateValues: %+v", u.ValueID, u)
+		}
+		if !u.AtBlockEnd && fn.ValOp(u.AnchorID) == lir.OpInvalid {
+			t.Fatalf("update AnchorID %s points to invalidated slot after EliminateValues: %+v", u.AnchorID, u)
+		}
+		if u.AtBlockEnd {
+			sawBlockEnd = true
+		}
+	}
+	if len(pVar.Updates) < 2 || !sawBlockEnd {
+		t.Fatalf("expected >=2 updates including AtBlockEnd on p after GC packing, got %+v", pVar.Updates)
+	}
+}

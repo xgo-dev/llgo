@@ -31,6 +31,9 @@ func (fl *funcLowerer) emitInBlock(blk int, v irVal) int {
 	id := len(fl.vals)
 	v.id = id
 	v.block = blk
+	if v.scope == 0 && blk == fl.curBlk {
+		v.scope = fl.curScope
+	}
 	if v.slotID == 0 && v.op != OpAlloc {
 		v.slotID = -1
 	}
@@ -240,7 +243,7 @@ func (fl *funcLowerer) promotePtrSlotToHeap(ptrVal int) {
 func (fl *funcLowerer) allocLocalVar(v *gotypes.Var, tid TypeID, goType gotypes.Type, zeroInit bool) int {
 	s := fl.emitAllocInCurBlock(tid, goType)
 	if v != nil {
-		s.name, s.declPos = v.Name(), v.Pos()
+		s.name, s.declPos, s.scope = v.Name(), v.Pos(), fl.curScope
 		fl.varPtr[v] = s.ptrVal
 		fl.varSlot[v] = s.id
 	}
@@ -254,7 +257,7 @@ func (fl *funcLowerer) allocLocalVar(v *gotypes.Var, tid TypeID, goType gotypes.
 func (fl *funcLowerer) allocLocalVarInEntry(v *gotypes.Var, tid TypeID, goType gotypes.Type, zeroInit bool) int {
 	s := fl.emitAllocInEntry(tid, goType)
 	if v != nil {
-		s.name, s.declPos = v.Name(), v.Pos()
+		s.name, s.declPos, s.scope = v.Name(), v.Pos(), fl.curScope
 		fl.varPtr[v] = s.ptrVal
 		fl.varSlot[v] = s.id
 	}
@@ -643,6 +646,7 @@ func (fl *funcLowerer) termPlain(target int) {
 	b := fl.blocks[fl.curBlk]
 	b.kind = BlockPlain
 	b.succs = []int{target}
+	b.termScope = fl.curScope
 	fl.curBlk = -1
 }
 
@@ -654,6 +658,7 @@ func (fl *funcLowerer) termIf(cond, yesBlk, noBlk int) {
 	b.kind = BlockIf
 	b.controls = []int{cond}
 	b.succs = []int{yesBlk, noBlk}
+	b.termScope = fl.curScope
 	fl.curBlk = -1
 }
 
@@ -666,6 +671,7 @@ func (fl *funcLowerer) termSwitch(tag, defBlk int, caseVals []int64, caseBlks []
 	b.controls = []int{tag}
 	b.succs = append([]int{defBlk}, caseBlks...)
 	b.swCases = slices.Clone(caseVals)
+	b.termScope = fl.curScope
 	fl.curBlk = -1
 }
 
@@ -676,6 +682,7 @@ func (fl *funcLowerer) termRet(vals ...int) {
 	b := fl.blocks[fl.curBlk]
 	b.kind = BlockRet
 	b.controls = slices.Clone(vals)
+	b.termScope = fl.curScope
 	fl.curBlk = -1
 }
 
@@ -686,6 +693,7 @@ func (fl *funcLowerer) termExit(payload int) {
 	b := fl.blocks[fl.curBlk]
 	b.kind = BlockExit
 	b.controls = []int{payload}
+	b.termScope = fl.curScope
 	fl.curBlk = -1
 }
 
@@ -695,6 +703,7 @@ func (fl *funcLowerer) termUnreachable() {
 	}
 	b := fl.blocks[fl.curBlk]
 	b.kind = BlockUnreachable
+	b.termScope = fl.curScope
 	fl.curBlk = -1
 }
 

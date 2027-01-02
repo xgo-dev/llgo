@@ -29,6 +29,7 @@ type Value struct {
 	Flags   uint32 // Volatile, InBounds, MustTail, NoUnwind, GuardedWPD, BranchWeights
 	Loc     SrcLoc
 	InlSite int32 // 0 = not inlined, 1-based index into DebugSubprogram.InlSites
+	Scope   int32 // 0 = subprogram body, 1-based index into DebugSubprogram.Scopes
 	fn      *Func
 }
 
@@ -112,6 +113,12 @@ func (v *Value) SetInlSite(site int32) {
 	v.InlSite = site
 }
 
+// SetScope updates the 1-based lexical block scope index attached to v (reallocation-safe).
+func (v *Value) SetScope(scope int32) {
+	v.fn.SetValueScope(v.ID, scope)
+	v.Scope = scope
+}
+
 // SetArgs replaces the operand list of v (reallocation-safe, e.g. for OpPhi wiring).
 func (v *Value) SetArgs(args ...ssa.ValueID) {
 	v.fn.SetValueArgs(v.ID, args...)
@@ -148,6 +155,7 @@ func (b *Block) NumSwitchCases() int    { return int(b.live().caseLen) }
 func (b *Block) SwitchCase(i int) int64 { return b.fn.BlockSwitchCase(b.id, i) }
 func (b *Block) TermLoc() SrcLoc        { return b.live().termLoc }
 func (b *Block) TermInlSite() int32     { return b.live().termInl }
+func (b *Block) TermScope() int32       { return b.live().termScope }
 
 // SetTermLoc updates the source location attached to b's terminator.
 func (b *Block) SetTermLoc(loc SrcLoc) {
@@ -159,6 +167,12 @@ func (b *Block) SetTermLoc(loc SrcLoc) {
 func (b *Block) SetTermInlSite(site int32) {
 	b.fn.requireMutable()
 	b.live().termInl = site
+}
+
+// SetTermScope updates the 1-based lexical block scope index attached to b's terminator.
+func (b *Block) SetTermScope(scope int32) {
+	b.fn.requireMutable()
+	b.live().termScope = scope
 }
 
 // AddValue appends an instruction to b and returns its *Value handle.
@@ -224,6 +238,7 @@ func (f *Func) Value(id ssa.ValueID) *Value {
 		Flags:   vd.flags,
 		Loc:     vd.loc,
 		InlSite: vd.inlSite,
+		Scope:   vd.scope,
 		fn:      f,
 	}
 }
@@ -390,8 +405,27 @@ func (f *Func) EliminateValues(repl map[ssa.ValueID]ssa.ValueID) {
 	}
 	if f.DebugMeta != nil {
 		for i := range f.DebugMeta.Vars {
-			if nid, ok := repl[f.DebugMeta.Vars[i].ValueID]; ok {
-				f.DebugMeta.Vars[i].ValueID = nid
+			vm := &f.DebugMeta.Vars[i]
+			if nid, ok := repl[vm.ValueID]; ok {
+				vm.ValueID = nid
+			}
+			if len(vm.Updates) > 0 {
+				kept := vm.Updates[:0]
+				for _, u := range vm.Updates {
+					if nid, ok := repl[u.ValueID]; ok {
+						u.ValueID = nid
+					}
+					if !u.AtBlockEnd {
+						if nid, ok := repl[u.AnchorID]; ok {
+							u.AnchorID = nid
+						}
+					}
+					if u.ValueID == ssa.NoValue || (!u.AtBlockEnd && u.AnchorID == ssa.NoValue) {
+						continue
+					}
+					kept = append(kept, u)
+				}
+				vm.Updates = kept
 			}
 		}
 		for i := range f.DebugMeta.InlSites {

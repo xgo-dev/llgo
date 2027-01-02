@@ -31,19 +31,21 @@ type irVal struct {
 	auxSym  SymID
 	auxType TypeID
 	pos     token.Pos
+	scope   int32
 	dead    bool
 	slotID  int // >= 0 for OpAlloc belonging to local slot; -1 otherwise
 }
 
 type irBlock struct {
-	id       int
-	values   []int
-	kind     BlockKind
-	controls []int
-	succs    []int
-	swCases  []int64
-	preds    []irEdge // Populated during CFG finalization
-	termPos  token.Pos
+	id        int
+	values    []int
+	kind      BlockKind
+	controls  []int
+	succs     []int
+	swCases   []int64
+	preds     []irEdge // Populated during CFG finalization
+	termPos   token.Pos
+	termScope int32
 }
 
 type irEdge struct {
@@ -61,7 +63,9 @@ type localSlot struct {
 	promotable  bool
 	name        string
 	declPos     token.Pos
+	scope       int32
 	isParam     bool
+	initStoreID int // Entry OpStore irVal ID initializing a param slot
 	promotedVal int // Representative promoted SSA value captured by Mem2Reg
 }
 
@@ -130,6 +134,9 @@ type funcLowerer struct {
 	cfStack           []cfTarget
 	labels            map[string]int
 	pendingLabel      string
+	curScope          int32
+	scopes            []irScope
+	slotUpdates       []irSlotUpdate
 	nextLitIdx        int
 	nextThunkIdx      int
 	nextDeferIdx      int
@@ -368,6 +375,9 @@ func (fl *funcLowerer) initParamsAndCaptures(decl *ast.FuncDecl, lit *ast.FuncLi
 			slotID:   sid,
 		})
 		fl.emitStore(slotPtr, pVal, pPos)
+		if sid >= 0 {
+			fl.slots[sid].initStoreID = len(fl.vals) - 1
+		}
 	}
 
 	// Receiver (if method declaration).
@@ -601,6 +611,7 @@ func (fl *funcLowerer) emitToPackage() error {
 				auxSym:  v.auxSym,
 				auxType: v.auxType,
 				loc:     fl.b.resolvePos(v.pos),
+				scope:   v.scope,
 			}
 		}
 
@@ -608,6 +619,7 @@ func (fl *funcLowerer) emitToPackage() error {
 		if blk.termPos.IsValid() {
 			bd.termLoc = fl.b.resolvePos(blk.termPos)
 		}
+		bd.termScope = blk.termScope
 		if len(blk.controls) > 0 {
 			bd.controls = make([]ssa.ValueID, len(blk.controls))
 			for i, ctrl := range blk.controls {
@@ -616,63 +628,8 @@ func (fl *funcLowerer) emitToPackage() error {
 		}
 	}
 
-	// Attach logical Go parameter and local variable debug metadata.
-	var dbgVars []VarDebug
-	for _, pd := range fl.paramDecls {
-		loc := fl.b.resolvePos(pd.pos)
-		if pd.slotID >= 0 && pd.slotID < len(fl.slots) {
-			s := fl.slots[pd.slotID]
-			if !fl.vals[s.ptrVal].dead && valMap[s.ptrVal] != ssa.NoValue {
-				dbgVars = append(dbgVars, VarDebug{
-					Name:    pd.name,
-					TypeID:  pd.tid,
-					ArgIdx:  pd.argIdx,
-					Loc:     loc,
-					ValueID: valMap[s.ptrVal],
-					IsAddr:  true,
-				})
-				continue
-			}
-		}
-		if pd.paramVal > 0 && !fl.vals[pd.paramVal].dead && valMap[pd.paramVal] != ssa.NoValue {
-			dbgVars = append(dbgVars, VarDebug{
-				Name:    pd.name,
-				TypeID:  pd.tid,
-				ArgIdx:  pd.argIdx,
-				Loc:     loc,
-				ValueID: valMap[pd.paramVal],
-				IsAddr:  false,
-			})
-		}
-	}
-	for _, s := range fl.slots {
-		if s.isParam || s.name == "" || s.name == "_" {
-			continue
-		}
-		loc := fl.b.resolvePos(s.declPos)
-		if !fl.vals[s.ptrVal].dead && valMap[s.ptrVal] != ssa.NoValue {
-			dbgVars = append(dbgVars, VarDebug{
-				Name:    s.name,
-				TypeID:  s.elemType,
-				ArgIdx:  0,
-				Loc:     loc,
-				ValueID: valMap[s.ptrVal],
-				IsAddr:  true,
-			})
-		} else if s.promotedVal > 0 && s.promotedVal < len(fl.vals) && !fl.vals[s.promotedVal].dead && valMap[s.promotedVal] != ssa.NoValue {
-			dbgVars = append(dbgVars, VarDebug{
-				Name:    s.name,
-				TypeID:  s.elemType,
-				ArgIdx:  0,
-				Loc:     loc,
-				ValueID: valMap[s.promotedVal],
-				IsAddr:  false,
-			})
-		}
-	}
-	if len(dbgVars) > 0 {
-		fb.SetVars(dbgVars)
-	}
+	// Attach logical Go parameter, local variable, reassignment, and lexical scope metadata.
+	fl.attachDebugVarsAndScopes(fb, valMap)
 
 	if fl.hasDefer && len(fl.namedResults) > 0 {
 		var retSlots []ssa.ValueID

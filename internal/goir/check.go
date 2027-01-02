@@ -276,9 +276,45 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache, checkDominance bool) error 
 		}
 	}
 
+	for si, sc := range r.scopes {
+		if sc.Parent < 0 || int(sc.Parent) > si {
+			return fmt.Errorf("goir: %s lexical scope %d has invalid parent %d", f.Sym(), si+1, sc.Parent)
+		}
+	}
+	for ii, inl := range r.inlSites {
+		if inl.CallScope < 0 || int(inl.CallScope) > len(r.scopes) {
+			return fmt.Errorf("goir: %s inlSite[%d] CallScope %d out of range [0,%d]", f.Sym(), ii, inl.CallScope, len(r.scopes))
+		}
+		if inl.Parent >= 0 && inl.CallScope != 0 {
+			return fmt.Errorf("goir: %s non-root inlSite[%d] has non-zero CallScope %d", f.Sym(), ii, inl.CallScope)
+		}
+	}
+	for vi, vd := range r.vars {
+		if vd.Scope < 0 || int(vd.Scope) > len(r.scopes) {
+			return fmt.Errorf("goir: %s var[%d] %q scope %d out of range [0,%d]", f.Sym(), vi, vd.Name, vd.Scope, len(r.scopes))
+		}
+		for ui, u := range vd.Updates {
+			if !validVal(u.ValueID) {
+				return fmt.Errorf("goir: %s var[%d] %q update[%d] invalid ValueID %s", f.Sym(), vi, vd.Name, ui, u.ValueID)
+			}
+			if u.AtBlockEnd {
+				if u.AnchorID != ssa.NoValue || uint64(u.AnchorBlk) >= uint64(len(r.blocks)) {
+					return fmt.Errorf("goir: %s var[%d] %q update[%d] invalid block-end anchor (%s, %s)", f.Sym(), vi, vd.Name, ui, u.AnchorID, u.AnchorBlk)
+				}
+			} else if !validVal(u.AnchorID) {
+				return fmt.Errorf("goir: %s var[%d] %q update[%d] invalid AnchorID %s", f.Sym(), vi, vd.Name, ui, u.AnchorID)
+			}
+			if u.Scope < 0 || int(u.Scope) > len(r.scopes) {
+				return fmt.Errorf("goir: %s var[%d] %q update[%d] scope %d out of range [0,%d]", f.Sym(), vi, vd.Name, ui, u.Scope, len(r.scopes))
+			}
+		}
+	}
 	for bi := range r.blocks {
 		b := &r.blocks[bi]
 		bid := ssa.BlockID(bi)
+		if b.termScope < 0 || int(b.termScope) > len(r.scopes) {
+			return fmt.Errorf("goir: %s %s termScope %d out of range [0,%d]", f.Sym(), bid, b.termScope, len(r.scopes))
+		}
 
 		// Verify exact bidirectional Edge cross-links (cmd/compile/internal/ssa/check.go).
 		for i, pe := range b.preds {
@@ -349,6 +385,9 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache, checkDominance bool) error 
 				return fmt.Errorf("goir: %s %s contains invalid ValueID %s", f.Sym(), bid, vid)
 			}
 			vd := &r.values[vid]
+			if vd.scope < 0 || int(vd.scope) > len(r.scopes) {
+				return fmt.Errorf("goir: %s %s %s scope %d out of range [0,%d]", f.Sym(), bid, vid, vd.scope, len(r.scopes))
+			}
 			if uint64(vd.argOff)+uint64(vd.argLen) > uint64(len(r.args)) {
 				return fmt.Errorf("goir: %s %s %s operand slice out of range", f.Sym(), bid, vid)
 			}

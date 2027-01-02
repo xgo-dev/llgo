@@ -49,14 +49,15 @@ type funcData struct {
 	sym            string
 	sigID          TypeID
 	policy         FuncPolicy
-	targetFeatures string        // Non-empty for Stage 4 FMV clones (e.g. "+avx2")
-	wasmImportMod  string        // Explicit //go:wasmimport module provenance
-	wasmImportName string        // Explicit //go:wasmimport name provenance
-	wasmExportName string        // Explicit //go:wasmexport name provenance
-	loc            SrcLoc        // Cache-serializable declaration source location
-	vars           []VarDebug    // Logical Go parameter and local variable debug identities
-	inlSites       []InlSite     // Inlined call-site chains inside this function
-	retSlots       []ssa.ValueID // Explicit entry-block named-result slot pointers
+	targetFeatures string         // Non-empty for Stage 4 FMV clones (e.g. "+avx2")
+	wasmImportMod  string         // Explicit //go:wasmimport module provenance
+	wasmImportName string         // Explicit //go:wasmimport name provenance
+	wasmExportName string         // Explicit //go:wasmexport name provenance
+	loc            SrcLoc         // Cache-serializable declaration source location
+	vars           []VarDebug     // Logical Go parameter and local variable debug identities
+	inlSites       []InlSite      // Inlined call-site chains inside this function
+	scopes         []LexicalScope // Nested lexical block scopes inside this function
+	retSlots       []ssa.ValueID  // Explicit entry-block named-result slot pointers
 	blocks         []blockData
 	values         []valueData
 	args           []ssa.ValueID // Flat operand arena shared across all Values
@@ -650,8 +651,9 @@ func (f Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeatu
 		wasmImportName: wasmImportName,
 		wasmExportName: wasmExportName,
 		loc:            f.rec.loc,
-		vars:           slices.Clone(f.rec.vars),
+		vars:           cloneVarDebugs(f.rec.vars),
 		inlSites:       slices.Clone(f.rec.inlSites),
+		scopes:         slices.Clone(f.rec.scopes),
 		retSlots:       slices.Clone(f.rec.retSlots),
 		blocks:         make([]blockData, len(f.rec.blocks)),
 		values:         cpValues,
@@ -661,15 +663,16 @@ func (f Func) cloneInto(dst *Package, sym string, policy FuncPolicy, targetFeatu
 	for i := range f.rec.blocks {
 		b := &f.rec.blocks[i]
 		cp.blocks[i] = blockData{
-			id:       b.id,
-			preds:    slices.Clone(b.preds),
-			succs:    slices.Clone(b.succs),
-			values:   slices.Clone(b.values),
-			kind:     b.kind,
-			controls: slices.Clone(b.controls),
-			swCases:  slices.Clone(b.swCases),
-			termLoc:  b.termLoc,
-			termInl:  b.termInl,
+			id:        b.id,
+			preds:     slices.Clone(b.preds),
+			succs:     slices.Clone(b.succs),
+			values:    slices.Clone(b.values),
+			kind:      b.kind,
+			controls:  slices.Clone(b.controls),
+			swCases:   slices.Clone(b.swCases),
+			termLoc:   b.termLoc,
+			termInl:   b.termInl,
+			termScope: b.termScope,
 		}
 	}
 	return &FuncBuilder{rec: cp}

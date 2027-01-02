@@ -250,9 +250,10 @@ func cloneFuncBody(dst *CGU, src *Func, spec FuncSpec, tr *typeRemapper) *Func {
 	for i := range src.blocks {
 		sb := &src.blocks[i]
 		db := blockData{
-			termLoc: sb.termLoc,
-			termInl: sb.termInl,
-			kind:    sb.kind,
+			termLoc:   sb.termLoc,
+			termInl:   sb.termInl,
+			termScope: sb.termScope,
+			kind:      sb.kind,
 		}
 		if sb.valLen > 0 {
 			db.valOff = uint32(len(nf.blockVals))

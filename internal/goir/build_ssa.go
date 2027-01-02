@@ -349,6 +349,7 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 
 		// Record Phi definitions at block entry (deterministic ascending slot order).
 		for _, ent := range slotPhi[b] {
+			fl.recordMem2RegPhiUpdate(ent.sid, ent.phiID)
 			setCur(ent.sid, ent.phiID)
 		}
 
@@ -368,6 +369,7 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 					if fl.slots[sid].promotedVal == 0 {
 						fl.slots[sid].promotedVal = val
 					}
+					fl.recordMem2RegStoreUpdate(sid, v.id, val, v.pos, v.scope)
 					setCur(sid, val)
 					v.dead = true
 				}
@@ -429,6 +431,7 @@ func (fl *funcLowerer) runMem2Reg(dt *ssa.DomTree) {
 			fl.slots[sid].promotedVal = resolve(pv)
 		}
 	}
+	fl.resolveMem2RegUpdates(resolve)
 }
 
 func (fl *funcLowerer) prependPhi(blk int, tid TypeID) int {

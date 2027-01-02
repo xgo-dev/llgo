@@ -24,11 +24,12 @@
 #  17. doc/_readme/scripts/check_std_cover.sh (public stdlib package and exported-symbol coverage audit; Unix only)
 #  18. test/debug/native/runtest.sh (native LLDB O0/O2 + LTO panic, inline, and aggregate acceptance; macOS only)
 #  19. dev/test_darwin_arm64_lto.sh (GOARM64 v8.0 vs v8.0,lse full/thin LTO instruction and test verification; macOS arm64 only)
+#  20. test/debug/runtime/runtest.sh (full LLDB runtime variable/type/scope/goroutine/mixed-stack suite; macOS + Unix with LLDB 18+)
 #
 # Suites audited and intentionally deferred until their underlying dev features land:
 #   - test/cgo (lib/c & legacy)   : c_test/cgo_string_test depend on goplus/lib#76; allthreads_linux_test tests retired split allthreads transport and bdw-gc/libffi; foreigncallback/capi uses retired package C auto-export; linkname_vars/TestCFault depend on legacy implicit C-funcptr/unconditional C-fault semantics
 #   - test/llgoext{,/intrinsics}  : uses retired //llgo:type (LLGO0105) and llgo.umulOverflow (LLGO0106)
-#   - test/debug/{runtime,wasi,wasm} : runtime pending DWARF local/type/value emission; wasi/wasm require custom Rust llgo-wasi-debug or Chrome DevTools extension hosts (embedded/runtest.py runs in ci_compat_targets.sh)
+#   - test/debug/{wasi,wasm}      : wasi/wasm require custom Rust llgo-wasi-debug or Chrome DevTools extension hosts (embedded/runtest.py runs in ci_compat_targets.sh)
 #   - test/wasm/{frontendcache,optimization/test.py,workers,wasi-thread-exit,reflect-workers,reflect-native-convert} : depend on removed legacy internal/build/testdata, retired LLGoFiles, WASI/Emscripten pthreads, or //llgo:cdecl reflect.Convert
 #   - _demo/c/* (other 17 dirs)   : depend on retired github.com/goplus/lib/c, LLGoFiles, or LLGoPackage
 
@@ -368,6 +369,34 @@ if [[ "$MODE" == "unix" && "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64"
   SEC=$(( $(date +%s) - T0 ))
   SUMMARY_ROWS+=("| dev/test_darwin_arm64_lto.sh | v8.0 + v8.0,lse LTO | ${SEC}s |")
   echo "==> [compat-extras] dev/test_darwin_arm64_lto.sh passed (${SEC}s)"
+fi
+
+# 20. test/debug/runtime/runtest.sh (full LLDB DWARF variable/scope/goroutine/mixed-stack suite)
+if [[ "$MODE" == "unix" ]]; then
+  HAS_RUNTIME_LLDB=0
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    HAS_RUNTIME_LLDB=1
+  else
+    for lldb_cand in "${LLGO_LLDB:-}" /usr/bin/lldb-23 lldb-23 /usr/bin/lldb lldb; do
+      [[ -n "$lldb_cand" ]] || continue
+      if command -v "$lldb_cand" >/dev/null 2>&1; then
+        lldb_ver=$("$LLGO_ABS" lldb -lldb "$lldb_cand" -- --version 2>/dev/null | grep -oE '[0-9]+' | head -1 || true)
+        if [[ "$lldb_ver" =~ ^[0-9]+$ ]] && [[ "$lldb_ver" -ge 18 ]]; then
+          HAS_RUNTIME_LLDB=1
+          break
+        fi
+      fi
+    done
+  fi
+  if [[ "$HAS_RUNTIME_LLDB" -eq 1 ]]; then
+    T0="$(date +%s)"
+    echo "==> [compat-extras] 20. test/debug/runtime/runtest.sh"
+    LLGO="$LLGO_ABS" LLGO_CACHE="$CACHE_ABS" \
+      bash "$REPO_ROOT/test/debug/runtime/runtest.sh"
+    SEC=$(( $(date +%s) - T0 ))
+    SUMMARY_ROWS+=("| test/debug/runtime/runtest.sh | 293 runtime + 3 mixed + ABI guards | ${SEC}s |")
+    echo "==> [compat-extras] test/debug/runtime passed (${SEC}s)"
+  fi
 fi
 
 TOTAL_SEC=$(( $(date +%s) - START_TS ))

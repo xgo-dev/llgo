@@ -31,11 +31,16 @@ func newInlineDebugCtx(
 		ctx.fileMemo = make(map[uint32]uint32, 4)
 	}
 	parent := callVal.InlSite() - 1 // 0 -> -1 (direct), k>0 -> k-1 (0-based parent)
+	var callScope int32
+	if parent < 0 {
+		callScope = callVal.Scope()
+	}
 	ctx.rootSite = fb.AddInlSite(goir.InlSite{
 		CalleeSym: callee.Sym(),
 		CalleeLoc: ctx.mapLoc(callee.Loc()),
 		CallLoc:   callVal.Loc(),
 		Parent:    parent,
+		CallScope: callScope,
 	})
 	for i := range callee.NumInlSites() {
 		ns := callee.InlSite(i)
@@ -90,6 +95,7 @@ func stampDebug(fb *goir.FuncBuilder, id ssa.ValueID, src goir.Value, dbg *inlin
 	}
 	if site != 0 {
 		fb.Value(id).SetInlSite(site)
+		fb.Value(id).SetScope(0)
 	}
 }
 

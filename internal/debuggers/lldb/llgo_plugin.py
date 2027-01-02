@@ -1393,7 +1393,9 @@ def function_summary(value: lldb.SBValue,
     name = _symbol_name(raw.GetTarget(), code) or f"0x{code:x}"
     if name.startswith("__llgo_stub."):
         name = name[len("__llgo_stub."):]
-    if name.endswith(spec["bound_symbol_suffix"]):
+    bound_pattern = spec.get("bound_symbol_pattern")
+    if (name.endswith(spec["bound_symbol_suffix"]) or
+            (bound_pattern and re.search(bound_pattern, name))):
         return f"{name} (bound method)"
     if re.search(spec["closure_symbol_pattern"], name):
         return f"{name} (closure)"

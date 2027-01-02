@@ -10,7 +10,7 @@ import (
 
 // This format is private to the compiler tools. Bump the version whenever
 // the record layout or an enum changes, including newly added values.
-const cguHeader = "LLGOLIR\x0a"
+const cguHeader = "LLGOLIR\x0c"
 
 var errInvalidCGU = errors.New("lir: invalid CGU encoding")
 
@@ -359,9 +359,10 @@ func (w *cguCodec) function(f *Func) {
 		}
 		w.loc(&b.termLoc)
 		number(w, &b.termInl)
+		number(w, &b.termScope)
 	}
 	numbers(w, &f.args)
-	for i := range reserve(w, &f.values, 12) {
+	for i := range reserve(w, &f.values, 13) {
 		v := &f.values[i]
 		number(w, &v.blockID)
 		number(w, &v.op)
@@ -373,6 +374,7 @@ func (w *cguCodec) function(f *Func) {
 		number(w, &v.flags)
 		w.loc(&v.loc)
 		number(w, &v.inlSite)
+		number(w, &v.scope)
 		// Check even forward references before Verify follows operands.
 		if w.reading {
 			if uint64(v.auxSymID) > uint64(len(f.syms)) {
@@ -415,10 +417,11 @@ func (w *cguCodec) function(f *Func) {
 		w.loc(&m.Loc)
 		w.flag(&m.IsGlue)
 		number(w, &m.RetDebugType)
-		for i := range reserve(w, &m.Vars, 10) {
+		for i := range reserve(w, &m.Vars, 12) {
 			w.variable((*DebugVar)(&m.Vars[i]))
 		}
 		w.inlSites(&m.InlSites)
+		w.scopes(&m.Scopes)
 	}
 }
 
@@ -453,13 +456,32 @@ func (w *cguCodec) variable(v *DebugVar) {
 	number(w, &v.DebugType)
 	number(w, &v.ArgIdx)
 	w.loc(&v.Loc)
+	number(w, &v.Scope)
 	number(w, &v.LocKind)
 	number(w, &v.ValueID)
 	number(w, &v.Offset)
+	for i := range reserve(w, &v.Updates, 9) {
+		u := &v.Updates[i]
+		number(w, &u.ValueID)
+		number(w, &u.AnchorID)
+		number(w, &u.AnchorBlk)
+		w.flag(&u.Before)
+		w.flag(&u.AtBlockEnd)
+		w.loc(&u.Loc)
+		number(w, &u.Scope)
+	}
+}
+
+func (w *cguCodec) scopes(scopes *[]DebugLexicalScope) {
+	for i := range reserve(w, scopes, 4) {
+		sc := &(*scopes)[i]
+		number(w, &sc.Parent)
+		w.loc(&sc.Loc)
+	}
 }
 
 func (w *cguCodec) inlSites(sites *[]DebugInlSite) {
-	for i := range reserve(w, sites, 10) {
+	for i := range reserve(w, sites, 11) {
 		s := &(*sites)[i]
 		w.string(&s.CalleeSym)
 		w.loc(&s.CalleeLoc)
@@ -467,6 +489,7 @@ func (w *cguCodec) inlSites(sites *[]DebugInlSite) {
 		number(w, &s.Parent)
 		number(w, &s.CallVal)
 		number(w, &s.Line)
+		number(w, &s.CallScope)
 	}
 }
 
@@ -497,7 +520,7 @@ func (w *cguCodec) debugInfo(d *DebugInfo) {
 	}
 	w.debugTypes(&d.Types)
 	w.debugGlobals(&d.Globals)
-	for i := range reserve(w, &d.Subprograms, 13) {
+	for i := range reserve(w, &d.Subprograms, 14) {
 		s := &d.Subprograms[i]
 		w.string(&s.Sym)
 		w.string(&s.Name)
@@ -508,9 +531,10 @@ func (w *cguCodec) debugInfo(d *DebugInfo) {
 		w.loc(&s.Loc)
 		number(w, &s.Line)
 		number(w, &s.RetDebugType)
-		for j := range reserve(w, &s.Vars, 10) {
+		for j := range reserve(w, &s.Vars, 12) {
 			w.variable(&s.Vars[j])
 		}
 		w.inlSites(&s.InlSites)
+		w.scopes(&s.Scopes)
 	}
 }
