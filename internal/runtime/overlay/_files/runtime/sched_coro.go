@@ -83,7 +83,7 @@ func goschedSlow(mp *mState, gp *g) {
 func initInlineYieldLeaf(gp *g, pc uintptr) unsafe.Pointer {
 	gp.setFlag(gFlagInlineLeaf)
 	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
-	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
+	chdr.magic, chdr.meta, chdr.parent = cframeMagicInline, 0, nil
 	hdr := &gp.inlineLeaf.frame.hdr
 	hdr.child, hdr.resume, hdr.state, hdr.flags = nil, pc, 1, cframeFlagCFrame|cframeFlagLeaf
 	gp.inlineLeaf.frame.sg = nil

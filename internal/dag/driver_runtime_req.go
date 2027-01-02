@@ -45,7 +45,7 @@ func isDiscardableRTTIFunc(fn *lir.Func, cguID string) bool {
 
 func isDiscardableRTTIGlobal(g *lir.Global, cguID string) bool {
 	sym := g.Sym
-	if strings.HasSuffix(sym, ".$typelinks") || strings.HasSuffix(sym, "$gcCoroNode") || strings.HasSuffix(sym, ".$gcCoroBitmaps") {
+	if strings.HasSuffix(sym, ".$typelinks") {
 		return true
 	}
 	if g.Linkage != lir.LinkOnceODR || isPkgOwnSym(sym, cguID) {

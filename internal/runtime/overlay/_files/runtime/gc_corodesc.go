@@ -4,341 +4,161 @@ package runtime
 
 import "unsafe"
 
-// Precise coroutine frame descriptor registry and O(1) open-addressing hash
-// lookup keyed by resume function code address (coroFrameHeader.resume).
-//
-// Compiler-lowered packages register static intrusive descriptor nodes in O(1)
-// via gcRegisterCoroDescNode(&node) with zero heap allocation; gcCoroDescEnsureHash
-// materializes an unmanaged osAllocPages hash table once before GC scanning so
-// gcScanCoroFrameChain looks up every compiled coroutine frame in O(1).
+// Zero-data precise coroutine frame pointer-bitmap descriptors attached
+// directly in each frame's 16B cframeHeader.meta (zero writable per-function
+// descriptor globals, zero dynamic relocations, zero resumePC hash table):
+//   - Fast path (>99% of coroutines): desc is an odd uintptr (spillMask<<1)|1
+//     holding up to 26 spill-word pointer bits directly after coroFrameHeader;
+//     stored inline in cframeHeader.meta bits 6..31 with zero locks or globals.
+//   - Wide fallback (>26 pointer spill words): desc is the 4-byte-aligned
+//     address of a deduplicated read-only constant rtti.corodesc.* blob
+//     ([uint32 nWords, bitmap bytes...]); interned once into an unmanaged
+//     uintptr table and referenced by its 26-bit index in cframeHeader.meta.
 
 const (
-	gcCoroPtrShift uint = uint(2 + (^uintptr(0) >> 63)) // 3 on 64-bit, 2 on 32-bit
+	cframeMetaHasDesc   uint32  = 1 << 4
+	cframeMetaIsExt     uint32  = 1 << 5
+	cframeMetaDescShift uint32  = 6
+	cframeWideMaxIndex  uintptr = 1 << 26
+	coroFrameHdrWords   uintptr = unsafe.Sizeof(coroFrameHeader{}) / unsafe.Sizeof(unsafe.Pointer(nil))
 )
 
-// gcCoroFrameDesc associates a coroutine resume PC with its exact pointer
-// prefix size and pointer bitmap (1 bit per Go pointer word; bit 0 = Child).
-// Layout MUST match internal/lower/gc_roots.go (4 Go words).
-type gcCoroFrameDesc struct {
-	resumePC  uintptr
-	ptrData   uintptr
-	ptrBitmap *byte
-	bitmapLen uintptr
-}
-
-// gcCoroDescNode links one compiler-emitted static coroutine frame descriptor
-// co-located in the same shard as its owner and resume function so resume
-// symbols stay LinkInternal across CGU sharding and dead coroutines remain
-// strippable by linker GC-sections. Layout MUST match internal/lower/gc_roots.go
-// (6 Go words; desc starts at offset 2*ws on 32-bit, 64-bit, and Wasm32).
-type gcCoroDescNode struct {
-	next       *gcCoroDescNode
-	registered uint32
-	desc       gcCoroFrameDesc
-}
-
-type gcCoroHashSlot struct {
-	resumePC uintptr
-	desc     *gcCoroFrameDesc
-}
+const _ uintptr = cframeHdrSize - unsafe.Sizeof(cframeHeader{})
 
 var (
-	// Static compiler-registered coroutine frame descriptor node list.
-	gcCoroDescNodes      *gcCoroDescNode
-	gcCoroDescHashedHead *gcCoroDescNode
-	gcCoroDescTotal      uintptr
-	gcCoroDescHashDirty  uint32
-
-	// Dynamic registration array (used by runtime unit tests or dynamic hooks).
-	gcCoroDescsBoot [gcCoroDescsBootCap]gcCoroFrameDesc
-	gcCoroDescsPtr  *gcCoroFrameDesc
-	gcCoroDescsLen  uintptr
-	gcCoroDescsCap  uintptr
-	gcCoroDescsOSB  uintptr
-
-	// Unmanaged open-addressing power-of-two hash table for O(1) resumePC lookup.
-	gcCoroHashBoot [gcCoroHashMinCap]gcCoroHashSlot
-	gcCoroHashPtr  *gcCoroHashSlot
-	gcCoroHashMask uintptr
-	gcCoroHashCap  uintptr
-	gcCoroHashOSB  uintptr
+	// Unmanaged table of read-only wide coroutine descriptor addresses.
+	gcCoroWideBoot [gcCoroWideBootCap]uintptr
+	gcCoroWidePtr  *uintptr
+	gcCoroWideLen  uintptr
+	gcCoroWideCap  uintptr
+	gcCoroWideOSB  uintptr
 
 	// Diagnostic counters for precise vs conservative coroutine frame scans.
 	gcCoroPreciseScans  uint64
 	gcCoroFallbackScans uint64
 )
 
-//go:nosplit
-func gcCoroDescAt(i uintptr) *gcCoroFrameDesc {
-	return (*gcCoroFrameDesc)(unsafe.Add(unsafe.Pointer(gcCoroDescsPtr), i*unsafe.Sizeof(gcCoroFrameDesc{})))
-}
-
-//go:nosplit
-func gcCoroHashSlotAt(base *gcCoroHashSlot, i uintptr) *gcCoroHashSlot {
-	return (*gcCoroHashSlot)(unsafe.Add(unsafe.Pointer(base), i*unsafe.Sizeof(gcCoroHashSlot{})))
-}
-
-//go:nosplit
-func gcCoroHashPC(pc uintptr) uintptr {
-	x := uint64(pc)
-	x ^= x >> 17
-	x *= 0xbf58476d1ce4e5b9
-	x ^= x >> 31
-	x *= 0x94d049bb133111eb
-	x ^= x >> 32
-	return uintptr(x)
-}
-
-// coroAllocFrameDesc lazily registers descNode on first suspend of its owner
-// coroutine before allocating the coroutine frame. Referencing descNode solely
-// from the cold allocation site preserves full linker --gc-sections stripping
-// of dead coroutines while keeping coroFrameHeader and cframeHeader unchanged.
+// coroAllocFrameDesc allocates a zeroed coroutine frame and records its
+// precise GC pointer-bitmap descriptor directly in cframeHeader.meta.
 //
 //go:nosplit
 //go:nowritebarrierrec
-func coroAllocFrameDesc(size uintptr, descNode unsafe.Pointer) unsafe.Pointer {
-	if descNode != nil && rtAtomicLoad32(&(*gcCoroDescNode)(descNode).registered) == 0 {
-		gcRegisterCoroDescNode(descNode)
+func coroAllocFrameDesc(size uintptr, desc uintptr) unsafe.Pointer {
+	frame := coroAllocFrame(size)
+	if desc != 0 {
+		chdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
+		if (desc & 1) != 0 {
+			chdr.meta = (chdr.meta & cframeClassMask) | cframeMetaHasDesc | (uint32(desc>>1) << cframeMetaDescShift)
+		} else {
+			coroAttachWideDesc(chdr, desc)
+		}
 	}
-	return coroAllocFrame(size)
+	return frame
 }
 
-// gcRegisterCoroDescNode links one compiler-emitted static coroutine frame
-// descriptor node into the GC registry in O(1) with zero allocation.
+// coroAttachWideDesc interns a 4-byte-aligned read-only wide descriptor
+// address into the unmanaged table and writes its 26-bit index into chdr.meta.
 //
+//go:noinline
 //go:nosplit
 //go:nowritebarrierrec
-func gcRegisterCoroDescNode(nodeRaw unsafe.Pointer) {
-	if nodeRaw == nil {
+func coroAttachWideDesc(chdr *cframeHeader, descAddr uintptr) {
+	if descAddr == 0 {
 		return
 	}
-	node := (*gcCoroDescNode)(nodeRaw)
-	if rtAtomicLoad32(&node.registered) != 0 {
-		return
-	}
+	const elemSz = unsafe.Sizeof(uintptr(0))
 	gcRootRegLock.lock()
-	if rtAtomicLoad32(&node.registered) != 0 || node.desc.resumePC == 0 {
-		gcRootRegLock.unlock()
-		return
+	if gcCoroWidePtr == nil {
+		gcCoroWidePtr = &gcCoroWideBoot[0]
+		gcCoroWideCap = uintptr(len(gcCoroWideBoot))
 	}
-	node.next = gcCoroDescNodes
-	gcCoroDescNodes = node
-	gcCoroDescTotal++
-	rtAtomicStore32(&gcCoroDescHashDirty, 1)
-	rtAtomicStore32(&node.registered, 1)
-	gcRootRegLock.unlock()
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func gcRegisterCoroFrameDesc(resumePC uintptr, ptrData uintptr, ptrBitmap *byte, bitmapLen uintptr) {
-	if resumePC == 0 {
-		return
-	}
-	gcRootRegLock.lock()
-	if gcCoroDescsPtr == nil {
-		gcCoroDescsPtr = &gcCoroDescsBoot[0]
-		gcCoroDescsCap = uintptr(len(gcCoroDescsBoot))
-	}
-	for i := uintptr(0); i < gcCoroDescsLen; i++ {
-		d := gcCoroDescAt(i)
-		if d.resumePC == resumePC {
-			d.ptrData = ptrData
-			d.ptrBitmap = ptrBitmap
-			d.bitmapLen = bitmapLen
-			rtAtomicStore32(&gcCoroDescHashDirty, 1)
-			gcRootRegLock.unlock()
-			return
+	idx := ^uintptr(0)
+	for i := uintptr(0); i < gcCoroWideLen; i++ {
+		if *(*uintptr)(unsafe.Add(unsafe.Pointer(gcCoroWidePtr), i*elemSz)) == descAddr {
+			idx = i
+			break
 		}
 	}
 	var oldBuf unsafe.Pointer
 	var oldBytes uintptr
-	if gcCoroDescsLen >= gcCoroDescsCap {
-		var nb unsafe.Pointer
-		nb, gcCoroDescsCap, gcCoroDescsOSB, oldBuf, oldBytes = gcGrowUnmanagedTable(
-			unsafe.Pointer(gcCoroDescsPtr), gcCoroDescsLen, gcCoroDescsCap, gcCoroDescsOSB, unsafe.Sizeof(gcCoroFrameDesc{}))
-		gcCoroDescsPtr = (*gcCoroFrameDesc)(nb)
+	if idx == ^uintptr(0) {
+		if gcCoroWideLen >= cframeWideMaxIndex {
+			gcRootRegLock.unlock()
+			return
+		}
+		if gcCoroWideLen >= gcCoroWideCap {
+			var nb unsafe.Pointer
+			nb, gcCoroWideCap, gcCoroWideOSB, oldBuf, oldBytes = gcGrowUnmanagedTable(
+				unsafe.Pointer(gcCoroWidePtr), gcCoroWideLen, gcCoroWideCap, gcCoroWideOSB, elemSz)
+			gcCoroWidePtr = (*uintptr)(nb)
+		}
+		idx = gcCoroWideLen
+		*(*uintptr)(unsafe.Add(unsafe.Pointer(gcCoroWidePtr), idx*elemSz)) = descAddr
+		gcCoroWideLen++
 	}
-	d := gcCoroDescAt(gcCoroDescsLen)
-	d.resumePC = resumePC
-	d.ptrData = ptrData
-	d.ptrBitmap = ptrBitmap
-	d.bitmapLen = bitmapLen
-	gcCoroDescsLen++
-	rtAtomicStore32(&gcCoroDescHashDirty, 1)
 	gcRootRegLock.unlock()
 	if oldBuf != nil {
 		osFreePages(oldBuf, oldBytes)
 	}
+	chdr.meta = (chdr.meta & cframeClassMask) | cframeMetaHasDesc | cframeMetaIsExt | (uint32(idx) << cframeMetaDescShift)
 }
 
-//go:nosplit
-//go:nowritebarrierrec
-func gcCoroHashInsert(base *gcCoroHashSlot, mask uintptr, desc *gcCoroFrameDesc) {
-	if desc == nil || desc.resumePC == 0 {
-		return
-	}
-	idx := gcCoroHashPC(desc.resumePC) & mask
-	for {
-		s := gcCoroHashSlotAt(base, idx)
-		if s.resumePC == 0 || s.resumePC == desc.resumePC {
-			s.resumePC = desc.resumePC
-			s.desc = desc
-			return
-		}
-		idx = (idx + 1) & mask
-	}
-}
-
-// gcCoroDescEnsureHash materializes or refreshes the unmanaged O(1) hash table
-// over all static and dynamic coroutine frame descriptors whenever new tables
-// were registered. Steady-state GC cycles return on the first relaxed load.
+// cframeLookupHeaderSTW returns the cframeHeader strictly at frame - 16 if
+// frame is a live pool or oversized cframe allocated by coroAllocFrame.
+// Strictly read-only and lock-free (called during STW root scan & checkmark).
 //
 //go:nosplit
-//go:nowritebarrierrec
-func gcCoroDescEnsureHash() {
-	if rtAtomicLoadRelaxed32(&gcCoroDescHashDirty) == 0 {
-		return
-	}
-	slotSz := unsafe.Sizeof(gcCoroHashSlot{})
-	for {
-		gcRootRegLock.lock()
-		if rtAtomicLoadRelaxed32(&gcCoroDescHashDirty) == 0 {
-			gcRootRegLock.unlock()
-			return
-		}
-		total := gcCoroDescTotal + gcCoroDescsLen
-		if total == 0 {
-			rtAtomicStore32(&gcCoroDescHashDirty, 0)
-			gcRootRegLock.unlock()
-			return
-		}
-		wantCap := uintptr(gcCoroHashMinCap)
-		minNeed := total << 1
-		for wantCap < minNeed {
-			next := wantCap << 1
-			if next <= wantCap {
-				rtOOM()
-			}
-			wantCap = next
-		}
-
-		var newPtr *gcCoroHashSlot
-		var newOSB uintptr
-		var oldPtr unsafe.Pointer
-		var oldOSB uintptr
-
-		if wantCap <= uintptr(len(gcCoroHashBoot)) && gcCoroHashOSB == 0 {
-			newPtr = &gcCoroHashBoot[0]
-			wantCap = uintptr(len(gcCoroHashBoot))
-			memclrNoHeapPointers(unsafe.Pointer(newPtr), wantCap*slotSz)
-		} else if wantCap <= gcCoroHashCap && gcCoroHashPtr != nil {
-			newPtr = gcCoroHashPtr
-			wantCap = gcCoroHashCap
-			newOSB = gcCoroHashOSB
-			memclrNoHeapPointers(unsafe.Pointer(newPtr), wantCap*slotSz)
-		} else {
-			reqBytes, ok := gcMulNoOverflow(wantCap, slotSz)
-			if !ok {
-				rtOOM()
-			}
-			allocBytes, ok := gcAlignPage(reqBytes)
-			if !ok {
-				rtOOM()
-			}
-			gcRootRegLock.unlock()
-			raw := osAllocPages(allocBytes)
-			if raw == nil {
-				rtOOM()
-			}
-			memclrNoHeapPointers(raw, allocBytes)
-			gcRootRegLock.lock()
-			if ((gcCoroDescTotal + gcCoroDescsLen) << 1) > wantCap {
-				gcRootRegLock.unlock()
-				osFreePages(raw, allocBytes)
-				continue
-			}
-			if gcCoroHashOSB > 0 {
-				oldPtr = unsafe.Pointer(gcCoroHashPtr)
-				oldOSB = gcCoroHashOSB
-			}
-			newPtr = (*gcCoroHashSlot)(raw)
-			newOSB = allocBytes
-		}
-
-		mask := wantCap - 1
-		head := gcCoroDescNodes
-		for node := head; node != nil; node = node.next {
-			gcCoroHashInsert(newPtr, mask, &node.desc)
-		}
-		if gcCoroDescsPtr != nil {
-			for i := uintptr(0); i < gcCoroDescsLen; i++ {
-				gcCoroHashInsert(newPtr, mask, gcCoroDescAt(i))
-			}
-		}
-
-		gcCoroHashPtr = newPtr
-		gcCoroHashCap = wantCap
-		gcCoroHashMask = mask
-		gcCoroHashOSB = newOSB
-		gcCoroDescHashedHead = head
-		rtAtomicStore32(&gcCoroDescHashDirty, 0)
-		gcRootRegLock.unlock()
-
-		if oldPtr != nil && oldOSB > 0 {
-			osFreePages(oldPtr, oldOSB)
-		}
-		return
-	}
-}
-
-// gcLookupCoroFrameDesc resolves resumePC to its exact pointer-bitmap descriptor
-// in O(1) time via the unmanaged open-addressing hash table, checking any
-// newly registered unhashed prefix nodes if a coroutine first suspended after
-// the last pre-STW hash refresh.
-//
-//go:nosplit
-func gcLookupCoroFrameDesc(resumePC uintptr) *gcCoroFrameDesc {
-	if resumePC == 0 {
+func cframeLookupHeaderSTW(frame unsafe.Pointer) *cframeHeader {
+	minAddr := uintptr(rtAtomicLoadPtr(&cframeMinAddr))
+	if frame == nil || minAddr == 0 {
 		return nil
 	}
-	base := gcCoroHashPtr
-	if base != nil {
-		mask := gcCoroHashMask
-		idx := gcCoroHashPC(resumePC) & mask
-		for {
-			s := gcCoroHashSlotAt(base, idx)
-			if s.resumePC == resumePC {
-				return s.desc
-			}
-			if s.resumePC == 0 {
-				break
-			}
-			idx = (idx + 1) & mask
-		}
-		if rtAtomicLoadRelaxed32(&gcCoroDescHashDirty) != 0 {
-			for node := gcCoroDescNodes; node != nil && node != gcCoroDescHashedHead; node = node.next {
-				if node.desc.resumePC == resumePC {
-					return &node.desc
-				}
-			}
+	addr := uintptr(frame)
+	if addr < minAddr+cframeHdrSize || addr >= uintptr(rtAtomicLoadPtr(&cframeMaxAddr)) {
+		return nil
+	}
+	if cframeInSlabFast(addr) {
+		hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
+		if hdr.magic == cframeMagicPool {
+			return hdr
 		}
 		return nil
 	}
-	for node := gcCoroDescNodes; node != nil; node = node.next {
-		if node.desc.resumePC == resumePC {
-			return &node.desc
+	for s := cframeSlabs; s != nil; s = s.next {
+		if addr >= uintptr(s.base)+cframeSlabHdrSize+cframeHdrSize && addr < s.limit {
+			hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
+			if hdr.magic == cframeMagicPool {
+				return hdr
+			}
+			return nil
 		}
 	}
-	if gcCoroDescsPtr != nil {
-		for i := uintptr(0); i < gcCoroDescsLen; i++ {
-			d := gcCoroDescAt(i)
-			if d.resumePC == resumePC {
-				return d
+	for n := cframeLargeHead; n != nil; n = n.next {
+		if unsafe.Add(unsafe.Pointer(n), cframeLargeHdrSize) == frame {
+			hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
+			if hdr.magic == cframeMagicLarge {
+				return hdr
 			}
+			return nil
 		}
 	}
 	return nil
+}
+
+// gcCoroWideDescInfo resolves a 26-bit wide descriptor index to its total
+// word count and pointer-bitmap byte slice base.
+//
+//go:nosplit
+func gcCoroWideDescInfo(idx uintptr) (uintptr, unsafe.Pointer) {
+	if gcCoroWidePtr == nil || idx >= gcCoroWideLen {
+		return 0, nil
+	}
+	addr := *(*uintptr)(unsafe.Add(unsafe.Pointer(gcCoroWidePtr), idx*unsafe.Sizeof(uintptr(0))))
+	if addr == 0 {
+		return 0, nil
+	}
+	raw := unsafe.Pointer(addr)
+	return uintptr(*(*uint32)(raw)), unsafe.Add(raw, 4)
 }
 
 // rtReadGCCoroScanStats exports precise vs fallback coroutine frame scan counts.

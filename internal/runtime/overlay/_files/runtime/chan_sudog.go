@@ -331,7 +331,7 @@ func initInlineSudog(gp *g, ch *rtChan, elem unsafe.Pointer, isSend bool) *sudog
 func initInlineLeafFrame(gp *g, sg *sudog) unsafe.Pointer {
 	gp.setFlag(gFlagInlineLeaf)
 	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
-	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
+	chdr.magic, chdr.meta, chdr.parent = cframeMagicInline, 0, nil
 	gp.inlineLeaf.frame.sg = sg
 	return unsafe.Pointer(&gp.inlineLeaf.frame.hdr)
 }

@@ -101,7 +101,7 @@ func rtCanSemaAcquireSeq(s *uint32) bool {
 func initInlineSemaLeaf(gp *g, w *semaWaiter) unsafe.Pointer {
 	gp.setFlag(gFlagInlineLeaf)
 	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
-	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
+	chdr.magic, chdr.meta, chdr.parent = cframeMagicInline, 0, nil
 	f := (*leafSemaFrame)(unsafe.Pointer(&gp.inlineLeaf.frame.hdr))
 	f.w = w
 	return unsafe.Pointer(&f.hdr)
@@ -300,7 +300,7 @@ var (
 func initInlineNotifyLeaf(gp *g, w *notifyWaiter) unsafe.Pointer {
 	gp.setFlag(gFlagInlineLeaf)
 	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
-	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
+	chdr.magic, chdr.meta, chdr.parent = cframeMagicInline, 0, nil
 	f := (*leafNotifyFrame)(unsafe.Pointer(&gp.inlineLeaf.frame.hdr))
 	f.w = w
 	return unsafe.Pointer(&f.hdr)

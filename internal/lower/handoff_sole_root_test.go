@@ -301,7 +301,7 @@ func rtRethrowChildResume(tls, frame, retOut unsafe.Pointer) int32 {
 		assertReject(t, `
 //go:noinline
 //go:nosplit
-func coroAllocFrameDesc(size uintptr, desc unsafe.Pointer) unsafe.Pointer {
+func coroAllocFrameDesc(size uintptr, desc uintptr) unsafe.Pointer {
 	_, _ = size, desc
 	return badHopAlloc()
 }

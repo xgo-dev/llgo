@@ -305,7 +305,7 @@ bb30:
   %v148 = phi { ptr, i64, i64 } [ zeroinitializer, %bb31 ], [ zeroinitializer, %bb32 ], [ %v88, %bb33 ]
   %v149 = phi i64 [ %v20, %bb31 ], [ %v58, %bb32 ], [ %v87, %bb33 ]
   %v150 = phi i32 [ %arg1, %bb31 ], [ %v57, %bb32 ], [ 0, %bb33 ]
-  %v151 = call ptr @"__llgo.coro.ensureFrame"(ptr %v7, i64 72, ptr @"main.$0$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v151 = call ptr @"__llgo.coro.ensureFrame"(ptr %v7, i64 72, i64 7, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v152 = getelementptr inbounds i8, ptr %v151, i64 24
   store ptr %v147, ptr %v152, align 8
   %v153 = getelementptr inbounds i8, ptr %v151, i64 32
@@ -677,7 +677,7 @@ bb13:
   %v91 = insertvalue { i64, ptr } %v90, ptr undef, 1
   ret { i64, ptr } %v91
 bb14:
-  %v84 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 56, ptr @"main.$1$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
+  %v84 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 56, i64 7, ptr swiftself nonnull dereferenceable(64) %arg3) cold nounwind
   %v92 = getelementptr inbounds i8, ptr %v84, i64 24
   store ptr %arg1, ptr %v92, align 8
   %v93 = getelementptr inbounds i8, ptr %v84, i64 48
