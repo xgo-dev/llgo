@@ -446,12 +446,23 @@ func TestRuntimeMCacheTLABAndUnlockedScavengeAudit(t *testing.T) {
 }
 
 var gcMarkTermHookSteps = []string{
-	"gcDrainMarkStack",
-	"weakSweepClear",
-	"gcProcessFinalizers",
-	"gcSynctestSweep",
-	"gcStackObjReset",
-	"gcMProfSweep",
+	"gcDrainMarkStack", "if:gcCheckmarkEnabled:gcCheckmarkVerifySTW", "weakSweepClear",
+	"gcProcessFinalizers", "gcSynctestSweep", "gcStackObjReset", "gcMProfSweep",
+}
+
+func gcMarkTermStepName(st ast.Stmt) (string, bool) {
+	if es, ok := st.(*ast.ExprStmt); ok {
+		if ce, ok := es.X.(*ast.CallExpr); ok && len(ce.Args) == 0 {
+			return astCallName(ce.Fun), true
+		}
+	} else if ifs, ok := st.(*ast.IfStmt); ok && ifs.Init == nil && ifs.Else == nil && len(ifs.Body.List) == 1 {
+		if cond, ok := ifs.Cond.(*ast.Ident); ok {
+			if body, ok := gcMarkTermStepName(ifs.Body.List[0]); ok {
+				return "if:" + cond.Name + ":" + body, true
+			}
+		}
+	}
+	return "", false
 }
 
 func isSetGCPhaseSweepCall(ce *ast.CallExpr) bool {
@@ -515,17 +526,11 @@ func auditGCMarkTermHooks(byName map[string]string) []string {
 			var gotSteps []string
 			exactStmts := len(helper.Body.List) == len(gcMarkTermHookSteps)
 			for _, st := range helper.Body.List {
-				es, ok := st.(*ast.ExprStmt)
-				if !ok {
+				if step, ok := gcMarkTermStepName(st); ok {
+					gotSteps = append(gotSteps, step)
+				} else {
 					exactStmts = false
-					continue
 				}
-				ce, ok := es.X.(*ast.CallExpr)
-				if !ok || len(ce.Args) != 0 {
-					exactStmts = false
-					continue
-				}
-				gotSteps = append(gotSteps, astCallName(ce.Fun))
 			}
 			if !exactStmts || !slices.Equal(gotSteps, gcMarkTermHookSteps) {
 				errs = append(errs, fmt.Sprintf("gc_sweep.go:gcFinishMarkAndSweepHooks must execute exact steps %v, got %v", gcMarkTermHookSteps, gotSteps))
@@ -535,6 +540,9 @@ func auditGCMarkTermHooks(byName map[string]string) []string {
 
 	rawSteps := make(map[string]bool, len(gcMarkTermHookSteps))
 	for _, s := range gcMarkTermHookSteps {
+		if idx := strings.LastIndexByte(s, ':'); idx >= 0 {
+			s = s[idx+1:]
+		}
 		rawSteps[s] = true
 	}
 

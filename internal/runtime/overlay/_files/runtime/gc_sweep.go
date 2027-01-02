@@ -528,6 +528,9 @@ func rtGCEndMarkAndSweep() {
 //go:nowritebarrierrec
 func gcFinishMarkAndSweepHooks() {
 	gcDrainMarkStack()
+	if gcCheckmarkEnabled {
+		gcCheckmarkVerifySTW()
+	}
 	weakSweepClear()
 	gcProcessFinalizers()
 	gcSynctestSweep()
