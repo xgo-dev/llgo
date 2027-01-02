@@ -9,56 +9,8 @@ import (
 	"unsafe"
 
 	"github.com/xgo-dev/llgo/pkg/esp/bt"
-	"github.com/xgo-dev/llgo/pkg/esp/esperr"
+	"github.com/xgo-dev/llgo/pkg/esp/bt/internal/statetest"
 )
-
-func override[T any](t *testing.T, p *T, v T) {
-	t.Helper()
-	old := *p
-	*p = v
-	t.Cleanup(func() { *p = old })
-}
-
-// fakeSub feeds scripted events through Next and reports ErrTimeout when
-// empty.
-type fakeSub struct {
-	ch      chan bt.Event
-	closed  bool
-	nextArg []int32
-}
-
-func newFakeSub(events ...bt.Event) *fakeSub {
-	s := &fakeSub{ch: make(chan bt.Event, len(events)+1)}
-	for _, ev := range events {
-		s.ch <- ev
-	}
-	return s
-}
-
-func (f *fakeSub) Next(timeoutMs int32) (bt.Event, error) {
-	f.nextArg = append(f.nextArg, timeoutMs)
-	select {
-	case ev := <-f.ch:
-		return ev, nil
-	default:
-		return bt.Event{}, ErrTimeout
-	}
-}
-
-func (f *fakeSub) Close() { f.closed = true }
-
-func readyBT(t *testing.T, sub subscription) {
-	t.Helper()
-	override(t, &btReady, func() bool { return true })
-	override(t, &btSubscribe, func(kinds ...bt.EventKind) subscription { return sub })
-}
-
-func codeOf(err error) int32 {
-	if err == nil {
-		return 0
-	}
-	return esperr.Code(err)
-}
 
 func TestHostBindingDefaults(t *testing.T) {
 	if abi() != glueABIVersion {
@@ -111,8 +63,8 @@ func TestEnable(t *testing.T) {
 		sub := newFakeSub()
 		readyBT(t, sub)
 		override(t, &enable, func() int32 { return 0x103 })
-		if err := Enable(); codeOf(err) != 0x103 || !sub.closed {
-			t.Fatalf("Enable = %v closed=%v", err, sub.closed)
+		if err := Enable(); codeOf(err) != 0x103 || !sub.Closed {
+			t.Fatalf("Enable = %v closed=%v", err, sub.Closed)
 		}
 	})
 	t.Run("overflow and foreign kind skipped", func(t *testing.T) {
@@ -123,8 +75,8 @@ func TestEnable(t *testing.T) {
 		)
 		readyBT(t, sub)
 		override(t, &enable, func() int32 { return 0 })
-		if err := Enable(); err != nil || !sub.closed {
-			t.Fatalf("Enable = %v closed=%v", err, sub.closed)
+		if err := Enable(); err != nil || !sub.Closed {
+			t.Fatalf("Enable = %v closed=%v", err, sub.Closed)
 		}
 	})
 	t.Run("init status failure", func(t *testing.T) {
@@ -188,8 +140,8 @@ func TestConnect(t *testing.T) {
 		)
 		readyBT(t, sub)
 		h, err := Connect(addr, 100)
-		if err != nil || h != 0x55 || gotAddr != addr || !sub.closed {
-			t.Fatalf("Connect = %#x, %v addr=%v closed=%v", h, err, gotAddr, sub.closed)
+		if err != nil || h != 0x55 || gotAddr != addr || !sub.Closed {
+			t.Fatalf("Connect = %#x, %v addr=%v closed=%v", h, err, gotAddr, sub.Closed)
 		}
 	})
 	t.Run("disconnected during wait", func(t *testing.T) {
@@ -233,8 +185,8 @@ func TestDisconnect(t *testing.T) {
 		readyBT(t, sub)
 		var gotConn uint32
 		override(t, &disconnect, func(conn uint32) int32 { gotConn = conn; return 0 })
-		if err := Disconnect(7, 100); err != nil || gotConn != 7 || !sub.closed {
-			t.Fatalf("Disconnect = %v conn=%d closed=%v", err, gotConn, sub.closed)
+		if err := Disconnect(7, 100); err != nil || gotConn != 7 || !sub.Closed {
+			t.Fatalf("Disconnect = %v conn=%d closed=%v", err, gotConn, sub.Closed)
 		}
 	})
 	t.Run("timeout", func(t *testing.T) {
@@ -434,8 +386,8 @@ func TestBoundAndWaitHelpers(t *testing.T) {
 	if err != nil || ev.Kind != int32(EvVolume) || ev.Aux != 7 {
 		t.Fatalf("waitEvent = %+v, %v", ev, err)
 	}
-	if len(sub.nextArg) == 0 || sub.nextArg[0] != 100 {
-		t.Fatalf("Next arg = %v, want 100", sub.nextArg)
+	if len(sub.NextArg) == 0 || sub.NextArg[0] != 100 {
+		t.Fatalf("Next arg = %v, want 100", sub.NextArg)
 	}
 	if _, err := waitEvent(newFakeSub(), 50); !errors.Is(err, ErrTimeout) {
 		t.Fatalf("waitEvent timeout = %v", err)
@@ -450,3 +402,13 @@ func TestBoundAndWaitHelpers(t *testing.T) {
 		t.Fatalf("pollRest calls = sched %d delay %d", scheds, delays)
 	}
 }
+
+type fakeSub = statetest.FakeSub
+
+func override[T any](t *testing.T, p *T, v T) { statetest.Override(t, p, v) }
+
+func newFakeSub(events ...bt.Event) *fakeSub { return statetest.NewFakeSub(ErrTimeout, events...) }
+
+func readyBT(t *testing.T, sub subscription) { statetest.ReadyBT(t, &btReady, &btSubscribe, sub) }
+
+func codeOf(err error) int32 { return statetest.CodeOf(err) }

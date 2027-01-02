@@ -6,69 +6,8 @@ import (
 	"unsafe"
 
 	"github.com/xgo-dev/llgo/pkg/esp/bt"
-	"github.com/xgo-dev/llgo/pkg/esp/esperr"
+	"github.com/xgo-dev/llgo/pkg/esp/bt/internal/statetest"
 )
-
-func override[T any](t *testing.T, p *T, v T) {
-	t.Helper()
-	old := *p
-	*p = v
-	t.Cleanup(func() { *p = old })
-}
-
-type fakeSub struct {
-	ch      chan bt.Event
-	closed  bool
-	nextArg []int32
-}
-
-func newFakeSub(events ...bt.Event) *fakeSub {
-	s := &fakeSub{ch: make(chan bt.Event, len(events)+1)}
-	for _, ev := range events {
-		s.ch <- ev
-	}
-	return s
-}
-
-func (f *fakeSub) Next(timeoutMs int32) (bt.Event, error) {
-	f.nextArg = append(f.nextArg, timeoutMs)
-	select {
-	case ev := <-f.ch:
-		return ev, nil
-	default:
-		return bt.Event{}, ErrTimeout
-	}
-}
-
-func (f *fakeSub) Close() { f.closed = true }
-
-func readyBT(t *testing.T, sub subscription) {
-	t.Helper()
-	override(t, &btReady, func() bool { return true })
-	override(t, &btSubscribe, func(kinds ...bt.EventKind) subscription { return sub })
-}
-
-func noWait(t *testing.T) {
-	t.Helper()
-	override(t, &gosched, func() {})
-	override(t, &vTaskDelay, func(uint32) {})
-}
-
-func advancingClock(t *testing.T, step int32) {
-	t.Helper()
-	var now int32
-	override(t, &nowMs, func() int32 {
-		now += step
-		return now
-	})
-}
-
-func codeOf(err error) int32 {
-	if err == nil {
-		return 0
-	}
-	return esperr.Code(err)
-}
 
 func TestHostBindingDefaults(t *testing.T) {
 	if abi() != glueABIVersion {
@@ -122,8 +61,8 @@ func TestEnable(t *testing.T) {
 		sub := newFakeSub()
 		readyBT(t, sub)
 		override(t, &enable, func() int32 { return 0x103 })
-		if err := Enable(); codeOf(err) != 0x103 || !sub.closed {
-			t.Fatalf("Enable = %v closed=%v", err, sub.closed)
+		if err := Enable(); codeOf(err) != 0x103 || !sub.Closed {
+			t.Fatalf("Enable = %v closed=%v", err, sub.Closed)
 		}
 	})
 	t.Run("overflow and foreign kind skipped", func(t *testing.T) {
@@ -134,8 +73,8 @@ func TestEnable(t *testing.T) {
 		)
 		readyBT(t, sub)
 		override(t, &enable, func() int32 { return 0 })
-		if err := Enable(); err != nil || !sub.closed {
-			t.Fatalf("Enable = %v closed=%v", err, sub.closed)
+		if err := Enable(); err != nil || !sub.Closed {
+			t.Fatalf("Enable = %v closed=%v", err, sub.Closed)
 		}
 	})
 	t.Run("deinit status is failure", func(t *testing.T) {
@@ -199,8 +138,8 @@ func TestConnect(t *testing.T) {
 			}
 			return 0
 		})
-		if err := Connect(addr, 100); err != nil || !sub.closed {
-			t.Fatalf("Connect = %v closed=%v", err, sub.closed)
+		if err := Connect(addr, 100); err != nil || !sub.Closed {
+			t.Fatalf("Connect = %v closed=%v", err, sub.Closed)
 		}
 		if gotAddr != addr {
 			t.Fatalf("connect addr = %v, want %v", gotAddr, addr)
@@ -247,8 +186,8 @@ func TestDisconnect(t *testing.T) {
 		readyBT(t, sub)
 		noWait(t)
 		override(t, &disconnect, func(a *uint8) int32 { return 0 })
-		if err := Disconnect(addr, 100); err != nil || !sub.closed {
-			t.Fatalf("Disconnect = %v closed=%v", err, sub.closed)
+		if err := Disconnect(addr, 100); err != nil || !sub.Closed {
+			t.Fatalf("Disconnect = %v closed=%v", err, sub.Closed)
 		}
 	})
 	t.Run("timeout", func(t *testing.T) {
@@ -318,3 +257,17 @@ func TestStats(t *testing.T) {
 		t.Fatalf("Stats = %d/%d/%d", r, d, x)
 	}
 }
+
+type fakeSub = statetest.FakeSub
+
+func override[T any](t *testing.T, p *T, v T) { statetest.Override(t, p, v) }
+
+func newFakeSub(events ...bt.Event) *fakeSub { return statetest.NewFakeSub(ErrTimeout, events...) }
+
+func readyBT(t *testing.T, sub subscription) { statetest.ReadyBT(t, &btReady, &btSubscribe, sub) }
+
+func codeOf(err error) int32 { return statetest.CodeOf(err) }
+
+func noWait(t *testing.T) { statetest.NoWait(t, &gosched, &vTaskDelay) }
+
+func advancingClock(t *testing.T, step int32) { statetest.AdvancingClock(t, &nowMs, step) }
