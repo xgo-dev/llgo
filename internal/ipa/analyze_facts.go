@@ -540,6 +540,14 @@ func (a *analyzeState) markPkgInternalFuncs() {
 		}
 		for _, ig := range s.ImmutableGlobals {
 			markIfCrossPkg(ig.StaticSym)
+			for _, sym := range ig.StaticSyms {
+				markIfCrossPkg(sym)
+			}
+		}
+		for _, sff := range s.StructFuncFields {
+			for _, sym := range sff.InitSyms {
+				markIfCrossPkg(sym)
+			}
 		}
 		for i := range s.Funcs {
 			fs := &s.Funcs[i]
@@ -567,6 +575,10 @@ func (a *analyzeState) markPkgInternalFuncs() {
 				checkRef(sfvt.TargetSym)
 			}
 			checkRef(fs.FactoryClosureSym)
+			for _, st := range fs.FuncSlotStores {
+				checkRef(st.TargetSym)
+				checkRef(st.FactoryEdge.Callee)
+			}
 			for _, c := range fs.LoopExitDirectCalls {
 				checkRef(c)
 			}

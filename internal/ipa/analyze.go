@@ -98,6 +98,7 @@ type analyzeState struct {
 	visConcreteLiveEdges     map[string][]deferredUnexpEdge
 	actualDirectTypeLinks    bool
 	reachableVisibleTypes    map[string]bool
+	reflectObtainableTypes   map[string]bool
 	sealedIfaceSlots         map[string]bool
 	resolvedFactoryType      map[string]string
 	validImmutableGlobals    map[string]goir.ImmutableGlobalBinding

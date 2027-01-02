@@ -18,7 +18,7 @@ var (
 	errCorruptPlan  = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 35
+const planCodecVersion uint32 = 36
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a two-envelope binary format: a compact summary envelope (header flags,
@@ -176,6 +176,24 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	for _, k := range ppiKeys {
 		dw.WriteInternedString(k)
 		dw.WriteUvarint(p.paramPureInvoke[k])
+	}
+	pffKeys := slices.Sorted(maps.Keys(p.paramFuncFields))
+	dw.WriteCount(len(pffKeys))
+	for _, k := range pffKeys {
+		dw.WriteInternedString(k)
+		list := p.paramFuncFields[k]
+		dw.WriteCount(len(list))
+		for _, pf := range list {
+			dw.WriteUint8(bincodec.PackBits8(pf.FieldMaySuspend))
+			dw.WriteUint8(pf.ParamIdx)
+			dw.WriteUvarint(uint64(pf.FieldIdxPlus1))
+		}
+	}
+	gftKeys := slices.Sorted(maps.Keys(p.globalFuncTargets))
+	dw.WriteCount(len(gftKeys))
+	for _, k := range gftKeys {
+		dw.WriteInternedString(k)
+		dw.WriteInternedStrings(p.globalFuncTargets[k])
 	}
 
 	fkList := make([]FactoryKey, 0, len(p.factoryMethods))
@@ -505,6 +523,53 @@ func (p *ProgramFacts) decodeDetails() error {
 				break
 			}
 			p.paramPureInvoke[k] = v
+		}
+	}
+	if nPFF := r.ReadCountMin(2); r.Err() == nil && nPFF > 0 {
+		p.paramFuncFields = make(map[string][]ParamFuncFieldFact, nPFF)
+		for range nPFF {
+			k := r.ReadInternedString()
+			nList := r.ReadCountMin(3)
+			if r.Err() != nil {
+				break
+			}
+			list := make([]ParamFuncFieldFact, nList)
+			for i := range nList {
+				f := r.ReadUint8()
+				if r.Err() == nil && f & ^uint8(0x01) != 0 {
+					r.Failf("invalid ParamFuncFieldFact flags 0x%x", f)
+					break
+				}
+				pIdx := r.ReadUint8()
+				fp1 := r.ReadUvarint()
+				if r.Err() == nil && fp1 > 0xffff {
+					r.Failf("ParamFuncFieldFact FieldIdxPlus1 overflow %d", fp1)
+					break
+				}
+				list[i] = ParamFuncFieldFact{
+					ParamIdx:        pIdx,
+					FieldIdxPlus1:   uint16(fp1),
+					FieldMaySuspend: f&(1<<0) != 0,
+				}
+			}
+			if r.Err() != nil {
+				break
+			}
+			p.paramFuncFields[k] = list
+		}
+	}
+	if nGFT := r.ReadCountMin(2); r.Err() == nil && nGFT > 0 {
+		p.globalFuncTargets = make(map[string][]string, nGFT)
+		for range nGFT {
+			k := r.ReadInternedString()
+			ts := r.ReadInternedStrings()
+			if r.Err() != nil {
+				break
+			}
+			if ts == nil {
+				ts = []string{}
+			}
+			p.globalFuncTargets[k] = ts
 		}
 	}
 

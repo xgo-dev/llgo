@@ -603,6 +603,12 @@ func CallOuterHook(o BoxedOuter) int {
 }
 
 //go:noinline
+func installStr(p *func(string) int, fn func(string) int) { *p = fn }
+
+//go:noinline
+func installOuter(p *func(BoxedOuter) int, fn func(BoxedOuter) int) { *p = fn }
+
+//go:noinline
 func TriggerGeneralMakeFunc(ch chan int) {
 	_ = reflect.ValueOf("hello")
 	mt := reflect.TypeOf(BoxedOuter{}).Method(0).Type
@@ -611,8 +617,8 @@ func TriggerGeneralMakeFunc(ch chan int) {
 		return []reflect.Value{reflect.ValueOf(1)}
 	})
 	_ = rf
-	strHook = func(s string) int { return len(s) + 1 }
-	outerHook = func(o BoxedOuter) int { return o.Base + 1 }
+	installStr(&strHook, func(s string) int { return len(s) + 1 })
+	installOuter(&outerHook, func(o BoxedOuter) int { return o.Base + 1 })
 	_ = CallStrHook("abc")
 	_ = CallOuterHook(BoxedOuter{Inner: Inner{Base: 2}})
 }

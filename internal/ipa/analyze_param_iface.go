@@ -136,6 +136,17 @@ func (cr *callResolution) buildParamIfaceIndex() paramIfaceIndex {
 					if rf := cr.resolveFactoryCallSite(uid, rg.factorySite); rf.resolved && propagateEdge(uid, rf.c1ID, rg.factorySite.CallArgs) {
 						changed = true
 					}
+				case globalFuncSet:
+					for _, sym := range rg.targets {
+						if cid, ok := funcID[sym]; ok && propagateEdge(uid, cid, rg.callArgs) {
+							changed = true
+						}
+					}
+					for _, fsite := range rg.factorySites {
+						if rf := cr.resolveFactoryCallSite(uid, fsite); rf.resolved && propagateEdge(uid, rf.c1ID, fsite.CallArgs) {
+							changed = true
+						}
+					}
 				}
 			}
 		}
@@ -210,6 +221,7 @@ func (cr *callResolution) ifaceSlotHasEffectForRecv(ref paramIfaceSlotRef, concr
 
 func (s *parametricEffectSolver) applyCalleeParamArgs(uid, cid int, calleeLabel string, args goir.ParamCallEdge, mask uint64) (didChange bool, tainted bool) {
 	cIfaceMap := s.cr.paramIface.funcSlots[cid]
+	cFieldMap := s.cr.paramFieldFuncs.funcFields[cid]
 	for j := uint8(0); mask != 0 && j < 64; j++ {
 		bit := uint64(1) << j
 		if mask&bit == 0 {
@@ -224,6 +236,17 @@ func (s *parametricEffectSolver) applyCalleeParamArgs(uid, cid int, calleeLabel 
 			if tn {
 				tainted = true
 			}
+		}
+		if fieldRefs := cFieldMap[j]; len(fieldRefs) > 0 {
+			ch, tn := s.applyCalleeFieldFuncArgs(uid, cid, j, args, fieldRefs)
+			if ch {
+				didChange = true
+			}
+			if tn {
+				tainted = true
+			}
+		}
+		if s.cr.paramDirectFuncMask[cid]&bit == 0 {
 			continue
 		}
 		ch, tn := s.applyCalleeFuncArg(uid, cid, calleeLabel, j, args)
@@ -516,7 +539,7 @@ func (s *parametricEffectSolver) stepFactoryCallSite(uid int, fc goir.FactoryCal
 
 func findStaticArg(args []goir.ParamStaticArg, idx uint8) (goir.ParamStaticArg, bool) {
 	for _, a := range args {
-		if a.ParamIdx == idx {
+		if a.ParamIdx == idx && a.FieldIdxPlus1 == 0 {
 			return a, true
 		}
 	}
