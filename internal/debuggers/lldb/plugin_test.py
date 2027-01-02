@@ -81,11 +81,14 @@ class ValueType:
     def GetPointeeType(self):
         return self.pointee
 
+    def GetPointerType(self):
+        return ValueType(f"{self.name} *", pointee=self, size=8)
+
     def IsTypedefType(self):
-        return self.typedef
+        return bool(self.typedef)
 
     def GetTypedefedType(self):
-        return self
+        return self.typedef if isinstance(self.typedef, ValueType) else self
 
     def GetNumberOfFields(self):
         return len(self._fields)
@@ -484,6 +487,28 @@ class DevRuntimeLayoutV3Tests(unittest.TestCase):
         c_prov = plugin.ChannelSyntheticProvider(c_val, {})
         self.assertEqual(c_prov.num_children(), 2)
         self.assertEqual([c_prov.get_child_at_index(i).GetValueAsUnsigned() for i in range(2)], [44, 55])
+
+        # Typedef-wrapped map/chan/func over void* (matching DWARF output under Clang/LLDB)
+        void_ptr = ValueType("void *", pointee=ValueType("void"))
+        td_map = ValueType("main.NamedMap", typedef=ValueType("map[int64]int64", typedef=void_ptr))
+        m_td = FakeSBValue("nm", td_map, self.target, self.process, int_val=0x5000)
+        self.assertEqual(plugin.map_summary(m_td, {}), "len=2")
+        self.assertEqual(plugin.MapSyntheticProvider(m_td, {}).num_children(), 4)
+
+        td_chan = ValueType("main.NamedChan", typedef=ValueType("chan int64", typedef=void_ptr))
+        c_td = FakeSBValue("nc", td_chan, self.target, self.process, int_val=0x6000)
+        self.assertEqual(plugin.channel_summary(c_td, {}), "len=2 cap=3")
+        self.assertEqual(plugin.ChannelSyntheticProvider(c_td, {}).num_children(), 2)
+
+        td_fn = ValueType("main.IntFunc", typedef=ValueType("func(int) int", typedef=void_ptr))
+        f_td = FakeSBValue("nf", td_fn, self.target, self.process, int_val=0x4000)
+        self.assertEqual(plugin.function_summary(f_td, {}), "main.work$func1 (closure)")
+
+        # Pointer element fallback when FindFirstType("*T") is absent but "T" exists.
+        ptr_t = plugin._find_go_type(self.target, "*int64")
+        self.assertIsNotNone(ptr_t)
+        self.assertTrue(ptr_t.IsPointerType())
+        self.assertEqual(plugin.map_type_name(None), "")
 
     def test_stackless_goroutines_and_coro_backtrace(self):
         self.symbols["runtime.rtSched"] = 0x7000

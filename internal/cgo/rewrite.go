@@ -9,6 +9,7 @@ import (
 	"go/ast"
 	"go/format"
 	goparser "go/parser"
+	"go/printer"
 	"go/token"
 	"maps"
 	"slices"
@@ -225,7 +226,11 @@ func rewriteGoFile(pf *parser.ParsedFile, origFset *token.FileSet, rawSrc []byte
 		addImport(file, unsafeIdent, "unsafe")
 	}
 	var buf bytes.Buffer
-	if err := format.Node(&buf, fset, file); err != nil {
+	cfg := printer.Config{
+		Mode:     printer.UseSpaces | printer.TabIndent | printer.SourcePos,
+		Tabwidth: 8,
+	}
+	if err := cfg.Fprint(&buf, fset, file); err != nil {
 		return nil, err
 	}
 	return buf.Bytes(), nil

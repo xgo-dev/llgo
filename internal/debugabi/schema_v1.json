@@ -234,7 +234,7 @@
       },
       "function": {
         "representation": "funcval_ptr",
-        "type_pattern": "^func\\b.*",
+        "type_pattern": "^func($|[^A-Za-z0-9_]).*",
         "funcval_type": "runtime.rtFuncVal",
         "code": "fn",
         "code_offset": 0,

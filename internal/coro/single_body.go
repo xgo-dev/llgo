@@ -417,7 +417,8 @@ func lowerSingleBodyFunc(
 		return err
 	}
 
-	// Remap VarDebug entries uniquely defined in entryID or entrySeg.
+	// Remap VarDebug entries defined in entryID, entrySeg, or any single-body
+	// resume segment so locals declared after a suspend point survive lowering.
 	// Single-body functions never contain recover() (checked by
 	// shouldUseSingleBody), so explicit ResultSlots are unneeded and would
 	// violate GoIR's entry-block b0 requirement for allocations inside entrySeg.
@@ -430,6 +431,16 @@ func lowerSingleBodyFunc(
 		if av, ok := ssaPlan.curDef[g.entrySegID][id]; ok {
 			if gid := em.absGoIR[ssaPlan.deref(av)]; gid != ssa.NoValue {
 				return gid
+			}
+		}
+		for _, nid := range g.rpoNodes {
+			if nid == g.entryID || nid == g.entrySegID {
+				continue
+			}
+			if av, ok := ssaPlan.curDef[nid][id]; ok {
+				if gid := em.absGoIR[ssaPlan.deref(av)]; gid != ssa.NoValue {
+					return gid
+				}
 			}
 		}
 		return ssa.NoValue

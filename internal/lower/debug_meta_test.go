@@ -210,3 +210,100 @@ func CExportDbg(n Node, k int64) int64 {
 		t.Fatalf("missing subprograms: allTypes=%v cExport=%v tramp=%v", sawAllTypes, sawCExport, sawTramp)
 	}
 }
+
+func TestLowerDebugGoTypeNamesAndEncodings(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := `package dbgtypes
+
+type E struct {
+	I int
+}
+
+type NamedString string
+type NamedInts []int
+type NamedMap map[string]*E
+type NamedChan chan *E
+type IntFunc func(int) int
+type Foo interface {
+	Bar() int
+}
+
+//go:noinline
+func Inspect(
+	c64 complex64,
+	c128 complex128,
+	sl []int,
+	ns NamedString,
+	ni NamedInts,
+	nm NamedMap,
+	nc NamedChan,
+	fn IntFunc,
+	a any,
+	f Foo,
+	e E,
+) int {
+	_, _, _, _, _, _, _, _, _, _ = c64, c128, sl, ns, ni, nm, nc, fn, a, f
+	return e.I
+}
+`
+	pkg := buildGoIRFromSourceForLower(t, "example.com/pkg/dbgtypes", src, spec)
+	cgu, err := lower.Run(pkg, nil, lower.Options{
+		Target:    spec,
+		GCCaps:    gc.ProfilePrecise.Caps(),
+		DebugInfo: true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if cgu.Debug == nil {
+		t.Fatal("cgu.Debug is nil")
+	}
+
+	byName := make(map[string]lir.DebugType, len(cgu.Debug.Types))
+	for _, dt := range cgu.Debug.Types {
+		if dt.Name != "" {
+			byName[dt.Name] = dt
+		}
+	}
+
+	for _, name := range []string{"complex64", "complex128"} {
+		dt, ok := byName[name]
+		if !ok || dt.Kind != lir.DebugTypeBasic || dt.Encoding != lir.DWATEComplexFloat {
+			t.Fatalf("%s expected basic DWATEComplexFloat, got ok=%v %+v", name, ok, dt)
+		}
+	}
+	if dt, ok := byName["dbgtypes.E"]; !ok || dt.Kind != lir.DebugTypeStruct {
+		t.Fatalf("expected struct dbgtypes.E preserving pkg.Type, got ok=%v %+v", ok, dt)
+	}
+	if dt, ok := byName["*dbgtypes.E"]; !ok || dt.Kind != lir.DebugTypePointer {
+		t.Fatalf("expected pointer *dbgtypes.E, got ok=%v %+v", ok, dt)
+	}
+	if dt, ok := byName["[]int"]; !ok || dt.Kind != lir.DebugTypeStruct {
+		t.Fatalf("expected slice struct []int, got ok=%v %+v", ok, dt)
+	}
+	for _, tdName := range []string{
+		"dbgtypes.NamedString",
+		"dbgtypes.NamedInts",
+		"map[string]*dbgtypes.E",
+		"dbgtypes.NamedMap",
+		"chan *dbgtypes.E",
+		"dbgtypes.NamedChan",
+		"func(int) int",
+		"dbgtypes.IntFunc",
+		"dbgtypes.Foo",
+	} {
+		dt, ok := byName[tdName]
+		if !ok || dt.Kind != lir.DebugTypeTypedef {
+			t.Fatalf("expected typedef %q, got ok=%v %+v", tdName, ok, dt)
+		}
+	}
+	if dt, ok := byName["any"]; !ok || dt.Kind != lir.DebugTypeStruct {
+		t.Fatalf("expected empty interface struct 'any', got ok=%v %+v", ok, dt)
+	}
+	if dt, ok := byName["interface{Bar}"]; !ok || dt.Kind != lir.DebugTypeStruct {
+		t.Fatalf("expected non-empty interface struct 'interface{Bar}', got ok=%v %+v", ok, dt)
+	}
+}
