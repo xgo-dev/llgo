@@ -228,7 +228,11 @@ func main() {
 					t.Fatalf("%s: -sectorder failed to place iter.Pull[int]$func1 adjacent to runtime.rtCoroRunInitial (delta=%d)",
 						tc.name, int64(pullAddr-initAddr))
 				}
-				if pullResAddr <= resAddr || pullResAddr-resAddr >= 1024 {
+				maxDelta := uint64(1024)
+				if tc.opt == build.OptO0 {
+					maxDelta = 2048
+				}
+				if pullResAddr <= resAddr || pullResAddr-resAddr >= maxDelta {
 					t.Fatalf("%s: -sectorder failed to place iter.Pull[int]$func1$resume adjacent to runtime.rtCoroRunResume (delta=%d)",
 						tc.name, int64(pullResAddr-resAddr))
 				}

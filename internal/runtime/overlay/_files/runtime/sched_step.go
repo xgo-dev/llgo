@@ -4,10 +4,7 @@ package runtime
 
 import "unsafe"
 
-// Cooperative goroutine stepping engine, low-level //go:nosplit function/resume
-// trampolines, and park commit protocol shared by M0 and worker Ms.
-
-// --- Low-level //go:nosplit raw-function-pointer & resume trampolines ---
+// Cooperative goroutine stepping engine and //go:nosplit trampolines.
 
 //go:nosplit
 //go:nowritebarrierrec
@@ -119,15 +116,17 @@ func leafYieldResume(tls, frame, retOut unsafe.Pointer) int32 {
 
 // --- Cooperative Goroutine Step Engine & Park Commit ---
 
-// rtStepGRunInitial runs gp's entry function inside a DWARF EH catch boundary
-// so runtime.Goexit() unwinds all defers in gp and terminates only gp cleanly.
-// Marked //go:nosplit so coroutine lowering does not split the trampoline and
-// shadow-stack lowering does not push an extra GC shadow frame onto gp.gcFrame.
+// rtStepGRunInitial runs gp's entry function inside a Return-Flag EH catch boundary.
 //
 //go:noinline
 //go:nosplit
 //go:nowritebarrier
 func rtStepGRunInitial(gp *g) {
+	if (GOOS == "darwin" || GOOS == "linux") && (GOARCH == "arm64" || GOARCH == "amd64") {
+		if mp := gTLS.m; mp != nil {
+			mp.schedResumeFP = rtFrameAddress()
+		}
+	}
 	defer ehCatchGoexit()
 	fn := gp.fn
 	gp.fn = nil
@@ -149,18 +148,17 @@ const (
 	coroChainDeferredMain int32 = 5 // previous gp committed; mainM deferred gFlagNeedWorkerM
 )
 
-// rtStepGResume drives gp's coroutine $resume loop inside ONE DWARF EH catch
-// boundary, popping completed non-root activeFrames inline and, when invoked
-// from rtRunCoroChain with maxHops > 1 and gp.gcFrame == nil, chaining up to
-// maxHops consecutive started goroutines without re-entering EH defer setup or
-// teardown on each hop.
-// Uses mp.scratchResumeStatus instead of a named return value so the defer
-// does not cause SSA to heap-allocate an unrooted return cell inside //go:nosplit.
+// rtStepGResume drives gp's coroutine $resume loop inside one Return-Flag EH
+// catch boundary, popping non-root activeFrames inline and chaining up to
+// maxHops consecutive goroutines when invoked from rtRunCoroChain.
 //
 //go:noinline
 //go:nosplit
 //go:nowritebarrier
 func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, startMultiM uint32) {
+	if (GOOS == "darwin" || GOOS == "linux") && (GOARCH == "arm64" || GOARCH == "amd64") {
+		mp.schedResumeFP = rtFrameAddress()
+	}
 	mp.scratchResumeStatus = coroDone
 	mp.scratchDirectNoRetFrame = nil
 	defer ehCatchStepResume()
@@ -423,7 +421,7 @@ func rtStepG(gp *g) {
 		prevLockedThread = mp.lockedThread
 		mp.lockedThread = int32(gp.lockedCount)
 	} else {
-		_, _ = ehSaveAndClear()
+		ehResetRoot(mp)
 		ehWrapReset(mp)
 	}
 	t.curG, t.gcFrame, t.closureCtx, t.suspFrame = unsafe.Pointer(gp), gp.gcFrame, nil, nil
@@ -446,6 +444,7 @@ func rtStepG(gp *g) {
 	if !gp.hasFlag(gFlagStarted) {
 		gp.setFlag(gFlagStarted)
 		rtStepGRunInitial(gp)
+		mp.schedResumeFP = 0
 		susp := t.suspFrame
 		if gp.hasFlag(gFlagGoexitForceKill) {
 			t.suspFrame = nil
@@ -473,6 +472,7 @@ func rtStepG(gp *g) {
 
 		for {
 			rtStepGResume(mp, t, gp, nil, 1, 0)
+			mp.schedResumeFP = 0
 			af := gp.activeFrame
 			isRoot := af == gp.rootFrame
 			status := mp.scratchResumeStatus
@@ -539,6 +539,7 @@ func rtStepG(gp *g) {
 		ehWrapRestoreFence(mp, prevWrapFence)
 		ehRestore(prevEHPanic, prevEHSlot)
 	} else {
+		ehResetRoot(mp)
 		ehWrapReset(mp)
 		t.curG, t.gcFrame, t.closureCtx = nil, nil, nil
 	}

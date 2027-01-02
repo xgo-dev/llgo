@@ -1,4 +1,4 @@
-//go:build llgo && freestanding && !(embedded && sched_none)
+//go:build llgo && freestanding && !wasm && !(embedded && sched_none)
 
 package runtime
 

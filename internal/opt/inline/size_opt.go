@@ -22,22 +22,31 @@ const (
 	// (such as internal/runtime/maps putSlotSmall / mapassign) from hitting the
 	// per-caller cap mid-function and leaving one un-inlined pointer-receiver
 	// accessor that forces a local struct onto the heap.
-	sizeSharedMaxCost           = 14
-	sizePrivatePtrLeafMaxCost   = 24
-	sizeFastPathGuardMaxCost    = 24
-	sizeDevirtWrapperMaxCost    = 36
-	sizeLocalClosureSuspMaxCost = 100
-	sizeMaxInlinesPerCaller     = 24
-	sizeMaxCallerValueLimit     = 2048
-	sizeTinyLeafMaxCost         = sizeSharedMaxCost
-	sizeMaxTinyLeafInlines      = 64
-	sizeMaxTinyLeafCallerValues = 4096
-	sizeThinWrapperBudgetFactor = 2
-	sizeThinWrapperMaxBudget    = 64
-	sizeThinWrapperMaxCallSites = 1
-	sizeFollowUpRoundMaxCost    = sizeSharedMaxCost
-	sizeRuntimeHelperMaxCost    = 15
-	singleUseLoopHelperMaxCost  = 240
+	sizeSharedMaxCost            = 14
+	sizeOptLeafMaxCost           = 10
+	sizeOptPrivatePtrLeafMaxCost = 16
+	sizeOptPrivatePtrCallMaxCost = 18
+	sizeOptForwardWrapperMaxCost = 6
+	minSizeDefaultMaxCost        = 32
+	minSizeSharedMaxCost         = 6
+	sizeFastPathGuardMaxCost     = 24
+	sizeDevirtWrapperMaxCost     = 36
+	sizeLocalClosureSuspMaxCost  = 100
+	sizeMaxInlinesPerCaller      = 24
+	sizeMaxCallerValueLimit      = 2048
+	sizeTinyLeafMaxCost          = sizeOptLeafMaxCost
+	sizeMaxTinyLeafInlines       = 64
+	sizeMaxTinyLeafCallerValues  = 4096
+	sizeThinWrapperBudgetFactor  = 2
+	sizeThinWrapperMaxBudget     = 64
+	sizeThinWrapperMaxCallSites  = 1
+	sizeFollowUpRoundMaxCost     = sizeSharedMaxCost
+	sizeRuntimeHelperMaxCost     = 15
+	singleUseLoopHelperMaxCost   = 240
+	// Hot/cold -O2 non-loop duplication limits (never applied inside loops,
+	// PGO-hot sites, single-use private helpers, or thin forwarding wrappers).
+	o2NonLoopSuspMaxFullCost  = 24
+	o2NonLoopAllocMaxFullCost = 32
 )
 
 type inlinePolicyLimits struct {
@@ -60,22 +69,29 @@ type inlinePolicyLimits struct {
 }
 
 func resolveInlineLimits(opts Options) inlinePolicyLimits {
-	if opts.OptimizeSize {
+	if opts.OptimizeSize || opts.MinSize {
 		mc := opts.MaxCost
 		if mc <= 0 {
 			mc = DefaultSizeMaxCost
+			if opts.MinSize {
+				mc = minSizeDefaultMaxCost
+			}
 		}
 		hmc := opts.HotMaxCost
 		if hmc <= 0 {
 			hmc = mc * 2
+		}
+		tinyLeaf, followUp := int32(sizeTinyLeafMaxCost), int32(sizeFollowUpRoundMaxCost)
+		if opts.MinSize {
+			tinyLeaf, followUp = minSizeSharedMaxCost, minSizeSharedMaxCost
 		}
 		return inlinePolicyLimits{
 			maxCost:                 mc,
 			hotMaxCost:              hmc,
 			maxInlinesPerCaller:     sizeMaxInlinesPerCaller,
 			maxCallerValueLimit:     sizeMaxCallerValueLimit,
-			tinyLeafMaxCost:         sizeTinyLeafMaxCost,
-			smallLoopHelperMaxCost:  sizeTinyLeafMaxCost,
+			tinyLeafMaxCost:         tinyLeaf,
+			smallLoopHelperMaxCost:  tinyLeaf,
 			maxTinyLeafInlines:      sizeMaxTinyLeafInlines,
 			maxTinyLeafCallerValues: sizeMaxTinyLeafCallerValues,
 			loopDepthBonusStep:      0,
@@ -83,7 +99,7 @@ func resolveInlineLimits(opts Options) inlinePolicyLimits {
 			thinWrapperBudgetFactor: sizeThinWrapperBudgetFactor,
 			thinWrapperMaxBudget:    sizeThinWrapperMaxBudget,
 			thinWrapperMaxCallSites: sizeThinWrapperMaxCallSites,
-			followUpRoundMaxCost:    sizeFollowUpRoundMaxCost,
+			followUpRoundMaxCost:    followUp,
 			runtimeHelperMaxCost:    sizeRuntimeHelperMaxCost,
 		}
 	}
@@ -115,46 +131,46 @@ func resolveInlineLimits(opts Options) inlinePolicyLimits {
 	}
 }
 
-type sizeCalleeInfo struct {
-	cost                 int32
+type calleeProfile struct {
+	cost                 int32 // Effective inline cost (-O2 excludes cold panic blocks; -Os charges full CFG)
+	fullCost             int32 // Full CFG cost including cold panic blocks
 	callCount            int
 	maySuspend           bool
 	hasDirectSuspend     bool
 	hasColdOrAlloc       bool
 	hasPanicOrCold       bool
 	hasContainerAlloc    bool
+	hasWriteBarrier      bool
+	hasHeapAlloc         bool
+	hasSizeAlloc         bool
+	hasTrapCheck         bool
+	hasIfaceBox          bool
 	hasIfaceCall         bool
 	hasLocalIfaceSrc     bool
 	guardedFuncParamMask uint64
 }
 
-// analyzeSizeCallee evaluates code-size cost and anti-bloat traits of fn under
-// -Os/-Oz:
-//   - Unlike -O2 ComputeCost, cold panic/error blocks are charged at full cost
-//     because inlining duplicates their machine code at every call site.
-//   - maySuspend marks callees that may suspend (either via IPA facts or local
-//     blocking/preempt ops) so -Os does not expand suspending helpers into
-//     non-suspending callers, break tail-passthrough elision, or duplicate
-//     suspend sites across multiple callers.
-//   - hasColdOrAlloc marks callees containing OpPanic, cold panic blocks,
-//     container/closure allocations (slice/map/chan/closure/go), or multiple
-//     calls so -Os refuses to duplicate them across multiple call sites.
-//     Single-object OpHeapAlloc/OpMakeIface constructors (e.g. sha256.New) are
-//     priced normally so tiny <= sizeSharedMaxCost constructors still inline
-//     for escape-analysis stack promotion and devirtualization.
-func analyzeSizeCallee(fn goir.Func, facts *ipa.ProgramFacts) sizeCalleeInfo {
+// analyzeCalleeProfile evaluates hot cost, full code-size cost, and anti-bloat
+// traits of fn in a single RPO pass shared by both -O2 and -Os/-Oz:
+//   - cost mirrors goir.ComputeInlineCost at -O2 (excluding cold panic blocks
+//     from hot-path budget) and charges full CFG cost under -Os/-Oz.
+//   - fullCost always includes cold blocks so -O2 cold/repeated/non-loop
+//     duplication rules can see true machine-code bloat.
+//   - maySuspend, hasColdOrAlloc, hasContainerAlloc, and hasIfaceBox capture
+//     coroutine splitting and convT/makeslice duplication traits.
+func analyzeCalleeProfile(fn goir.Func, facts *ipa.ProgramFacts, optimizeSize bool) calleeProfile {
 	if !fn.Valid() || !fn.IsDefined() {
-		return sizeCalleeInfo{cost: -1}
+		return calleeProfile{cost: -1, fullCost: -1}
 	}
 	rpo := fn.DomTree().RPO()
 	liveBlks := goir.ConstReachableBlocks(fn)
 	coldBlks := goir.ColdPanicBlocks(fn, liveBlks)
 	if len(coldBlks) > 0 && coldBlks[0] {
-		return sizeCalleeInfo{cost: -1}
+		return calleeProfile{cost: -1, fullCost: -1}
 	}
 
 	isRuntimeNoSplit := fn.IsNoSplit() && fn.SkipCrossPkgInline()
-	var info sizeCalleeInfo
+	var info calleeProfile
 	factsKnown := facts != nil && facts.Func(fn.Sym()).Reachable()
 	if factsKnown && facts.Func(fn.Sym()).MaySuspend() {
 		info.maySuspend = true
@@ -170,19 +186,23 @@ func analyzeSizeCallee(fn goir.Func, facts *ipa.ProgramFacts) sizeCalleeInfo {
 		if b.Kind() == goir.BlockRet {
 			hasRet = true
 		}
-		if coldBlks[bid] {
+		isCold := coldBlks[bid]
+		if isCold {
 			info.hasColdOrAlloc = true
 			info.hasPanicOrCold = true
 		}
 		if idx > 0 {
-			info.cost += 2
+			info.fullCost += 2
+			if optimizeSize || !isCold {
+				info.cost += 2
+			}
 		}
 		for vi := range b.NumValues() {
 			v := b.Value(vi)
 			op := v.Op()
 			c := goir.OpInlineCost(op)
 			if c < 0 {
-				return sizeCalleeInfo{cost: -1}
+				return calleeProfile{cost: -1, fullCost: -1}
 			}
 			switch op {
 			case goir.OpNilCheck:
@@ -192,15 +212,41 @@ func analyzeSizeCallee(fn goir.Func, facts *ipa.ProgramFacts) sizeCalleeInfo {
 			case goir.OpBoundsCheck, goir.OpSliceBoundsCheck:
 				if v.HasFlag(goir.FlagInBounds) || isRuntimeNoSplit {
 					c = 0
+				} else {
+					info.hasTrapCheck = true
 				}
+			case goir.OpTypeAssert:
+				info.hasTrapCheck = true
 			case goir.OpPanic:
 				info.hasColdOrAlloc = true
 				info.hasPanicOrCold = true
 			case goir.OpMakeIface:
 				info.hasLocalIfaceSrc = true
+				if v.NumArgs() > 0 && isBoxingMakeIface(v) {
+					info.hasIfaceBox = true
+				}
+			case goir.OpStore:
+				if v.NumArgs() >= 2 && v.Arg(1).Type().HasPointers() {
+					info.hasWriteBarrier = true
+				}
+			case goir.OpSliceCopy:
+				if v.NumArgs() >= 1 {
+					t := v.Arg(0).Type()
+					if t.Kind() == goir.TypeSlice && t.Elem().HasPointers() {
+						info.hasWriteBarrier = true
+					}
+				}
+			case goir.OpHeapAlloc:
+				info.hasHeapAlloc = true
+			case goir.OpSliceAppend, goir.OpStringConcat, goir.OpMapDelete, goir.OpMapClear:
+				info.hasSizeAlloc = true
+			case goir.OpMapAssign:
+				info.hasWriteBarrier = true
+				info.hasSizeAlloc = true
 			case goir.OpSliceMake, goir.OpMapMake, goir.OpChanMake, goir.OpMakeClosure:
 				info.hasColdOrAlloc = true
 				info.hasContainerAlloc = true
+				info.hasSizeAlloc = true
 			case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
 				if !v.HasFlag(goir.FlagNonBlock) {
 					info.maySuspend = true
@@ -244,11 +290,14 @@ func analyzeSizeCallee(fn goir.Func, facts *ipa.ProgramFacts) sizeCalleeInfo {
 					}
 				}
 			}
-			info.cost += c
+			info.fullCost += c
+			if optimizeSize || !isCold || op == goir.OpGoSpawn || op == goir.OpChanSelect {
+				info.cost += c
+			}
 		}
 	}
 	if !hasRet {
-		return sizeCalleeInfo{cost: -1}
+		return calleeProfile{cost: -1, fullCost: -1}
 	}
 	info.callCount = callCount
 	if callCount >= 2 {
@@ -256,7 +305,8 @@ func analyzeSizeCallee(fn goir.Func, facts *ipa.ProgramFacts) sizeCalleeInfo {
 	}
 	if fn.HasLoops() {
 		info.cost += 20
-	} else if !info.hasPanicOrCold && !info.hasContainerAlloc && info.callCount <= 2 && info.cost <= sizeFastPathGuardMaxCost {
+		info.fullCost += 20
+	} else if !info.hasPanicOrCold && !info.hasContainerAlloc && info.callCount <= 2 && info.fullCost <= sizeFastPathGuardMaxCost {
 		info.guardedFuncParamMask = computeGuardedFuncParamMask(fn, rpo, liveBlks, facts)
 	}
 	return info
@@ -449,67 +499,6 @@ func funcHasPointerParam(fn goir.Func) bool {
 	return false
 }
 
-// isTailReturnCall reports whether callVal is a tail-return call whose results
-// are returned verbatim by BlockRet (with only SelectN plumbing between the
-// call and return). Keeping suspending tail calls out-of-line preserves coro
-// zero-$resume tail-passthrough, while calls like `once.Do(f); return p` whose
-// caller returns values unrelated to callVal are not tail-passthrough sites.
-func isTailReturnCall(caller goir.Func, callVal goir.Value) bool {
-	b := caller.Block(callVal.BlockID())
-	if b.Kind() != goir.BlockRet {
-		return false
-	}
-	seenCall := false
-	for vi := range b.NumValues() {
-		vid := b.ValueID(vi)
-		if vid == callVal.ID() {
-			seenCall = true
-			continue
-		}
-		if !seenCall {
-			continue
-		}
-		op := caller.Value(vid).Op()
-		if op != goir.OpSelectN && op != goir.OpUndef {
-			return false
-		}
-	}
-	if !seenCall {
-		return false
-	}
-	callT := callVal.Type()
-	var nCallRes int
-	isTuple := false
-	if callT.Valid() && !callT.IsMemory() && callT.Kind() != goir.TypeVoid {
-		if callT.IsTuple() {
-			isTuple = true
-			for i := range callT.NumTupleElems() {
-				if et := callT.TupleElem(i); et.Valid() && !et.IsMemory() {
-					nCallRes++
-				}
-			}
-		} else {
-			nCallRes = 1
-		}
-	}
-	if b.NumControls() != nCallRes {
-		return false
-	}
-	if nCallRes == 0 {
-		return true
-	}
-	if !isTuple {
-		return b.Control(0) == callVal.ID()
-	}
-	for ri := range nCallRes {
-		cv := caller.Value(b.Control(ri))
-		if !cv.Valid() || cv.Op() != goir.OpSelectN || cv.NumArgs() == 0 || cv.ArgID(0) != callVal.ID() || cv.AuxInt() != int64(ri) {
-			return false
-		}
-	}
-	return true
-}
-
 // funcMaySuspendQuick reports whether caller already suspends (via IPA facts or
 // local blocking ops), so we never turn a non-suspending caller into a
 // suspending coroutine under -Os/-Oz.
@@ -536,49 +525,44 @@ func funcMaySuspendQuick(fn goir.Func, facts *ipa.ProgramFacts) bool {
 	return false
 }
 
-// isInitCaller reports whether sym is a non-runtime package initialization
-// function (pkg.init, pkg.init#N, pkg.init.*). Cold init sites should not
-// inline non-tiny callees even when singleUsePrivate is true.
-func isInitCaller(pkgPath, sym string) bool {
-	if pkgPath == "" || pkgPath == "runtime" ||
-		strings.HasPrefix(pkgPath, "internal/runtime/") ||
-		strings.HasPrefix(pkgPath, "runtime/internal/") {
-		return false
-	}
-	if sym == pkgPath+".init" {
-		return true
-	}
-	if rest, ok := strings.CutPrefix(sym, pkgPath+".init"); ok && len(rest) > 0 {
-		return rest[0] == '#' || rest[0] == '.'
-	}
-	return false
+// siteInlineContext bundles call-site hot/cold context for the unified -O2/-Os
+// site inline policy.
+type siteInlineContext struct {
+	optimizeSize    bool
+	minSize         bool
+	crossPkg        bool
+	addrTaken       bool
+	isThinWrapper   bool
+	isInitColdSite  bool
+	isColdSite      bool
+	isPGOHot        bool
+	loopDepth       int
+	localCalls      int
+	nonLoopInCaller int
 }
 
-// sizeInlineSiteBudget returns the effective -Os/-Oz (or cold-init) budget for
-// a call site, or -1 if the site must not be inlined for size discipline.
-func sizeInlineSiteBudget(
+// siteInlineBudget returns the effective inline budget for a call site, or -1
+// if the site must not be inlined under the unified -O2/-Os hot/cold policy.
+func siteInlineBudget(
 	caller goir.Func,
 	callVal goir.Value,
 	argOffset int,
 	callee goir.Func,
-	info sizeCalleeInfo,
-	crossPkg bool,
-	localCalls int,
-	loopDepth int,
+	info calleeProfile,
+	ctx siteInlineContext,
 	baseBudget int32,
-	initColdSite bool,
 	facts *ipa.ProgramFacts,
 ) int32 {
 	if info.cost < 0 {
 		return -1
 	}
-	if initColdSite {
+	if ctx.isInitColdSite {
 		if info.maySuspend || info.hasColdOrAlloc || callee.HasLoops() {
 			return -1
 		}
 		return min(baseBudget, sizeSharedMaxCost)
 	}
-	singleUsePrivate := !crossPkg && !callee.IsExported() && localCalls == 1
+	singleUsePrivate := !ctx.crossPkg && !callee.IsExported() && ctx.localCalls == 1
 	// Compact straight-line interface wrappers (e.g. crypto/sha256.Sum256 /
 	// Sum224) have no local blocking ops or direct suspending calls; IPA marks
 	// them MaySuspend only conservatively through OpIfaceCall (e.g. hash.Hash).
@@ -593,56 +577,114 @@ func sizeInlineSiteBudget(
 	// allocations as well as dstack/EH plumbing that would otherwise bloat -Os.
 	isFastPathClosureGuard := info.guardedFuncParamMask != 0 &&
 		!info.hasPanicOrCold && !info.hasContainerAlloc && !callee.HasLoops() &&
-		info.callCount <= 2 && info.cost <= sizeFastPathGuardMaxCost &&
+		info.callCount <= 2 && info.fullCost <= sizeFastPathGuardMaxCost &&
 		callPassesLocalClosure(caller, callVal, argOffset, info.guardedFuncParamMask)
-	if info.maySuspend {
+
+	if ctx.optimizeSize || ctx.minSize {
+		sizeSingleUsePrivate := singleUsePrivate && !ctx.addrTaken
+		if info.maySuspend {
+			if isDevirtWrapper {
+				return min(baseBudget, sizeDevirtWrapperMaxCost)
+			}
+			if ctx.loopDepth > 0 || !funcMaySuspendQuick(caller, facts) || isTailReturnCall(caller, callVal) {
+				return -1
+			}
+			if isFastPathClosureGuard {
+				return min(baseBudget, sizeFastPathGuardMaxCost)
+			}
+			if sizeSingleUsePrivate {
+				return baseBudget
+			}
+			isLocalClosure := !ctx.crossPkg && strings.Contains(callee.Sym(), "$func")
+			if !ctx.minSize && isLocalClosure && ctx.localCalls <= 2 && !info.hasPanicOrCold {
+				return max(baseBudget, sizeLocalClosureSuspMaxCost)
+			}
+			return -1
+		}
+		if sizeSingleUsePrivate {
+			return baseBudget
+		}
 		if isDevirtWrapper {
 			return min(baseBudget, sizeDevirtWrapperMaxCost)
-		}
-		// Under -Os/-Oz, never inline a suspending callee into a non-suspending
-		// caller, across packages, into a loop, or at a tail-return site
-		// (preserving zero-$resume tail-passthrough). Allow compact fast-path
-		// closure guards at local OpMakeClosure sites, single-use private
-		// helpers (eliminating the helper and its $resume), and compact 2-use
-		// non-panicking local closures (avoiding an extra out-of-line cframe
-		// allocation on warmup+measured helper closures inside an already-
-		// suspending caller).
-		if loopDepth > 0 || !funcMaySuspendQuick(caller, facts) || isTailReturnCall(caller, callVal) {
-			return -1
 		}
 		if isFastPathClosureGuard {
 			return min(baseBudget, sizeFastPathGuardMaxCost)
 		}
-		if singleUsePrivate {
-			return baseBudget
-		}
-		isLocalClosure := !crossPkg && strings.Contains(callee.Sym(), "$func")
-		if isLocalClosure && localCalls >= 1 && localCalls <= 2 && !info.hasPanicOrCold {
-			return max(baseBudget, sizeLocalClosureSuspMaxCost)
-		}
-		return -1
-	}
-	if info.hasColdOrAlloc {
-		if !singleUsePrivate && isDevirtWrapper {
-			return min(baseBudget, sizeDevirtWrapperMaxCost)
-		}
-		if !singleUsePrivate && isFastPathClosureGuard {
-			return min(baseBudget, sizeFastPathGuardMaxCost)
-		}
-		// Never duplicate cold panic, container/closure allocation, or
-		// multi-call formatting helpers across multiple call sites or across
-		// package boundaries.
-		if !singleUsePrivate {
+		if info.hasColdOrAlloc || info.hasWriteBarrier || info.hasSizeAlloc || info.hasIfaceBox || callee.HasLoops() ||
+			(ctx.minSize && info.hasHeapAlloc) {
 			return -1
 		}
+		isPrivatePtrHelper := !ctx.crossPkg && !callee.IsExported() && funcHasPointerParam(callee)
+		if info.callCount >= 1 {
+			if info.callCount == 1 {
+				if !ctx.minSize && !info.hasTrapCheck {
+					if isPrivatePtrHelper {
+						return min(baseBudget, sizeOptPrivatePtrCallMaxCost)
+					}
+					if callee.NumBlocks() == 1 && (info.hasHeapAlloc || info.hasLocalIfaceSrc) {
+						return min(baseBudget, sizeSharedMaxCost)
+					}
+				}
+				if callee.NumBlocks() == 1 && info.fullCost <= sizeOptForwardWrapperMaxCost {
+					return min(baseBudget, sizeOptForwardWrapperMaxCost)
+				}
+			}
+			return -1
+		}
+		if ctx.minSize {
+			return min(baseBudget, minSizeSharedMaxCost)
+		}
+		if isPrivatePtrHelper && !info.hasTrapCheck {
+			return min(baseBudget, sizeOptPrivatePtrLeafMaxCost)
+		}
+		return min(baseBudget, sizeOptLeafMaxCost)
+	}
+
+	// Unified -O2 hot/cold discipline:
+	//   - Loops, PGO-hot sites, single-use private helpers, and thin forwarding
+	//     wrappers keep 100% full -O2 budget.
+	if ctx.loopDepth > 0 || ctx.isPGOHot || singleUsePrivate || ctx.isThinWrapper {
 		return baseBudget
 	}
-	if !singleUsePrivate {
-		if !crossPkg && !callee.IsExported() && info.callCount == 0 && !callee.HasLoops() && funcHasPointerParam(callee) {
-			return min(baseBudget, sizePrivatePtrLeafMaxCost)
+
+	// Cold call sites (init(), Error(), ColdPanicBlocks, non-nil error-return
+	// blocks): never duplicate multi-use allocating/formatting/suspending code.
+	if ctx.isColdSite {
+		if info.hasColdOrAlloc || info.hasContainerAlloc || info.hasIfaceBox || info.maySuspend || info.fullCost > sizeSharedMaxCost {
+			return -1
 		}
 		return min(baseBudget, sizeSharedMaxCost)
 	}
+
+	// Repeated non-loop calls (>= 3 sites in the same caller): avoid multiplying
+	// panic/alloc/boxing/multi-call/suspending helpers across switch arms.
+	if ctx.nonLoopInCaller >= 3 {
+		if info.hasPanicOrCold ||
+			(info.fullCost > sizeSharedMaxCost && (info.hasContainerAlloc || info.hasIfaceBox || info.callCount >= 2 || (info.maySuspend && !isDevirtWrapper))) {
+			return -1
+		}
+	}
+
+	// Non-loop multi-use suspending callees: do not split a non-suspending
+	// caller into a doubled $resume coroutine or break tail-passthrough when
+	// the callee exceeds the tiny helper threshold.
+	if info.maySuspend && !isDevirtWrapper && info.fullCost > o2NonLoopSuspMaxFullCost {
+		if !funcMaySuspendQuick(caller, facts) || isTailReturnCall(caller, callVal) {
+			return -1
+		}
+	}
+
+	// Non-loop multi-use container/boxing helpers (makeslice, convT+call):
+	// cap full-CFG cost so formatting/builder helpers do not duplicate 2x-3x
+	// across cold/non-loop paths while keeping hot-loop and pure new(T)
+	// constructors completely unrestricted.
+	if !isDevirtWrapper && (info.hasContainerAlloc || (info.hasIfaceBox && info.callCount >= 1)) {
+		if info.fullCost > o2NonLoopAllocMaxFullCost {
+			return -1
+		}
+		return min(baseBudget, o2NonLoopAllocMaxFullCost)
+	}
+
 	return baseBudget
 }
 

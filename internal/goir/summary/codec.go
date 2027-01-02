@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 20
+const rawSummaryCodecVersion uint32 = 22
 
 func packReachUses(u ReachUses, extraBit bool) uint64 {
 	return bincodec.PackBits(
@@ -353,6 +353,8 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		fs.FactoryOwnerSym != "" || fs.FactoryOwnerParamMask != 0
 	hasLoopExitInfo := len(fs.LoopExitDirectCalls) > 0 || fs.LoopExitParamMask != 0
 	hasGlobalInfo := len(fs.WrittenUnexportedGlobals) > 0 || len(fs.GlobalFuncCalls) > 0 || len(fs.GlobalIfaceCalls) > 0
+	hasDeferOnlyInfo := len(fs.DeferOnlyDirectCalls) > 0 || len(fs.DeferOnlyIndirectSigs) > 0 ||
+		fs.DeferOnlyParamMask != 0 || fs.DeferOnlyHasIndirectCall
 	w.WriteUvarint(packReachUses(fs.ReachUses, hasBodyHash))
 	w.WriteUint8(uint8(fs.RuntimeInit))
 	w.WriteUvarint(bincodec.PackBits(
@@ -381,12 +383,21 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		fs.LocalRecover,
 		len(fs.BoxedTypeRoots) > 0,
 		fs.IsNoRace,
+		fs.LocalMayNilFault,
+		fs.HasDefer,
+		fs.LocalBareRecover,
+		hasDeferOnlyInfo,
+		fs.LocalNilPanicParamMask != 0,
+		len(fs.NonNilDirectCalls) > 0,
 	))
 	if fs.ParamCount > 0 {
 		w.WriteUint8(fs.ParamCount)
 	}
 	if fs.MakeFuncInParamMask != 0 {
 		w.WriteUvarint(fs.MakeFuncInParamMask)
+	}
+	if fs.LocalNilPanicParamMask != 0 {
+		w.WriteUvarint(fs.LocalNilPanicParamMask)
 	}
 
 	w.WriteInternedString(fs.Sym)
@@ -427,6 +438,12 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		w.WriteInternedStrings(fs.WrittenUnexportedGlobals)
 		w.globalFuncCalls(fs.GlobalFuncCalls)
 		w.globalIfaceCalls(fs.GlobalIfaceCalls)
+	}
+	if hasDeferOnlyInfo {
+		w.deferOnlyInfo(fs)
+	}
+	if len(fs.NonNilDirectCalls) > 0 {
+		w.nonNilDirectCalls(fs.NonNilDirectCalls)
 	}
 	w.localEscape(&fs.Escape)
 	w.WriteInternedString(fs.FactoryReturnType)
@@ -626,7 +643,7 @@ func (r *sumReader) localEscape() LocalEscape {
 func (r *sumReader) funcSummary(fs *FuncSummary) {
 	ru, hasBodyHash := r.readReachUses()
 	flags := r.ReadUvarint()
-	if r.Err() == nil && flags & ^uint64(0x1ffffff) != 0 {
+	if r.Err() == nil && flags & ^uint64(0x7fffffff) != 0 {
 		r.Failf("invalid func summary flags 0x%x", flags)
 		return
 	}
@@ -660,6 +677,14 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 	fs.LocalRecover = flags&(1<<22) != 0
 	hasBoxedTypeRoots := flags&(1<<23) != 0
 	fs.IsNoRace = flags&(1<<24) != 0
+	fs.LocalMayNilFault = flags&(1<<25) != 0
+	fs.HasDefer = flags&(1<<26) != 0
+	fs.LocalBareRecover = flags&(1<<27) != 0
+	hasDeferOnlyInfo := flags&(1<<28) != 0
+	if flags&(1<<29) != 0 {
+		fs.LocalNilPanicParamMask = r.ReadUvarint()
+	}
+	hasNonNilCalls := flags&(1<<30) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()
@@ -699,6 +724,12 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 		fs.WrittenUnexportedGlobals = r.ReadInternedStrings()
 		fs.GlobalFuncCalls = r.globalFuncCalls()
 		fs.GlobalIfaceCalls = r.globalIfaceCalls()
+	}
+	if hasDeferOnlyInfo {
+		r.deferOnlyInfo(fs)
+	}
+	if hasNonNilCalls {
+		fs.NonNilDirectCalls = r.nonNilDirectCalls()
 	}
 	fs.Escape = r.localEscape()
 	fs.FactoryReturnType = r.ReadInternedString()

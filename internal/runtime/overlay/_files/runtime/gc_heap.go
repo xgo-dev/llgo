@@ -76,21 +76,22 @@ type gcSpan struct {
 	elemSize  uintptr
 	reqSize   uintptr
 
-	nelems     uint16
-	nalloc     uint16
-	freeCur    uint16
-	bitmapW    uint8
-	kind       uint8
-	class      uint8
-	noscan     uint8
-	inPartial  uint8
-	registered uint8
-	dead       uint8
-	dirty      uint8
-	idleCycles uint8
-	scavenged  uint8
-	active     uint32
-	sweepGen   uint32
+	nelems      uint16
+	nalloc      uint16
+	freeCur     uint16
+	bitmapW     uint8
+	kind        uint8
+	class       uint8
+	noscan      uint8
+	inPartial   uint8
+	registered  uint8
+	dead        uint8
+	dirty       uint8
+	idleCycles  uint8
+	scavenged   uint8
+	active      uint32
+	sweepGen    uint32
+	idleSinceNs int64
 
 	partPrev    *gcSpan
 	partNext    *gcSpan
@@ -115,11 +116,8 @@ type gcSpanRange struct {
 var (
 	gcHeapLock rtMutex
 
-	// Partially-free swept small spans per [class][noscan] (protected by gcHeapLock).
-	gcPartialSpans [gcNumSizeClasses][2]*gcSpan
-	// All active small spans (per parity and bin) and large spans (per parity),
-	// indexed by gcSweepCurIdx(gcSweepGen) for swept and gcSweepOldIdx for unswept.
-	gcSmallAll [2][gcNumBins]*gcSpan
+	// Active large spans per sweepGen parity (protected by gcHeapLock).
+	// Small-span partial and active lists live in per-bin sharded gcCentral.
 	gcLargeAll [2]*gcSpan
 
 	// Empty small-span recycle lists (protected by gcHeapLock).
@@ -161,7 +159,7 @@ func gcIsNativeOS() bool {
 //go:nosplit
 func gcSmallSpanBytes(cls int) uintptr {
 	if gcIsNativeOS() {
-		if cls <= 2 {
+		if cls <= 15 {
 			return gcSmallSpan16K
 		}
 		return gcSmallSpan64K
@@ -471,40 +469,6 @@ func gcUnlinkSpan(head **gcSpan, sp *gcSpan) {
 	sp.allNext = nil
 }
 
-//go:nosplit
-//go:nowritebarrierrec
-func gcPushPartialSpan(sp *gcSpan) {
-	if sp.inPartial != 0 {
-		return
-	}
-	c := sp.class
-	ns := sp.noscan
-	sp.partPrev = nil
-	sp.partNext = gcPartialSpans[c][ns]
-	if gcPartialSpans[c][ns] != nil {
-		gcPartialSpans[c][ns].partPrev = sp
-	}
-	gcPartialSpans[c][ns] = sp
-	sp.inPartial = 1
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func gcPopPartialSpan(cls int, ns uint8) *gcSpan {
-	sp := gcPartialSpans[cls][ns]
-	if sp == nil {
-		return nil
-	}
-	gcPartialSpans[cls][ns] = sp.partNext
-	if sp.partNext != nil {
-		sp.partNext.partPrev = nil
-	}
-	sp.partPrev = nil
-	sp.partNext = nil
-	sp.inPartial = 0
-	return sp
-}
-
 // --- Bounded Idle Large-Span Pool (protected by gcHeapLock or STW) ---
 
 // gcShouldTrimIdleSpans reports whether GC sweep/maintenance should age and
@@ -570,7 +534,7 @@ func gcPopIdleLargeLocked(spanBytes uintptr) *gcSpan {
 func gcReleaseLargeSpan(sp *gcSpan) {
 	rtAtomicStore32(&sp.active, 0)
 	sp.nalloc, sp.allocBits[0], sp.markBits[0], sp.elemType = 0, 0, 0, nil
-	sp.dead, sp.dirty, sp.idleCycles, sp.scavenged = 0, 1, 0, 0
+	sp.dead, sp.dirty, sp.idleCycles, sp.scavenged, sp.idleSinceNs = 0, 1, 0, 0, 0
 	if gcIdleLargeBucket(sp.spanBytes) < 0 {
 		gcQueueDeadSpan(sp)
 		return
@@ -596,7 +560,7 @@ func gcDrainIdleLargeLocked() {
 }
 
 //go:nosplit
-func gcTrimIdleLargeLocked(warmBudget, agedFloor uint64, scavOut *gcSpan, scavCount uint32) (uint64, uint64, *gcSpan, uint32) {
+func gcTrimIdleLargeLocked(warmBudget, agedFloor uint64, scavOut *gcSpan, scavCount uint32, now int64, ageNow bool) (uint64, uint64, *gcSpan, uint32) {
 	mask := gcIdleLargeMask
 	if mask == 0 {
 		gcIdleLargeBytes = 0
@@ -608,7 +572,7 @@ func gcTrimIdleLargeLocked(warmBudget, agedFloor uint64, scavOut *gcSpan, scavCo
 		b := gcTrailingZeros64(mask)
 		mask &^= uint64(1) << uint64(b)
 		var kept uint32
-		kept, warmBudget, agedFloor, scavOut, scavCount = gcTrimIdlePoolLocked(&gcIdleLarge[b], warmBudget, agedFloor, scavOut, scavCount)
+		kept, warmBudget, agedFloor, scavOut, scavCount = gcTrimIdlePoolLocked(&gcIdleLarge[b], warmBudget, agedFloor, scavOut, scavCount, now, ageNow)
 		if kept > 0 {
 			newMask |= uint64(1) << uint64(b)
 			keptBytes += uint64(kept) * (uint64(b+1) << gcIdleLargeBucketShift)
@@ -628,7 +592,7 @@ func gcActivateLargeSpanLocked(sp *gcSpan, reqSize, spanBytes uintptr, ns uint8,
 	sp.spanBytes, sp.elemSize, sp.reqSize = spanBytes, spanBytes, reqSize
 	sp.nelems, sp.nalloc, sp.freeCur, sp.bitmapW = 1, 1, 0, 1
 	sp.kind, sp.class, sp.noscan = gcSpanLarge, 0, ns
-	sp.dead, sp.dirty, sp.idleCycles, sp.scavenged, sp.heapBits, sp.elemType = 0, 0, 0, 0, nil, nil
+	sp.dead, sp.dirty, sp.idleCycles, sp.scavenged, sp.idleSinceNs, sp.heapBits, sp.elemType = 0, 0, 0, 0, 0, nil, nil
 	if ns == 0 {
 		sp.elemType = elemType
 	}

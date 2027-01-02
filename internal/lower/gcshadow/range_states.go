@@ -5,116 +5,39 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-func meetRangeState(a, b rangeState) rangeState {
-	if a == rangeUninit {
-		return b
-	}
-	if b == rangeUninit {
-		return a
-	}
-	if a == b {
-		return a
-	}
-	return rangeUnknown
-}
-
-// initRegionRangePlans computes each region's push-time initial range states,
-// immutable-RTTI flags, and forward per-block entry range states so back-to-back
-// safepoints emit zero redundant ShadowFrame.Ranges stores.
+// initRegionRangePlans colors disjoint StackRanges into physical
+// ShadowFrame.Ranges slots, computes push-time initial states and
+// immutable-RTTI flags, and runs forward per-block entry state dataflow so
+// back-to-back safepoints emit zero redundant ShadowFrame.Ranges stores.
 func initRegionRangePlans(
 	preFn *lir.Func,
+	dt *ssa.DomTree,
 	rpo []ssa.BlockID,
 	reachable []bool,
 	in *Input,
 	sp *shadowPlan,
 	rplan *rangeLivenessPlan,
-) ([][]rangeState, [][]rangeSyncOp) {
+) ([][]physRangeState, [][]rangeSyncOp) {
 	if rplan == nil || sp.maxRangeCount == 0 {
 		return nil, nil
 	}
 	nBlocks := preFn.NumBlocks()
-	inState := make([][]rangeState, nBlocks)
-	outState := make([][]rangeState, nBlocks)
+	inState := make([][]physRangeState, nBlocks)
+	outState := make([][]physRangeState, nBlocks)
+	sp.maxRangeCount = 0
 	for i := range sp.regions {
 		r := &sp.regions[i]
-		nr := len(r.ranges)
-		if nr == 0 {
-			continue
-		}
-		r.rangeInit = make([]rangeState, nr)
-		r.rangeRTTIConst = make([]bool, nr)
-		r.rangeConstRTTI = make([]rangeState, nr)
-		seenDead := make([]bool, nr)
-		seenStrong := make([]bool, nr)
-		seenDemand := make([]bool, nr)
-		for _, bid := range rpo {
-			if sp.regionOf[bid] != r.id {
-				continue
-			}
-			ob := preFn.Block(bid)
-			invokeCtrlID := ssa.NoValue
-			if ob.Kind() == lir.BlockInvoke && ob.NumControls() > 0 {
-				invokeCtrlID = ob.Control(0)
-			}
-			for vi := range ob.NumValues() {
-				vid := ob.ValueID(vi)
-				if !in.RootInput.Safepoints[vid] {
-					continue
-				}
-				if !in.HasDefer && ob.Kind() == lir.BlockUnreachable && vi == ob.NumValues()-1 && vid != invokeCtrlID {
-					var pv lir.Value
-					preFn.FillValue(vid, &pv)
-					if isPrePopTrapCall(&pv) {
-						continue
-					}
-				}
-				for ri, sr := range r.ranges {
-					switch rplan.stateAt(vid, sr) {
-					case rangeDead:
-						seenDead[ri] = true
-					case rangeStrong:
-						seenStrong[ri] = true
-					case rangeDemand:
-						seenDemand[ri] = true
-					}
-				}
-			}
-		}
-		for ri := range nr {
-			switch {
-			case !seenStrong[ri] && !seenDemand[ri]:
-				r.rangeInit[ri] = rangeDead
-				r.rangeRTTIConst[ri] = true
-				r.rangeConstRTTI[ri] = rangeStrong
-			case !seenDead[ri] && !seenDemand[ri]:
-				r.rangeInit[ri] = rangeStrong
-				r.rangeRTTIConst[ri] = true
-				r.rangeConstRTTI[ri] = rangeStrong
-			case !seenDead[ri] && !seenStrong[ri]:
-				r.rangeInit[ri] = rangeDemand
-				r.rangeRTTIConst[ri] = true
-				r.rangeConstRTTI[ri] = rangeDemand
-			case !seenDemand[ri]:
-				r.rangeInit[ri] = rangeDead
-				r.rangeRTTIConst[ri] = true
-				r.rangeConstRTTI[ri] = rangeStrong
-			case !seenStrong[ri]:
-				r.rangeInit[ri] = rangeDead
-				r.rangeRTTIConst[ri] = true
-				r.rangeConstRTTI[ri] = rangeDemand
-			default:
-				r.rangeInit[ri] = rangeDead
-				r.rangeRTTIConst[ri] = false
-				r.rangeConstRTTI[ri] = rangeStrong
-			}
+		colorRegionRanges(preFn, dt, rpo, in, sp, r, rplan)
+		if n := len(r.physRanges); n > sp.maxRangeCount {
+			sp.maxRangeCount = n
 		}
 	}
 
-	const maxRangeStateEntries = 8_000_000 // ~8 MiB max per function
+	const maxRangeStateEntries = 8_000_000
 	var totalRangeEntries int64
 	for i := range sp.regions {
 		r := &sp.regions[i]
-		nr := len(r.ranges)
+		nr := len(r.physRanges)
 		if nr == 0 {
 			continue
 		}
@@ -127,12 +50,12 @@ func initRegionRangePlans(
 	if totalRangeEntries == 0 || totalRangeEntries > maxRangeStateEntries {
 		return nil, nil
 	}
-	inSlab := make([]rangeState, totalRangeEntries)
-	outSlab := make([]rangeState, totalRangeEntries)
+	inSlab := make([]physRangeState, totalRangeEntries)
+	outSlab := make([]physRangeState, totalRangeEntries)
 	off := 0
 	for i := range sp.regions {
 		r := &sp.regions[i]
-		nr := len(r.ranges)
+		nr := len(r.physRanges)
 		if nr == 0 {
 			continue
 		}
@@ -146,7 +69,7 @@ func initRegionRangePlans(
 	}
 
 	var rangeSyncs [][]rangeSyncOp
-	cur := make([]rangeState, sp.maxRangeCount)
+	cur := make([]physRangeState, sp.maxRangeCount)
 	for round := range 2 {
 		for _, bid := range rpo {
 			if len(inState[bid]) > 0 {
@@ -164,15 +87,17 @@ func initRegionRangePlans(
 		}
 		for i := range sp.regions {
 			r := &sp.regions[i]
-			if len(r.ranges) == 0 {
+			if len(r.physRanges) == 0 {
 				continue
 			}
-			copy(inState[r.pushBlock], r.rangeInit)
+			for pi := range r.physRanges {
+				inState[r.pushBlock][pi] = r.physRanges[pi].init
+			}
 			enqueue(r.pushBlock)
 		}
 		if in.HasDefer && in.DeferDrainBlk != 0 && int(in.DeferDrainBlk) < nBlocks && len(inState[in.DeferDrainBlk]) > 0 {
 			for ri := range inState[in.DeferDrainBlk] {
-				inState[in.DeferDrainBlk][ri] = rangeUnknown
+				inState[in.DeferDrainBlk][ri] = physRangeState{state: rangeUnknown, member: -1}
 			}
 			enqueue(in.DeferDrainBlk)
 		}
@@ -185,7 +110,7 @@ func initRegionRangePlans(
 				continue
 			}
 			r := &sp.regions[rid-1]
-			nr := len(r.ranges)
+			nr := len(r.physRanges)
 			if nr == 0 {
 				continue
 			}
@@ -207,8 +132,12 @@ func initRegionRangePlans(
 						continue
 					}
 				}
-				for ri, sr := range r.ranges {
-					cur[ri] = rplan.stateAt(vid, sr)
+				coldTrap := isTerminalColdTrapSafepoint(preFn, ob, vi, vid)
+				for ri := range nr {
+					pr := &r.physRanges[ri]
+					want := wantPhysRangeAt(rplan, vid, pr)
+					eff, _ := resolveColdTrapRangeTransition(cur[ri], want, coldTrap, pr.rttiConst, pr.constRTTI)
+					cur[ri] = eff
 				}
 			}
 			if rangeSyncs != nil && int(bid) < len(rangeSyncs) {
@@ -227,7 +156,7 @@ func initRegionRangePlans(
 				dst := inState[succ]
 				changed := false
 				for ri := range nr {
-					m := meetRangeState(dst[ri], cur[ri])
+					m := meetPhysRangeState(dst[ri], cur[ri])
 					if m != dst[ri] {
 						dst[ri] = m
 						changed = true

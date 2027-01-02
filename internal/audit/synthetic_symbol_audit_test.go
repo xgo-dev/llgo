@@ -20,7 +20,6 @@ import (
 	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/opt/preempt"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
-	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 	"github.com/xgo-dev/llgo/types"
@@ -164,8 +163,43 @@ func extractConstString(src, fileName, funcName, constName string) (string, erro
 	return found, nil
 }
 
+func extractStringEqLiterals(src, fileName, funcName string) (map[string]bool, error) {
+	fset := token.NewFileSet()
+	f, err := parser.ParseFile(fset, fileName, src, 0)
+	if err != nil {
+		return nil, fmt.Errorf("parse %s: %w", fileName, err)
+	}
+	var targetFn *ast.FuncDecl
+	for _, d := range f.Decls {
+		if fn, ok := d.(*ast.FuncDecl); ok && fn.Name.Name == funcName && fn.Body != nil {
+			targetFn = fn
+			break
+		}
+	}
+	if targetFn == nil {
+		return nil, fmt.Errorf("%s missing function %s", fileName, funcName)
+	}
+	out := make(map[string]bool)
+	ast.Inspect(targetFn.Body, func(n ast.Node) bool {
+		be, ok := n.(*ast.BinaryExpr)
+		if !ok || be.Op != token.EQL {
+			return true
+		}
+		for _, side := range []ast.Expr{be.X, be.Y} {
+			if bl, ok := side.(*ast.BasicLit); ok && bl.Kind == token.STRING {
+				if s, uerr := strconv.Unquote(bl.Value); uerr == nil {
+					out[s] = true
+				}
+			}
+		}
+		return true
+	})
+	return out, nil
+}
+
 func checkDeferUnwindPredicateParity(
-	runtimeEH map[string]bool,
+	runtimePCLN map[string]bool,
+	lowerCoroUnw map[string]bool,
 	lowerMayRec map[string]bool,
 	lowerCallAttrs map[string]bool,
 	lowerResumeAttrs map[string]bool,
@@ -178,9 +212,19 @@ func checkDeferUnwindPredicateParity(
 		coro.DeferUnwindSymSuffix + coro.ResumeSymSuffix,
 		deferChainSuffix,
 	}
+	for _, suf := range []string{coro.DeferUnwindSymSuffix, coro.ResumeUnwindSymSuffix, deferChainSuffix} {
+		if !runtimePCLN[suf] {
+			errs = append(errs, fmt.Sprintf("pclntab.go:rtIsDeferUnwindSymName missing suffix %q", suf))
+		}
+	}
+	for _, sub := range []string{coro.DeferUnwindSymSuffix + "$", deferChainSuffix + "$"} {
+		if !runtimePCLN[sub] {
+			errs = append(errs, fmt.Sprintf("pclntab.go:rtIsDeferUnwindSymName missing resume-prefix substring %q", sub))
+		}
+	}
 	for _, suf := range sharedUnwindSuffixes {
-		if !runtimeEH[suf] {
-			errs = append(errs, fmt.Sprintf("fault_unix.go:ehIsCoroDeferUnwindName missing suffix %q", suf))
+		if !lowerCoroUnw[suf] {
+			errs = append(errs, fmt.Sprintf("unwind_attrs.go:isCoroDeferUnwindFunc missing suffix %q", suf))
 		}
 		if !lowerMayRec[suf] {
 			errs = append(errs, fmt.Sprintf("unwind_attrs.go:computePkgMayRecover missing suffix %q", suf))
@@ -189,14 +233,9 @@ func checkDeferUnwindPredicateParity(
 			errs = append(errs, fmt.Sprintf("unwind_attrs.go:applyDeferRecoverCallAttrs missing suffix %q", suf))
 		}
 	}
-	// Intentional asymmetry: runtime DWARF unwinding (fault_unix.go) must also
-	// skip ".$deferChain$resume" frames transparently when .$deferChain is
-	// coroutine-split, whereas unwind_attrs.go covers ".$deferChain$resume"
-	// via OpCallIndirect in computePkgMayRecover and the "$resume" branch in
-	// applyResumeFuncAttrs (so only runtimeEH explicitly checks ".$deferChain$resume").
 	chainResume := deferChainSuffix + coro.ResumeSymSuffix
-	if !runtimeEH[chainResume] {
-		errs = append(errs, fmt.Sprintf("fault_unix.go:ehIsCoroDeferUnwindName missing suffix %q", chainResume))
+	if !lowerCoroUnw[chainResume] {
+		errs = append(errs, fmt.Sprintf("unwind_attrs.go:isCoroDeferUnwindFunc missing suffix %q", chainResume))
 	}
 	for _, suf := range []string{coro.DeferUnwindSymSuffix, coro.ResumeUnwindSymSuffix, coro.ResumeSymSuffix} {
 		if !lowerResumeAttrs[suf] {
@@ -209,7 +248,7 @@ func checkDeferUnwindPredicateParity(
 // TestFormalSyntheticSymbolConsistency verifies zero-drift agreement on
 // synthetic coroutine and defer-unwind symbols ($resume, $deferUnwind,
 // $resumeUnwind, .$deferChain) across goir, preempt, coro, lower/unwind_attrs,
-// and runtime/overlay fault_unix.go, and confirms $mval method-value thunks
+// and runtime/overlay pclntab.go, and confirms $mval method-value thunks
 // lower cleanly from GoIR through LIR.
 func TestFormalSyntheticSymbolConsistency(t *testing.T) {
 	const pkgPath = "main"
@@ -394,22 +433,14 @@ func main() {
 	})
 
 	t.Run("ZeroDrift_AST_Predicate_Parity_Coro_Lower_Runtime", func(t *testing.T) {
-		ps, err := overlay.Resolve("runtime", overlay.Config{
-			Target:  &target.Spec{GOOS: "linux", GOARCH: "amd64"},
-			GoMinor: 27,
-		})
+		pclntabPath := filepath.Join("..", "runtime", "overlay", "_files", "runtime", "pclntab.go")
+		pclntabBytes, err := os.ReadFile(pclntabPath)
 		if err != nil {
-			t.Fatalf("overlay.Resolve: %v", err)
+			t.Fatalf("read %s: %v", pclntabPath, err)
 		}
-		var faultUnixSrc string
-		for _, sf := range ps.Sources {
-			if sf.Name == "fault_unix.go" {
-				faultUnixSrc = string(sf.Src)
-				break
-			}
-		}
-		if faultUnixSrc == "" {
-			t.Fatal("overlay runtime missing fault_unix.go")
+		runtimePCLN, err := extractStringEqLiterals(string(pclntabBytes), "pclntab.go", "rtIsDeferUnwindSymName")
+		if err != nil {
+			t.Fatal(err)
 		}
 
 		unwindAttrsPath := filepath.Join("..", "lower", "unwind_attrs.go")
@@ -419,7 +450,7 @@ func main() {
 		}
 		unwindAttrsSrc := string(unwindBytes)
 
-		runtimeEH, err := extractSuffixLiterals(faultUnixSrc, "fault_unix.go", "ehIsCoroDeferUnwindName", "ehCStrHasSuffix")
+		lowerCoroUnw, err := extractSuffixLiterals(unwindAttrsSrc, "unwind_attrs.go", "isCoroDeferUnwindFunc", "HasSuffix")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -436,33 +467,20 @@ func main() {
 			t.Fatal(err)
 		}
 
-		if errs := checkDeferUnwindPredicateParity(runtimeEH, lowerMayRec, lowerCallAttrs, lowerResumeAttrs); len(errs) > 0 {
+		if errs := checkDeferUnwindPredicateParity(runtimePCLN, lowerCoroUnw, lowerMayRec, lowerCallAttrs, lowerResumeAttrs); len(errs) > 0 {
 			t.Fatalf("cross-layer defer-unwind suffix drift detected:\n%s", strings.Join(errs, "\n"))
 		}
 
-		// Also verify $defer<digits> thunk prefix parity between runtime and lower.
-		rtDeferMarker, err := extractConstString(faultUnixSrc, "fault_unix.go", "ehIsDeferThunkName", "marker")
-		if err != nil {
-			t.Fatal(err)
-		}
-		lowerDeferThunk, err := extractSuffixLiterals(unwindAttrsSrc, "unwind_attrs.go", "isDeferThunkSym", "HasSuffix")
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !lowerDeferThunk[rtDeferMarker] {
-			t.Fatalf("defer thunk suffix mismatch: fault_unix.go=%q, unwind_attrs.go=%v", rtDeferMarker, lowerDeferThunk)
-		}
-
-		// Negative mutant: dropping ".$deferChain$resume" from runtimeEH or
-		// ".$deferChain" from lowerMayRec must be caught immediately.
-		mutRT := make(map[string]bool, len(runtimeEH))
-		for k, v := range runtimeEH {
-			if k != ".$deferChain$resume" {
+		// Negative mutants: dropping ".$deferChain$" from runtime pclntab.go or
+		// ".$deferChain" from unwind_attrs.go must be caught immediately.
+		mutRT := make(map[string]bool, len(runtimePCLN))
+		for k, v := range runtimePCLN {
+			if k != ".$deferChain$" {
 				mutRT[k] = v
 			}
 		}
-		if errs := checkDeferUnwindPredicateParity(mutRT, lowerMayRec, lowerCallAttrs, lowerResumeAttrs); len(errs) == 0 {
-			t.Fatal("parity gate failed to catch missing .$deferChain$resume in ehIsCoroDeferUnwindName")
+		if errs := checkDeferUnwindPredicateParity(mutRT, lowerCoroUnw, lowerMayRec, lowerCallAttrs, lowerResumeAttrs); len(errs) == 0 {
+			t.Fatal("parity gate failed to catch missing .$deferChain$ in pclntab.go:rtIsDeferUnwindSymName")
 		}
 
 		mutLower := make(map[string]bool, len(lowerMayRec))
@@ -471,7 +489,7 @@ func main() {
 				mutLower[k] = v
 			}
 		}
-		if errs := checkDeferUnwindPredicateParity(runtimeEH, mutLower, lowerCallAttrs, lowerResumeAttrs); len(errs) == 0 {
+		if errs := checkDeferUnwindPredicateParity(runtimePCLN, lowerCoroUnw, mutLower, lowerCallAttrs, lowerResumeAttrs); len(errs) == 0 {
 			t.Fatal("parity gate failed to catch missing .$deferChain in computePkgMayRecover")
 		}
 	})

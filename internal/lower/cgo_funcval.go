@@ -306,6 +306,7 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	if elideCCallState {
 		if wrapFrame == ssa.NoValue {
 			cid := wrapFn.AddValue(b0, lir.OpCall, callRetType, int64(cLS.sig.CallConv), cSym, callArgs...)
+			wrapFn.Value(cid).AddFlags(lir.FlagNoUnwind)
 			if cLS.needsCallSig() {
 				wrapFn.SetCallSig(cid, cLS.sig)
 			}
@@ -316,23 +317,16 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		wrapFn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
 		emitPushWrapFrame(tlsVal)
 		cid := wrapFn.AddValue(b0, lir.OpCall, callRetType, int64(cLS.sig.CallConv), cSym, callArgs...)
+		wrapFn.Value(cid).AddFlags(lir.FlagNoUnwind)
 		if cLS.needsCallSig() {
 			wrapFn.SetCallSig(cid, cLS.sig)
 		}
-		bNorm := wrapFn.AddBlock()
-		bUnw := wrapFn.AddBlock()
-		wrapFn.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{cid}, []ssa.BlockID{bNorm, bUnw})
-
-		emitPopWrapFrame(bNorm, tlsVal)
-		emitRet(bNorm, cid)
-
-		ex := wrapFn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
-		emitPopWrapFrame(bUnw, tlsVal)
-		_ = wrapFn.AddValue(bUnw, lir.OpResume, pl.tl.voidT, 0, "", ex)
-		wrapFn.SetBlock(bUnw, lir.BlockUnreachable, nil, nil)
+		emitPopWrapFrame(b0, tlsVal)
+		emitRet(b0, cid)
 		return pl.internFuncVal(wrapSym), nil
 	}
 
+	nativeEH := pl.needsNativeCCallEH()
 	asymTarget := targetSupportsAsymCBarrier(pl.opts.Target)
 	tlsLayout := gc.TLSLayoutForTarget(pl.tl.wordSize, pl.tl.addrSize)
 	tlsVal := wrapFn.AddValue(b0, lir.OpCall, pl.tl.ptrT, 0, "runtime.tlsPtr")
@@ -354,6 +348,25 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		wrapFn.SetCallSig(cid, cLS.sig)
 	}
 
+	if !nativeEH {
+		wrapFn.Value(cid).AddFlags(lir.FlagNoUnwind)
+		bRet := wrapFn.AddBlock()
+		var retVals []ssa.ValueID
+		if len(retPtrs) > 0 {
+			retVals = extractRetVals(bCall, cid)
+		}
+		emitRootWrapResults(bCall, retVals)
+		_, _, _ = emitCCallExit(wrapFn, pl.tl, bCall, bRet, cStatePtr, cSlowPtr, cInCVal, cGoVal, asymOn, true, asymTarget)
+		emitPopWrapFrame(bRet, tlsVal)
+		if len(retPtrs) > 0 {
+			wrapFn.SetBlock(bRet, lir.BlockRet, retVals, nil)
+		} else {
+			emitRet(bRet, cid)
+		}
+		return pl.internFuncVal(wrapSym), nil
+	}
+
+	wrapFn.Value(cid).AddFlags(lir.FlagNativeEH)
 	bNorm := wrapFn.AddBlock()
 	bRet := wrapFn.AddBlock()
 	bUnw := wrapFn.AddBlock()
@@ -373,7 +386,8 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 		emitRet(bRet, cid)
 	}
 
-	ex := wrapFn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
+	rawEx := wrapFn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
+	wrapFn.Value(rawEx).AddFlags(lir.FlagNativeEH)
 	if asymTarget {
 		exitUnw := wrapFn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.exitsyscall")
 		wrapFn.Value(exitUnw).AddFlags(lir.FlagNoUnwind)
@@ -392,6 +406,8 @@ func (pl *pkgLowerer) internNativeGoFuncVal(callee goir.Func) (string, error) {
 	suspPtr := wrapFn.AddValue(bResume, lir.OpFieldPtr, pl.tl.ptrT, tlsLayout.SuspFrameOffset, "tls.suspFrame", tlsVal)
 	nullPtr := wrapFn.AddValue(bResume, lir.OpConstNull, pl.tl.ptrT, 0, "")
 	_ = wrapFn.AddValue(bResume, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", suspPtr, nullPtr)
+	ex := wrapFn.AddValue(bResume, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehBridgeCatchNative", rawEx)
+	wrapFn.Value(ex).AddFlags(lir.FlagNoUnwind)
 	emitPopWrapFrame(bResume, tlsVal)
 	_ = wrapFn.AddValue(bResume, lir.OpResume, pl.tl.voidT, 0, "", ex)
 	wrapFn.SetBlock(bResume, lir.BlockUnreachable, nil, nil)

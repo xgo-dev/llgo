@@ -17,11 +17,14 @@ import "unsafe"
 const (
 	gcNumBins = gcNumSizeClasses * 2
 
-	gcLocalFlushThreshold   uint64  = 65536 // Batch cross-M atomic counter flush at 64 KiB
+	gcLocalFlushThreshold   uint64  = 65536 // Amortize cross-M atomic counter flush at 64 KiB
 	gcTLABSmallBytes        uintptr = 8192  // 8 KiB TLAB refill for < 128 B classes
-	gcTLABMedBytes          uintptr = 65536 // 64 KiB TLAB refill for 128..4096 B classes (matches gcSmallSpan64K)
+	gcTLABMedBytes          uintptr = 16384 // 16 KiB TLAB refill for 128..4096 B classes (matches gcSmallSpan16K)
+	gcTLABMarkMaxBytes      uintptr = 4096  // Cap concurrent-mark TLAB refill to gcAssistMinWork (4 KiB)
+	gcTLABMarkLimitedBytes  uintptr = 1024  // Tighter concurrent-mark TLAB cap under active GOMEMLIMIT
 	gcTLABFreestandingBytes uintptr = 2048  // Compact 2 KiB TLAB refill on freestanding heaps
 	gcTLABMaxSlots          uint16  = 512   // Cap slots per refill so STW safepoints stay <1us
+	gcTLABMarkMaxSlots      uint16  = 64    // Single bitmap-word cap during concurrent marking
 )
 
 //go:nosplit
@@ -42,37 +45,6 @@ func gcStoreLocalU64(p *uint64, v uint64) {
 		return
 	}
 	*p = v
-}
-
-//go:nosplit
-func gcUpdateBitRange(bits *[gcBitmapWords]uint64, start, count uint16, set bool) {
-	for s, rem := start, count; rem > 0; {
-		w := s >> 6
-		lo := s & 63
-		take := min(rem, 64-lo)
-		mask := ^uint64(0)
-		if take < 64 {
-			mask = ((uint64(1) << uint64(take)) - 1) << uint64(lo)
-		}
-		old := rtAtomicLoadRelaxed64(&bits[w])
-		if set {
-			rtAtomicStore64(&bits[w], old|mask)
-		} else {
-			rtAtomicStore64(&bits[w], old&^mask)
-		}
-		s += take
-		rem -= take
-	}
-}
-
-//go:nosplit
-func gcSetBitRange(bits *[gcBitmapWords]uint64, start, count uint16) {
-	gcUpdateBitRange(bits, start, count, true)
-}
-
-//go:nosplit
-func gcClearBitRange(bits *[gcBitmapWords]uint64, start, count uint16) {
-	gcUpdateBitRange(bits, start, count, false)
 }
 
 //go:nosplit
@@ -199,45 +171,43 @@ func gcSpanFindFreeRun(sp *gcSpan, maxRun uint16) (uint16, uint16, bool) {
 }
 
 // gcAcquireSmallSpan obtains a small span with free slots for (cls, ns).
-// All OS page allocations (osAllocPages), span-index frees (osFreePages),
-// on-demand span sweeps, and zeroing execute strictly OUTSIDE gcHeapLock.
+// Per-bin partial pops and same-bin assist sweeps use only gcCentral[bin].lock;
+// all OS page allocations, span-index frees, sweeps, and zeroing execute
+// strictly OUTSIDE gcHeapLock.
 //
 //go:noinline
 //go:nosplit
 //go:nowritebarrierrec
 func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
-	spanBytes := gcSmallSpanBytes(cls)
-	binBit := uint64(1) << uint((cls<<1)|int(ns))
-	gcHeapLock.lock()
-	if sp := gcPopPartialSpan(cls, ns); sp != nil {
-		gcHeapLock.unlock()
+	bin := (cls << 1) | int(ns)
+	if sp := gcCentralPopPartial(bin); sp != nil {
 		return sp
 	}
+	binBit := uint64(1) << uint(bin)
 	if (rtAtomicLoadRelaxed64(&gcUnsweptSmallMask) & binBit) != 0 {
-		gcHeapLock.unlock()
 		if sp := gcAssistSweepForSmallBin(cls, ns); sp != nil {
 			return sp
 		}
-		gcHeapLock.lock()
-		if sp := gcPopPartialSpan(cls, ns); sp != nil {
-			gcHeapLock.unlock()
+		if sp := gcCentralPopPartial(bin); sp != nil {
 			return sp
 		}
 	}
+	spanBytes := gcSmallSpanBytes(cls)
+	gcHeapLock.lock()
 	sp := gcPopIdleSmallLocked(spanBytes)
 	for tries := 0; sp == nil && tries < 4 && gcHasPendingSweepWork(); tries++ {
 		gcHeapLock.unlock()
 		gcAssistSweepOtherSpans(4)
-		gcHeapLock.lock()
-		if psp := gcPopPartialSpan(cls, ns); psp != nil {
-			gcHeapLock.unlock()
+		if psp := gcCentralPopPartial(bin); psp != nil {
 			return psp
 		}
+		gcHeapLock.lock()
 		sp = gcPopIdleSmallLocked(spanBytes)
 	}
 	if sp != nil {
-		gcInitSmallSpanLocked(sp, cls, ns, 1)
+		sg := gcInitSmallSpanLocked(sp, cls, ns, 1)
 		gcHeapLock.unlock()
+		gcCentralLinkSpan(bin, gcSweepCurIdx(sg), sp)
 		if ns == 0 {
 			gcFillHeapBitsAllOnes(sp)
 		}
@@ -257,7 +227,7 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 	sp.limit = sp.start + spanBytes
 	sp.spanBytes = spanBytes
 	sp.registered = 0
-	gcInitSmallSpanLocked(sp, cls, ns, dirty)
+	sg := gcInitSmallSpanLocked(sp, cls, ns, dirty)
 	if inMark {
 		gcRegisterNewSpanDuringMarkLocked(sp)
 	} else {
@@ -265,6 +235,7 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 	}
 	gcOSHeapBytes += uint64(spanBytes)
 	gcHeapLock.unlock()
+	gcCentralLinkSpan(bin, gcSweepCurIdx(sg), sp)
 
 	if excessPtr != nil {
 		osFreePages(excessPtr, excessBytes)
@@ -333,7 +304,19 @@ func gcRefillTLABFromSpan(mp *mState, sp *gcSpan, bin int, maxRun uint16, needZe
 	elemSize := sp.elemSize
 	inMark := rtAtomicLoad32(&gcPhase) == gcPhaseMark
 	if inMark {
-		maxRun = 1
+		markCap := gcTLABMarkMaxBytes
+		if rtAtomicLoadRelaxed32(&gcMemoryLimited) != 0 {
+			markCap = gcTLABMarkLimitedBytes
+		}
+		markRun := uint16(markCap / elemSize)
+		if markRun == 0 {
+			markRun = 1
+		} else if markRun > gcTLABMarkMaxSlots {
+			markRun = gcTLABMarkMaxSlots
+		}
+		if maxRun > markRun {
+			maxRun = markRun
+		}
 	}
 
 	// Path A: fresh or recycled bump-pointer span.
@@ -364,10 +347,13 @@ func gcRefillTLABFromSpan(mp *mState, sp *gcSpan, bin int, maxRun uint16, needZe
 			sp.dirty = 0
 		}
 		if inMark {
-			if gcTryMarkBit(sp, startSlot) {
-				rtAtomicXadd64(&gcCycleMarkedBytes, int64(elemSize))
+			if markedSlots := gcSetBitRangeAtomic(&sp.markBits, startSlot, run); markedSlots > 0 {
+				rtAtomicXadd64(&gcCycleMarkedBytes, int64(uintptr(markedSlots)*elemSize))
 			}
-			gcSetSingleBitAtomic(&sp.allocBits, startSlot)
+			gcSetBitRangeAtomic(&sp.allocBits, startSlot, run)
+			if run > 1 {
+				gcAddAssistDebt(mp, runBytes-elemSize)
+			}
 		} else {
 			gcSetBitRange(&sp.allocBits, startSlot, run)
 		}
@@ -389,10 +375,13 @@ func gcRefillTLABFromSpan(mp *mState, sp *gcSpan, bin int, maxRun uint16, needZe
 		dirty = false
 	}
 	if inMark {
-		if gcTryMarkBit(sp, slot0) {
-			rtAtomicXadd64(&gcCycleMarkedBytes, int64(elemSize))
+		if markedSlots := gcSetBitRangeAtomic(&sp.markBits, slot0, run); markedSlots > 0 {
+			rtAtomicXadd64(&gcCycleMarkedBytes, int64(uintptr(markedSlots)*elemSize))
 		}
-		gcSetSingleBitAtomic(&sp.allocBits, slot0)
+		gcSetBitRangeAtomic(&sp.allocBits, slot0, run)
+		if run > 1 {
+			gcAddAssistDebt(mp, runBytes-elemSize)
+		}
 	} else {
 		gcSetBitRange(&sp.allocBits, slot0, run)
 	}
@@ -616,7 +605,16 @@ func gcAllocObjectSlow(mp *mState, size uintptr, noscan bool, mode uintptr) unsa
 		}
 		return p
 	}
-	return gcAllocLargeWithTrigger(mp, size, noscan, mode|(uintptr(extraSkip)<<2), nil)
+	p, spanBytes, dirty := gcAllocLargeCore(mp, size, noscan, mode, nil)
+	if rate := gcMProfRate(); rate > 0 {
+		if profSize := gcMProfSize(size, spanBytes, noscan); gcMProfCharge(mp, profSize, rate, false) {
+			gcMProfSample(mp, p, profSize, rate, extraSkip)
+		}
+	}
+	if mode == 2 && dirty {
+		return unsafe.Pointer(uintptr(p) | 1)
+	}
+	return p
 }
 
 // gcAllocObject is the lock-free per-M TLAB fast path for small (<= 512 B)
@@ -678,7 +676,19 @@ func gcFlushTLABBin(mp *mState, bin int, directGlobal bool) {
 	}
 	unused := endSlot - curSlot
 	gcClearBitRange(&sp.allocBits, curSlot, unused)
-	gcClearBitRange(&sp.markBits, curSlot, unused)
+	if clearedMarks := gcClearBitRangeAtomic(&sp.markBits, curSlot, unused); clearedMarks > 0 {
+		sub := uint64(clearedMarks) * uint64(elemSize)
+		for {
+			old := rtAtomicLoad64(&gcCycleMarkedBytes)
+			var next uint64
+			if old > sub {
+				next = old - sub
+			}
+			if rtAtomicCas64(&gcCycleMarkedBytes, old, next) {
+				break
+			}
+		}
+	}
 	if sp.nalloc >= unused {
 		sp.nalloc -= unused
 	} else {

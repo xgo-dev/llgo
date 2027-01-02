@@ -1,4 +1,4 @@
-//go:build llgo && freestanding && !darwin && !linux && !windows
+//go:build llgo && freestanding && !wasm && !darwin && !linux && !windows
 
 package runtime
 

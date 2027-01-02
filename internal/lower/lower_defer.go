@@ -342,7 +342,7 @@ func (fl *funcLowerer) finalizeDeferUnwindDrain() error {
 	if isDeferUnw || isDeferChain {
 		// A nested panic/Goexit caught by F$deferUnwind or pkg.$deferChain's
 		// landingpad supersedes F's outer panic (or carries Goexit) iff F is
-		// its direct host (verified by ehDirectHostMatchesOwnerFP).
+		// its direct host (verified by m.ehCallDepth).
 		chainBit := int64(0)
 		if isDeferChain {
 			chainBit = 1

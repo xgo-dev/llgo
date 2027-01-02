@@ -9,7 +9,6 @@ import "unsafe"
 
 const (
 	ehMaxTraceFrames = 128
-	ehMaxPanicChain  = 64
 )
 
 type ehPanicTrace struct {
@@ -51,28 +50,52 @@ func ehTrimAfterMainEntry(pcs *[ehMaxTraceFrames]uintptr, n int) int {
 	return n
 }
 
-// ehInitPanicChainAndTrace links nested/repanicked exceptions on the active
-// defer landingpad stack and captures (or splices onto the prior panic's
-// origin trace) the panic-origin stack trace before unwinding destroys frames.
+// ehLoadTraceInto copies an exception's captured trace (either overflowTrace or
+// fast inline tracePCs) into dstPCs/dstEntries and returns the frame count.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func ehLoadTraceInto(ex *llgoException, dstPCs, dstEntries *[ehMaxTraceFrames]uintptr) int {
+	if ex == nil {
+		return 0
+	}
+	if ex.overflowTrace != nil {
+		tr := (*ehPanicTrace)(ex.overflowTrace)
+		n := int(tr.n)
+		if n > ehMaxTraceFrames {
+			n = ehMaxTraceFrames
+		}
+		for i := 0; i < n; i++ {
+			dstPCs[i] = tr.pcs[i]
+			dstEntries[i] = tr.entries[i]
+		}
+		return n
+	}
+	pcs, ents := ehExceptionTracePCs(unsafe.Pointer(ex))
+	n := len(pcs)
+	if n > ehMaxTraceFrames {
+		n = ehMaxTraceFrames
+	}
+	for i := 0; i < n; i++ {
+		dstPCs[i] = pcs[i]
+		if i < len(ents) {
+			dstEntries[i] = ents[i]
+		} else {
+			dstEntries[i] = 0
+		}
+	}
+	return n
+}
+
+// ehInitPanicChainAndTrace captures (or splices onto the prior panic's origin
+// trace) the full panic-origin stack trace into ex.overflowTrace. Only invoked
+// on nested panics, deep stacks (>32 frames), active ehWrap marks, or faults.
 //
 //go:noinline
 //go:nosplit
-func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
-	if ex == nil || ex.isGoexit != 0 || ex.trace != nil {
+func ehInitPanicChainAndTrace(ex *llgoException) {
+	if ex == nil || ex.flags&(ehFlagGoexit|ehFlagHasTrace) != 0 {
 		return
-	}
-	var prevEx *llgoUnwindException
-	if mp := gTLS.m; mp != nil && mp.ehSlot != nil {
-		slot := (*llgoEHSlot)(mp.ehSlot)
-		if slot.ex != nil && slot.ex != ex && slot.ex.isGoexit == 0 {
-			prevEx = slot.ex
-			ex.prevPanic = prevEx
-			if prevEx.recovered != 0 &&
-				prevEx.panicVal.typ == ex.panicVal.typ &&
-				prevEx.panicVal.data == ex.panicVal.data {
-				prevEx.repanicked = 1
-			}
-		}
 	}
 	if !ehBacktraceSupported() {
 		return
@@ -89,30 +112,50 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 	if ehWrapMaxFP(mp) != 0 {
 		fpPtr = &curFPs[0]
 	}
-	// Skip ehBacktraceWithFP (0) and ehInitPanicChainAndTrace (1).
-	curN := ehBacktraceWithFP(2, &curPCs[0], &curEntries[0], fpPtr, ehMaxTraceFrames, ehMaxTraceFrames)
-	if curN > ehMaxTraceFrames {
-		curN = ehMaxTraceFrames
+	leafPC := ehFaultLeafPC(unsafe.Pointer(ex))
+	offset := 0
+	if leafPC != 0 {
+		curPCs[0] = leafPC
+		curEntries[0] = 0
+		offset = 1
+	}
+	var capFPPtr *uintptr
+	if fpPtr != nil {
+		capFPPtr = &curFPs[offset]
+	}
+	capMax := ehMaxTraceFrames - offset
+	var curN int
+	if ex.flags&(ehFlagFault|ehFlagFaultTrace) != 0 {
+		curN = ehBacktraceUnwindWithFP(2, &curPCs[offset], &curEntries[offset], capFPPtr, capMax, capMax)
+	} else {
+		curN = ehBacktraceWithFP(2, &curPCs[offset], &curEntries[offset], capFPPtr, capMax, capMax)
+	}
+	if curN > capMax {
+		curN = capMax
 	}
 	if fpPtr != nil && curN > 0 {
-		curN = ehFilterSingleBodyPCs(mp, &curPCs[0], &curEntries[0], fpPtr, curN)
+		curN = ehFilterSingleBodyPCs(mp, &curPCs[offset], &curEntries[offset], capFPPtr, curN)
 	}
-	if prevEx == nil || prevEx.trace == nil || prevEx.trace.n <= 0 {
+	curN += offset
+	prevEx := ex.prevPanic
+	var prevPCs [ehMaxTraceFrames]uintptr
+	var prevEntries [ehMaxTraceFrames]uintptr
+	panN := 0
+	if prevEx != nil {
+		panN = ehLoadTraceInto(prevEx, &prevPCs, &prevEntries)
+	}
+	if panN <= 0 {
 		for i := 0; i < curN; i++ {
 			tr.pcs[i] = curPCs[i]
 			tr.entries[i] = curEntries[i]
 		}
 		tr.n = int32(curN)
-		ex.trace = tr
+		ex.overflowTrace = unsafe.Pointer(tr)
+		ex.flags |= ehFlagHasTrace
 		return
 	}
 
-	prevTr := prevEx.trace
-	panN := int(prevTr.n)
-	if panN > ehMaxTraceFrames {
-		panN = ehMaxTraceFrames
-	}
-	panN = ehTrimAfterMainEntry(&prevTr.pcs, panN)
+	panN = ehTrimAfterMainEntry(&prevPCs, panN)
 	curN = ehTrimAfterMainEntry(&curPCs, curN)
 	if panN == 0 {
 		for i := 0; i < curN; i++ {
@@ -120,20 +163,21 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 			tr.entries[i] = curEntries[i]
 		}
 		tr.n = int32(curN)
-		ex.trace = tr
+		ex.overflowTrace = unsafe.Pointer(tr)
+		ex.flags |= ehFlagHasTrace
 		return
 	}
 
 	ci := curN - 1
 	pi := panN - 1
-	for ci >= 0 && pi >= 0 && curPCs[ci] == prevTr.pcs[pi] {
+	for ci >= 0 && pi >= 0 && curPCs[ci] == prevPCs[pi] {
 		ci--
 		pi--
 	}
 	prefixEnd := -1
 	if ci >= 0 && pi >= 0 {
 		ce := ehFuncEntryForPC(curPCs[ci], curEntries[ci])
-		pe := ehFuncEntryForPC(prevTr.pcs[pi], prevTr.entries[pi])
+		pe := ehFuncEntryForPC(prevPCs[pi], prevEntries[pi])
 		if ce != 0 && ce == pe {
 			prefixEnd = ci
 		}
@@ -145,7 +189,7 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 				continue
 			}
 			for j := panN - 1; j >= 0; j-- {
-				if ehFuncEntryForPC(prevTr.pcs[j], prevTr.entries[j]) == ce {
+				if ehFuncEntryForPC(prevPCs[j], prevEntries[j]) == ce {
 					prefixEnd = i
 					break
 				}
@@ -153,8 +197,6 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 		}
 	}
 	if prefixEnd < 0 {
-		// Coroutine-resumed ancestor defer repanic: keep the defer frames above
-		// the shared scheduler bottom and splice the original panic trace below.
 		if ci >= 0 && ci < curN-1 {
 			prefixEnd = ci
 		} else {
@@ -180,12 +222,13 @@ func ehInitPanicChainAndTrace(ex *llgoUnwindException) {
 		outN++
 	}
 	for i := 0; i < panN && outN < ehMaxTraceFrames; i++ {
-		tr.pcs[outN] = prevTr.pcs[i]
-		tr.entries[outN] = prevTr.entries[i]
+		tr.pcs[outN] = prevPCs[i]
+		tr.entries[outN] = prevEntries[i]
 		outN++
 	}
 	tr.n = int32(outN)
-	ex.trace = tr
+	ex.overflowTrace = unsafe.Pointer(tr)
+	ex.flags |= ehFlagHasTrace
 }
 
 //go:nosplit
@@ -236,13 +279,20 @@ func ehBufEquals(buf *[ehStrBufCap]byte, n int, lit string) bool {
 
 const (
 	ehSkipFrameNames = "runtime.ehBacktrace\x00" +
+		"runtime.ehBacktraceWithFP\x00" +
+		"runtime.ehBacktraceUnwindWithFP\x00" +
+		"runtime.ehWalkFPBacktrace\x00" +
 		"runtime.ehBacktraceCallback\x00" +
-		"runtime.ehLinkInFlight\x00" +
+		"runtime.ehCaptureInlineTrace\x00" +
 		"runtime.ehInitPanicChainAndTrace\x00" +
 		"runtime.ehPrintUncaughtAndExit\x00" +
 		"runtime.ehPrintTrace\x00" +
 		"runtime.ehRaisePanicVal\x00" +
 		"runtime.ehRaiseFaultVal\x00" +
+		"runtime.ehCheckUncaught\x00" +
+		"runtime.ehBridgeRaiseNative\x00" +
+		"runtime.ehBridgeResumeFault\x00" +
+		"runtime.ehResumeFaultOrSetUnwind\x00" +
 		"runtime.panicDeferResume\x00" +
 		"runtime.ehDrivePanicDeferChild\x00" +
 		"runtime.goexitDeferResume\x00" +
@@ -253,8 +303,10 @@ const (
 		"runtime.rtRuntimeErrorPanic\x00" +
 		"runtime.rtRangeFuncPanic\x00" +
 		"runtime.checkNil\x00" +
+		"runtime.panicNil\x00" +
 		"runtime.checkBounds\x00" +
 		"runtime.checkSliceBounds\x00" +
+		"runtime.panicBoundsCode\x00" +
 		"runtime.panicdivide\x00" +
 		"runtime.panicoverflow\x00" +
 		"runtime.panicshift\x00" +
@@ -364,16 +416,25 @@ func ehPrintOneFrame(nameBuf *[ehStrBufCap]byte, nameLen int, fileBuf *[ehStrBuf
 //go:noinline
 //go:nosplit
 //go:nowritebarrierrec
-func ehPrintTrace(tr *ehPanicTrace) {
-	var fallback ehPanicTrace
+func ehPrintTrace(ex *llgoException) {
+	var local ehPanicTrace
+	var tr *ehPanicTrace
+	if ex != nil && ex.overflowTrace != nil {
+		tr = (*ehPanicTrace)(ex.overflowTrace)
+	} else if ex != nil {
+		if n := ehLoadTraceInto(ex, &local.pcs, &local.entries); n > 0 {
+			local.n = int32(n)
+			tr = &local
+		}
+	}
 	if tr == nil || tr.n <= 0 {
 		if ehBacktraceSupported() {
-			n := ehBacktrace(2, &fallback.pcs[0], &fallback.entries[0], ehMaxTraceFrames, ehMaxTraceFrames)
+			n := ehBacktrace(2, &local.pcs[0], &local.entries[0], ehMaxTraceFrames, ehMaxTraceFrames)
 			if n > ehMaxTraceFrames {
 				n = ehMaxTraceFrames
 			}
-			fallback.n = int32(n)
-			tr = &fallback
+			local.n = int32(n)
+			tr = &local
 		} else {
 			return
 		}
@@ -495,7 +556,7 @@ func ehPrintTrace(tr *ehPanicTrace) {
 //go:noinline
 //go:nosplit
 //go:nowritebarrierrec
-func ehPrintUncaughtAndExit(ex *llgoUnwindException) {
+func ehPrintUncaughtAndExit(ex *llgoException) {
 	curM := unsafe.Pointer(gTLS.m)
 	if curM == nil {
 		curM = unsafe.Pointer(&gMainM)
@@ -522,7 +583,7 @@ func ehPrintUncaughtAndExit(ex *llgoUnwindException) {
 		osExit(2)
 	}
 
-	var chain [ehMaxPanicChain]*llgoUnwindException
+	var chain [ehMaxPanicChain]*llgoException
 	n := 0
 	for cur := ex; cur != nil && n < ehMaxPanicChain; cur = cur.prevPanic {
 		chain[n] = cur
@@ -530,28 +591,28 @@ func ehPrintUncaughtAndExit(ex *llgoUnwindException) {
 	}
 	for i := n - 1; i >= 0; i-- {
 		cur := chain[i]
-		if cur.isGoexit != 0 {
+		if cur.flags&ehFlagGoexit != 0 {
 			continue
 		}
 		if i < n-1 {
 			prev := chain[i+1]
-			if prev.repanicked != 0 {
+			if prev.flags&ehFlagRepanicked != 0 {
 				continue
 			}
-			if prev.isGoexit == 0 {
+			if prev.flags&ehFlagGoexit == 0 {
 				ehWriteStr("\t")
 			}
 		}
 		ehWriteStr("panic: ")
 		ehPrintPanicVal(cur.panicVal)
-		if cur.recovered != 0 && cur.repanicked != 0 {
+		if cur.flags&(ehFlagRecovered|ehFlagRepanicked) == (ehFlagRecovered | ehFlagRepanicked) {
 			ehWriteStr(" [recovered, repanicked]")
-		} else if cur.recovered != 0 {
+		} else if cur.flags&ehFlagRecovered != 0 {
 			ehWriteStr(" [recovered]")
 		}
 		ehWriteStr("\n")
 	}
 
-	ehPrintTrace(ex.trace)
+	ehPrintTrace(ex)
 	osExit(2)
 }

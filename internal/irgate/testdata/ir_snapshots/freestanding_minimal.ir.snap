@@ -29,7 +29,7 @@ define void @"main.main"(ptr swiftself nonnull dereferenceable(64) %arg0) {
 bb0:
   %v0 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.0", 0
   %v1 = insertvalue { ptr, i64 } %v0, i64 6, 1
-  call void @"runtime.writeStdout"({ ptr, i64 } %v1, ptr swiftself nonnull dereferenceable(64) %arg0)
+  notail call void @"runtime.writeStdout"({ ptr, i64 } %v1, ptr swiftself nonnull dereferenceable(64) %arg0)
   ret void
 }
 

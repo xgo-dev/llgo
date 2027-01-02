@@ -101,7 +101,7 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 	ft := newFactsTable(fn)
 	pv := maybeNewProveVerifier(fn, dt, rpo, loops, ivFacts)
 	slc := newSliceLoadScope(fn, dt, loops, irred)
-	pls := newPureLoadScope(fn, !slc.enabled)
+	pls := newPureLoadScope(fn, !slc.enabled, dt, loops, irred)
 	if pls.enabled {
 		ft.resolve = pls.resolve
 	}
@@ -115,7 +115,9 @@ func proveFunc(pkg *goir.Package, fn goir.Func, externWeakGlobals, nonNilRetFunc
 				if !slc.safeLoop[bid] {
 					slc.clear()
 				}
-				pls.clear()
+				if !pls.safeLoop[bid] {
+					pls.clear()
+				}
 			} else {
 				singlePred := hasSingleReachablePred(fn, dt, bid, dt.IDom(bid))
 				if !singlePred && !mergePreservesSliceHeaders(fn, dt, bid) {

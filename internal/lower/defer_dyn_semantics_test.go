@@ -218,7 +218,7 @@ func RangeFuncDeferAndPanic(fn func()) (out int) {
 		}
 	}
 	rfFn := findLIRFunc(t, cgu, "example.com/ddefer.RangeFuncDeferAndPanic")
-	if !funcCallsSym(rfFn, "runtime.checkNil") {
+	if !funcCallsSym(rfFn, "runtime.panicNil") {
 		t.Fatalf("expected inlined $deferChain drain in %s to check nil fnVal", rfFn.Spec.Sym)
 	}
 }

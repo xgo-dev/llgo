@@ -117,7 +117,7 @@ func (d *Driver) lowerPackageToCGU(
 			return nil, loweringTime{}, rtErr
 		}
 	}
-	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, prep.pkgOverrides[pkgPath])
+	lowerOpts := makeLowerOptions(prep.spec, abiGoVersion, gcProf, effDbg, cfg.PCLNMode, backendOpts.EmitBitcode, prep.pkgOverrides[pkgPath])
 	lowerOpts.SaturatingFloatToInt = pkgGC.SaturatingFloatToInt
 	lowerOpts.DisableInline = pkgGC.DisableInline
 	lowerOpts.DisableOpt = pkgGC.DisableOpt

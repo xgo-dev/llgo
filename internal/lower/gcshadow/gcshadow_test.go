@@ -720,25 +720,26 @@ func TestAttachRuntimeInlineHooksConsolidated(t *testing.T) {
 	if err := gcshadow.AttachRuntimeInlineHooks(cgu, 0); err != nil {
 		t.Fatalf("AttachRuntimeInlineHooks: %v", err)
 	}
-	for _, sym := range []string{"runtime.tlsPtr", "runtime.getClosureCtx", "runtime.setClosureCtx", "runtime.gcPush", "runtime.gcPushN", "runtime.gcPop", "runtime.coroSuspend", "__llgo.inline.gcWriteBarrier", "__llgo.inline.gcWriteBarrierRange"} {
+	for _, sym := range []string{"runtime.tlsPtr", "runtime.getClosureCtx", "runtime.setClosureCtx", "runtime.gcPush", "runtime.gcPushN", "runtime.gcPop", "runtime.coroSuspend", "__llgo.inline.gcWriteBarrierCond", "__llgo.inline.gcWriteBarrierRangeCond"} {
 		if hf := cgu.Func(sym); hf == nil || hf.NumBlocks() == 0 {
 			t.Fatalf("missing attached inline hook %q", sym)
 		}
 	}
 	for i, id := range wbs {
-		if fn.Value(id).AuxSym != "__llgo.inline.gcWriteBarrier" {
-			t.Fatalf("wb[%d] = %q, want inline wrapper", i, fn.Value(id).AuxSym)
+		if fn.Value(id).AuxSym != "__llgo.inline.gcWriteBarrierCond" {
+			t.Fatalf("wb[%d] = %q, want coalesced inline wrapper", i, fn.Value(id).AuxSym)
 		}
 	}
-	if fn.Value(wbRange).AuxSym != "__llgo.inline.gcWriteBarrierRange" || initFn.Value(initWB).AuxSym != "runtime.gcWriteBarrier" {
+	if fn.Value(wbRange).AuxSym != "__llgo.inline.gcWriteBarrierRangeCond" || initFn.Value(initWB).AuxSym != "runtime.gcWriteBarrier" {
 		t.Fatalf("unexpected WB rewrite: range=%q init=%q", fn.Value(wbRange).AuxSym, initFn.Value(initWB).AuxSym)
 	}
-	wbFn := cgu.Func("__llgo.inline.gcWriteBarrier")
 	sawPlain, sawAtomic, sawExpect := false, false, false
-	for vi := range wbFn.Block(0).NumValues() {
-		v := wbFn.Block(0).Value(vi)
-		sawPlain = sawPlain || v.Op == lir.OpLoad
-		sawAtomic = sawAtomic || v.Op == lir.OpAtomicLoad
+	for vi := range fn.Block(0).NumValues() {
+		op := fn.Block(0).Value(vi).Op
+		sawPlain, sawAtomic = sawPlain || op == lir.OpLoad, sawAtomic || op == lir.OpAtomicLoad
+	}
+	for vi := range cgu.Func("__llgo.inline.gcWriteBarrierCond").Block(0).NumValues() {
+		v := cgu.Func("__llgo.inline.gcWriteBarrierCond").Block(0).Value(vi)
 		sawExpect = sawExpect || (v.Op == lir.OpLLVMIntrinsic && v.AuxSym == "llvm.expect.i1")
 	}
 	if !sawPlain || sawAtomic || !sawExpect {

@@ -80,14 +80,26 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 			inits = append(inits, fieldInit{path: path, tid: fTID, val: val, pos: elt.Pos()})
 		}
 		var ptr int
+		skipZero := false
 		if heapAlloc {
 			ptr = fl.emitHeapAlloc(litTID, x.Pos())
 		} else {
 			ptr = fl.emitAllocInCurBlock(litTID, litGoT).ptrVal
-			fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, x.Pos(), ptr)
+			allNonZero := true
+			for _, fi := range inits {
+				if fl.isLiteralZeroVal(fi.val) {
+					allNonZero = false
+					break
+				}
+			}
+			if allNonZero && isFullZeroPadStructPaths(fl.b.pkg.Type(litTID), len(inits), func(i int) []int { return inits[i].path }) {
+				skipZero = true
+			} else {
+				fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, x.Pos(), ptr)
+			}
 		}
 		for _, fi := range inits {
-			if fl.isLiteralZeroVal(fi.val) {
+			if !skipZero && fl.isLiteralZeroVal(fi.val) {
 				continue
 			}
 			curPtr := ptr
@@ -215,6 +227,9 @@ func (fl *funcLowerer) lowerCompositeLitOfType(x *ast.CompositeLit, litGoT gotyp
 		keyGoT := fl.substType(u.Key())
 		valGoT := fl.substType(u.Elem())
 		if v, ok := fl.tryLowerStaticMapLit(x, litGoT, keyGoT, valGoT, litTID, heapAlloc); ok {
+			return v
+		}
+		if v, ok := fl.tryLowerTemplatedMapLit(x, litGoT, keyGoT, valGoT, litTID, heapAlloc); ok {
 			return v
 		}
 		hintV := fl.emitConstInt(intTID, int64(len(x.Elts)))

@@ -410,6 +410,7 @@ func (fl *funcLowerer) planBlockFreshAllocWBs(bid ssa.BlockID, gb goir.Block) {
 			}
 		}
 	}
+	fl.planFreshMapDistinctKeyWBs(gb, untouched, staticAllocs)
 
 	// Pass 2: Coalesce / elide WBs on freshly allocated zeroed heap objects.
 	type heapStoreRec struct {
@@ -627,7 +628,7 @@ func (fl *funcLowerer) planBlockFreshAllocWBs(bid ssa.BlockID, gb goir.Block) {
 			fl.markFreshSkipWB(sid)
 		}
 		if len(heapStores) == 1 {
-			if !heapStores[0].isSinglePtr {
+			if !heapStores[0].isSinglePtr || fl.useCompactSinglePtrWB() {
 				fl.markFreshPostOnlyWB(heapStores[0].id)
 			}
 		} else if len(heapStores) >= 2 {
@@ -656,6 +657,7 @@ func (fl *funcLowerer) planBlockFreshAllocWBs(bid ssa.BlockID, gb goir.Block) {
 			}
 		}
 	}
+	fl.planSizeCoalescedWBs(gb)
 }
 
 func (fl *funcLowerer) markFreshSkipWB(id ssa.ValueID) {
@@ -687,64 +689,40 @@ func (fl *funcLowerer) emitFreshRangeWB(dstPtr ssa.ValueID, off, size int64) {
 
 func (fl *funcLowerer) emitLoweredStore(v goir.Value, dstPtr, srcVal ssa.ValueID, valT goir.Type, align int64) {
 	if fl.freshSkipWB[v.ID()] {
+		if pre, ok := fl.freshRangePre[v.ID()]; ok {
+			base := fl.getVal(pre.baseGoID)
+			if pre.isSlice {
+				base = fl.sliceBasePtr(base)
+			}
+			if !fl.noWBSet[base] && !fl.stackAllocSet[base] {
+				fl.emitFreshRangeWB(base, pre.off, pre.size)
+			}
+		}
 		if isLargeAggregate(valT) {
 			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
+			mm := fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
+			fl.setValDebug(mm, v)
 		} else {
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+			st := fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
+			fl.setValDebug(st, v)
 		}
 		if flush, ok := fl.freshRangeFlush[v.ID()]; ok {
 			base := fl.getVal(flush.baseGoID)
 			if flush.isSlice {
 				base = fl.sliceBasePtr(base)
 			}
-			fl.emitFreshRangeWB(base, flush.off, flush.size)
+			if !fl.noWBSet[base] && !fl.stackAllocSet[base] {
+				fl.emitFreshRangeWB(base, flush.off, flush.size)
+			}
 		}
 		return
 	}
 	if fl.freshPostOnlyWB[v.ID()] {
-		if isLargeAggregate(valT) {
-			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
-		} else {
-			_ = fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
-		}
-		fl.emitFreshRangeWB(dstPtr, 0, valT.Size())
+		fl.emitFreshPostOnlyStore(v, dstPtr, srcVal, valT, align)
+		return
+	}
+	if fl.tryEmitCompactStaticWBStore(v, dstPtr, srcVal, valT, align) {
 		return
 	}
 	fl.emitHeapStoreWithBarrier(dstPtr, srcVal, valT, align)
-}
-
-func (fl *funcLowerer) isPkgInitEntryBlock(bid ssa.BlockID) bool {
-	if bid == 0 {
-		return true
-	}
-	b0 := fl.goFn.BlockAt(0)
-	if b0.Kind() != goir.BlockIf || b0.NumSuccs() != 2 {
-		return false
-	}
-	if b0.Succ(0) != bid && b0.Succ(1) != bid {
-		return false
-	}
-	if fl.goFn.Block(bid).NumPreds() != 1 {
-		return false
-	}
-	for vi := range b0.NumValues() {
-		switch b0.Value(vi).Op() {
-		case goir.OpInitMem, goir.OpGlobalAddr, goir.OpLoad, goir.OpSelectN,
-			goir.OpConstInt, goir.OpConstZero, goir.OpConstNil,
-			goir.OpCmpEQ, goir.OpCmpNE, goir.OpNot, goir.OpConvert:
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-func isSafeInitDepSkipPkg(pkgPath string) bool {
-	switch pkgPath {
-	case "runtime", "sync", "os", "syscall", "time", "reflect", "net":
-		return false
-	}
-	return !strings.HasPrefix(pkgPath, "internal/") && !strings.HasPrefix(pkgPath, "runtime/")
 }

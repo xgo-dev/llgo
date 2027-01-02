@@ -18,7 +18,7 @@ var (
 	errCorruptPlan  = errors.New("ipa: corrupt serialized ProgramFacts")
 )
 
-const planCodecVersion uint32 = 32
+const planCodecVersion uint32 = 35
 
 // MarshalBinary deterministically encodes a frozen ProgramFacts snapshot into
 // a two-envelope binary format: a compact summary envelope (header flags,
@@ -108,6 +108,9 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 			ff.paramCount != 0,
 			ff.mayRecover,
 			ff.pkgInternal,
+			ff.mayNilFault,
+			ff.mayBareRecover,
+			ff.deferBareRecover,
 		))
 		if ff.paramSuspendMask != 0 {
 			dw.WriteUvarint(ff.paramSuspendMask)
@@ -124,7 +127,7 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 		sf := p.ifaceSlots[k]
 		dw.WriteInternedString(k)
 		dw.WriteInternedString(sf.monoTarget)
-		dw.WriteUint8(bincodec.PackBits8(sf.hasBi, sf.noSuspend, sf.noPanic, sf.noRecover, sf.noSafepoint))
+		dw.WriteUint8(bincodec.PackBits8(sf.hasBi, sf.noSuspend, sf.noPanic, sf.noRecover, sf.noSafepoint, sf.noBareRecover))
 		if sf.hasBi {
 			dw.WriteInternedString(sf.biTargets[0])
 			dw.WriteInternedString(sf.biTargets[1])
@@ -155,6 +158,12 @@ func (p *ProgramFacts) MarshalBinary() ([]byte, error) {
 	for _, k := range ssrKeys {
 		dw.WriteInternedString(k)
 		dw.WriteInternedStrings(p.slotSuspRecvs[k])
+	}
+	safeKeys := slices.Sorted(maps.Keys(p.slotSafeRecvs))
+	dw.WriteCount(len(safeKeys))
+	for _, k := range safeKeys {
+		dw.WriteInternedString(k)
+		dw.WriteInternedStrings(p.slotSafeRecvs[k])
 	}
 	fcKeys := slices.Sorted(maps.Keys(p.factoryClosures))
 	dw.WriteCount(len(fcKeys))
@@ -354,7 +363,7 @@ func (p *ProgramFacts) decodeDetails() error {
 		for range nFuncs {
 			k := r.ReadInternedString()
 			ffFlags := r.ReadUvarint()
-			if r.Err() == nil && ffFlags & ^uint64(0x7ff) != 0 {
+			if r.Err() == nil && ffFlags & ^uint64(0x3fff) != 0 {
 				r.Failf("invalid FuncFacts flags 0x%x", ffFlags)
 			}
 			var psm uint64
@@ -370,7 +379,10 @@ func (p *ProgramFacts) decodeDetails() error {
 				maySuspend:        ffFlags&(1<<1) != 0,
 				maySafepoint:      ffFlags&(1<<2) != 0,
 				mayPanic:          ffFlags&(1<<3) != 0,
+				mayNilFault:       ffFlags&(1<<11) != 0,
 				mayRecover:        ffFlags&(1<<9) != 0,
+				mayBareRecover:    ffFlags&(1<<12) != 0,
+				deferBareRecover:  ffFlags&(1<<13) != 0,
 				noNormalSafepoint: ffFlags&(1<<4) != 0,
 				baseMaySuspend:    ffFlags&(1<<5) != 0,
 				mayAlloc:          ffFlags&(1<<7) != 0,
@@ -392,7 +404,7 @@ func (p *ProgramFacts) decodeDetails() error {
 			k := r.ReadInternedString()
 			sf := IfaceSlotFacts{monoTarget: r.ReadInternedString()}
 			sfFlags := r.ReadUint8()
-			if r.Err() == nil && sfFlags & ^uint8(0x1f) != 0 {
+			if r.Err() == nil && sfFlags & ^uint8(0x3f) != 0 {
 				r.Failf("invalid IfaceSlotFacts flags 0x%x", sfFlags)
 			}
 			sf.hasBi = sfFlags&(1<<0) != 0
@@ -400,6 +412,7 @@ func (p *ProgramFacts) decodeDetails() error {
 			sf.noPanic = sfFlags&(1<<2) != 0
 			sf.noRecover = sfFlags&(1<<3) != 0
 			sf.noSafepoint = sfFlags&(1<<4) != 0
+			sf.noBareRecover = sfFlags&(1<<5) != 0
 			if sf.hasBi {
 				sf.biTargets[0] = r.ReadInternedString()
 				sf.biTargets[1] = r.ReadInternedString()
@@ -461,6 +474,17 @@ func (p *ProgramFacts) decodeDetails() error {
 				break
 			}
 			p.slotSuspRecvs[k] = recvs
+		}
+	}
+	if nSafe := r.ReadCountMin(2); r.Err() == nil && nSafe > 0 {
+		p.slotSafeRecvs = make(map[string][]string, nSafe)
+		for range nSafe {
+			k := r.ReadInternedString()
+			recvs := r.ReadInternedStrings()
+			if r.Err() != nil {
+				break
+			}
+			p.slotSafeRecvs[k] = recvs
 		}
 	}
 	if nFC := r.ReadCountMin(2); r.Err() == nil && nFC > 0 {

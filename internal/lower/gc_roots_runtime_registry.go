@@ -182,7 +182,6 @@ var runtimeGCRootRegistry = map[string]RuntimeGCRootEntry{
 	"internal/runtime/maps.errNilAssign": rtCompiler("Go error interface initialized once at startup in mCStateGo"),
 	"os.executablePath":                  rtCompiler("Go string initialized once in runtime.init before user code"),
 	"runtime.divideError":                rtCompiler("Go error interface initialized once at startup"),
-	"runtime.ehFallbackEx":               rtCompiler("Wasm/non-DWARF OOM fallback exception holding panicVal in mCStateGo"),
 	"runtime.godebugDefault":             rtCompiler("Go string initialized once in mCStateGo"),
 	"runtime.godebugEnvVal":              rtCompiler("Go string updated only from mCStateGo env/godebug hooks"),
 	"runtime.godebugNewIncNonDefault":    rtCompiler("Go func callback set once during godebug init in mCStateGo"),
@@ -214,11 +213,10 @@ var runtimeGCRootRegistry = map[string]RuntimeGCRootEntry{
 	// 2. RuntimeGCRootExplicitScanner: excluded from runtime.$gcRoots; scanned
 	//    explicitly by ScannerSym reachable from runtime.gcScanAllRoots.
 	// =========================================================================
-	"runtime.ehFallbackPanic":           rtScanner("runtime.ehScanRoots", "non-DWARF fallback active panic scanned via ehGetPanic in ehScanRoots"),
-	"runtime.ehFreeEx":                  rtScanner("runtime.ehScanRoots", "non-DWARF exception free list explicitly shaded by ehScanRoots"),
-	"runtime.ehInFlight":                rtScanner("runtime.ehScanRoots", "non-DWARF in-flight exception chain scanned by ehScanRoots"),
-	"runtime.ehUnwindPtr":               rtScanner("runtime.ehScanRoots", "non-DWARF active unwind exception scanned by ehScanRoots"),
-	"runtime.gInFlightPanic":            rtScanner("runtime.ehScanRoots", "native DWARF/Win64 in-flight exception chain scanned by ehScanRoots"),
+	"runtime.ehFallbackEx":              rtScanner("runtime.ehScanRoots", "OOM fallback exception holding panicVal explicitly scanned by ehScanRoots"),
+	"runtime.ehFallbackFreeEx":          rtScanner("runtime.ehScanFallbackRoots", "bootstrap exception free list explicitly shaded by ehScanFallbackRoots"),
+	"runtime.ehFallbackPanic":           rtScanner("runtime.ehScanFallbackRoots", "bootstrap active panic scanned by ehScanFallbackRoots"),
+	"runtime.ehFallbackUnwind":          rtScanner("runtime.ehScanFallbackRoots", "bootstrap active Return-Flag unwind exception scanned by ehScanFallbackRoots"),
 	"runtime.gMainM":                    rtScannerAlias("runtime.gcScanAllRoots", "runtime.rtAllM", "static main mState linked into rtAllM and scanned via gcScanOneM"),
 	"runtime.gcDStackMain":              rtScanner("runtime.gcScanDStackMain", "main goroutine dstack chunk chain scanned by gcScanDStackMain"),
 	"runtime.gcExtMainCBStack":          rtScannerAlias("runtime.gcScanExtThreadRootsImpl", "runtime.rtAllM", "main M callback stack linked via gMainM.cbStack in rtAllM and scanned by gcScanExtThreadRootsImpl"),
@@ -369,7 +367,7 @@ var runtimeGCRootRegistry = map[string]RuntimeGCRootEntry{
 	"runtime.darwinPollEvents":      rtUnmanaged("Darwin kqueue non-blocking poll event buffer holding opaque kernel udata"),
 	"runtime.darwinPollEventsBlock": rtUnmanaged("Darwin kqueue blocking poll event buffer holding opaque kernel udata"),
 	"runtime.ehCrashingM":           rtUnmanaged("unmanaged *mState pointer of crashing thread during fatal panic traceback"),
-	"runtime.ehFallbackSlot":        rtUnmanaged("non-DWARF fallback pointer to stack-allocated llgoFSEHSlot frame (never Go-heap)"),
+	"runtime.ehFallbackSlot":        rtUnmanaged("bootstrap pointer to stack-allocated llgoEHSlot frame (never Go-heap)"),
 	"runtime.rtAllGDetachedPtr":     rtUnmanaged("unmanaged old osAllocPages rtAllG backing array awaiting post-STW osFreePages"),
 	"runtime.rtCgoContext":          rtUnmanaged("C function pointer registered via runtime.SetCgoTraceback"),
 	"runtime.rtCgoSetenvPtr":        rtUnmanaged("C setenv function pointer registered by runtime/cgo"),

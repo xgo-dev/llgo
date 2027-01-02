@@ -153,8 +153,9 @@ func main() {
 //     compiles with ZERO calls to runtime.gopanic/runtime.gorecover and ZERO
 //     invoke/landingpad/personality EH instructions (pure direct local branch).
 //  2. Escaping/non-local panics through a //go:noinline callee still emit
-//     runtime.gopanic, invoke/landingpad, and runtime.gorecover, and repanic +
-//     Go 1.21+ panic(nil) preserve exact runtime semantics.
+//     runtime.gopanic, Tier-2 Return-Flag unwinding (runtime.ehTakeUnwind /
+//     runtime.ehSetUnwind, 0 invoke/landingpad), and runtime.gorecover, while
+//     repanic + Go 1.21+ panic(nil) preserve exact runtime semantics.
 func TestE2E_EHLocalDevirtIRGate(t *testing.T) {
 	t.Parallel()
 	drv, be := sharedTestDriverWithBackend(t)
@@ -211,6 +212,7 @@ func TestE2E_EHLocalDevirtIRGate(t *testing.T) {
 			for _, forbidden := range []string{
 				"runtime.gopanic",
 				"runtime.gorecover",
+				"runtime.ehTakeUnwind",
 				"invoke ",
 				"landingpad ",
 				"__llgo_eh_personality",
@@ -241,8 +243,11 @@ func TestE2E_EHLocalDevirtIRGate(t *testing.T) {
 			t.Errorf("%s: main.nonLocalPanicker must retain runtime.gopanic:\n%s", label, panickerIR)
 		}
 		escIR := llvm.ExtractFuncIR(ir, "main.escapingNonLocalRecover")
-		if escIR == "" || !strings.Contains(escIR, "invoke ") || !strings.Contains(escIR, "landingpad ") {
-			t.Errorf("%s: main.escapingNonLocalRecover must retain invoke+landingpad for non-local panics:\n%s", label, escIR)
+		if escIR == "" || !strings.Contains(escIR, "runtime.ehTakeUnwind") || !strings.Contains(escIR, "runtime.ehSetUnwind") {
+			t.Errorf("%s: main.escapingNonLocalRecover must retain Tier-2 Return-Flag unwind (ehTakeUnwind+ehSetUnwind) for non-local panics:\n%s", label, escIR)
+		}
+		if strings.Contains(escIR, "invoke ") || strings.Contains(escIR, "landingpad ") {
+			t.Errorf("%s: main.escapingNonLocalRecover must use Tier-2 Return-Flag with 0 invoke/landingpad:\n%s", label, escIR)
 		}
 		escDeferIR := llvm.ExtractFuncIR(ir, "main.escapingNonLocalRecover$func1")
 		if escDeferIR == "" || !strings.Contains(escDeferIR, "runtime.gorecover") {

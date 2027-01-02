@@ -467,6 +467,18 @@ func loadRelocatedCOFFDWARF(pf *pe.File, secBase []uint64) (*dwarf.Data, error) 
 						}
 					}
 				}
+			case pe.IMAGE_FILE_MACHINE_I386:
+				switch rel.Type {
+				case 6, 7, 11:
+					if off+4 <= uint64(len(cp)) {
+						cur := binary.LittleEndian.Uint32(cp[off : off+4])
+						if rel.Type == 11 {
+							binary.LittleEndian.PutUint32(cp[off:off+4], cur+cs.Value)
+						} else {
+							binary.LittleEndian.PutUint32(cp[off:off+4], cur+uint32(targetAddr))
+						}
+					}
+				}
 			}
 		}
 		secData[sec.Name] = cp

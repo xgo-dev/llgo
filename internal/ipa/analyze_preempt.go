@@ -141,11 +141,12 @@ func isNonSuspendingRuntimeSig(sym, pkgPath, sigKey string) bool {
 		sigKey != "func(unsafe.Pointer,unsafe.Pointer)->(bool)" {
 		return false
 	}
-	if pkgPath == "internal/sync" || pkgPath == "internal/runtime/maps" {
+	if pkgPath == "internal/sync" || pkgPath == "internal/runtime/maps" || pkgPath == "unique" {
 		return true
 	}
 	return strings.HasPrefix(sym, "(*internal/sync.HashTrieMap[") ||
-		strings.HasPrefix(sym, "(*internal/sync.entry[")
+		strings.HasPrefix(sym, "(*internal/sync.entry[") ||
+		strings.HasPrefix(sym, "(*unique.canonMap[")
 }
 
 // methodRecvNamedKey extracts the canonical named-type base key ("N(\"pkg.T\")")
@@ -453,7 +454,10 @@ type closedFuncSigIndex struct {
 	nodeID          map[string]int
 	targets         map[string][]int
 	unknown         map[string]bool
+	externUnknown   map[string]bool
 	makeFuncUnknown map[string]bool
+	makeFuncSigs    map[string]bool
+	methodValSigs   map[string]bool
 	mayPanic        map[string]bool
 }
 
@@ -468,7 +472,7 @@ type closedFuncSigIndex struct {
 // compiler-owned internal/sync HashTrieMap hash/equal hooks stay handled
 // independently by isNonSuspendingRuntimeSig.
 func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map[string]int, nodeBase int, noEsc []uint64) closedFuncSigIndex {
-	if a.isOpenIfaceWorld() || a.anyMissingReach {
+	if a.opts.PluginHostOpenWorld || a.anyMissingReach {
 		return closedFuncSigIndex{}
 	}
 	sigSet := make(map[string]struct{})
@@ -526,6 +530,12 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 			}
 		} else {
 			idx.unknown[sk] = true
+			if !a.isKnownNoBareRecoverUnindexed(targetSym) {
+				if idx.externUnknown == nil {
+					idx.externUnknown = make(map[string]bool)
+				}
+				idx.externUnknown[sk] = true
+			}
 		}
 	}
 	for _, rec := range reachFuncs {

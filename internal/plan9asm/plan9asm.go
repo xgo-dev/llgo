@@ -215,23 +215,21 @@ func CanonicalSym(pkgPath, rawSym string) (sym string, abi ABI, fileLocal bool) 
 	const midDot = "\u00b7"
 	switch {
 	case strings.HasPrefix(s, midDot):
-		name := strings.TrimPrefix(s, midDot)
+		name := strings.ReplaceAll(strings.TrimPrefix(s, midDot), midDot, ".")
+		if pkgPath != "" {
+			s = pkgPath + "." + name
+		} else {
+			s = name
+		}
+	case strings.HasPrefix(s, `""`+midDot):
+		name := strings.ReplaceAll(strings.TrimPrefix(s, `""`+midDot), midDot, ".")
 		if pkgPath != "" {
 			s = pkgPath + "." + name
 		} else {
 			s = name
 		}
 	case strings.Contains(s, midDot):
-		pkg, name, _ := strings.Cut(s, midDot)
-		if pkg == "" || pkg == `""` {
-			if pkgPath != "" {
-				s = pkgPath + "." + name
-			} else {
-				s = name
-			}
-		} else {
-			s = pkg + "." + name
-		}
+		s = strings.ReplaceAll(s, midDot, ".")
 	case strings.HasPrefix(s, `"".`):
 		name := strings.TrimPrefix(s, `"".`)
 		if pkgPath != "" {

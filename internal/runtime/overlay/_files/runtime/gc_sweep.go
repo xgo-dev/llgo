@@ -9,17 +9,18 @@ const (
 	gcMinTargetNative       uint64 = 4 << 20  // 4 MiB minimum trigger on native (matches Go runtime floor)
 	gcMinTargetFreestanding uint64 = 64 << 10 // 64 KiB minimum trigger on Wasm/freestanding
 
-	gcIdleWarmMinBytes          uint64 = 4 << 20   // 4 MiB hot churn headroom on native OS
-	gcIdleWarmMaxBytes          uint64 = 64 << 20  // 64 MiB warm cap (scales with live * GOGC; drops on burst collapse)
-	gcIdleAgedFloorByte         uint64 = 512 << 10 // 512 KiB steady-state floor after >=2 idle cycles
-	gcIdleWarmMinFreestanding   uint64 = 32 << 10  // 32 KiB bounded idle headroom on compact bare metal
-	gcIdleWarmMaxFreestanding   uint64 = 32 << 10  // 32 KiB hard warm cap
-	gcIdleAgedFloorFreestanding uint64 = 8 << 10   // 8 KiB steady-state floor after >=2 idle cycles
-	gcScavGroupCap              uint32 = 32        // Cap per-cycle madvise count to keep latency smooth
-	gcDeadDetachSpans           uint32 = 64        // Compact gcSpanIdx and unmap dead spans in groups of 64 spans
-	gcDeadDetachBytes           uint64 = 4 << 20   // Or every 4 MiB of dead spans
-	gcAssistFullSpanCap         int    = 64        // Max consecutive full spans swept per single refill call
-	gcBgSweepSliceCap           int    = 16        // Spans swept per background worker slice before re-checking runq
+	gcIdleWarmMinBytes          uint64 = 4 << 20       // 4 MiB hot churn headroom on native OS
+	gcIdleWarmMaxBytes          uint64 = 64 << 20      // 64 MiB warm cap (scales with live * GOGC; drops on burst collapse)
+	gcIdleAgedFloorByte         uint64 = 512 << 10     // 512 KiB steady-state floor after sustained idle period
+	gcIdleAgeMinNs              int64  = 2_000_000_000 // Retain warm idle spans within budget for 2s unless forced/pressured
+	gcIdleWarmMinFreestanding   uint64 = 32 << 10      // 32 KiB bounded idle headroom on compact bare metal
+	gcIdleWarmMaxFreestanding   uint64 = 32 << 10      // 32 KiB hard warm cap
+	gcIdleAgedFloorFreestanding uint64 = 8 << 10       // 8 KiB steady-state floor after >=2 idle cycles
+	gcScavGroupCap              uint32 = 32            // Cap per-cycle madvise count to keep latency smooth
+	gcDeadDetachSpans           uint32 = 64            // Compact gcSpanIdx and unmap dead spans in groups of 64 spans
+	gcDeadDetachBytes           uint64 = 4 << 20       // Or every 4 MiB of dead spans
+	gcAssistFullSpanCap         int    = 64            // Max consecutive full spans swept per single refill call
+	gcBgSweepSliceCap           int    = 16            // Spans swept per background worker slice before re-checking runq
 )
 
 var (
@@ -44,6 +45,7 @@ var (
 	gcDeadSpans       *gcSpan
 	gcDeadSpanBytes   uint64
 	gcDeadSpanCount   uint32
+	gcSweepTrimForced uint64 // Last gcNumForcedCycles observed by idle-span trim (protected by gcHeapLock)
 
 	// Unified sweepGen concurrent sweep state machine.
 	gcSweepGen            uint32 = 2 // Atomic even generation; flipped += 2 in O(1) inside STW
@@ -208,6 +210,7 @@ func gcReleaseSmallSpan(sp *gcSpan) {
 	sp.freeCur = 0
 	sp.dirty = 1
 	sp.idleCycles = 0
+	sp.idleSinceNs = 0
 	sp.scavenged = 0
 	if gcCompactSmallSpanBytes == 0 {
 		if !gcIsNativeOS() {
@@ -414,12 +417,15 @@ func gcScavengeAllIdleUnlocked() {
 	gcDrainSmallArenasUnlocked()
 }
 
-// gcTrimIdlePoolLocked applies adaptive warm-headroom trimming and idle-cycle
-// aging to one idle span list once a sweep cycle completes.
+// gcTrimIdlePoolLocked applies adaptive warm-headroom trimming and time-aware
+// idle-span aging to one idle span list once a sweep cycle completes. Spans
+// exceeding warmBudget are always released immediately; spans within warmBudget
+// remain warm during high-frequency automatic GC until idle for gcIdleAgeMinNs
+// (or immediately on forced GC / GOMEMLIMIT pressure).
 //
 //go:nosplit
 //go:nowritebarrierrec
-func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *gcSpan, scavCount uint32) (uint32, uint64, uint64, *gcSpan, uint32) {
+func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *gcSpan, scavCount uint32, now int64, ageNow bool) (uint32, uint64, uint64, *gcSpan, uint32) {
 	var keepHead, keepTail *gcSpan
 	var kept uint32
 	for sp := *head; sp != nil; {
@@ -431,7 +437,14 @@ func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *
 			sp = next
 			continue
 		}
-		if sp.idleCycles >= 2 {
+		aged := ageNow || now == 0 || (sp.idleSinceNs > 0 && now >= sp.idleSinceNs && now-sp.idleSinceNs >= gcIdleAgeMinNs)
+		if sp.idleCycles == 0 {
+			warmBudget -= sz
+			sp.idleCycles = 1
+			sp.idleSinceNs = now
+		} else if !aged {
+			warmBudget -= sz
+		} else if sp.idleCycles >= 2 {
 			if agedFloor < sz {
 				gcQueueDeadSpan(sp)
 				sp = next
@@ -439,7 +452,7 @@ func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *
 			}
 			agedFloor -= sz
 			warmBudget -= sz
-		} else if sp.idleCycles == 1 {
+		} else {
 			if agedFloor >= sz {
 				agedFloor -= sz
 				warmBudget -= sz
@@ -456,9 +469,6 @@ func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *
 				warmBudget -= sz
 				sp.idleCycles++
 			}
-		} else {
-			warmBudget -= sz
-			sp.idleCycles = 1
 		}
 		if keepTail == nil {
 			keepHead = sp
@@ -481,9 +491,8 @@ func gcTrimIdlePoolLocked(head **gcSpan, warmBudget, agedFloor uint64, scavOut *
 //go:nowritebarrierrec
 func gcStartSweepSTW() {
 	gcFlushAllTLABs()
-	for c := 0; c < gcNumSizeClasses; c++ {
-		gcPartialSpans[c][0] = nil
-		gcPartialSpans[c][1] = nil
+	for b := 0; b < gcNumBins; b++ {
+		gcCentral[b].partial = nil
 	}
 
 	// Exact post-mark live bytes computed during marking.
@@ -499,7 +508,7 @@ func gcStartSweepSTW() {
 	oldIdx := gcSweepOldIdx(nextSG)
 	var mask uint64
 	for b := 0; b < gcNumBins; b++ {
-		if gcSmallAll[oldIdx][b] != nil {
+		if gcCentral[b].all[oldIdx] != nil {
 			mask |= uint64(1) << uint(b)
 		}
 	}
@@ -557,18 +566,27 @@ func rtGCEndMarkAndSweep() {
 	gcSweepAllRemaining()
 }
 
+// gcFinishMarkAndSweepHooks drains residual mark work and runs the ordered
+// post-mark cleanup hooks inside STW right before entering sweep.
+//
 //go:nosplit
 //go:nowritebarrierrec
-func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
-	if rtAtomicLoad32(&gcInProgress) == 0 || rtAtomicLoad32(&gcPhase) != gcPhaseMark {
-		return
-	}
+func gcFinishMarkAndSweepHooks() {
 	gcDrainMarkStack()
 	weakSweepClear()
 	gcProcessFinalizers()
 	gcSynctestSweep()
 	gcStackObjReset()
 	gcMProfSweep()
+}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtGCEndMarkAndSweepImpl(forced bool, startNs int64) {
+	if rtAtomicLoad32(&gcInProgress) == 0 || rtAtomicLoad32(&gcPhase) != gcPhaseMark {
+		return
+	}
+	gcFinishMarkAndSweepHooks()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	gcStartSweepSTW()
 	extraMarks := gcMarkDetachExtraChunks()

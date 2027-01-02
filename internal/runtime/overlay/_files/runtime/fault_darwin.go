@@ -24,13 +24,6 @@ type darwinFaultSigactionT struct {
 	flags   int32
 }
 
-type darwinFaultDlInfo struct {
-	fname *byte
-	fbase unsafe.Pointer
-	sname *byte
-	saddr unsafe.Pointer
-}
-
 var (
 	rtFaultInstalled uint32
 	rtFaultPrevSEGV  darwinFaultSigactionT
@@ -50,23 +43,6 @@ func darwinFaultPthreadSigmask(how int32, set, oset *uint32) int32
 //llgo:nonblocking
 //go:linkname darwinFaultRaise C.raise
 func darwinFaultRaise(sig int32) int32
-
-//go:noescape
-//llgo:nonblocking
-//go:linkname darwinFaultDladdr C.dladdr
-func darwinFaultDladdr(addr unsafe.Pointer, info *darwinFaultDlInfo) int32
-
-//go:nosplit
-func ehSymbolCStr(pc uintptr) *byte {
-	if pc == 0 {
-		return nil
-	}
-	var info darwinFaultDlInfo
-	if darwinFaultDladdr(unsafe.Pointer(pc), &info) == 0 || info.sname == nil {
-		return nil
-	}
-	return info.sname
-}
 
 //go:nosplit
 func rtFaultSigHandlerCodePtr() uintptr {
@@ -144,17 +120,32 @@ func rtDarwinFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
 //go:nosplit
 //go:norace
 func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
-	if !rtFaultCurrentGPanicOnFault() || uctx == nil {
+	if uctx == nil {
 		rtDarwinFallbackFatal(sig, info, uctx)
 		return
 	}
-
-	var faultAddr uintptr
-	if info != nil {
-		faultAddr = *(*uintptr)(unsafe.Add(info, 24))
-	}
 	mctx := *(*unsafe.Pointer)(unsafe.Add(uctx, 48))
 	if mctx == nil {
+		rtDarwinFallbackFatal(sig, info, uctx)
+		return
+	}
+	var faultAddr uintptr
+	hasAddr := false
+	if info != nil {
+		faultAddr = *(*uintptr)(unsafe.Add(info, 24))
+		hasAddr = true
+	}
+	if GOARCH == "arm64" && faultAddr == 0 {
+		faultAddr = uintptr(*(*uint64)(mctx))
+		hasAddr = true
+	}
+	var faultPC uintptr
+	if GOARCH == "arm64" {
+		faultPC = uintptr(*(*uint64)(unsafe.Add(mctx, 272)))
+	} else if GOARCH == "amd64" {
+		faultPC = uintptr(*(*uint64)(unsafe.Add(mctx, 144)))
+	}
+	if !rtFaultShouldRecover(rtDarwinIsSyncFault(info), hasAddr, faultAddr, faultPC) {
 		rtDarwinFallbackFatal(sig, info, uctx)
 		return
 	}
@@ -173,12 +164,8 @@ func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 			rtDarwinFallbackFatal(sig, info, uctx)
 			return
 		}
-		if faultAddr == 0 {
-			faultAddr = uintptr(*(*uint64)(mctx))
-		}
-		pc := uintptr(*(*uint64)(unsafe.Add(mctx, 272)))
 		*(*uint64)(unsafe.Add(mctx, 16)) = uint64(faultAddr) // x0 = faultAddr
-		*(*uint64)(unsafe.Add(mctx, 24)) = uint64(pc)        // x1 = faultPC
+		*(*uint64)(unsafe.Add(mctx, 24)) = uint64(faultPC)   // x1 = faultPC
 		*(*uint64)(unsafe.Add(mctx, 32)) = uint64(panicPC)   // x2 = rtPanicFault
 		*(*uint64)(unsafe.Add(mctx, 272)) = uint64(trampPC)  // pc = rtArm64FaultTrampoline
 		return
@@ -187,9 +174,8 @@ func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 	if GOARCH == "amd64" {
 		// struct __darwin_mcontext64 (x86_64): es(16B) + ss: rdi@48, rsp@72, rip@144
 		rsp := uintptr(*(*uint64)(unsafe.Add(mctx, 72)))
-		rip := uintptr(*(*uint64)(unsafe.Add(mctx, 144)))
 		rsp -= 8
-		*(*uintptr)(unsafe.Pointer(rsp)) = rip + 1
+		*(*uintptr)(unsafe.Pointer(rsp)) = faultPC + 1
 		*(*uint64)(unsafe.Add(mctx, 48)) = uint64(faultAddr) // rdi = faultAddr
 		*(*uint64)(unsafe.Add(mctx, 72)) = uint64(rsp)
 		*(*uint64)(unsafe.Add(mctx, 144)) = uint64(panicPC) // rip = rtPanicFault

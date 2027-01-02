@@ -233,6 +233,7 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 			}
 			if len(parsed.Funcs) > 0 || len(parsed.Data) > 0 || len(parsed.Globl) > 0 {
 				needsVPerm2Fix := parsedUsesAMD64VPerm2X128(arch, parsed)
+				fpBitcastShims := prepareX86FPBitcastShims(arch, parsed, resolveSym, fileSigs)
 				irText, err = p9ir.Translate(parsed, p9ir.Options{
 					TargetTriple:    triple,
 					ResolveSym:      resolveSym,
@@ -246,6 +247,9 @@ func Compile(cfg Config, files []SourceFile) (*CompiledUnit, error) {
 				}
 				if needsVPerm2Fix {
 					irText = fixAMD64VPerm2X128IR(irText, cfg.AnnotateSource)
+				}
+				if len(fpBitcastShims) > 0 {
+					irText = applyX86FPBitcastShims(irText, fpBitcastShims)
 				}
 			}
 			if hasLinuxRawVfork {

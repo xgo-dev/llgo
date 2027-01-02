@@ -2,6 +2,7 @@ package lower
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -9,6 +10,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower/gcshadow"
 	"github.com/xgo-dev/llgo/internal/lower/liveness"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -280,9 +282,25 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 		return err
 	}
 
+	calleeCanUnwind := true
+	if pl.facts != nil && !pl.facts.HasPanicOnFault() {
+		factsSym := strings.TrimSuffix(goTargetSym, "$go")
+		if ff := pl.facts.Func(factsSym); ff.Reachable() && !ff.MayPanic() {
+			calleeCanUnwind = false
+		} else if goTargetSym != factsSym {
+			if ff2 := pl.facts.Func(goTargetSym); ff2.Reachable() && !ff2.MayPanic() {
+				calleeCanUnwind = false
+			}
+		}
+	}
+	useEH := !noGuard && calleeCanUnwind
+	useNativeEH := useEH && targetUsesNativeEH(pl.opts.Target)
+
 	wrapAttr := lir.AttrPreserveFP | extraAttr
 	if pureLeafDirect || (pl.opts.Target != nil && pl.opts.Target.IsBareMetal()) {
 		wrapAttr &^= lir.AttrPreserveFP
+		wrapAttr |= lir.AttrNoUnwind
+	} else if !noGuard && !useNativeEH && (pl.facts == nil || !pl.facts.HasPanicOnFault()) {
 		wrapAttr |= lir.AttrNoUnwind
 	}
 	fn := pl.cgu.AddFunc(lir.FuncSpec{
@@ -293,6 +311,9 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 		Attr:    wrapAttr,
 	})
 	pl.seenFuncs[wrapSym] = true
+	if !noGuard {
+		pl.cCallbackWrappers[wrapSym] = true
+	}
 
 	b0 := fn.AddBlock()
 	allocSlot := func(size, align int64, name string) ssa.ValueID {
@@ -316,7 +337,6 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 		cParams[i] = fn.AddValue(b0, lir.OpParam, ps.TypeID, int64(i), name)
 	}
 
-	useEH := !noGuard && (pl.opts.Target == nil || pl.opts.Target.UsesDwarfEH())
 	needShadow := !noGuard && pl.opts.GCCaps.NeedsShadowRoots
 
 	// Discover GC-traceable pointer paths in parameters and direct results.
@@ -341,16 +361,14 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 	}
 	nShadowSlots := max(len(paramPtrs), len(retPtrs))
 
-	var cbFrame, exRootSlot ssa.ValueID
+	var cbFrame ssa.ValueID
 	if needShadow && nShadowSlots > 0 {
 		frameSz := pl.tl.shadowHeaderSize() + int64(nShadowSlots)*pl.tl.wordSize
 		cbFrame = allocSlot(frameSz, pl.tl.wordSize, "cb_gc_frame")
-	} else if needShadow && useEH {
-		exRootSlot = allocSlot(pl.tl.shadowHeaderSize()+pl.tl.wordSize, pl.tl.wordSize, "cb_ex_root")
 	}
 
 	// 2. Runtime C-to-Go entry guard via pure-Go //go:nosplit helper.
-	var savedTok, tlsVal, savedGCFrame ssa.ValueID
+	var savedTok, tlsVal ssa.ValueID
 	if !noGuard {
 		var expectArg int64
 		if expectInC {
@@ -387,10 +405,6 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 		}
 		pushCall := fn.AddValue(b0, lir.OpCall, pl.tl.voidT, 0, gcshadow.PushHelperName(int32(nShadowSlots)), tlsVal, cbFrame)
 		fn.Value(pushCall).AddFlags(lir.FlagNoUnwind)
-	} else if exRootSlot != ssa.NoValue {
-		tlsVal = fn.AddValue(b0, lir.OpCall, pl.tl.ptrT, 0, "runtime.tlsPtr")
-		fn.Value(tlsVal).AddFlags(lir.FlagNoUnwind)
-		savedGCFrame = fn.AddValue(b0, lir.OpLoad, pl.tl.ptrT, pl.tl.addrSize, "", tlsVal)
 	}
 
 	// 3. Invoke Go implementation using Go ABI (same 64B threshold => 1:1 params).
@@ -404,7 +418,7 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 		}
 	}
 	goCallID := fn.AddValue(b0, lir.OpCall, goRetType, int64(goSig.sig.CallConv), goTargetSym, cParams...)
-	if pureLeafDirect {
+	if pureLeafDirect || !noGuard {
 		fn.Value(goCallID).AddFlags(lir.FlagNoUnwind)
 	}
 	if srcFn != nil && pl.opts.DebugInfo {
@@ -418,38 +432,33 @@ func (pl *pkgLowerer) emitCToGoWrapper(
 
 	curBlk := b0
 	if useEH {
+		tlsLayout := gc.TLSLayoutForTarget(pl.tl.wordSize, pl.tl.addrSize)
+		ehPtr := fn.AddValue(b0, lir.OpSymAddr, pl.tl.ptrT, tlsLayout.EHPendingOffset, "runtime.gTLS")
+		ehFlag := fn.AddValue(b0, lir.OpLoad, pl.tl.i32T, 4, "", ehPtr)
+		zero32 := fn.AddValue(b0, lir.OpConstInt, pl.tl.i32T, 0, "")
+		isUnw := fn.AddValue(b0, lir.OpICmp, pl.tl.i1T, lir.ICmpNE, "", ehFlag, zero32)
+		fn.Value(isUnw).AddFlags(lir.FlagUnlikely)
+
 		bNorm := fn.AddBlock()
 		bUnw := fn.AddBlock()
-		fn.SetBlock(b0, lir.BlockInvoke, []ssa.ValueID{goCallID}, []ssa.BlockID{bNorm, bUnw})
+		fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{isUnw}, []ssa.BlockID{bUnw, bNorm})
 
-		// Exceptional unwind exit edge: anchor panic payload via ehPayloadData,
-		// pop any active shadow frame cleanly in CStateGo, restore m.cState via
-		// runtime.cgocallbackUnwind, then resume unwinding into C.
-		ex := fn.AddValue(bUnw, lir.OpLandingPad, pl.tl.ptrT, 0, "__llgo_eh_personality")
-		fn.Value(ex).AddFlags(lir.FlagCleanup)
-		if savedGCFrame != ssa.NoValue {
-			_ = fn.AddValue(bUnw, lir.OpStore, pl.tl.voidT, pl.tl.addrSize, "", tlsVal, savedGCFrame)
-		}
-		exData := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehPayloadData", ex)
-		fn.Value(exData).AddFlags(lir.FlagNoUnwind)
+		// Tier-3 unwind bridge: take the pending Tier-2 exception, pop cbFrame
+		// in mCStateGo, unwrap any foreign C++ exception cleanly in mCStateGo,
+		// restore m.cState via cgocallbackUnwind (rooting Go *llgoException in
+		// mp.cbUnwindRoot), then raise natively into C++ RAII/catch.
+		ex := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehTakeUnwind")
+		fn.Value(ex).AddFlags(lir.FlagNoUnwind)
 		if cbFrame != ssa.NoValue {
-			nullPtr := fn.AddValue(bUnw, lir.OpConstNull, pl.tl.ptrT, 0, "")
-			storeFrameSlot(bUnw, cbFrame, 0, exData)
-			for s := 1; s < nShadowSlots; s++ {
-				storeFrameSlot(bUnw, cbFrame, s, nullPtr)
-			}
 			popCall := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.gcPop", tlsVal, cbFrame)
 			fn.Value(popCall).AddFlags(lir.FlagNoUnwind)
-		} else if exRootSlot != ssa.NoValue {
-			storeFrameSlot(bUnw, exRootSlot, 0, exData)
-			pushEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.gcPush1", tlsVal, exRootSlot)
-			fn.Value(pushEx).AddFlags(lir.FlagNoUnwind)
-			popEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.gcPop", tlsVal, exRootSlot)
-			fn.Value(popEx).AddFlags(lir.FlagNoUnwind)
 		}
-		unwExit := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.cgocallbackUnwind", savedTok, exData)
+		rawEx := fn.AddValue(bUnw, lir.OpCall, pl.tl.ptrT, 0, "runtime.ehBridgePrepareNative", ex)
+		fn.Value(rawEx).AddFlags(lir.FlagNoUnwind)
+		unwExit := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.cgocallbackUnwind", savedTok, rawEx)
 		fn.Value(unwExit).AddFlags(lir.FlagNoUnwind)
-		_ = fn.AddValue(bUnw, lir.OpResume, pl.tl.voidT, 0, "", ex)
+		raiseCall := fn.AddValue(bUnw, lir.OpCall, pl.tl.voidT, 0, "runtime.ehBridgeRaiseNative", rawEx)
+		fn.Value(raiseCall).AddFlags(lir.FlagCold)
 		fn.SetBlock(bUnw, lir.BlockUnreachable, nil, nil)
 
 		curBlk = bNorm

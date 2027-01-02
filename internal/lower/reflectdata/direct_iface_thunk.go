@@ -191,10 +191,14 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 
 	wrapTok := e.emitEHWrapEnter(bOK, needEHWrap)
 
+	callFlags := lir.FlagNoInline
+	if !needEHWrap {
+		callFlags |= lir.FlagTail
+	}
 	switch len(results) {
 	case 0:
 		cv := bOK.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...)
-		cv.AddFlags(lir.FlagNoInline)
+		cv.AddFlags(callFlags)
 		if needCallSig {
 			fn.SetCallSig(cv.ID, calleeSig)
 		}
@@ -202,7 +206,7 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 		bOK.Set(lir.BlockRet, nil, nil)
 	case 1:
 		rv := bOK.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...)
-		rv.AddFlags(lir.FlagNoInline)
+		rv.AddFlags(callFlags)
 		if needCallSig {
 			fn.SetCallSig(rv.ID, calleeSig)
 		}
@@ -210,7 +214,7 @@ func (e *emitter) ensurePtrToDirectIfaceValueRecvThunk(methodSym, methName strin
 		bOK.Set(lir.BlockRet, []lir.ValueID{rv.ID}, nil)
 	default:
 		tup := bOK.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...)
-		tup.AddFlags(lir.FlagNoInline)
+		tup.AddFlags(callFlags)
 		if needCallSig {
 			fn.SetCallSig(tup.ID, calleeSig)
 		}
@@ -340,10 +344,14 @@ func (e *emitter) ensureDirectIfaceValueRecvThunk(methodSym string, recvT, sig g
 
 	wrapTok := e.emitEHWrapEnter(b0, needEHWrap)
 
+	callFlags := lir.FlagNoInline
+	if !needEHWrap {
+		callFlags |= lir.FlagTail
+	}
 	switch len(results) {
 	case 0:
 		cv := b0.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...)
-		cv.AddFlags(lir.FlagNoInline)
+		cv.AddFlags(callFlags)
 		if needCallSig {
 			fn.SetCallSig(cv.ID, calleeSig)
 		}
@@ -351,7 +359,7 @@ func (e *emitter) ensureDirectIfaceValueRecvThunk(methodSym string, recvT, sig g
 		b0.Set(lir.BlockRet, nil, nil)
 	case 1:
 		rv := b0.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...)
-		rv.AddFlags(lir.FlagNoInline)
+		rv.AddFlags(callFlags)
 		if needCallSig {
 			fn.SetCallSig(rv.ID, calleeSig)
 		}
@@ -359,7 +367,7 @@ func (e *emitter) ensureDirectIfaceValueRecvThunk(methodSym string, recvT, sig g
 		b0.Set(lir.BlockRet, []lir.ValueID{rv.ID}, nil)
 	default:
 		tup := b0.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...)
-		tup.AddFlags(lir.FlagNoInline)
+		tup.AddFlags(callFlags)
 		if needCallSig {
 			fn.SetCallSig(tup.ID, calleeSig)
 		}
@@ -610,10 +618,14 @@ func (e *emitter) finishThunkCall(
 		}
 	}
 	wrapTok := e.emitEHWrapEnter(blk, needEHWrap)
+	callFlags := lir.FlagNoInline
+	if !needEHWrap {
+		callFlags |= lir.FlagTail
+	}
 	switch len(results) {
 	case 0:
 		cv := blk.AddValue(lir.OpCall, e.voidT, int64(cc), methodSym, callArgs...)
-		cv.AddFlags(lir.FlagNoInline)
+		cv.AddFlags(callFlags)
 		if needCallSig {
 			fn.SetCallSig(cv.ID, calleeSig)
 		}
@@ -621,7 +633,7 @@ func (e *emitter) finishThunkCall(
 		blk.Set(lir.BlockRet, nil, nil)
 	case 1:
 		rv := blk.AddValue(lir.OpCall, results[0], int64(cc), methodSym, callArgs...)
-		rv.AddFlags(lir.FlagNoInline)
+		rv.AddFlags(callFlags)
 		if needCallSig {
 			fn.SetCallSig(rv.ID, calleeSig)
 		}
@@ -629,7 +641,7 @@ func (e *emitter) finishThunkCall(
 		blk.Set(lir.BlockRet, []lir.ValueID{rv.ID}, nil)
 	default:
 		tup := blk.AddValue(lir.OpCall, multiRetStruct, int64(cc), methodSym, callArgs...)
-		tup.AddFlags(lir.FlagNoInline)
+		tup.AddFlags(callFlags)
 		if needCallSig {
 			fn.SetCallSig(tup.ID, calleeSig)
 		}

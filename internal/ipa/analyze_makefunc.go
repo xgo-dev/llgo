@@ -151,21 +151,18 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 		return
 	}
 	markUnknown := func(sk string) {
-		idx.unknown[sk] = true
-		if idx.makeFuncUnknown == nil {
-			idx.makeFuncUnknown = make(map[string]bool)
-		}
-		idx.makeFuncUnknown[sk] = true
+		idx.markUnknownSig(sk, true, false)
 	}
 
-	if !a.pf.closedTypeDomain || a.pf.caps.UsesDirectTypeLinks || len(a.pf.visibleTypes) == 0 {
+	visTypes, hasVis := a.callGraphVisibleTypes()
+	if !hasVis {
 		for _, sk := range idx.sigs {
 			markUnknown(sk)
 		}
 		return
 	}
 
-	userFuncOf := a.userCallsReflectFuncOf()
+	userFuncOf := a.userCallsReflectFuncOf() || a.pf.caps.UsesDynamicIfaceMethod
 	general := userFuncOf || a.isMakeFuncAddressTaken(reachFuncs)
 	var inParamMask uint64
 	seenDirect := false
@@ -187,10 +184,10 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 
 	canSynthesizePtr := a.pf.caps.UsesReflectTypeSynth || a.pf.caps.NeedsTypeLinks
 	isRecvVisible := func(rk string) bool {
-		if a.pf.visibleTypes[rk] {
+		if visTypes[rk] {
 			return true
 		}
-		return canSynthesizePtr && strings.HasPrefix(rk, "*") && a.pf.visibleTypes[rk[1:]]
+		return canSynthesizePtr && strings.HasPrefix(rk, "*") && visTypes[rk[1:]]
 	}
 	rtypeMethodReachable := a.funcReachable["(*reflect.rtype).Method"] ||
 		a.funcReachable["(*reflect.rtype).MethodByName"] ||
@@ -205,7 +202,7 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 				continue
 			}
 			for _, ft := range s.FuncTypes {
-				if !a.pf.visibleTypes[ft.TypeKey] {
+				if !visTypes[ft.TypeKey] {
 					continue
 				}
 				for _, ps := range ft.ParamSigs {
@@ -236,14 +233,14 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 			}
 		}
 	} else {
-		mIdx := a.buildVisibleExportedMethodIndex(canSynthesizePtr)
+		mIdx := a.buildVisibleExportedMethodIndex(visTypes, canSynthesizePtr)
 		for _, pkgPath := range a.sortedPkgPaths {
 			s := a.pkgByPath[pkgPath]
 			if s == nil {
 				continue
 			}
 			for _, ft := range s.FuncTypes {
-				if !a.pf.visibleTypes[ft.TypeKey] {
+				if !visTypes[ft.TypeKey] {
 					continue
 				}
 				producible[ft.SigKey] = true
@@ -259,13 +256,13 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 			}
 		}
 		for _, sk := range idx.sigs {
-			if a.pf.visibleTypes[sk] {
+			if visTypes[sk] {
 				producible[sk] = true
 			}
 		}
 		if userFuncOf {
 			for _, sk := range idx.sigs {
-				if !producible[sk] && canFuncOfSynthesizeSig(sk, a.pf.visibleTypes) {
+				if !producible[sk] && canFuncOfSynthesizeSig(sk, visTypes) {
 					producible[sk] = true
 				}
 			}
@@ -297,18 +294,18 @@ type visibleExportedMethodIndex struct {
 	anyVisibleNoRecvSig map[string]bool
 }
 
-func (a *analyzeState) buildVisibleExportedMethodIndex(allowSynthPtr bool) visibleExportedMethodIndex {
+func (a *analyzeState) buildVisibleExportedMethodIndex(visTypes map[string]bool, allowSynthPtr bool) visibleExportedMethodIndex {
 	mIdx := visibleExportedMethodIndex{
-		visibleTypes:        a.pf.visibleTypes,
+		visibleTypes:        visTypes,
 		directByRecv:        make(map[string][]goir.MethodFuncSig),
 		embeddedByType:      make(map[string][]string),
 		anyVisibleNoRecvSig: make(map[string]bool),
 	}
 	isVisible := func(rk string) bool {
-		if a.pf.visibleTypes[rk] {
+		if visTypes[rk] {
 			return true
 		}
-		return (allowSynthPtr || strings.HasPrefix(rk, "*")) && strings.HasPrefix(rk, "*") && a.pf.visibleTypes[rk[1:]]
+		return (allowSynthPtr || strings.HasPrefix(rk, "*")) && strings.HasPrefix(rk, "*") && visTypes[rk[1:]]
 	}
 	for _, pkgPath := range a.sortedPkgPaths {
 		s := a.pkgByPath[pkgPath]
@@ -455,26 +452,23 @@ func (a *analyzeState) markReflectMethodFuncUnknownSigs(
 		return
 	}
 
-	markUnknown := func(sk string) {
-		idx.unknown[sk] = true
-		if idx.makeFuncUnknown == nil {
-			idx.makeFuncUnknown = make(map[string]bool)
-		}
-		idx.makeFuncUnknown[sk] = true
+	markUnknown := func(sk string, isMethodVal bool) {
+		idx.markUnknownSig(sk, false, isMethodVal)
 	}
 
-	if !a.pf.closedTypeDomain || a.pf.caps.UsesDirectTypeLinks || len(a.pf.visibleTypes) == 0 {
+	visTypes, hasVis := a.callGraphVisibleTypes()
+	if !hasVis {
 		for _, sk := range idx.sigs {
-			markUnknown(sk)
+			markUnknown(sk, false)
 		}
 		return
 	}
 
-	mIdx := a.buildVisibleExportedMethodIndex(false)
+	mIdx := a.buildVisibleExportedMethodIndex(visTypes, a.pf.caps.UsesReflectTypeSynth || a.pf.caps.NeedsTypeLinks)
 	if hasMethodValue {
 		for _, sk := range idx.sigs {
-			if mIdx.anyVisibleNoRecvSig[sk] {
-				markUnknown(sk)
+			if mIdx.anyVisibleNoRecvSig[sk] || (a.pf.caps.UsesDynamicIfaceMethod && canFuncOfSynthesizeSig(sk, visTypes)) {
+				markUnknown(sk, true)
 			}
 		}
 	}
@@ -489,7 +483,7 @@ func (a *analyzeState) markReflectMethodFuncUnknownSigs(
 			}
 			syms, hasDyn, hasPtrDeref := mIdx.resolveForRecvFrag(recv0, tailSig, a.pf.caps.UsesStructOf)
 			if hasDyn {
-				markUnknown(sk)
+				markUnknown(sk, false)
 				continue
 			}
 			if len(syms) == 0 {
@@ -509,8 +503,12 @@ func (a *analyzeState) markReflectMethodFuncUnknownSigs(
 						seenEdge[ek] = struct{}{}
 						idx.targets[sk] = append(idx.targets[sk], tid)
 					}
+				} else if _, knownDead := a.funcBySym[sym]; knownDead && !a.openMTActivated {
+					// Method was pruned from UncommonType (unreachable / non-live);
+					// (*reflect.rtype).Method cannot produce a callable pointer to it.
+					continue
 				} else {
-					markUnknown(sk)
+					markUnknown(sk, false)
 					break
 				}
 			}
@@ -601,7 +599,7 @@ func canFuncOfSynthesizeSig(sigKey string, visibleTypes map[string]bool) bool {
 
 func sigFragmentConstructible(frag string, visibleTypes map[string]bool) bool {
 	frag = strings.TrimSpace(frag)
-	if frag == "" || frag == "any" || frag[0] == '@' {
+	if frag == "" || frag == "any" || frag == "error" || frag[0] == '@' {
 		return true
 	}
 	if strings.HasPrefix(frag, "...") {
@@ -664,7 +662,7 @@ func sigFragmentConstructible(frag string, visibleTypes map[string]bool) bool {
 		strings.HasPrefix(frag, "cfunc(") || strings.HasPrefix(frag, "vec<") {
 		return true
 	}
-	if goir.IsBasicTypeKey(frag) {
+	if goir.IsBasicTypeKey(frag) || !strings.ContainsRune(frag, '.') {
 		return true
 	}
 	nk := "N(" + strconv.Quote(frag) + ")"

@@ -190,7 +190,8 @@ func main() {
 		t.Fatalf("cgu.Verify(native): %v", err)
 	}
 
-	// Pointer-bearing elided wrapper: zero cState/exitsyscall, balanced BlockInvoke + OpLandingPad + gcPop + OpResume.
+	// Pointer-bearing elided wrapper (!HasCCallback): zero cState/exitsyscall,
+	// 0 BlockInvoke/OpLandingPad/OpResume, balanced gcPush1 + gcPop.
 	wPtr := cgu.Func("c_elided_ptr$gowrap")
 	if wPtr == nil {
 		t.Fatal("missing c_elided_ptr$gowrap")
@@ -199,12 +200,12 @@ func main() {
 		t.Fatalf("elided c_elided_ptr$gowrap must omit cState/exitsyscall, got exitsyscall=%d atomicStore=%d",
 			countCallSym(wPtr, "runtime.exitsyscall"), countOp(wPtr, lir.OpAtomicStore))
 	}
-	if countBlockKind(wPtr, lir.BlockInvoke) != 1 || countOp(wPtr, lir.OpLandingPad) != 1 || countOp(wPtr, lir.OpResume) != 1 {
-		t.Fatalf("elided c_elided_ptr$gowrap with shadow frame must use BlockInvoke+OpLandingPad+OpResume, got invoke=%d lpad=%d resume=%d",
+	if countBlockKind(wPtr, lir.BlockInvoke) != 0 || countOp(wPtr, lir.OpLandingPad) != 0 || countOp(wPtr, lir.OpResume) != 0 {
+		t.Fatalf("elided c_elided_ptr$gowrap (!HasCCallback) must emit 0 invoke/lpad/resume, got %d/%d/%d",
 			countBlockKind(wPtr, lir.BlockInvoke), countOp(wPtr, lir.OpLandingPad), countOp(wPtr, lir.OpResume))
 	}
-	if countCallSym(wPtr, "runtime.gcPush1") != 1 || countCallSym(wPtr, "runtime.gcPop") != 2 {
-		t.Fatalf("elided c_elided_ptr$gowrap expected gcPush1=1 gcPop=2, got %d/%d",
+	if countCallSym(wPtr, "runtime.gcPush1") != 1 || countCallSym(wPtr, "runtime.gcPop") != 1 {
+		t.Fatalf("elided c_elided_ptr$gowrap expected gcPush1=1 gcPop=1, got %d/%d",
 			countCallSym(wPtr, "runtime.gcPush1"), countCallSym(wPtr, "runtime.gcPop"))
 	}
 	if err := verifyLIRShadowFrameBalance(wPtr, map[string]bool{"c_elided_ptr": true}); err != nil {
@@ -221,17 +222,17 @@ func main() {
 			countBlockKind(wScalar, lir.BlockInvoke), countOp(wScalar, lir.OpLandingPad), countCallPrefix(wScalar, "runtime.gcPush"))
 	}
 
-	// (b) Large-aggregate pointer-bearing param emits ShadowRange + runtime.gcPushN + runtime.gcPop.
+	// (b) Large-aggregate pointer-bearing param (!HasCCallback) emits ShadowRange + runtime.gcPushN + runtime.gcPop (0 invoke/lpad/resume).
 	wBig := cgu.Func("c_big_ptr_arg$gowrap")
 	if wBig == nil {
 		t.Fatal("missing c_big_ptr_arg$gowrap")
 	}
-	if countCallSym(wBig, "runtime.gcPushN") != 1 || countCallSym(wBig, "runtime.gcPop") != 2 {
-		t.Fatalf("c_big_ptr_arg$gowrap expected gcPushN=1 gcPop=2, got %d/%d",
+	if countCallSym(wBig, "runtime.gcPushN") != 1 || countCallSym(wBig, "runtime.gcPop") != 1 {
+		t.Fatalf("c_big_ptr_arg$gowrap expected gcPushN=1 gcPop=1, got %d/%d",
 			countCallSym(wBig, "runtime.gcPushN"), countCallSym(wBig, "runtime.gcPop"))
 	}
-	if countBlockKind(wBig, lir.BlockInvoke) != 1 || countOp(wBig, lir.OpLandingPad) != 1 || countOp(wBig, lir.OpResume) != 1 {
-		t.Fatalf("c_big_ptr_arg$gowrap expected BlockInvoke+OpLandingPad+OpResume, got invoke=%d lpad=%d resume=%d",
+	if countBlockKind(wBig, lir.BlockInvoke) != 0 || countOp(wBig, lir.OpLandingPad) != 0 || countOp(wBig, lir.OpResume) != 0 {
+		t.Fatalf("c_big_ptr_arg$gowrap (!HasCCallback) expected 0 invoke/lpad/resume, got %d/%d/%d",
 			countBlockKind(wBig, lir.BlockInvoke), countOp(wBig, lir.OpLandingPad), countOp(wBig, lir.OpResume))
 	}
 	globals := make(map[string]bool, len(cgu.Globals))
@@ -298,8 +299,8 @@ func main() {
 			t.Fatalf("wasm %s must lower away DWARF EH ops, got invoke=%d lpad=%d resume=%d",
 				tc.sym, countBlockKind(wf, lir.BlockInvoke), countOp(wf, lir.OpLandingPad), countOp(wf, lir.OpResume))
 		}
-		if countCallSym(wf, tc.pushSym) != 1 || countCallSym(wf, "runtime.gcPop") != 2 {
-			t.Fatalf("wasm %s expected %s=1 gcPop=2, got %d/%d",
+		if countCallSym(wf, tc.pushSym) != 1 || countCallSym(wf, "runtime.gcPop") != 1 {
+			t.Fatalf("wasm %s expected %s=1 gcPop=1, got %d/%d",
 				tc.sym, tc.pushSym, countCallSym(wf, tc.pushSym), countCallSym(wf, "runtime.gcPop"))
 		}
 	}

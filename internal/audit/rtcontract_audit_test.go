@@ -8,7 +8,10 @@ import (
 	gotypes "go/types"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -233,40 +236,150 @@ func TestFormalRuntimeContractAudit(t *testing.T) {
 		{name: "riscv32_nogc", targetID: "riscv32", freestanding: true, gcName: "none", gcProf: gc.ProfileNoGC, sched: "none"},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			spec, serr := target.Resolve(tc.goos, tc.goarch, tc.targetID)
-			if serr != nil {
-				t.Fatalf("target.Resolve: %v", serr)
-			}
-			var (
-				goPkg *goir.Package
-				sums  []*goir.RawSummary
-			)
-			if tc.freestanding {
-				goPkg, sums = compileFreestandingRuntimeForAudit(t, goTC, spec, tc.gcName, tc.sched)
-			} else {
-				goPkg, sums = compileFullRuntimeForAudit(t, goTC, spec, tc.gcName, tc.pruneMProf)
-			}
-			facts, ierr := ipa.AnalyzeChecked(sums, ipa.PlanOptions{
-				EntryID:             "runtime",
-				KeepAllSafeStd:      []string{"runtime"},
-				PluginHostOpenWorld: tc.openW,
-				EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal(),
+	allRules := lower.DefaultRuntimePreHandoffRules()
+	var seenMu sync.Mutex
+	seenAudited := make(map[string]bool, len(allRules))
+	var ranTargets atomic.Int32
+
+	// Mandatory sole-root boundary symbols across all three critical boundary
+	// families that MUST exist in every GC-active scheduler-enabled runtime CGU
+	// so renamed/deleted symbols can never silently drop LLGO0180 enforcement.
+	soleRootBoundaryRequired := []string{
+		// Coroutine cross-M resume / launch / completion-latch boundaries.
+		"runtime.rtStepGRunInitial",
+		"runtime.rtCallFuncVal0",
+		"runtime.rtCallRawFn0",
+		"runtime.rtCallRawFn1",
+		"runtime.rtStepGResume",
+		"runtime.rtCallResume",
+		"runtime.rtCoroRunInitial",
+		"runtime.rtCoroRunResume",
+		"runtime.rtCompletedChildResume",
+		"runtime.rtStepGResumePopParent",
+		"runtime.rtRethrowChildResume",
+		"runtime.rtCommitParkedG",
+		"runtime.rtAdvanceCursor",
+		"runtime.rtStepGHandleDoneSusp",
+		"runtime.rtStepGHandleUnwind",
+		"runtime.coroAllocFrame",
+		"runtime.coroAllocFrameDesc",
+		"runtime.coroFreeFrame",
+		"runtime.coroPoolAlloc",
+		// C callback return / foreign-thread entry-exit boundaries.
+		"runtime.cgocallbackExit",
+		"runtime.cgocallbackUnwind",
+		"runtime.rtExtCallbackCleanupBeforeIdle",
+		"runtime.rtAttachForeignM",
+		"runtime.rtExtThreadDestructor",
+		"runtime.rtExtPublishTLS",
+		"runtime.rtExtClearTLS",
+		"runtime.rtExtCallbackBegin",
+		"runtime.rtExtCallbackEnd",
+		"runtime.rtRegisterExtThreadExitHook",
+		// Panic / defer / recover Return-Flag EH boundaries.
+		"runtime.ehRaisePanicVal",
+		"runtime.ehRaiseGoexit",
+		"runtime.ehTakeUnwind",
+		"runtime.ehSetUnwind",
+		"runtime.ehRethrow",
+		"__llgo_eh_enter_lpad",
+		"__llgo_eh_end_catch",
+		"runtime.ehRecoverDirect",
+		"runtime.ehSaveAndClear",
+		"runtime.ehRestore",
+		"runtime.ehBridgeCatchNative",
+		"runtime.ehBridgePrepareNative",
+		"__llgo_eh_personality",
+		"runtime.ehDrivePanicDeferChild",
+		"runtime.ehWrapSuspendedPanicDefer",
+		"runtime.ehWrapSuspendedGoexitDefer",
+		"runtime.rtWrapRecoveredSuspend",
+		"runtime.rtWrapAddNamedResult",
+	}
+
+	t.Run("targets", func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				ranTargets.Add(1)
+				spec, serr := target.Resolve(tc.goos, tc.goarch, tc.targetID)
+				if serr != nil {
+					t.Fatalf("target.Resolve: %v", serr)
+				}
+				var (
+					goPkg *goir.Package
+					sums  []*goir.RawSummary
+				)
+				if tc.freestanding {
+					goPkg, sums = compileFreestandingRuntimeForAudit(t, goTC, spec, tc.gcName, tc.sched)
+				} else {
+					goPkg, sums = compileFullRuntimeForAudit(t, goTC, spec, tc.gcName, tc.pruneMProf)
+				}
+				facts, ierr := ipa.AnalyzeChecked(sums, ipa.PlanOptions{
+					EntryID:             "runtime",
+					KeepAllSafeStd:      []string{"runtime"},
+					PluginHostOpenWorld: tc.openW,
+					EnableLoopPreempt:   !spec.IsWasm() && !spec.IsBareMetal(),
+				})
+				if ierr != nil {
+					t.Fatalf("ipa.AnalyzeChecked(%s) failed: %v", tc.name, ierr)
+				}
+				cgu, lerr := lower.Run(goPkg, facts, lower.Options{
+					Target:             spec,
+					GoVersion:          fmt.Sprintf("go1.%d", goTC.Minor),
+					GCCaps:             tc.gcProf.Caps(),
+					InlineRuntimeHooks: true,
+				})
+				if lerr != nil {
+					t.Fatalf("lower.Run(%s) write-barrier/contract verification failed: %v", tc.name, lerr)
+				}
+				if !tc.gcProf.Caps().NeedsShadowRoots {
+					return
+				}
+
+				tVerify := time.Now()
+				if verr := lower.VerifyPreHandoffSafepoints(cgu); verr != nil {
+					t.Fatalf("VerifyPreHandoffSafepoints(%s): %v", tc.name, verr)
+				}
+				verifyElapsed := time.Since(tVerify)
+
+				auditedOnTarget := 0
+				seenMu.Lock()
+				for _, rule := range allRules {
+					if rule.OnlyWhenSymDefined != "" {
+						guard := cgu.Func(rule.OnlyWhenSymDefined)
+						if guard == nil || guard.NumBlocks() == 0 {
+							continue
+						}
+					}
+					if fn := cgu.Func(rule.Sym); fn != nil && fn.NumBlocks() > 0 {
+						seenAudited[rule.Sym] = true
+						auditedOnTarget++
+					}
+				}
+				seenMu.Unlock()
+
+				if tc.sched != "none" {
+					for _, sym := range soleRootBoundaryRequired {
+						if fn := cgu.Func(sym); fn == nil || fn.NumBlocks() == 0 {
+							t.Errorf("%s: missing compiled LLGO0180 sole-root boundary symbol %s", tc.name, sym)
+						}
+					}
+				}
+				t.Logf("%s: VerifyPreHandoffSafepoints audited %d/%d rules in %v",
+					tc.name, auditedOnTarget, len(allRules), verifyElapsed)
 			})
-			if ierr != nil {
-				t.Fatalf("ipa.AnalyzeChecked(%s) failed: %v", tc.name, ierr)
+		}
+	})
+
+	// Fail immediately if any DefaultRuntimePreHandoffRules symbol was renamed
+	// or deleted and therefore never compiled and audited across the matrix.
+	if int(ranTargets.Load()) == len(cases) {
+		for _, rule := range allRules {
+			if !seenAudited[rule.Sym] {
+				t.Errorf("DefaultRuntimePreHandoffRules entry %q was never compiled and audited on any of the %d audit targets", rule.Sym, len(cases))
 			}
-			if _, lerr := lower.Run(goPkg, facts, lower.Options{
-				Target:             spec,
-				GoVersion:          fmt.Sprintf("go1.%d", goTC.Minor),
-				GCCaps:             tc.gcProf.Caps(),
-				InlineRuntimeHooks: true,
-			}); lerr != nil {
-				t.Fatalf("lower.Run(%s) write-barrier/contract verification failed: %v", tc.name, lerr)
-			}
-		})
+		}
 	}
 }
 

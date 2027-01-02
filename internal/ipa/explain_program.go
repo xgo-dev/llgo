@@ -103,6 +103,7 @@ type IfaceSlotDiag struct {
 	MaySuspend       bool     `json:"may_suspend"`
 	MayPanic         bool     `json:"may_panic"`
 	MayRecover       bool     `json:"may_recover"`
+	MayBareRecover   bool     `json:"may_bare_recover"`
 	EscapeKnown      bool     `json:"escape_known"`
 	SuspendChain     []string `json:"suspend_chain,omitempty"`
 	Callers          []string `json:"callers,omitempty"`
@@ -120,6 +121,8 @@ type FuncDiag struct {
 	MaySafepoint      bool     `json:"may_safepoint"`
 	MayPanic          bool     `json:"may_panic"`
 	MayRecover        bool     `json:"may_recover"`
+	MayBareRecover    bool     `json:"may_bare_recover"`
+	DeferBareRecover  bool     `json:"defer_bare_recover"`
 	MayAlloc          bool     `json:"may_alloc"`
 	MayAtomic         bool     `json:"may_atomic"`
 	PureLeaf          bool     `json:"pure_leaf"`
@@ -134,6 +137,7 @@ type FuncDiag struct {
 	SafepointChain    []string `json:"safepoint_chain,omitempty"`
 	PanicChain        []string `json:"panic_chain,omitempty"`
 	RecoverChain      []string `json:"recover_chain,omitempty"`
+	BareRecoverChain  []string `json:"bare_recover_chain,omitempty"`
 	AllocChain        []string `json:"alloc_chain,omitempty"`
 	AtomicChain       []string `json:"atomic_chain,omitempty"`
 	IfaceCallSlots    []string `json:"iface_call_slots,omitempty"`
@@ -228,6 +232,8 @@ func ExplainProgram(summaries []*goir.RawSummary, opts PlanOptions) *ProgramDiag
 			MaySafepoint:      ff.Reachable() && ff.MaySafepoint(),
 			MayPanic:          ff.Reachable() && ff.MayPanic(),
 			MayRecover:        ff.Reachable() && ff.MayRecover(),
+			MayBareRecover:    ff.Reachable() && ff.MayBareRecover(),
+			DeferBareRecover:  ff.Reachable() && ff.DeferBareRecover(),
 			MayAlloc:          ff.Reachable() && ff.MayAlloc(),
 			MayAtomic:         ff.Reachable() && dt.mayAtomic[sym],
 			PureLeaf:          ff.Reachable() && ff.IsPureLeaf() && !ff.MaySuspend() && !ff.MaySafepoint() && !ff.MayAlloc(),
@@ -243,6 +249,7 @@ func ExplainProgram(summaries []*goir.RawSummary, opts PlanOptions) *ProgramDiag
 			fd.SafepointChain = fr.SafepointChain
 			fd.PanicChain = fr.PanicChain
 			fd.RecoverChain = fr.RecoverChain
+			fd.BareRecoverChain = fr.BareRecoverChain
 			fd.AllocChain = fr.AllocChain
 		}
 		if ff.Reachable() {
@@ -339,6 +346,7 @@ func ExplainProgram(summaries []*goir.RawSummary, opts PlanOptions) *ProgramDiag
 			MaySuspend:       sf.MaySuspend(),
 			MayPanic:         sf.MayPanic(),
 			MayRecover:       sf.MayRecover(),
+			MayBareRecover:   sf.MayBareRecover(),
 			EscapeKnown:      sf.Escape().Known(),
 			Callers:          callers,
 		}

@@ -82,7 +82,7 @@ func rtRethrowChildResume(tls, frame, retOut unsafe.Pointer) int32 {
 	ex := mp.pendingUnwindEx
 	mp.pendingUnwindEx = nil
 	ehRethrow(ex)
-	return coroDone
+	return coroUnwind
 }
 
 // rtAdvanceCursor updates cframeHeader.parent links along any newly suspended

@@ -19,6 +19,9 @@ import (
 //  3. Rewrites devirtualized value-receiver nil checks (OpNilCheck on
 //     OpIfaceData) to runtime.rtPanicWrap(recvRTTI, methPtr, methLen).
 func (fl *funcLowerer) postLowerValue(gb goir.Block, vi int, v goir.Value, beforeVals int) {
+	if fl.implicitNilGuard[v.ID()] {
+		fl.markImplicitNilGuardVolatile(v.Op(), beforeVals)
+	}
 	switch v.Op() {
 	case goir.OpConvert:
 		if lid, ok := fl.valMap[v.ID()]; ok && fl.lirFn.Value(lid).Op == lir.OpIntToPtr {
@@ -51,7 +54,7 @@ func (fl *funcLowerer) postLowerValue(gb goir.Block, vi int, v goir.Value, befor
 		}
 		checkID := ssa.NoValue
 		for id, end := ssa.ValueID(beforeVals), fl.lirFn.NumValues(); int(id) < end; id++ {
-			if lv := fl.lirFn.Value(id); lv.Op == lir.OpCall && lv.AuxSym == "runtime.checkNil" {
+			if lv := fl.lirFn.Value(id); lv.Op == lir.OpCall && (lv.AuxSym == "runtime.panicNil" || lv.AuxSym == "runtime.checkNil") {
 				checkID = id
 				break
 			}

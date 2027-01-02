@@ -482,3 +482,73 @@ func (r *sumReader) exportedMethodSigs() []MethodFuncSig {
 	}
 	return out
 }
+
+func (w *sumWriter) deferOnlyInfo(fs *FuncSummary) {
+	f := uint8(0)
+	if fs.DeferOnlyHasIndirectCall {
+		f |= 1 << 0
+	}
+	if len(fs.DeferOnlyDirectCalls) > 0 {
+		f |= 1 << 1
+	}
+	if len(fs.DeferOnlyIndirectSigs) > 0 {
+		f |= 1 << 2
+	}
+	if fs.DeferOnlyParamMask != 0 {
+		f |= 1 << 3
+	}
+	w.WriteUint8(f)
+	if f&(1<<1) != 0 {
+		w.WriteInternedStrings(fs.DeferOnlyDirectCalls)
+	}
+	if f&(1<<2) != 0 {
+		w.WriteInternedStrings(fs.DeferOnlyIndirectSigs)
+	}
+	if f&(1<<3) != 0 {
+		w.WriteUvarint(fs.DeferOnlyParamMask)
+	}
+}
+
+func (r *sumReader) deferOnlyInfo(fs *FuncSummary) {
+	f := r.ReadUint8()
+	if r.Err() == nil && f & ^uint8(0x0f) != 0 {
+		r.Failf("invalid defer-only flags 0x%x", f)
+		return
+	}
+	fs.DeferOnlyHasIndirectCall = f&(1<<0) != 0
+	if f&(1<<1) != 0 {
+		fs.DeferOnlyDirectCalls = r.ReadInternedStrings()
+	}
+	if f&(1<<2) != 0 {
+		fs.DeferOnlyIndirectSigs = r.ReadInternedStrings()
+	}
+	if f&(1<<3) != 0 {
+		fs.DeferOnlyParamMask = r.ReadUvarint()
+	}
+}
+
+func (w *sumWriter) nonNilDirectCalls(items []NonNilCallArgs) {
+	w.WriteCount(len(items))
+	for i := range items {
+		w.WriteInternedString(items[i].Callee)
+		w.WriteUvarint(items[i].NonNilArgMask)
+	}
+}
+
+func (r *sumReader) nonNilDirectCalls() []NonNilCallArgs {
+	n := r.ReadCountMin(2)
+	if r.Err() != nil || n == 0 {
+		return nil
+	}
+	out := make([]NonNilCallArgs, n)
+	for i := range n {
+		out[i] = NonNilCallArgs{
+			Callee:        r.ReadInternedString(),
+			NonNilArgMask: r.ReadUvarint(),
+		}
+		if r.Err() != nil {
+			return nil
+		}
+	}
+	return out
+}

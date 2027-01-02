@@ -94,8 +94,8 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 	cases := []check{
 		{
 			goos: "darwin", goarch: "arm64", minor: 24,
-			wantFiles:   []string{"target_consts.go", "os_darwin.go", "cpu_darwin_arm64.go", "alloc.go", "sched.go", "iface.go", "slice_str_print.go", "chan_sync_time.go", "core.go", "map_swiss.go", "stdlib_hooks.go", "compat_map_go124.go", "compat_map_keyerr_go124.go", "compat_panic_pre127.go", "compat_pprof_pre127.go", "compat_sync_go124.go", "compat_utf8_pre127.go", "compat_syscall_pre126.go"},
-			forbidFiles: []string{"freestanding.go", "os_linux.go", "os_windows.go", "cpu_x86.go", "cpu_darwin_amd64.go", "compat_map_go126.go", "compat_map_go127.go", "compat_panic_go127.go", "compat_pprof_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
+			wantFiles:   []string{"target_consts.go", "os_darwin.go", "cpu_darwin_arm64.go", "alloc.go", "sched.go", "iface.go", "slice_str_print.go", "chan_sync_time.go", "core.go", "map_swiss.go", "stdlib_hooks.go", "stdlib_hooks_common.go", "compat_map_go124.go", "compat_map_keyerr_go124.go", "compat_panic_pre127.go", "compat_pprof_pre127.go", "compat_sync_go124.go", "compat_utf8_pre127.go", "compat_syscall_pre126.go"},
+			forbidFiles: []string{"freestanding.go", "wasm_stdlib_hooks.go", "os_linux.go", "os_windows.go", "cpu_x86.go", "cpu_darwin_amd64.go", "compat_map_go126.go", "compat_map_go127.go", "compat_panic_go127.go", "compat_pprof_go127.go", "compat_sync_go125.go", "compat_utf8_go127.go"},
 			wantReused:  []string{"complex.go", "float.go", "utf8.go"},
 		},
 		{
@@ -130,14 +130,14 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 		},
 		{
 			goos: "wasip1", goarch: "wasm", minor: 27,
-			wantFiles:    []string{"target_consts.go", "os_wasip1.go", "alloc.go", "sched.go", "iface.go", "slice_str_print.go", "chan_sync_time.go", "freestanding.go"},
+			wantFiles:    []string{"target_consts.go", "os_wasip1.go", "alloc.go", "sched.go", "iface.go", "slice_str_print.go", "chan_sync_time.go", "freestanding.go", "wasm_stdlib_hooks.go", "stdlib_hooks_common.go"},
 			forbidFiles:  []string{"core.go", "map_swiss.go", "stdlib_hooks.go", "os_darwin.go", "os_linux.go", "compat_pprof_go127.go", "compat_pprof_pre127.go"},
 			freestanding: true,
 		},
 		{
 			goos: "js", goarch: "wasm", minor: 24,
-			wantFiles:    []string{"target_consts.go", "os_js.go", "alloc.go", "sched.go", "freestanding.go"},
-			forbidFiles:  []string{"core.go", "map_swiss.go", "os_wasip1.go", "os_freestanding_other.go", "compat_pprof_go127.go", "compat_pprof_pre127.go"},
+			wantFiles:    []string{"target_consts.go", "os_js.go", "alloc.go", "sched.go", "freestanding.go", "wasm_stdlib_hooks.go", "stdlib_hooks_common.go"},
+			forbidFiles:  []string{"core.go", "map_swiss.go", "stdlib_hooks.go", "os_wasip1.go", "os_freestanding_other.go", "compat_pprof_go127.go", "compat_pprof_pre127.go"},
 			freestanding: true,
 		},
 	}
@@ -199,7 +199,7 @@ func TestVersionTagSelectionMatrixAndSyntax(t *testing.T) {
 // file across all 3 overlaid packages, all target OS/arch pairs, and Go 1.24-1.27:
 //  1. Passes directive.ParseFile with ZERO diagnostics (catching invalid llgo.* targets).
 //  2. Uses ZERO libc C.* calls on Linux (direct llgointernal.syscall only, except explicit
-//     platform ABI hooks for plugin dlopen/dlsym/dlerror and runtime/eh_dwarf.go
+//     platform ABI hooks for plugin dlopen/dlsym/dlerror and runtime/eh_bridge_unix.go
 //     Itanium _Unwind_*), Windows (stdcall.* only), and Wasm (//go:wasmimport only).
 //  3. On macOS (darwin), uses ONLY real Apple libSystem.B.dylib C symbols.
 func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
@@ -225,6 +225,7 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 	dwarfUnwindAllowedC := map[string]bool{
 		"_Unwind_RaiseException":          true,
 		"_Unwind_ForcedUnwind":            true,
+		"_Unwind_Resume":                  true,
 		"_Unwind_Backtrace":               true,
 		"_Unwind_GetLanguageSpecificData": true,
 		"_Unwind_GetGR":                   true,
@@ -325,9 +326,9 @@ func TestDirectiveAndLinknameAuditAllTargets(t *testing.T) {
 									}
 									continue
 								}
-								if pkgPath == "runtime" && sf.Name == "eh_dwarf.go" && (tc.goos == "linux" || tc.goos == "darwin") {
+								if pkgPath == "runtime" && sf.Name == "eh_bridge_unix.go" && (tc.goos == "linux" || tc.goos == "darwin") {
 									if !dwarfUnwindAllowedC[d.LinkTarget] {
-										t.Fatalf("runtime/eh_dwarf.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
+										t.Fatalf("runtime/eh_bridge_unix.go on %s/%s used unexpected C symbol %q", tc.goos, tc.goarch, d.LinkTarget)
 									}
 									continue
 								}
@@ -575,10 +576,7 @@ func TestAuditLinknamesAgainstHostGOROOT(t *testing.T) {
 			len(rep.GOROOTRuntimePulls), len(rep.OptionalRuntimePulls), len(rep.GOROOTRuntimePushes))
 	}
 
-	wasmRep, err := overlay.AuditLinknames(overlay.Config{
-		Target:  &target.Spec{GOOS: "wasip1", GOARCH: "wasm"},
-		GoMinor: 27,
-	})
+	wasmRep, err := overlay.AuditLinknames(overlay.Config{Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}, GoMinor: 27})
 	if err != nil {
 		t.Fatalf("AuditLinknames(wasip1/wasm): %v", err)
 	}
@@ -620,10 +618,7 @@ func futureHook() int
 		t.Fatal(err)
 	}
 
-	rep, err := overlay.AuditLinknames(overlay.Config{
-		Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"},
-		GOROOT: tmp,
-	})
+	rep, err := overlay.AuditLinknames(overlay.Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, GOROOT: tmp})
 	if err != nil {
 		t.Fatalf("AuditLinknames(synthetic): %v", err)
 	}
@@ -638,10 +633,7 @@ func TestBuildOverlayMap(t *testing.T) {
 		t.Skip("runtime.GOROOT() is empty")
 	}
 
-	ov, err := overlay.BuildOverlayMap(overlay.Config{
-		Target: hostTarget(),
-		GOROOT: goroot,
-	})
+	ov, err := overlay.BuildOverlayMap(overlay.Config{Target: hostTarget(), GOROOT: goroot})
 	if err != nil {
 		t.Fatalf("BuildOverlayMap: %v", err)
 	}
@@ -682,5 +674,75 @@ func TestBuildOverlayMap(t *testing.T) {
 	}
 	if materialized < 10 {
 		t.Fatalf("expected at least 10 materialized overlay files across 3 packages, got %d", materialized)
+	}
+}
+
+// TestStdlibHooksCommonSingleDefinitionMatrix verifies stdlib_hooks_common.go
+// selection, single-definition linknames, bare-metal exclusion, and divergent hooks.
+func TestStdlibHooksCommonSingleDefinitionMatrix(t *testing.T) {
+	t.Parallel()
+	commonSrc, err := os.ReadFile(filepath.Join("_files", "runtime", "stdlib_hooks_common.go"))
+	if err != nil || !strings.HasPrefix(strings.ReplaceAll(string(commonSrc), "\r\n", "\n"), "//go:build llgo && (!freestanding || wasm)\n") {
+		t.Fatalf("stdlib_hooks_common.go missing or wrong build tag (err=%v)", err)
+	}
+	commonDefs, _ := collectLinknameDecls(t, []overlay.SourceFile{{Name: "stdlib_hooks_common.go", Src: commonSrc}})
+	if len(commonDefs) != 47 {
+		t.Fatalf("stdlib_hooks_common.go defines %d //go:linkname targets, want 47", len(commonDefs))
+	}
+	goroot := runtime.GOROOT()
+	if goroot == "" {
+		t.Skip("runtime.GOROOT() is empty")
+	}
+	type hookCase struct {
+		name string
+		cfg  overlay.Config
+		mode int // 0=baremetal(none), 1=hosted, 2=wasmFS
+	}
+	cases := []hookCase{
+		{"linux_amd64_hosted", overlay.Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, GoMinor: 27}, 1},
+		{"darwin_arm64_hosted", overlay.Config{Target: &target.Spec{GOOS: "darwin", GOARCH: "arm64"}, GoMinor: 27}, 1},
+		{"windows_amd64_hosted", overlay.Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, GoMinor: 27}, 1},
+	}
+	for _, goos := range []string{"js", "wasip1"} {
+		sp := &target.Spec{GOOS: goos, GOARCH: "wasm"}
+		cases = append(cases,
+			hookCase{goos + "_wasm_goroot_hosted", overlay.Config{Target: sp, GOROOT: goroot, GoMinor: 27}, 1},
+			hookCase{goos + "_wasm_no_goroot_fs", overlay.Config{Target: sp, GoMinor: 27}, 2},
+			hookCase{goos + "_wasm_explicit_fs", overlay.Config{Target: sp, GOROOT: goroot, Freestanding: true, GoMinor: 27}, 2},
+		)
+	}
+	for _, bm := range [][2]string{{"arm", "thumbv7em-none-eabi"}, {"riscv", "riscv32-unknown-none-elf"}, {"avr", "avr-unknown-unknown"}} {
+		cases = append(cases, hookCase{"baremetal_" + bm[0], overlay.Config{Target: &target.Spec{GOOS: "none", GOARCH: bm[0], Triple: bm[1]}, GCProfile: "none", Scheduler: "none", GoMinor: 27}, 0})
+	}
+	cases = append(cases, hookCase{"linux_amd64_freestanding", overlay.Config{Target: &target.Spec{GOOS: "linux", GOARCH: "amd64"}, Freestanding: true, GoMinor: 27}, 0})
+	divergent := [][2]string{{"os.sigpipe", "rtSignalSigpipe"}, {"sync.runtime_canSpin", "rtSyncCanSpin"}, {"internal/sync.runtime_canSpin", "rtSyncCanSpin"}, {"sync.runtime_doSpin", "rtSyncDoSpin"}, {"internal/sync.runtime_doSpin", "rtSyncDoSpin"}}
+	for _, tc := range cases {
+		ps, rerr := overlay.Resolve("runtime", tc.cfg)
+		if rerr != nil {
+			t.Fatalf("Resolve(%s): %v", tc.name, rerr)
+		}
+		names := sourceNames(ps)
+		if h, w, c := slices.Contains(names, "stdlib_hooks.go"), slices.Contains(names, "wasm_stdlib_hooks.go"), slices.Contains(names, "stdlib_hooks_common.go"); h != (tc.mode == 1) || w != (tc.mode == 2) || c != (tc.mode != 0) {
+			t.Fatalf("%s: hook files (hosted=%v wasm=%v common=%v) mismatch mode=%d", tc.name, h, w, c, tc.mode)
+		}
+		if tc.mode == 0 {
+			continue
+		}
+		defs, funcs := collectLinknameDecls(t, ps.Sources)
+		for sym := range commonDefs {
+			if files := defs[sym]; len(files) != 1 || files[0] != "stdlib_hooks_common.go" {
+				t.Fatalf("%s: common linkname %s defined in %v", tc.name, sym, files)
+			}
+		}
+		for sym, files := range defs {
+			if len(files) > 1 {
+				t.Fatalf("%s: duplicate //go:linkname definition %s in %v", tc.name, sym, files)
+			}
+		}
+		for _, dv := range divergent {
+			if fn := funcs[dv[0]]; fn == nil || funcCallsAny(fn, dv[1]) != (tc.mode == 1) || (tc.mode == 2 && !strings.HasSuffix(dv[0], "canSpin") && len(fn.Body.List) != 0) {
+				t.Fatalf("%s: %s divergent hook mismatch for mode=%d", tc.name, dv[0], tc.mode)
+			}
+		}
 	}
 }

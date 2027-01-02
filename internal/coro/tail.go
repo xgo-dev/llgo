@@ -27,7 +27,7 @@ func isEffGateMutexSym(sym string) bool {
 // Stage 4 devirtualization/const-folding eliminated all suspend sites AND dead
 // reflection-retained methods whose IPA facts remain conservatively true).
 func computePostOptLocalMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, liveSet map[string]bool) map[string]bool {
-	if pkg == nil || facts == nil || facts.UsesDynamicIfaceMethod() {
+	if pkg == nil || facts == nil || facts.ProgramCaps().PluginHostOpenWorld {
 		return nil
 	}
 	pkgPath := pkg.PkgPath()
@@ -378,12 +378,15 @@ func canFullMergeSuspendSpills(plan *funcPlan) bool {
 	return canFullMergeSpillsBounded(plan, 3, 24, 10, 0)
 }
 
-func canFullMergeSingleBodySpills(plan *funcPlan) bool {
-	// Bound total O(S*V) cold Phi-edge traffic (nSites * phiWords <= 768) so
-	// narrow/medium multi-site hot functions (e.g. decoderState.ReadToken with
-	// 33 sites x 7 slots, Transport.roundTrip with 38 sites x 14 slots) stay on
-	// zero-hot-path fullMerge while truly wide/high-site functions route to the
-	// O(S+V) saveBuf hub.
+func canFullMergeSingleBodySpills(plan *funcPlan, optimizeSize bool) bool {
+	// Under -Os/-Oz, route wide/multi-site functions (e.g. net/http persistConn
+	// readLoop with 31 sites x ~20 slots) to the O(S+V) saveBuf hub so cold
+	// suspend edges avoid O(S*V) dead-slot zero-init traffic. Under -O2/-O3,
+	// preserve the wider 768-word bound so narrow/medium hot functions stay on
+	// zero-hot-path fullMerge.
+	if optimizeSize {
+		return canFullMergeSpillsBounded(plan, 2, 24, 8, 192)
+	}
 	return canFullMergeSpillsBounded(plan, 2, 64, 32, 768)
 }
 

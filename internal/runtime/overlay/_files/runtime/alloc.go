@@ -129,7 +129,7 @@ func gcAlloc(size uintptr, rtti unsafe.Pointer) unsafe.Pointer {
 		}
 		if size <= gcMaxSmallSize {
 			p := gcAllocObject(size, false)
-			if rtTypeHasFlatGCData(rt) && rt.size > 0 && size >= rt.size {
+			if rtTypeNeedsSmallHeapBits(rt) && size >= rt.size {
 				gcSetSmallHeapBits(p, size, rt)
 			}
 			return p

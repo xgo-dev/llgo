@@ -16,7 +16,7 @@ func runtimeDeclAttrs(sym string, spec *target.Spec) (lir.FuncAttr, bool) {
 	switch {
 	case a.Has(rtcontract.AttrNoReturn):
 		attr = lir.AttrCold
-		if targetHasNoReturnTrap(spec) {
+		if targetHasNoReturnTrap(spec) && isFatalAbortSym(sym) {
 			attr |= lir.AttrNoReturn
 		}
 	case a.Has(rtcontract.AttrCold):
@@ -58,17 +58,18 @@ type preserveMostTarget struct {
 	noUnwind     bool
 	checkGCPhase bool
 	preserveFP   bool
+	wbMode       uint8 // 0=direct args, 1=shadeCheck(val)->gcWriteBarrier(&gcZeroBase,val), 2=delCheck(dst)->gcWriteBarrier(dst,nil)
 }
 
 func preserveMostTargetForInlineHook(inlineSym string) (preserveMostTarget, bool) {
 	switch inlineSym {
-	case "__llgo.inline.gcWriteBarrier":
+	case "__llgo.inline.gcWriteBarrier", "__llgo.inline.gcWriteBarrierCond":
 		return preserveMostTarget{
 			targetSym: "runtime.gcWriteBarrier",
 			thunkSym:  "__llgo.pm.gcWriteBarrier",
 			noUnwind:  true,
 		}, true
-	case "__llgo.inline.gcWriteBarrierRange":
+	case "__llgo.inline.gcWriteBarrierRange", "__llgo.inline.gcWriteBarrierRangeCond":
 		return preserveMostTarget{
 			targetSym: "runtime.gcWriteBarrierRange",
 			thunkSym:  "__llgo.pm.gcWriteBarrierRange",
@@ -98,6 +99,31 @@ func preserveMostTargetForColdCall(v *lir.Value) (preserveMostTarget, bool) {
 			targetSym: "runtime.coroAllocFrameDesc",
 			thunkSym:  "__llgo.pm.coroAllocFrameDesc",
 			noUnwind:  true,
+		}, true
+	case "runtime.coroFreeFrame":
+		if v.HasFlag(lir.FlagCold) {
+			return preserveMostTarget{
+				targetSym: "runtime.coroFreeFrame",
+				thunkSym:  "__llgo.pm.coroFreeFrame",
+				noUnwind:  true,
+			}, true
+		}
+		return preserveMostTarget{}, false
+	case "__llgo.pm.gcShadeCheck":
+		return preserveMostTarget{
+			targetSym:    "runtime.gcWriteBarrier",
+			thunkSym:     "__llgo.pm.gcShadeCheck",
+			noUnwind:     true,
+			checkGCPhase: true,
+			wbMode:       1,
+		}, true
+	case "__llgo.pm.gcDelCheck":
+		return preserveMostTarget{
+			targetSym:    "runtime.gcWriteBarrier",
+			thunkSym:     "__llgo.pm.gcDelCheck",
+			noUnwind:     true,
+			checkGCPhase: true,
+			wbMode:       2,
 		}, true
 	case "runtime.assertI2TCheck":
 		return preserveMostTarget{
@@ -181,7 +207,7 @@ func preserveMostTargetForColdCall(v *lir.Value) (preserveMostTarget, bool) {
 //     (-Os/-Oz/cold/$resume/defer) route to __llgo.pm.gcWriteBarrier[Range]Check
 //     thunks that check runtime.gcPhase == 1 before saving preserve_mostcc
 //     registers so gcPhase == 0 returns with zero spills.
-func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
+func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec, hasPanicOnFault bool) {
 	if cgu == nil || !TargetSupportsPreserveMostCC(spec) {
 		return
 	}
@@ -192,6 +218,36 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 		}
 	}
 	isRuntimeCGU := cgu.ID == "runtime"
+
+	// Upgrade pre-synthesized compact helpers (__llgo.pm.gcPop, __llgo.pm.gcPush*,
+	// and -Os/-Oz __llgo.coro.ensureFrame) in place to LinkWeakODR CCPreserveMost.
+	inPlacePM := make(map[string]bool, 8)
+	for _, sym := range []string{
+		"__llgo.pm.gcPop",
+		"__llgo.pm.gcPush1", "__llgo.pm.gcPush2", "__llgo.pm.gcPush3", "__llgo.pm.gcPush4",
+		"__llgo.pm.gcPushN",
+	} {
+		if hFn := existing[sym]; hFn != nil && hFn.NumBlocks() > 0 {
+			hFn.Spec.Sig.CallConv = lir.CCPreserveMost
+			hFn.Spec.Linkage = lir.LinkWeakODR
+			inPlacePM[sym] = false
+		}
+	}
+	if !isRuntimeCGU {
+		if ensFn := existing["__llgo.coro.ensureFrame"]; ensFn != nil && ensFn.NumBlocks() > 0 && ensFn.Spec.Attr&lir.AttrOptSize != 0 {
+			ensFn.Spec.Sig.CallConv = lir.CCPreserveMost
+			ensFn.Spec.Linkage = lir.LinkWeakODR
+			for bi := range ensFn.NumBlocks() {
+				b := ensFn.BlockAt(bi)
+				for vi := range b.NumValues() {
+					if cv := b.Value(vi); cv.Op == lir.OpCall {
+						cv.ClearFlags(lir.FlagTail)
+					}
+				}
+			}
+			inPlacePM["__llgo.coro.ensureFrame"] = true
+		}
+	}
 
 	type pendingThunk struct {
 		target preserveMostTarget
@@ -205,6 +261,9 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 		if fn == nil || fn.NumBlocks() == 0 || strings.HasPrefix(fn.Spec.Sym, "__llgo.pm.") {
 			continue
 		}
+		if _, isUpgradedHelper := inPlacePM[fn.Spec.Sym]; isUpgradedHelper {
+			continue
+		}
 		hookTarget, isInlineHook := preserveMostTargetForInlineHook(fn.Spec.Sym)
 		if isRuntimeCGU && !isInlineHook {
 			continue
@@ -214,6 +273,21 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 			for vi := range b.NumValues() {
 				v := b.Value(vi)
 				if v.Op != lir.OpCall {
+					continue
+				}
+				if markCold, isInPlace := inPlacePM[v.AuxSym]; isInPlace {
+					callee := existing[v.AuxSym]
+					pmSig := lir.FuncSig{
+						CallConv: lir.CCPreserveMost,
+						Params:   slices.Clone(callee.Spec.Sig.Params),
+						Results:  slices.Clone(callee.Spec.Sig.Results),
+						Variadic: callee.Spec.Sig.Variadic,
+					}
+					fn.SetCallSig(v.ID, pmSig)
+					if markCold {
+						v.AddFlags(lir.FlagCold)
+					}
+					v.ClearFlags(lir.FlagTail)
 					continue
 				}
 				var tgt preserveMostTarget
@@ -278,7 +352,7 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 
 	for _, pt := range toEmit {
 		attr := lir.AttrCold | lir.AttrNoInline
-		if pt.target.noUnwind {
+		if pt.target.noUnwind || !hasPanicOnFault {
 			attr |= lir.AttrNoUnwind
 		}
 		if len(pt.pmSig.Results) == 1 && cgu.Type(pt.pmSig.Results[0]).Kind() == lir.PhysPtr &&
@@ -310,15 +384,40 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 			bDone := thunk.AddBlock()
 			gcStateAddr := thunk.AddValue(b0, lir.OpSymAddr, ptrT, 0, "runtime.gcPhase")
 			gcState := thunk.AddValue(b0, lir.OpLoad, i32T, 4, "", gcStateAddr)
-			c1 := thunk.AddValue(b0, lir.OpConstInt, i32T, 1, "")
-			on := thunk.AddValue(b0, lir.OpICmp, i1T, lir.ICmpEQ, "", gcState, c1)
+			on := thunk.AddValue(b0, lir.OpTrunc, i1T, 0, "", gcState)
 			cFalse := thunk.AddValue(b0, lir.OpConstInt, i1T, 0, "")
 			unlikelyOn := thunk.AddValue(b0, lir.OpLLVMIntrinsic, i1T, 0, "llvm.expect.i1", on, cFalse)
 			thunk.SetBlock(b0, lir.BlockIf, []ssa.ValueID{unlikelyOn}, []ssa.BlockID{bSlow, bDone})
 
-			call := thunk.AddValue(bSlow, lir.OpCall, voidT, 0, pt.target.targetSym, args...)
+			callArgs := args
+			callSig := pt.goSig
+			if pt.target.wbMode == 1 && len(args) >= 1 {
+				// __llgo.pm.gcShadeCheck(val[, swiftself tls]) -> runtime.gcWriteBarrier(&gcZeroBase, val[, swiftself tls])
+				zeroBase := thunk.AddValue(bSlow, lir.OpSymAddr, ptrT, 0, "runtime.gcZeroBase")
+				callArgs = make([]ssa.ValueID, 0, len(args)+1)
+				callArgs = append(callArgs, zeroBase)
+				callArgs = append(callArgs, args...)
+				callSig = lir.FuncSig{
+					CallConv: lir.CCGo,
+					Params:   append([]lir.ParamSpec{{TypeID: ptrT}}, pt.goSig.Params...),
+				}
+			} else if pt.target.wbMode == 2 && len(args) >= 1 {
+				// __llgo.pm.gcDelCheck(dst[, swiftself tls]) -> runtime.gcWriteBarrier(dst, nil[, swiftself tls])
+				nullVal := thunk.AddValue(bSlow, lir.OpConstNull, ptrT, 0, "")
+				callArgs = make([]ssa.ValueID, 0, len(args)+1)
+				callArgs = append(callArgs, args[0], nullVal)
+				callArgs = append(callArgs, args[1:]...)
+				params := make([]lir.ParamSpec, 0, len(pt.goSig.Params)+1)
+				params = append(params, pt.goSig.Params[0], lir.ParamSpec{TypeID: ptrT})
+				params = append(params, pt.goSig.Params[1:]...)
+				callSig = lir.FuncSig{
+					CallConv: lir.CCGo,
+					Params:   params,
+				}
+			}
+			call := thunk.AddValue(bSlow, lir.OpCall, voidT, 0, pt.target.targetSym, callArgs...)
 			thunk.Value(call).AddFlags(lir.FlagNoUnwind)
-			thunk.SetCallSig(call, pt.goSig)
+			thunk.SetCallSig(call, callSig)
 			thunk.SetBlock(bSlow, lir.BlockPlain, nil, []ssa.BlockID{bDone})
 			thunk.SetBlock(bDone, lir.BlockRet, nil, nil)
 			continue
@@ -329,7 +428,7 @@ func applyPreserveMostSlowPaths(cgu *lir.CGU, spec *target.Spec) {
 			retT = pt.pmSig.Results[0]
 		}
 		call := thunk.AddValue(b0, lir.OpCall, retT, 0, pt.target.targetSym, args...)
-		if pt.target.noUnwind {
+		if pt.target.noUnwind || !hasPanicOnFault {
 			thunk.Value(call).AddFlags(lir.FlagNoUnwind)
 		}
 		thunk.SetCallSig(call, pt.goSig)

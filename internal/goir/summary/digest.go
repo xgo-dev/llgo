@@ -392,7 +392,7 @@ func (s *RawSummary) Digest() [32]byte {
 			writeU64(uint64(v))
 		}
 	}
-	h.Write([]byte("llgo-goir-raw-summary-v22\x00"))
+	h.Write([]byte("llgo-goir-raw-summary-v23\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -497,7 +497,29 @@ func (s *RawSummary) Digest() [32]byte {
 		writeBool(f.LocalSuspend)
 		writeBool(f.LocalSafepoint)
 		writeBool(f.LocalMayPanic)
+		writeBool(f.LocalMayNilFault)
 		writeBool(f.LocalRecover)
+		writeBool(f.LocalBareRecover)
+		writeBool(f.HasDefer)
+		writeStrSet(f.DeferOnlyDirectCalls)
+		writeStrSet(f.DeferOnlyIndirectSigs)
+		writeU64(f.DeferOnlyParamMask)
+		writeBool(f.DeferOnlyHasIndirectCall)
+		writeU64(f.LocalNilPanicParamMask)
+		if len(f.NonNilDirectCalls) == 0 {
+			writeU64(0)
+		} else {
+			nncs := slices.Clone(f.NonNilDirectCalls)
+			slices.SortFunc(nncs, func(a, b NonNilCallArgs) int {
+				return cmp.Or(cmp.Compare(a.Callee, b.Callee), cmp.Compare(a.NonNilArgMask, b.NonNilArgMask))
+			})
+			nncs = slices.Compact(nncs)
+			writeU64(uint64(len(nncs)))
+			for _, nc := range nncs {
+				writeStr(nc.Callee)
+				writeU64(nc.NonNilArgMask)
+			}
+		}
 		writeBool(f.LocalAlloc)
 		writeBool(f.HasLoop)
 		writeBool(f.LoopsNoSuspend)

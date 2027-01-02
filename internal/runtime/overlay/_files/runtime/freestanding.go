@@ -38,7 +38,8 @@ func (e errorString) Error() string { return "runtime error: " + string(e) }
 func rtWasmMemoryGrow(delta int32) int32 { _ = delta; return -1 }
 
 func rtRuntimeErrorPanic(msg string) {
-	gopanic(errorString(msg))
+	var e any = errorString(msg)
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&e)))
 }
 
 func rtRangeFuncPanic(code int) {

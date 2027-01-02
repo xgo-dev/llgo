@@ -117,8 +117,12 @@ func checkSliceBounds(low, high, capacity int) {
 
 func checkNil(p unsafe.Pointer) {
 	if p == nil {
-		rtRuntimeErrorPanic("invalid memory address or nil pointer dereference")
+		panicNil()
 	}
+}
+
+func panicNil() {
+	rtRuntimeErrorPanic("invalid memory address or nil pointer dereference")
 }
 
 func panicdivide() {

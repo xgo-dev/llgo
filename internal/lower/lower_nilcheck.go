@@ -23,12 +23,12 @@ import (
 //     continues past them when the checked pointer/interface is non-nil).
 //  6. Single-predecessor conditional branch edges refining `p != nil`,
 //     `!(p == nil)`, `iface != nil`, `OpIfaceType(iface) != nil`, and inverses.
-func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID]bool {
+func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueID]bool, map[ssa.ValueID]bool) {
 	fn := fl.goFn
 	nBlks := fn.NumBlocks()
 	nVals := fn.NumValues()
 	if nBlks == 0 || nVals == 0 || len(rpo) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	hasCheck := false
@@ -56,7 +56,7 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 		}
 	}
 	if !hasCheck {
-		return nil
+		return nil, nil
 	}
 
 	dt := fn.DomTree()
@@ -252,6 +252,11 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 							changed = true
 						}
 					}
+				case goir.OpIfaceType:
+					if v.NumArgs() >= 1 && baseIface[v.ArgID(0)] {
+						basePtr[vid] = true
+						changed = true
+					}
 				case goir.OpConvert:
 					if v.NumArgs() >= 1 && isPtrLike(v) && isPtrLike(v.Arg(0)) && basePtr[v.ArgID(0)] {
 						basePtr[vid] = true
@@ -337,6 +342,27 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 		}
 	}
 
+	isKnownNonNilIface := func(vid ssa.ValueID, curBlk ssa.BlockID, curPos int) bool {
+		if int(vid) < 0 || int(vid) >= nVals {
+			return false
+		}
+		if domIface[vid] {
+			return true
+		}
+		v := fn.Value(vid)
+		if v.Op() == goir.OpSelectN && v.AuxInt() == 0 && v.NumArgs() >= 1 && v.Arg(0).Op() == goir.OpLoad {
+			ld := v.Arg(0)
+			if ld.NumArgs() >= 1 && singleStore != nil {
+				if info, ok := singleStore[ld.ArgID(0)]; ok {
+					if (info.stBlk == curBlk && info.stPos < curPos) || (info.stBlk != curBlk && dt.Dominates(info.stBlk, curBlk)) {
+						return int(info.src) < nVals && domIface[info.src]
+					}
+				}
+			}
+		}
+		return false
+	}
+
 	var isKnownNonNilPtr func(vid ssa.ValueID, curBlk ssa.BlockID, curPos, depth int) bool
 	isKnownNonNilPtr = func(vid ssa.ValueID, curBlk ssa.BlockID, curPos, depth int) bool {
 		if depth > 8 || int(vid) < 0 || int(vid) >= nVals {
@@ -355,6 +381,10 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 			if v.NumArgs() >= 1 && v.Arg(0).Type().Kind() != goir.TypeSlice {
 				return isKnownNonNilPtr(v.ArgID(0), curBlk, curPos, depth+1)
 			}
+		case goir.OpIfaceType:
+			if v.NumArgs() >= 1 && isIfaceVal(v.Arg(0)) {
+				return isKnownNonNilIface(v.ArgID(0), curBlk, curPos)
+			}
 		case goir.OpConvert:
 			if v.NumArgs() >= 1 && isPtrLike(v) && isPtrLike(v.Arg(0)) {
 				return isKnownNonNilPtr(v.ArgID(0), curBlk, curPos, depth+1)
@@ -367,27 +397,6 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 						if (info.stBlk == curBlk && info.stPos < curPos) || (info.stBlk != curBlk && dt.Dominates(info.stBlk, curBlk)) {
 							return isKnownNonNilPtr(info.src, curBlk, curPos, depth+1)
 						}
-					}
-				}
-			}
-		}
-		return false
-	}
-
-	isKnownNonNilIface := func(vid ssa.ValueID, curBlk ssa.BlockID, curPos int) bool {
-		if int(vid) < 0 || int(vid) >= nVals {
-			return false
-		}
-		if domIface[vid] {
-			return true
-		}
-		v := fn.Value(vid)
-		if v.Op() == goir.OpSelectN && v.AuxInt() == 0 && v.NumArgs() >= 1 && v.Arg(0).Op() == goir.OpLoad {
-			ld := v.Arg(0)
-			if ld.NumArgs() >= 1 && singleStore != nil {
-				if info, ok := singleStore[ld.ArgID(0)]; ok {
-					if (info.stBlk == curBlk && info.stPos < curPos) || (info.stBlk != curBlk && dt.Dominates(info.stBlk, curBlk)) {
-						return int(info.src) < nVals && domIface[info.src]
 					}
 				}
 			}
@@ -427,12 +436,25 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 	}
 
 	var elided map[ssa.ValueID]bool
+	var implicitGuards map[ssa.ValueID]bool
 	markElided := func(id ssa.ValueID) {
 		if elided == nil {
 			elided = make(map[ssa.ValueID]bool)
 		}
 		elided[id] = true
 	}
+	markImplicitGuard := func(id ssa.ValueID) {
+		if implicitGuards == nil {
+			implicitGuards = make(map[ssa.ValueID]bool)
+		}
+		implicitGuards[id] = true
+	}
+
+	canUseImplicitNil := supportsImplicitNilCheck(fl.pl.opts) &&
+		!fl.pl.pkg.Policy().IsRuntimePkg() &&
+		!fl.goFn.Sig().IsNativeFunc() &&
+		!fl.pl.cCallbackTargets[fl.goFn.Sym()] &&
+		!fl.hasDefer && !fl.ownsDStackFrame
 
 	var dfs func(bid ssa.BlockID)
 	dfs = func(bid ssa.BlockID) {
@@ -474,15 +496,29 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 				if v.NumArgs() >= 1 && v.Arg(0).Type().Kind() != goir.TypeSlice && isKnownNonNilPtr(v.ArgID(0), bid, pos, 0) {
 					markPtr(vid)
 				}
+			case goir.OpIfaceType:
+				if v.NumArgs() >= 1 && isIfaceVal(v.Arg(0)) && isKnownNonNilIface(v.ArgID(0), bid, pos) {
+					markPtr(vid)
+				}
+			case goir.OpMakeIface:
+				if v.NumArgs() >= 1 && isIfaceVal(v) && isIfaceVal(v.Arg(0)) && isKnownNonNilIface(v.ArgID(0), bid, pos) {
+					markIface(vid)
+				}
 			case goir.OpConvert:
 				if v.NumArgs() >= 1 && isPtrLike(v) && isPtrLike(v.Arg(0)) && isKnownNonNilPtr(v.ArgID(0), bid, pos, 0) {
 					markPtr(vid)
 				}
 			case goir.OpSelectN:
-				if v.AuxInt() == 0 && v.NumArgs() >= 1 && v.Arg(0).Op() == goir.OpLoad {
-					if isPtrLike(v) && isKnownNonNilPtr(vid, bid, pos, 0) {
-						markPtr(vid)
-					} else if isIfaceVal(v) && isKnownNonNilIface(vid, bid, pos) {
+				if v.AuxInt() == 0 && v.NumArgs() >= 1 {
+					src := v.Arg(0)
+					if src.Op() == goir.OpLoad {
+						if isPtrLike(v) && isKnownNonNilPtr(vid, bid, pos, 0) {
+							markPtr(vid)
+						} else if isIfaceVal(v) && isKnownNonNilIface(vid, bid, pos) {
+							markIface(vid)
+						}
+					} else if src.Op() == goir.OpMakeIface && src.NumArgs() >= 1 && isIfaceVal(v) &&
+						isIfaceVal(src.Arg(0)) && isKnownNonNilIface(src.ArgID(0), bid, pos) {
 						markIface(vid)
 					}
 				}
@@ -495,12 +531,26 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 				if isIfaceVal(argV) {
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilIface(argID, bid, pos) {
 						markElided(vid)
+					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil {
+						if guardID, ok := fl.findGuaranteedZeroPageIfaceCall(bid, gb, pos, argID, elided, inReach); ok {
+							markElided(vid)
+							markImplicitGuard(guardID)
+							fl.meta.usedImplicitNilCheck = true
+						}
+						markIface(argID)
 					} else {
 						markIface(argID)
 					}
 				} else if isPtrLike(argV) {
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilPtr(argID, bid, pos, 0) {
 						markElided(vid)
+					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil {
+						if guardID, ok := fl.findGuaranteedZeroPageAccess(bid, gb, pos, v, argID, elided, inReach); ok {
+							markElided(vid)
+							markImplicitGuard(guardID)
+							fl.meta.usedImplicitNilCheck = true
+						}
+						markPtr(argID)
 					} else {
 						markPtr(argID)
 					}
@@ -514,6 +564,11 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 				if isPtrLike(fv) {
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilPtr(fvID, bid, pos, 0) {
 						markElided(vid)
+					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil && !fv.Type().IsNativeFunc() {
+						markElided(vid)
+						markImplicitGuard(vid)
+						fl.meta.usedImplicitNilCheck = true
+						markPtr(fvID)
 					} else {
 						markPtr(fvID)
 					}
@@ -526,6 +581,13 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 				if isIfaceVal(v.Arg(0)) {
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilIface(iid, bid, pos) {
 						markElided(vid)
+					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil {
+						if funOff, _, _ := fl.ifaceCallFunOffset(v); funOff+fl.tl.wordSize <= implicitNilPageBytes {
+							markElided(vid)
+							markImplicitGuard(vid)
+							fl.meta.usedImplicitNilCheck = true
+						}
+						markIface(iid)
 					} else {
 						markIface(iid)
 					}
@@ -550,5 +612,5 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) map[ssa.ValueID
 	}
 
 	dfs(0)
-	return elided
+	return elided, implicitGuards
 }

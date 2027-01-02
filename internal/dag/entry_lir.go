@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
@@ -199,7 +200,7 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 		declareVoidGoFunc(sym)
 	}
 	declareVoidGoFunc(mainSym)
-	wantCheckUncaughtEH := opts.checkUncaughtEH && spec != nil && spec.UsesReturnFlagEH()
+	wantCheckUncaughtEH := opts.checkUncaughtEH
 	if wantCheckUncaughtEH {
 		declared["runtime.ehCheckUncaught"] = true
 		cgu.AddFunc(lir.FuncSpec{
@@ -333,7 +334,9 @@ func buildEntryMainCGUWithOpts(spec *target.Spec, initSyms []string, mainSym str
 	for _, sym := range initSyms {
 		if sym != "" {
 			callGo(sym)
-			if wantCheckUncaughtEH {
+			if wantCheckUncaughtEH && sym != "runtime.init" &&
+				!strings.HasSuffix(sym, ".$registerGCRoots") &&
+				!strings.HasSuffix(sym, ".$registerTypelinks") {
 				callGo("runtime.ehCheckUncaught")
 			}
 			if sym == "runtime.init" {
@@ -625,7 +628,7 @@ func planExeEntryMain(
 	if isGoJSWasmSpec(prepared.spec) {
 		opts.goJSMode = true
 	}
-	if prepared.spec != nil && prepared.spec.UsesReturnFlagEH() &&
+	if (hasRuntimePkg || synthRuntimeHasInit) &&
 		(prepared.facts == nil || !prepared.facts.ClosedTypeDomain() ||
 			prepared.facts.ProgramCaps().RuntimeInitFlags&(goir.UsesPanic|goir.UsesConcurrency) != 0) {
 		opts.checkUncaughtEH = true

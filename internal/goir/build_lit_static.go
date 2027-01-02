@@ -296,6 +296,7 @@ func (e *staticInitEncoder) isPureBlankFieldExpr(valExpr ast.Expr, fGoT gotypes.
 	probe := *e
 	probe.pending = nil
 	probe.pendingCstr = nil
+	probe.pendingStr = nil
 	probe.pendingIfaceBox = nil
 	probe.pendingBoxed = nil
 	probe.funcValSigs = nil
@@ -329,7 +330,7 @@ func (fl *funcLowerer) tryLowerStaticStructOrArrayLit(x *ast.CompositeLit, litGo
 			return 0, false
 		}
 	}
-	enc := fl.b.newStaticInitEncoder(fl.allowPkgVarRead, true)
+	enc := fl.b.newStaticInitEncoder(fl.allowPkgVarRead, !fl.isTopLevelPkgInit)
 	data, relocs, ok := enc.encodeComposite(x, litGoT, t, false)
 	if !ok || int64(len(data)) != sz {
 		return 0, false
@@ -388,7 +389,7 @@ func (fl *funcLowerer) tryLowerStaticSliceLit(
 		return 0, false
 	}
 
-	enc := fl.b.newStaticInitEncoder(fl.allowPkgVarRead, true)
+	enc := fl.b.newStaticInitEncoder(fl.allowPkgVarRead, !fl.isTopLevelPkgInit)
 	buf := make([]byte, totalBytes)
 	var relocs []GlobalReloc
 	for i, valExpr := range valExprs {
@@ -455,7 +456,7 @@ func (fl *funcLowerer) tryLowerStaticMapLit(x *ast.CompositeLit, litGoT, keyGoT,
 		return 0, false
 	}
 
-	enc := fl.b.newStaticInitEncoder(fl.allowPkgVarRead, true)
+	enc := fl.b.newStaticInitEncoder(fl.allowPkgVarRead, !fl.isTopLevelPkgInit)
 	kBuf := make([]byte, n*keySz)
 	var kRelocs []GlobalReloc
 	var vBuf []byte
@@ -575,8 +576,18 @@ func (b *pkgBuilder) getOrBuildMapInitHelper(mapGoT, keyGoT, valGoT gotypes.Type
 	if sym, ok := b.mapInitHelpers[key]; ok {
 		return sym, nil
 	}
-	sym := fmt.Sprintf("%s.$mapinit.%d", b.pkg.PkgPath(), len(b.mapInitHelpers))
+	pol := b.basePkgPolicy() | PolicyNoInline | PolicySkipCrossInl
+	var sym string
+	if shareSym, ok := b.canonicalSharedMapInitSym(mapGoT, keyGoT, valGoT); ok {
+		sym = shareSym
+		pol |= PolicyLinkOnce
+	} else {
+		sym = fmt.Sprintf("%s.$mapinit.%d", b.pkg.PkgPath(), len(b.mapInitHelpers))
+	}
 	b.mapInitHelpers[key] = sym
+	if b.pkg.Func(sym).Valid() {
+		return sym, nil
+	}
 
 	hasVals := b.pkg.Type(valTID).Size() > 0
 	keySliceGoT := gotypes.NewSlice(keyGoT)
@@ -592,7 +603,6 @@ func (b *pkgBuilder) getOrBuildMapInitHelper(mapGoT, keyGoT, valGoT gotypes.Type
 	sig := gotypes.NewSignatureType(nil, nil, nil, gotypes.NewTuple(params...), gotypes.NewTuple(resVars...), false)
 	sigID := b.types.lowerFuncSig(sig, directive.CallConvGo, false, false)
 
-	pol := b.basePkgPolicy() | PolicyNoInline | PolicySkipCrossInl
 	hfl := newFuncLowerer(b, sym, sig, sigID, pol, nil, nil)
 	intTID := b.types.basic(TypeInt)
 	boolTID := b.types.basic(TypeBool)

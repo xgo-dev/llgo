@@ -152,8 +152,12 @@ bb9:
   %v27 = call i1 @"llvm.expect.i1"(i1 %v11, i1 true)
   br i1 %v27, label %bb11, label %bb12
 bb10:
-  %v26 = invoke i64 @"main.BlockCCallLatchPollLoop.c_block_tick.1$cfence"(i64 %v2, ptr swiftself nonnull dereferenceable(64) %arg1)
-          to label %bb20 unwind label %bb21
+  %v26 = notail call i64 @"main.BlockCCallLatchPollLoop.c_block_tick.1$cfence"(i64 %v2, ptr swiftself nonnull dereferenceable(64) %arg1)
+  %v28 = getelementptr i8, ptr %arg1, i64 60
+  %v29 = load i32, ptr %v28, align 4
+  %v30 = icmp ne i32 %v29, 0
+  %v31 = call i1 @"llvm.expect.i1"(i1 %v30, i1 false)
+  br i1 %v31, label %bb21, label %bb20
 bb11:
   fence syncscope("singlethread") seq_cst
   store atomic i32 1, ptr %v9 monotonic, align 4
@@ -166,52 +170,47 @@ bb13:
   %v25 = invoke i64 @c_block_tick(i64 %v2)
           to label %bb14 unwind label %bb15
 bb14:
-  %v28 = call i1 @"llvm.expect.i1"(i1 %v11, i1 true)
-  br i1 %v28, label %bb16, label %bb17
+  %v32 = call i1 @"llvm.expect.i1"(i1 %v11, i1 true)
+  br i1 %v32, label %bb16, label %bb17
 bb15:
-  %v29 = landingpad { ptr, i32 }
+  %v33 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v30 = extractvalue { ptr, i32 } %v29, 0
+  %v34 = extractvalue { ptr, i32 } %v33, 0
   store ptr %v1, ptr %arg1, align 8
-  %v31 = call ptr @"runtime.ehPayloadData"(ptr %v30, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  %v32 = getelementptr i8, ptr %v0, i64 16
-  store ptr %v31, ptr %v32, align 8
-  call void @"runtime.gcPush1"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   call void @"runtime.exitsyscall"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb19
 bb16:
   fence syncscope("singlethread") seq_cst
   store atomic i32 0, ptr %v9 monotonic, align 4
   fence syncscope("singlethread") seq_cst
-  %v33 = load atomic i32, ptr %v12 monotonic, align 4
-  %v34 = icmp eq i32 %v33, 0
-  %v35 = call i1 @"llvm.expect.i1"(i1 %v34, i1 true)
-  br i1 %v35, label %bb8, label %bb18
+  %v35 = load atomic i32, ptr %v12 monotonic, align 4
+  %v36 = icmp eq i32 %v35, 0
+  %v37 = call i1 @"llvm.expect.i1"(i1 %v36, i1 true)
+  br i1 %v37, label %bb8, label %bb18
 bb17:
-  %v36 = cmpxchg ptr %v9, i32 1, i32 0 seq_cst seq_cst, align 4
-  %v37 = extractvalue { i32, i1 } %v36, 1
-  %v38 = call i1 @"llvm.expect.i1"(i1 %v37, i1 true)
-  br i1 %v38, label %bb8, label %bb18
+  %v38 = cmpxchg ptr %v9, i32 1, i32 0 seq_cst seq_cst, align 4
+  %v39 = extractvalue { i32, i1 } %v38, 1
+  %v40 = call i1 @"llvm.expect.i1"(i1 %v39, i1 true)
+  br i1 %v40, label %bb8, label %bb18
 bb18:
   call void @"runtime.exitsyscall"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb8
 bb19:
-  %v39 = getelementptr i8, ptr %arg1, i64 8
-  store ptr null, ptr %v39, align 8
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  resume { ptr, i32 } %v29
+  %v41 = getelementptr i8, ptr %arg1, i64 8
+  store ptr null, ptr %v41, align 8
+  %v42 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v34, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call void @"runtime.ehSetUnwind"(ptr %v42, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i64 0
 bb20:
   br label %bb8
 bb21:
-  %v40 = landingpad { ptr, i32 }
-          cleanup
-          catch ptr null
-  %v41 = extractvalue { ptr, i32 } %v40, 0
+  %v43 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store ptr %v1, ptr %arg1, align 8
-  %v42 = getelementptr i8, ptr %arg1, i64 8
-  store ptr null, ptr %v42, align 8
-  resume { ptr, i32 } %v40
+  %v44 = getelementptr i8, ptr %arg1, i64 8
+  store ptr null, ptr %v44, align 8
+  call void @"runtime.ehSetUnwind"(ptr %v43, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  ret i64 0
 }
 
 define i32 @ExportPureScalarLeaf(i32 %arg0, i32 %arg1) {
@@ -222,29 +221,13 @@ bb0:
   ret i32 %v1
 }
 
-define i32 @ExportGlobalGuarded(i32 %arg0) personality ptr @__llgo_eh_personality {
+define i32 @ExportGlobalGuarded(i32 %arg0) {
 bb0:
-  %v0 = alloca [24 x i8], align 8
-  %v1 = call ptr @"llvm.threadlocal.address.p0"(ptr @"runtime.gTLS")
-  %v2 = call i32 @"runtime.cgocallbackEnter"(i32 0, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
-  %v3 = load ptr, ptr %v1, align 8
-  %v4 = invoke i32 @"ExportGlobalGuarded$go"(i32 %arg0, ptr swiftself nonnull dereferenceable(64) %v1)
-          to label %bb1 unwind label %bb2
-bb1:
-  call void @"runtime.cgocallbackExit"(i32 %v2, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
-  ret i32 %v4
-bb2:
-  %v5 = landingpad { ptr, i32 }
-          cleanup
-  %v6 = extractvalue { ptr, i32 } %v5, 0
-  store ptr %v3, ptr %v1, align 8
-  %v7 = call ptr @"runtime.ehPayloadData"(ptr %v6, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
-  %v8 = getelementptr i8, ptr %v0, i64 16
-  store ptr %v7, ptr %v8, align 8
-  call void @"runtime.gcPush1"(ptr %v1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
-  call void @"runtime.gcPop"(ptr %v1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
-  call void @"runtime.cgocallbackUnwind"(i32 %v2, ptr %v7, ptr swiftself nonnull dereferenceable(64) %v1) nounwind
-  resume { ptr, i32 } %v5
+  %v0 = call ptr @"llvm.threadlocal.address.p0"(ptr @"runtime.gTLS")
+  %v1 = call i32 @"runtime.cgocallbackEnter"(i32 0, ptr swiftself nonnull dereferenceable(64) %v0) nounwind
+  %v2 = call i32 @"ExportGlobalGuarded$go"(i32 %arg0, ptr swiftself nonnull dereferenceable(64) %v0) nounwind
+  call void @"runtime.cgocallbackExit"(i32 %v1, ptr swiftself nonnull dereferenceable(64) %v0) nounwind
+  ret i32 %v2
 }
 
 define hidden ptr @"main.newAllocBox"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {

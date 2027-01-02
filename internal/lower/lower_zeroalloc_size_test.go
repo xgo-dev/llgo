@@ -307,17 +307,18 @@ func TestLowerFusedAppendSkipsMemoryTypedExtraUseAndInvokesUnderDefer(t *testing
 	}
 
 	fnDef := cgu.Func("example.com/fusesound.FusedWithDefer")
-	invokedGrow := false
+	checkedGrow := false
 	for bi := range fnDef.NumBlocks() {
 		b := fnDef.Block(ssa.BlockID(bi))
-		if b.Kind() == lir.BlockInvoke && b.NumControls() == 1 {
-			if fnDef.Value(b.Control(0)).AuxSym == "runtime.growsliceNoScan" {
-				invokedGrow = true
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op == lir.OpCall && v.AuxSym == "runtime.growsliceNoScan" && !v.HasFlag(lir.FlagNoUnwind) && blockEndsWithRetFlagUnwind(fnDef, b) {
+				checkedGrow = true
 			}
 		}
 	}
-	if !invokedGrow {
-		t.Fatal("FusedWithDefer must lower runtime.growsliceNoScan via BlockInvoke")
+	if !checkedGrow {
+		t.Fatal("FusedWithDefer must guard runtime.growsliceNoScan with Return-Flag unwind branch")
 	}
 }
 
@@ -475,6 +476,20 @@ func TestNoUnwindOmitsUWTableAndBacktracePreservesIt(t *testing.T) {
 	chk := pb0.AddOp(goir.OpNilCheck, pkg.MemType(), fbPan.InitMem(), 0, 0, 0, fbPan.Param(0))
 	pb0.Set(goir.Ret(pb0.AddOp(goir.OpLoad, i64T, chk.ID(), 0, 0, 0, fbPan.Param(0)).ID()))
 	pkg.AddFunc(fbPan)
+
+	anyT := pkg.AddInterfaceType("any", nil)
+	fbExp := pkg.NewFuncBuilder("example.com/nounwind.MayPanic", pkg.AddFuncType([]goir.TypeID{i64T}, []goir.TypeID{i64T}, directive.CallConvGo, false))
+	eb0 := fbExp.NewBlock()
+	zero64 := eb0.AddConstInt(i64T, 0)
+	cond := eb0.AddOp(goir.OpCmpLT, pkg.AddBasicType(goir.TypeBool), ssa.NoValue, 0, 0, 0, fbExp.Param(0), zero64.ID())
+	ebTrap := fbExp.NewBlock()
+	ebOK := fbExp.NewBlock()
+	eb0.Set(goir.If(cond.ID(), ebTrap.BlockID(), ebOK.BlockID()))
+	nilAny := ebTrap.AddOp(goir.OpConstZero, anyT, ssa.NoValue, 0, 0, 0)
+	_, _ = ebTrap.AddMemOp(goir.OpPanic, fbExp.InitMem(), 0, 0, 0, nil, nilAny.ID())
+	ebTrap.Set(goir.Unreachable())
+	ebOK.Set(goir.Ret(fbExp.Param(0)))
+	pkg.AddFunc(fbExp)
 	pkg.SetSummary(goir.ComputeSummary(pkg))
 	pkg.Freeze()
 
@@ -483,8 +498,14 @@ func TestNoUnwindOmitsUWTableAndBacktracePreservesIt(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lower.Run: %v", err)
 	}
-	if !cgu.Func("example.com/nounwind.PureAdd").Spec.HasAttr(lir.AttrNoUnwind) || cgu.Func("example.com/nounwind.MayTrap").Spec.HasAttr(lir.AttrNoUnwind) {
-		t.Fatal("unexpected AttrNoUnwind on PureAdd/MayTrap")
+	if !cgu.Func("example.com/nounwind.PureAdd").Spec.HasAttr(lir.AttrNoUnwind) ||
+		!cgu.Func("example.com/nounwind.MayTrap").Spec.HasAttr(lir.AttrNoUnwind) ||
+		!cgu.Func("example.com/nounwind.MayPanic").Spec.HasAttr(lir.AttrNoUnwind) {
+		t.Fatal("PureAdd, MayTrap, and MayPanic must all carry AttrNoUnwind")
+	}
+	if countCallSym(cgu.Func("example.com/nounwind.MayTrap"), "runtime.checkNil") != 0 ||
+		countCallSym(cgu.Func("example.com/nounwind.MayTrap"), "runtime.panicNil") != 0 {
+		t.Fatal("MayTrap (*p) must elide explicit nil checks via implicit HW nil check")
 	}
 	ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2})
 	if err != nil {
@@ -498,7 +519,7 @@ func TestNoUnwindOmitsUWTableAndBacktracePreservesIt(t *testing.T) {
 			}
 		}
 		if strings.HasPrefix(line, "define ") {
-			for _, sym := range []string{"example.com/nounwind.PureAdd", "example.com/nounwind.MayTrap"} {
+			for _, sym := range []string{"example.com/nounwind.PureAdd", "example.com/nounwind.MayTrap", "example.com/nounwind.MayPanic"} {
 				if strings.Contains(line, `"`+sym+`"`) {
 					if idx := strings.LastIndex(line, " #"); idx >= 0 {
 						rest := line[idx+1:]
@@ -513,8 +534,11 @@ func TestNoUnwindOmitsUWTableAndBacktracePreservesIt(t *testing.T) {
 	if a := attrGroups[fnGroup["example.com/nounwind.PureAdd"]]; !strings.Contains(a, "nounwind") || strings.Contains(a, "uwtable") {
 		t.Fatalf("PureAdd attrs = %q, want nounwind without uwtable", a)
 	}
-	if a := attrGroups[fnGroup["example.com/nounwind.MayTrap"]]; !strings.Contains(a, "uwtable") || strings.Contains(a, "nounwind") {
-		t.Fatalf("MayTrap attrs = %q, want uwtable without nounwind", a)
+	if a := attrGroups[fnGroup["example.com/nounwind.MayPanic"]]; !strings.Contains(a, "nounwind") || strings.Contains(a, "uwtable") {
+		t.Fatalf("MayPanic attrs = %q, want nounwind without uwtable under Tier-2 Return-Flag", a)
+	}
+	if a := attrGroups[fnGroup["example.com/nounwind.MayTrap"]]; !strings.Contains(a, "nounwind") || !strings.Contains(a, "uwtable(async)") {
+		t.Fatalf("MayTrap (implicit HW nil check) attrs = %q, want nounwind uwtable(async)", a)
 	}
 
 	// 2. _Unwind_Backtrace caller keeps MayPanic=true and omits AttrNoUnwind.

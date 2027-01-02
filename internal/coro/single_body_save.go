@@ -206,7 +206,7 @@ func newSingleBodySaveCollector(
 	inFramePtr ssa.ValueID,
 	saveBuf *saveBufState,
 ) *singleBodySaveCollector {
-	fullMerge := saveBuf == nil && len(plan.sites) >= 2 && canFullMergeSingleBodySpills(plan)
+	fullMerge := saveBuf == nil && len(plan.sites) >= 2
 	c := &singleBodySaveCollector{
 		coldSuspendMergeState: initColdSuspendMergeState(fb, fn, plan, fullMerge),
 		fb:                    fb,

@@ -204,6 +204,7 @@ func computeShadowSlotInStates(
 					continue
 				}
 			}
+			coldTrap := isTerminalColdTrapSafepoint(preFn, ob, vi, vid)
 			clear(bound)
 			var maxNeed int32
 			for _, bd := range sm.Bindings {
@@ -225,15 +226,24 @@ func computeShadowSlotInStates(
 					}
 				}
 			}
-			limit := physSlots
-			if dynamicNSlots {
-				limit = maxNeed
-				curNS = maxNeed
-			}
-			for s := range limit {
-				if !bound[s] {
-					cur[s] = shadowSlotState{kind: slotNull}
+			if !coldTrap {
+				limit := physSlots
+				if dynamicNSlots {
+					limit = maxNeed
+					curNS = maxNeed
 				}
+				for s := range limit {
+					if !bound[s] {
+						cur[s] = shadowSlotState{kind: slotNull}
+					}
+				}
+			} else if dynamicNSlots && (curNS == nSlotsUnknown || curNS < maxNeed) {
+				for s := range maxNeed {
+					if !bound[s] && cur[s].kind != slotNull && cur[s].kind != slotBound {
+						cur[s] = shadowSlotState{kind: slotNull}
+					}
+				}
+				curNS = maxNeed
 			}
 		}
 
@@ -382,8 +392,8 @@ type shadowFrameEmitter struct {
 	dynNSlots       int32
 	curReg          *shadowRegion
 	rangePlan       *rangeLivenessPlan
-	rangeInStates   [][]rangeState
-	curRangeState   []rangeState
+	rangeInStates   [][]physRangeState
+	curRangeState   []physRangeState
 	edgeSlotSyncs   [][]slotSyncOp
 	edgeRangeSyncs  [][]rangeSyncOp
 }
@@ -402,7 +412,7 @@ func newShadowFrameEmitter(
 	slotInStates [][]shadowSlotState,
 	dynNSlotsIn []int32,
 	rangePlan *rangeLivenessPlan,
-	rangeInStates [][]rangeState,
+	rangeInStates [][]physRangeState,
 	maxRangeCount int,
 	edgeSlotSyncs [][]slotSyncOp,
 	edgeRangeSyncs [][]rangeSyncOp,
@@ -432,7 +442,7 @@ func newShadowFrameEmitter(
 		e.curSlotState = make([]shadowSlotState, physSlots)
 	}
 	if maxRangeCount > 0 {
-		e.curRangeState = make([]rangeState, maxRangeCount)
+		e.curRangeState = make([]physRangeState, maxRangeCount)
 	}
 	return e
 }
@@ -473,26 +483,34 @@ func (e *shadowFrameEmitter) enterBlock(origBID ssa.BlockID, isFreshRegionEntry 
 	if e.rangeInStates != nil && len(e.rangeInStates[origBID]) > 0 {
 		copy(e.curRangeState, e.rangeInStates[origBID])
 	} else if len(e.curRangeState) > 0 {
-		if isFreshRegionEntry && e.curReg != nil && len(e.curReg.rangeInit) > 0 {
-			copy(e.curRangeState, e.curReg.rangeInit)
+		if isFreshRegionEntry && e.curReg != nil && len(e.curReg.physRanges) > 0 {
+			for ri := range e.curReg.physRanges {
+				e.curRangeState[ri] = e.curReg.physRanges[ri].init
+			}
 		} else {
 			for ri := range e.curRangeState {
-				e.curRangeState[ri] = rangeUnknown
+				e.curRangeState[ri] = physRangeState{state: rangeUnknown, member: -1}
 			}
 		}
 	}
+}
+
+func (e *shadowFrameEmitter) emitHeaderCounts(blk ssa.BlockID, nSlots, nRanges int32) {
+	ty := e.types
+	postFn := e.postFn
+	nSlotsVal := postFn.AddValue(blk, lir.OpConstInt, ty.I32T, int64(nSlots), "")
+	nSlotsPtr := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.NSlotsOffset, "shadow.nSlots", e.frameVal)
+	_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, 4, "", nSlotsPtr, nSlotsVal)
+	nRangesVal := postFn.AddValue(blk, lir.OpConstInt, ty.I32T, int64(nRanges), "")
+	nRangesPtr := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.NRangesOffset, "shadow.nRanges", e.frameVal)
+	_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, 4, "", nRangesPtr, nRangesVal)
 }
 
 func (e *shadowFrameEmitter) emitPush(blk ssa.BlockID) {
 	ty := e.types
 	postFn := e.postFn
 	if e.dynamicNSlots {
-		nSlotsVal := postFn.AddValue(blk, lir.OpConstInt, ty.I32T, 0, "")
-		nSlotsPtr := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.NSlotsOffset, "shadow.nSlots", e.frameVal)
-		_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, 4, "", nSlotsPtr, nSlotsVal)
-		nRangesVal := postFn.AddValue(blk, lir.OpConstInt, ty.I32T, 0, "")
-		nRangesPtr := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.NRangesOffset, "shadow.nRanges", e.frameVal)
-		_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, 4, "", nRangesPtr, nRangesVal)
+		e.emitHeaderCounts(blk, 0, 0)
 		push := postFn.AddValue(blk, lir.OpCall, ty.VoidT, 0, "runtime.gcPushN", e.tlsVal, e.frameVal)
 		postFn.Value(push).AddFlags(lir.FlagNoUnwind)
 		return
@@ -501,43 +519,65 @@ func (e *shadowFrameEmitter) emitPush(blk ssa.BlockID) {
 		var nullPtr ssa.ValueID
 		e.emitZeroRange(blk, 0, e.physSlots, &nullPtr)
 	}
-	nRanges := int32(len(e.activeRanges))
+	var physRanges []physRange
+	if e.curReg != nil && len(e.curReg.physRanges) > 0 {
+		physRanges = e.curReg.physRanges
+	}
+	nRanges := int32(len(physRanges))
+	if nRanges == 0 && len(e.activeRanges) > 0 {
+		nRanges = int32(len(e.activeRanges))
+	}
 	if e.physSlots >= 5 || nRanges > 0 {
-		nSlotsVal := postFn.AddValue(blk, lir.OpConstInt, ty.I32T, int64(e.physSlots), "")
-		nSlotsPtr := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.NSlotsOffset, "shadow.nSlots", e.frameVal)
-		_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, 4, "", nSlotsPtr, nSlotsVal)
-		nRangesVal := postFn.AddValue(blk, lir.OpConstInt, ty.I32T, int64(nRanges), "")
-		nRangesPtr := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.NRangesOffset, "shadow.nRanges", e.frameVal)
-		_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, 4, "", nRangesPtr, nRangesVal)
+		e.emitHeaderCounts(blk, e.physSlots, nRanges)
 		rangesOff := e.sfLayout.SlotOffset(e.physSlots)
 		var nullPtr ssa.ValueID
-		for ri, sr := range e.activeRanges {
-			initSt, rttiSt := rangeStrong, rangeStrong
-			if e.curReg != nil && ri < len(e.curReg.rangeInit) {
-				initSt = e.curReg.rangeInit[ri]
-				rttiSt = e.curReg.rangeConstRTTI[ri]
-			}
-			var basePtr ssa.ValueID
-			if initSt == rangeDead {
-				if nullPtr == ssa.NoValue {
-					nullPtr = postFn.AddValue(blk, lir.OpConstNull, ty.PtrT, 0, "")
+		if len(physRanges) > 0 {
+			for ri := range physRanges {
+				pr := &physRanges[ri]
+				var basePtr, rttiPtr ssa.ValueID
+				if pr.init.state == rangeDead {
+					if nullPtr == ssa.NoValue {
+						nullPtr = postFn.AddValue(blk, lir.OpConstNull, ty.PtrT, 0, "")
+					}
+					basePtr = nullPtr
+					if pr.rttiConst {
+						rttiPtr = postFn.AddValue(blk, lir.OpSymAddr, ty.PtrT, 0, pr.members[0].RTTISym)
+						if pr.constRTTI == rangeDemand {
+							rttiPtr = postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, 1, "shadow.range.demand", rttiPtr)
+						}
+					} else {
+						rttiPtr = nullPtr
+					}
+				} else {
+					sr := pr.members[pr.init.member]
+					basePtr = e.valMap[sr.Slot]
+					if sr.Offset > 0 {
+						basePtr = postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, sr.Offset, "", basePtr)
+					}
+					rttiPtr = postFn.AddValue(blk, lir.OpSymAddr, ty.PtrT, 0, sr.RTTISym)
+					if pr.init.state == rangeDemand {
+						rttiPtr = postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, 1, "shadow.range.demand", rttiPtr)
+					}
 				}
-				basePtr = nullPtr
-			} else {
-				basePtr = e.valMap[sr.Slot]
+				rrOff := rangesOff + int64(ri)*2*ty.WordSize
+				bDst := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, rrOff, "shadow.range.base", e.frameVal)
+				_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.AddrSize, "", bDst, basePtr)
+				rDst := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, rrOff+ty.WordSize, "shadow.range.rtti", e.frameVal)
+				_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.AddrSize, "", rDst, rttiPtr)
+			}
+		} else {
+			for ri, sr := range e.activeRanges {
+				basePtr := e.valMap[sr.Slot]
 				if sr.Offset > 0 {
 					basePtr = postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, sr.Offset, "", basePtr)
 				}
+				rttiPtr := postFn.AddValue(blk, lir.OpSymAddr, ty.PtrT, 0, sr.RTTISym)
+				rrOff := rangesOff + int64(ri)*2*ty.WordSize
+				bDst := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, rrOff, "shadow.range.base", e.frameVal)
+				_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.AddrSize, "", bDst, basePtr)
+				rDst := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, rrOff+ty.WordSize, "shadow.range.rtti", e.frameVal)
+				_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.AddrSize, "", rDst, rttiPtr)
 			}
-			rttiPtr := postFn.AddValue(blk, lir.OpSymAddr, ty.PtrT, 0, sr.RTTISym)
-			if rttiSt == rangeDemand {
-				rttiPtr = postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, 1, "shadow.range.demand", rttiPtr)
-			}
-			rrOff := rangesOff + int64(ri)*2*ty.WordSize
-			bDst := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, rrOff, "shadow.range.base", e.frameVal)
-			_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.AddrSize, "", bDst, basePtr)
-			rDst := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, rrOff+ty.WordSize, "shadow.range.rtti", e.frameVal)
-			_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.AddrSize, "", rDst, rttiPtr)
 		}
 		push := postFn.AddValue(blk, lir.OpCall, ty.VoidT, 0, "runtime.gcPushN", e.tlsVal, e.frameVal)
 		postFn.Value(push).AddFlags(lir.FlagNoUnwind)
@@ -623,7 +663,7 @@ func (e *shadowFrameEmitter) emitZeroRange(blk ssa.BlockID, startSlot, count int
 	}
 }
 
-func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.StackMap) {
+func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.StackMap, coldTrap bool) {
 	ty := e.types
 	postFn := e.postFn
 	clear(e.boundPhys)
@@ -654,6 +694,10 @@ func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.St
 			}
 		}
 	}
+	if coldTrap {
+		e.emitColdTrapTail(blk, maxNeed)
+		return
+	}
 	limit := e.physSlots
 	if e.dynamicNSlots {
 		limit = maxNeed
@@ -679,49 +723,5 @@ func (e *shadowFrameEmitter) emitSafepointSpills(blk ssa.BlockID, sm liveness.St
 		nsPtr := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, e.sfLayout.NSlotsOffset, "shadow.nSlots", e.frameVal)
 		_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, 4, "", nsPtr, nsVal)
 		e.dynNSlots = maxNeed
-	}
-}
-
-func (e *shadowFrameEmitter) emitSafepointRanges(blk ssa.BlockID, sp ssa.ValueID) {
-	if e.rangePlan == nil || e.curReg == nil || len(e.curReg.ranges) == 0 {
-		return
-	}
-	ty := e.types
-	postFn := e.postFn
-	rangesOff := e.sfLayout.SlotOffset(e.physSlots)
-	var nullPtr ssa.ValueID
-	for ri, sr := range e.curReg.ranges {
-		want := e.rangePlan.stateAt(sp, sr)
-		cur := e.curRangeState[ri]
-		if cur == want {
-			continue
-		}
-		rrOff := rangesOff + int64(ri)*2*ty.WordSize
-		if want == rangeDead {
-			if nullPtr == ssa.NoValue {
-				nullPtr = postFn.AddValue(blk, lir.OpConstNull, ty.PtrT, 0, "")
-			}
-			bDst := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, rrOff, "shadow.range.base", e.frameVal)
-			_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.AddrSize, "", bDst, nullPtr)
-			e.curRangeState[ri] = rangeDead
-			continue
-		}
-		if cur != rangeStrong && cur != rangeDemand {
-			basePtr := e.valMap[sr.Slot]
-			if sr.Offset > 0 {
-				basePtr = postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, sr.Offset, "", basePtr)
-			}
-			bDst := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, rrOff, "shadow.range.base", e.frameVal)
-			_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.AddrSize, "", bDst, basePtr)
-		}
-		if !e.curReg.rangeRTTIConst[ri] {
-			rttiPtr := postFn.AddValue(blk, lir.OpSymAddr, ty.PtrT, 0, sr.RTTISym)
-			if want == rangeDemand {
-				rttiPtr = postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, 1, "shadow.range.demand", rttiPtr)
-			}
-			rDst := postFn.AddValue(blk, lir.OpFieldPtr, ty.PtrT, rrOff+ty.WordSize, "shadow.range.rtti", e.frameVal)
-			_ = postFn.AddValue(blk, lir.OpStore, ty.VoidT, ty.AddrSize, "", rDst, rttiPtr)
-		}
-		e.curRangeState[ri] = want
 	}
 }

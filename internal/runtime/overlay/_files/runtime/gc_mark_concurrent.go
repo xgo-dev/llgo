@@ -161,7 +161,8 @@ func gcConcSetupMarkSTW(self *mState, stw1Start int64, forced bool) *gcMarkChunk
 	return extraMarks
 }
 
-// gcWakeMarkWorkers wakes idle workers for concurrent marking.
+// gcWakeMarkWorkers wakes only as many idle workers as both available grey
+// workbufs and the dedicated mark-worker budget require.
 //
 //go:noinline
 //go:nosplit
@@ -169,7 +170,15 @@ func gcWakeMarkWorkers() {
 	if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) == 0 {
 		return
 	}
-	rtWakePN(max(int(rtNumProcs())-1, 1))
+	work := int(rtAtomicLoadRelaxed32(&gcWorkFullCnt))
+	if work <= 0 {
+		if rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0 {
+			rtWakeP()
+		}
+		return
+	}
+	target := max(int(rtAtomicLoadRelaxed32(&gcConcTargetWorkers)), 1)
+	rtWakePN(min(work, target))
 }
 
 // --- Concurrent Object Scanner ---
@@ -629,12 +638,7 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	if rtAtomicXchg32(&gcMarkOverflowFlag, 0) != 0 {
 		gcMarkOverflow = true
 	}
-	gcDrainMarkStack()
-	weakSweepClear()
-	gcProcessFinalizers()
-	gcSynctestSweep()
-	gcStackObjReset()
-	gcMProfSweep()
+	gcFinishMarkAndSweepHooks()
 	sweepStart := osNanotime()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	gcStartSweepSTW()

@@ -313,7 +313,8 @@ func (fl *funcLowerer) emitDeferInvoke(
 		bCallBlk = fl.lirFn.AddBlock()
 		fl.lirFn.SetBlock(bStart, lir.BlockIf, []ssa.ValueID{isNil}, []ssa.BlockID{bNilTrap, bCallBlk})
 
-		nilCall := fl.lirFn.AddValue(bNilTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.checkNil", fnVal)
+		nilCall := fl.lirFn.AddValue(bNilTrap, lir.OpCall, fl.tl.voidT, 0, "runtime.panicNil")
+		fl.lirFn.Value(nilCall).AddFlags(lir.FlagCold)
 		fl.markSafepoint(nilCall, nil)
 		bNilNorm := fl.lirFn.AddBlock()
 		bLPadNil := fl.lirFn.AddBlock()

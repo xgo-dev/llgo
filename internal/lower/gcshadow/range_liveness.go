@@ -195,11 +195,7 @@ func analyzeStackRangeLiveness(cgu *lir.CGU, preFn *lir.Func, rpo []ssa.BlockID,
 	}
 
 	// Build slot provenance bitsets for non-GCRoot LIR values derived from any
-	// tracked OpStackAlloc slot using a flat noscan backing slice + int32 row
-	// index instead of nVals separate heap allocations. Values already tracked
-	// in RootInput.GCRoots are rooted through ShadowFrame.Slots instead, so
-	// references from them mark the slot address-escaped rather than directly
-	// aliased.
+	// tracked OpStackAlloc slot using a flat noscan backing slice.
 	nVals := preFn.NumValues()
 	valSlotIdx := make([]int32, nVals)
 	valBits := make([]uint64, 0, min(nVals, max(numSlots*4, 64))*words)
@@ -322,12 +318,8 @@ func analyzeStackRangeLiveness(cgu *lir.CGU, preFn *lir.Func, rpo []ssa.BlockID,
 		return false
 	}
 
-	// goSRetOutArg reports whether v is a CCGo call whose ParamSRet argument
-	// writes directly into a tracked StackRange slot covering all StackRange
-	// bytes on that slot without aliasing any other call argument, KeepAlive,
-	// or unwind defer-drain read. CCGo callees only populate sretParam right
-	// before BlockRet/bRecRet (with zero subsequent safepoints), so the sret
-	// slot is dead before and during v and does not escape via ParamSRet.
+	// goSRetOutArg reports whether v is a CCGo call writing directly into a
+	// tracked StackRange sret slot without aliasing other args/KeepAlives/defers.
 	goSRetOutArg := func(v *lir.Value, deferDrainLive []uint64) (sretArgIdx int, k int, ok bool) {
 		if v == nil || (v.Op != lir.OpCall && v.Op != lir.OpCallIndirect) {
 			return -1, -1, false
@@ -723,10 +715,8 @@ func analyzeStackRangeLiveness(cgu *lir.CGU, preFn *lir.Func, rpo []ssa.BlockID,
 		runForwardBlock(bid, true)
 	}
 
-	// Any slot that has a full-size overwrite (OpStore/OpMemset/OpMemcpy/OpMemmove,
-	// not chan-recv out-param) and is dead at function entry (directIn(0) == 0)
-	// cannot be read, escaped, or observed live at any safepoint before every
-	// byte has been overwritten, so prologue entry zeroing is redundant.
+	// Any slot with a full-size overwrite (not chan-recv out-param) dead at entry
+	// (or pre-verified via StackRange.SkipZero) skips redundant prologue zeroing.
 	var skipEntryZero map[ssa.ValueID]bool
 	entryDirect := directIn(0)
 	for sIdx, sid := range slotIDs {
@@ -735,6 +725,14 @@ func analyzeStackRangeLiveness(cgu *lir.CGU, preFn *lir.Func, rpo []ssa.BlockID,
 				skipEntryZero = make(map[ssa.ValueID]bool)
 			}
 			skipEntryZero[sid] = true
+		}
+	}
+	for _, sr := range activeRanges {
+		if sr.SkipZero {
+			if skipEntryZero == nil {
+				skipEntryZero = make(map[ssa.ValueID]bool)
+			}
+			skipEntryZero[sr.Slot] = true
 		}
 	}
 

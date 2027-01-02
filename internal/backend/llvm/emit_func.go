@@ -36,7 +36,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	}
 
 	if !isDef {
-		attrID, err := e.internFuncAttrGroup(&fn.Spec, false, nil)
+		attrID, err := e.internFuncAttrGroup(&fn.Spec, false, nil, false)
 		if err != nil {
 			return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
 		}
@@ -88,7 +88,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 		// mark every non-EH definition (including reflectdata thunks) nounwind.
 		defSpec.Attr |= lir.AttrNoUnwind
 	}
-	attrID, err := e.internFuncAttrGroup(&defSpec, true, fn)
+	attrID, err := e.internFuncAttrGroup(&defSpec, true, fn, fs.dbg != nil)
 	if err != nil {
 		return fmt.Errorf("llvm: func %q: %w", fn.Spec.Sym, err)
 	}

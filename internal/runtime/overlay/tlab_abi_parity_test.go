@@ -269,11 +269,15 @@ func TestTLABABIRuntimeLayoutParity(t *testing.T) {
 		}
 	}
 
-	// 4. Verify concurrent-mark TLAB empty invariant & mcache attachment points.
+	// 4. Verify concurrent-mark bounded TLAB refill, allocate-black ordering,
+	//    unallocated tail rollback, and mcache attachment points.
 	mcacheSrc := strings.ReplaceAll(srcByName["gc_mcache.go"], "\r\n", "\n")
 	if !strings.Contains(mcacheSrc, "inMark := rtAtomicLoad32(&gcPhase) == gcPhaseMark") ||
-		!strings.Contains(mcacheSrc, "if inMark {\n\t\tmaxRun = 1\n\t}") {
-		t.Fatal("gc_mcache.go:gcRefillTLABFromSpan lost mark-phase maxRun = 1 invariant")
+		!strings.Contains(mcacheSrc, "gcTLABMarkMaxBytes") ||
+		!strings.Contains(mcacheSrc, "gcTLABMarkMaxSlots") ||
+		!strings.Contains(mcacheSrc, "gcSetBitRangeAtomic(&sp.markBits, startSlot, run)") ||
+		!strings.Contains(mcacheSrc, "gcClearBitRangeAtomic(&sp.markBits, curSlot, unused)") {
+		t.Fatal("gc_mcache.go lost concurrent-mark bounded TLAB refill / allocate-black rollback invariants")
 	}
 	if !strings.Contains(mcacheSrc, "gcSetTLABPtr(&mp.tlab[0][bin], nil)") ||
 		!strings.Contains(mcacheSrc, "gcSetTLABPtr(&mp.tlab[1][bin], nil)") {

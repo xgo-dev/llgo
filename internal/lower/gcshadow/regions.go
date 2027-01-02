@@ -30,17 +30,15 @@ func domLCA(dt *ssa.DomTree, blocks []ssa.BlockID) ssa.BlockID {
 // All regions in a shadowPlan are pairwise disjoint, and pushBlock dominates
 // every block assigned to the region (regionOf[b] == id).
 type shadowRegion struct {
-	id             int
-	pushBlock      ssa.BlockID
-	preheaderSrc   ssa.BlockID // != NoBlock when pushBlock has a back-edge and a single outside pred
-	preheaderBlk   ssa.BlockID // Synthesized postFn preheader block for preheaderSrc -> pushBlock
-	useSharedTLS   bool        // Reuse function-wide tlsVal (e.g. $resume Param(0) or dominating tlsBlock)
-	tlsVal         ssa.ValueID
-	ranges         []StackRange
-	zeroSlots      []ssa.ValueID
-	rangeInit      []rangeState
-	rangeRTTIConst []bool
-	rangeConstRTTI []rangeState
+	id           int
+	pushBlock    ssa.BlockID
+	preheaderSrc ssa.BlockID // != NoBlock when pushBlock has a back-edge and a single outside pred
+	preheaderBlk ssa.BlockID // Synthesized postFn preheader block for preheaderSrc -> pushBlock
+	useSharedTLS bool        // Reuse function-wide tlsVal (e.g. $resume Param(0) or dominating tlsBlock)
+	tlsVal       ssa.ValueID
+	ranges       []StackRange
+	zeroSlots    []ssa.ValueID
+	physRanges   []physRange
 }
 
 type shadowPlan struct {
@@ -116,6 +114,7 @@ func computeShadowPlan(
 	plan *liveness.Plan,
 	activeRanges []StackRange,
 	zeroRangeSlots []ssa.ValueID,
+	hasReachableLPad bool,
 ) shadowPlan {
 	nBlocks := preFn.NumBlocks()
 	isSPBlk := make([]bool, nBlocks)
@@ -153,12 +152,13 @@ func computeShadowPlan(
 
 	spBlocks = markAllIterSafepointLoopHeaders(preFn, dt, rpo, reachable, isSPBlk, spBlocks)
 
-	if !in.HasDefer && !hasManualShadowPushPop(preFn, rpo) {
+	pinEntry := in.HasImplicitFault && hasReachableLPad
+	if !in.HasDefer && !pinEntry && !hasManualShadowPushPop(preFn, rpo) {
 		if sp, ok := tryMultiRegionPlan(preFn, dt, rpo, reachable, in, isSPBlk, spBlocks, activeRanges, zeroRangeSlots); ok {
 			return sp
 		}
 	}
-	return buildSingleRegionPlan(preFn, dt, rpo, reachable, in, spBlocks, activeRanges, zeroRangeSlots)
+	return buildSingleRegionPlan(preFn, dt, rpo, reachable, in, spBlocks, activeRanges, zeroRangeSlots, pinEntry)
 }
 
 func buildSingleRegionPlan(
@@ -170,10 +170,14 @@ func buildSingleRegionPlan(
 	spBlocks []ssa.BlockID,
 	activeRanges []StackRange,
 	zeroRangeSlots []ssa.ValueID,
+	pinEntry bool,
 ) shadowPlan {
 	nBlocks := preFn.NumBlocks()
 	inRegion := make([]bool, nBlocks)
 	pushBlock := domLCA(dt, spBlocks)
+	if pinEntry {
+		pushBlock = 0
+	}
 	for {
 		if pushBlock == 0 {
 			copy(inRegion, reachable)

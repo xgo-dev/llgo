@@ -13,6 +13,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/lower"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
+	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -76,6 +77,9 @@ func buildDynamicIfaceTestPkgs(spec *target.Spec, enableDyn bool) (*goir.Package
 	symDoRead := mainPkg.AddSymbol("io.DoRead")
 	mainPkg.NewFunc("example.com/lib.DoRead", mDoReadSig)
 	symLibDoRead := mainPkg.AddSymbol("example.com/lib.DoRead")
+	mRCTPtr := mainPkg.AddPointerType(mRCT)
+	mainPkg.AddGlobal(goir.Global{Sym: "main.DynRC", TypeID: mRCT})
+	symDynRC := mainPkg.AddSymbol("main.DynRC")
 
 	mainSig := mainPkg.AddFuncType(nil, nil, directive.CallConvGo, false)
 	mfb := mainPkg.NewFuncBuilder("main.main", mainSig)
@@ -89,10 +93,11 @@ func buildDynamicIfaceTestPkgs(spec *target.Spec, enableDyn bool) (*goir.Package
 		_, mmVal := mb0.AddCall(mm, symDyn, []goir.TypeID{mI32}, nilAny.ID())
 		mm = mmVal.ID()
 	}
-	nilRC := mb0.AddOp(goir.OpConstZero, mRCT, 0, 0, 0, 0)
+	rcAddr := mb0.AddOp(goir.OpGlobalAddr, mRCTPtr, ssa.NoValue, 0, symDynRC, 0)
+	rcLoaded, mmLoad := mb0.AddMemOp(goir.OpLoad, mm, 0, 0, 0, []goir.TypeID{mRCT}, rcAddr.ID())
 	cOne := mb0.AddConstInt(mInt, 1)
-	_, mm2 := mb0.AddCall(mm, symDoRead, []goir.TypeID{mInt}, nilRC.ID(), cOne.ID())
-	_, _ = mb0.AddCall(mm2.ID(), symLibDoRead, []goir.TypeID{mInt}, nilRC.ID(), cOne.ID())
+	_, mm2 := mb0.AddCall(mmLoad.ID(), symDoRead, []goir.TypeID{mInt}, rcLoaded[0].ID(), cOne.ID())
+	_, _ = mb0.AddCall(mm2.ID(), symLibDoRead, []goir.TypeID{mInt}, rcLoaded[0].ID(), cOne.ID())
 	mb0.Set(goir.Ret())
 	mainPkg.AddFunc(mfb)
 	mainPkg.Freeze()

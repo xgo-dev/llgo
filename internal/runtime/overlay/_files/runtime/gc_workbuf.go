@@ -79,6 +79,68 @@ func gcTryMarkBit(sp *gcSpan, slot uint16) bool {
 	}
 }
 
+// gcSetBitRangeAtomic atomically sets [start, start+count) in bits and returns
+// the exact count of bits transitioned from 0 to 1.
+//
+//go:nosplit
+func gcSetBitRangeAtomic(bits *[gcBitmapWords]uint64, start, count uint16) uint16 {
+	var newlySet uint16
+	for s, rem := start, count; rem > 0; {
+		w := s >> 6
+		lo := s & 63
+		take := min(rem, 64-lo)
+		mask := ^uint64(0)
+		if take < 64 {
+			mask = ((uint64(1) << uint64(take)) - 1) << uint64(lo)
+		}
+		p := (*uint64)(unsafe.Add(unsafe.Pointer(&bits[0]), uintptr(w)*unsafe.Sizeof(uint64(0))))
+		for {
+			old := rtAtomicLoad64(p)
+			if (old & mask) == mask {
+				break
+			}
+			if rtAtomicCas64(p, old, old|mask) {
+				newlySet += uint16(rtPopcount64(mask &^ old))
+				break
+			}
+		}
+		s += take
+		rem -= take
+	}
+	return newlySet
+}
+
+// gcClearBitRangeAtomic atomically clears [start, start+count) in bits and
+// returns the exact count of bits transitioned from 1 to 0.
+//
+//go:nosplit
+func gcClearBitRangeAtomic(bits *[gcBitmapWords]uint64, start, count uint16) uint16 {
+	var cleared uint16
+	for s, rem := start, count; rem > 0; {
+		w := s >> 6
+		lo := s & 63
+		take := min(rem, 64-lo)
+		mask := ^uint64(0)
+		if take < 64 {
+			mask = ((uint64(1) << uint64(take)) - 1) << uint64(lo)
+		}
+		p := (*uint64)(unsafe.Add(unsafe.Pointer(&bits[0]), uintptr(w)*unsafe.Sizeof(uint64(0))))
+		for {
+			old := rtAtomicLoad64(p)
+			if (old & mask) == 0 {
+				break
+			}
+			if rtAtomicCas64(p, old, old&^mask) {
+				cleared += uint16(rtPopcount64(old & mask))
+				break
+			}
+		}
+		s += take
+		rem -= take
+	}
+	return cleared
+}
+
 // gcSetSingleBitAtomic sets one bit in a span bitmap word atomically.
 //
 //go:nosplit
@@ -551,8 +613,9 @@ func gcFlushAllTLABs() {
 }
 
 // gcFlushAndReleaseMCache rolls back mp's unused TLAB tails, returns all
-// non-full spans in mp.mcache to gcPartialSpans so zero spans leak on worker
-// retirement or foreign-thread exit, and flushes mp's local allocation counters.
+// non-full spans in mp.mcache to per-bin gcCentral partial lists so zero spans
+// leak on worker retirement or foreign-thread exit, and flushes mp's local
+// allocation counters.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -560,28 +623,16 @@ func gcFlushAndReleaseMCache(mp *mState) {
 	if mp == nil {
 		return
 	}
-	hasAny := false
 	for bin := 0; bin < gcNumBins; bin++ {
 		if mp.tlab[0][bin] != nil || mp.mcache[bin] != nil {
 			gcFlushTLABBin(mp, bin, false)
-			if mp.mcache[bin] != nil {
-				hasAny = true
+			if sp := (*gcSpan)(mp.mcache[bin]); sp != nil {
+				mp.mcache[bin] = nil
+				if sp.nalloc < sp.nelems {
+					gcCentralPushPartial(bin, sp)
+				}
 			}
 		}
-	}
-	if hasAny {
-		gcHeapLock.lock()
-		for bin := 0; bin < gcNumBins; bin++ {
-			sp := (*gcSpan)(mp.mcache[bin])
-			if sp == nil {
-				continue
-			}
-			mp.mcache[bin] = nil
-			if sp.nalloc < sp.nelems {
-				gcPushPartialSpan(sp)
-			}
-		}
-		gcHeapLock.unlock()
 	}
 	if rtMultiM != 0 {
 		gcFlushLocalCounters(mp)

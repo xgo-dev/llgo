@@ -487,3 +487,236 @@ func TestInitCallerSkipsNonTinySingleUsePrivateInlining(t *testing.T) {
 		})
 	}
 }
+
+func TestSizeOptRefusesMultiCallerWBAndCallBloat(t *testing.T) {
+	buildPkg := func() (*goir.Package, *ipa.ProgramFacts) {
+		pkg := goir.NewPackage("example.com/szwb", 8, 8)
+		i64 := pkg.AddBasicType(goir.TypeInt64)
+		ptrI64 := pkg.AddPointerType(i64)
+		ptrPtrI64 := pkg.AddPointerType(ptrI64)
+		wbSig := pkg.AddFuncType([]goir.TypeID{ptrPtrI64, ptrI64}, nil, directive.CallConvGo, false)
+		fnSig := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+		callerSig := pkg.AddFuncType([]goir.TypeID{ptrPtrI64, ptrI64, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+		// 1. Multi-caller pointer write-barrier helper (cost ~ 2):
+		//    inlines at -O2, rejected under -Os/-Oz to avoid WB duplication.
+		fbWB := pkg.NewFuncBuilder("example.com/szwb.wbStore", wbSig)
+		bwb := fbWB.NewBlock()
+		_, _ = bwb.AddMemOp(goir.OpStore, fbWB.InitMem(), 0, 0, 0, nil, fbWB.Param(0), fbWB.Param(1))
+		bwb.Set(goir.Ret())
+		pkg.AddFunc(fbWB)
+
+		// 2. Noinline sink + multi-caller call-bearing wrapper (cost ~ 9 > 6):
+		//    inlines at -O2, rejected under -Os/-Oz.
+		fbSink := pkg.NewFuncBuilder("example.com/szwb.extSink", fnSig)
+		fbSink.SetPolicy(goir.PolicyNoInline)
+		bsk := fbSink.NewBlock()
+		bsk.Set(goir.Ret(fbSink.Param(0)))
+		pkg.AddFunc(fbSink)
+		symSink := pkg.AddSymbol("example.com/szwb.extSink")
+
+		fbWrap := pkg.NewFuncBuilder("example.com/szwb.callWrap", fnSig)
+		bw := fbWrap.NewBlock()
+		x := bw.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, fbWrap.Param(0), bw.AddConstInt(i64, 1).ID()).ID()
+		x = bw.AddOp(goir.OpXor, i64, 0, 0, 0, 0, x, bw.AddConstInt(i64, 3).ID()).ID()
+		x = bw.AddOp(goir.OpMul, i64, 0, 0, 0, 0, x, bw.AddConstInt(i64, 5).ID()).ID()
+		r, _ := bw.AddCall(fbWrap.InitMem(), symSink, []goir.TypeID{i64}, x)
+		bw.Set(goir.Ret(bw.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, r[0].ID(), bw.AddConstInt(i64, 7).ID()).ID()))
+		pkg.AddFunc(fbWrap)
+
+		// 3. Address-taken single-use private helper (cost ~ 22):
+		//    inlines at -O2, rejected under -Os/-Oz because callee cannot be DCE'd.
+		fbAddr := pkg.NewFuncBuilder("example.com/szwb.addrTakenHelper", fnSig)
+		ba := fbAddr.NewBlock()
+		acc := fbAddr.Param(0)
+		c1 := ba.AddConstInt(i64, 1).ID()
+		for range 20 {
+			acc = ba.AddOp(goir.OpXor, i64, 0, 0, 0, 0, acc, c1).ID()
+		}
+		ba.Set(goir.Ret(acc))
+		pkg.AddFunc(fbAddr)
+
+		// 4. Tiny pure leaf (cost ~ 3): inlines at -O2, -Os, and -Oz.
+		fbTiny := pkg.NewFuncBuilder("example.com/szwb.tinyPure", fnSig)
+		bt := fbTiny.NewBlock()
+		bt.Set(goir.Ret(bt.AddOp(goir.OpAdd, i64, 0, 0, 0, 0, fbTiny.Param(0), bt.AddConstInt(i64, 2).ID()).ID()))
+		pkg.AddFunc(fbTiny)
+
+		symWB := pkg.AddSymbol("example.com/szwb.wbStore")
+		symWrap := pkg.AddSymbol("example.com/szwb.callWrap")
+		symAddr := pkg.AddSymbol("example.com/szwb.addrTakenHelper")
+		symTiny := pkg.AddSymbol("example.com/szwb.tinyPure")
+
+		// CallerA invokes wbStore, callWrap, addrTakenHelper, tinyPure (and takes addrTakenHelper's address).
+		fbA := pkg.NewFuncBuilder("example.com/szwb.CallerA", callerSig)
+		ba0 := fbA.NewBlock()
+		_ = ba0.AddOp(goir.OpFuncAddr, fnSig, 0, 0, symAddr, 0)
+		_, ma1 := ba0.AddCall(fbA.InitMem(), symWB, nil, fbA.Param(0), fbA.Param(1))
+		ra1, ma2 := ba0.AddCall(ma1.ID(), symWrap, []goir.TypeID{i64}, fbA.Param(2))
+		ra2, ma3 := ba0.AddCall(ma2.ID(), symAddr, []goir.TypeID{i64}, ra1[0].ID())
+		ra3, _ := ba0.AddCall(ma3.ID(), symTiny, []goir.TypeID{i64}, ra2[0].ID())
+		ba0.Set(goir.Ret(ra3[0].ID()))
+		pkg.AddFunc(fbA)
+
+		// CallerB invokes wbStore, callWrap, tinyPure (multi-caller).
+		fbB := pkg.NewFuncBuilder("example.com/szwb.CallerB", callerSig)
+		bb0 := fbB.NewBlock()
+		_, mb1 := bb0.AddCall(fbB.InitMem(), symWB, nil, fbB.Param(0), fbB.Param(1))
+		rb1, mb2 := bb0.AddCall(mb1.ID(), symWrap, []goir.TypeID{i64}, fbB.Param(2))
+		rb2, _ := bb0.AddCall(mb2.ID(), symTiny, []goir.TypeID{i64}, rb1[0].ID())
+		bb0.Set(goir.Ret(rb2[0].ID()))
+		pkg.AddFunc(fbB)
+
+		pkg.Freeze()
+		sum := goir.ComputeSummary(pkg)
+		facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{sum}, [32]byte{19})
+		return pkg, facts
+	}
+
+	hasCallTo := func(ir, sym string) bool {
+		for _, line := range strings.Split(ir, "\n") {
+			if strings.Contains(line, "Call ") && strings.Contains(line, sym) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// -O2: unchanged, inlines all four callees into CallerA.
+	pkgO2, factsO2 := buildPkg()
+	workO2 := pkgO2.Derive()
+	if err := inline.Run(workO2, factsO2, inline.Options{MaxCost: inline.DefaultMaxCost}); err != nil {
+		t.Fatalf("inline.Run(-O2): %v", err)
+	}
+	irO2 := workO2.Func("example.com/szwb.CallerA").String()
+	for _, sym := range []string{"wbStore", "callWrap", "addrTakenHelper", "tinyPure"} {
+		if hasCallTo(irO2, sym) {
+			t.Fatalf("-O2 expected %s inlined into CallerA:\n%s", sym, irO2)
+		}
+	}
+
+	// -Os and -Oz: inline tinyPure, refuse wbStore, callWrap, and addrTakenHelper.
+	for _, tc := range []struct {
+		name string
+		opts inline.Options
+	}{
+		{"Os", inline.Options{OptimizeSize: true}},
+		{"Oz", inline.Options{OptimizeSize: true, MinSize: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pkg, facts := buildPkg()
+			work := pkg.Derive()
+			if err := inline.Run(work, facts, tc.opts); err != nil {
+				t.Fatalf("inline.Run(%s): %v", tc.name, err)
+			}
+			if err := work.Verify(); err != nil {
+				t.Fatalf("work.Verify(%s): %v", tc.name, err)
+			}
+			irA := work.Func("example.com/szwb.CallerA").String()
+			if hasCallTo(irA, "tinyPure") {
+				t.Fatalf("%s expected tinyPure inlined:\n%s", tc.name, irA)
+			}
+			for _, sym := range []string{"wbStore", "callWrap", "addrTakenHelper"} {
+				if !hasCallTo(irA, sym) {
+					t.Fatalf("%s must NOT inline %s into CallerA:\n%s", tc.name, sym, irA)
+				}
+			}
+		})
+	}
+}
+
+func TestSizeOptPreservesEscapeEnablingHelpersAndConstructors(t *testing.T) {
+	buildPkg := func() (*goir.Package, *ipa.ProgramFacts) {
+		pkg := goir.NewPackage("example.com/szesc", 8, 8)
+		i64 := pkg.AddBasicType(goir.TypeInt64)
+		ptrI64 := pkg.AddPointerType(i64)
+		boolT := pkg.AddBasicType(goir.TypeBool)
+		sinkSig := pkg.AddFuncType([]goir.TypeID{i64}, nil, directive.CallConvGo, false)
+		initSig := pkg.AddFuncType([]goir.TypeID{ptrI64}, nil, directive.CallConvGo, false)
+		ctorSig := pkg.AddFuncType(nil, []goir.TypeID{ptrI64}, directive.CallConvGo, false)
+		ptrHelperSig := pkg.AddFuncType([]goir.TypeID{ptrI64, boolT}, nil, directive.CallConvGo, false)
+		callerSig := pkg.AddFuncType([]goir.TypeID{ptrI64, boolT}, []goir.TypeID{ptrI64}, directive.CallConvGo, false)
+
+		fbSink := pkg.NewFuncBuilder("example.com/szesc.extSink", sinkSig)
+		fbSink.SetPolicy(goir.PolicyNoInline)
+		fbSink.NewBlock().Set(goir.Ret())
+		pkg.AddFunc(fbSink)
+		symSink := pkg.AddSymbol("example.com/szesc.extSink")
+
+		fbInit := pkg.NewFuncBuilder("example.com/szesc.initObj", initSig)
+		fbInit.SetPolicy(goir.PolicyNoInline)
+		fbInit.NewBlock().Set(goir.Ret())
+		pkg.AddFunc(fbInit)
+		symInit := pkg.AddSymbol("example.com/szesc.initObj")
+
+		// 1. Multi-caller exported new(T) constructor (OpHeapAlloc + 1 call):
+		//    inlines under -Os (escape promotion), refused under -Oz.
+		fbCtor := pkg.NewFuncBuilder("example.com/szesc.NewObj", ctorSig)
+		bc := fbCtor.NewBlock()
+		ptr, mem1 := bc.AddMemOp(goir.OpHeapAlloc, fbCtor.InitMem(), 0, 0, i64, []goir.TypeID{ptrI64})
+		_, _ = bc.AddCall(mem1.ID(), symInit, nil, ptr[0].ID())
+		bc.Set(goir.Ret(ptr[0].ID()))
+		pkg.AddFunc(fbCtor)
+
+		// 2. Multi-caller private pointer-param helper with 1 guarded call
+		//    (like reflect.contentEscapes): inlines under -Os, refused under -Oz.
+		fbPtr := pkg.NewFuncBuilder("example.com/szesc.guardEscape", ptrHelperSig)
+		bp0, bp1, bp2 := fbPtr.NewBlock(), fbPtr.NewBlock(), fbPtr.NewBlock()
+		bp0.Set(goir.If(fbPtr.Param(1), bp1.BlockID(), bp2.BlockID()))
+		ld, memLd := bp1.AddMemOp(goir.OpLoad, fbPtr.InitMem(), 0, 0, 0, []goir.TypeID{i64}, fbPtr.Param(0))
+		_, _ = bp1.AddCall(memLd.ID(), symSink, nil, ld[0].ID())
+		bp1.Set(goir.Ret())
+		bp2.Set(goir.Ret())
+		pkg.AddFunc(fbPtr)
+
+		symCtor := pkg.AddSymbol("example.com/szesc.NewObj")
+		symPtr := pkg.AddSymbol("example.com/szesc.guardEscape")
+
+		for _, name := range []string{"example.com/szesc.CallerA", "example.com/szesc.CallerB"} {
+			fb := pkg.NewFuncBuilder(name, callerSig)
+			b := fb.NewBlock()
+			_, m1 := b.AddCall(fb.InitMem(), symPtr, nil, fb.Param(0), fb.Param(1))
+			res, _ := b.AddCall(m1.ID(), symCtor, []goir.TypeID{ptrI64})
+			b.Set(goir.Ret(res[0].ID()))
+			pkg.AddFunc(fb)
+		}
+
+		pkg.Freeze()
+		sum := goir.ComputeSummary(pkg)
+		return pkg, ipa.NewFactsFromSummaries([]*goir.RawSummary{sum}, [32]byte{23})
+	}
+	hasCallTo := func(ir, sym string) bool {
+		for _, line := range strings.Split(ir, "\n") {
+			if strings.Contains(line, "Call ") && strings.Contains(line, sym) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// -Os: inlines both NewObj and guardEscape to preserve zero-alloc escape analysis.
+	pkgOs, factsOs := buildPkg()
+	workOs := pkgOs.Derive()
+	if err := inline.Run(workOs, factsOs, inline.Options{OptimizeSize: true}); err != nil {
+		t.Fatalf("inline.Run(-Os): %v", err)
+	}
+	irOs := workOs.Func("example.com/szesc.CallerA").String()
+	for _, sym := range []string{"NewObj", "guardEscape"} {
+		if hasCallTo(irOs, sym) {
+			t.Fatalf("-Os expected %s inlined into CallerA:\n%s", sym, irOs)
+		}
+	}
+
+	// -Oz: stays tighter and keeps both out-of-line across multiple callers.
+	pkgOz, factsOz := buildPkg()
+	workOz := pkgOz.Derive()
+	if err := inline.Run(workOz, factsOz, inline.Options{OptimizeSize: true, MinSize: true}); err != nil {
+		t.Fatalf("inline.Run(-Oz): %v", err)
+	}
+	irOz := workOz.Func("example.com/szesc.CallerA").String()
+	for _, sym := range []string{"NewObj", "guardEscape"} {
+		if !hasCallTo(irOz, sym) {
+			t.Fatalf("-Oz must NOT inline %s into CallerA:\n%s", sym, irOz)
+		}
+	}
+}

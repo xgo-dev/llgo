@@ -200,7 +200,7 @@ func (a *analyzeState) addLiveMethodName(mk string) {
 		a.ensureClosedVisTypeTracking()
 		a.replayDeferredLiveMethodKey(mk)
 		if bare := bareMethodKey(mk); bare != "" && bare != mk {
-			a.replayDeferredLiveMethodKey(bare)
+			a.replayDeferredNoSlotMethodKey(bare)
 		}
 		for _, pkgPath := range a.sortedPkgPaths {
 			if !a.pkgReachable[pkgPath] {
@@ -475,8 +475,11 @@ func (a *analyzeState) wakeDeferredMakeMethodVal() {
 	}
 }
 
-func (a *analyzeState) shouldDeferMakeMethodVal(pkgPath, callee string) bool {
-	if pkgPath != "reflect" || callee != "reflect.makeMethodValue" {
+func (a *analyzeState) shouldDeferMakeMethodVal(pkgPath, callerSym, callee string) bool {
+	if callee != "reflect.makeMethodValue" {
+		return false
+	}
+	if pkgPath != "reflect" && !strings.HasPrefix(callerSym, "reflect.") {
 		return false
 	}
 	if a.hasMethodValProd || a.opts.PluginHostOpenWorld || a.anyMissingReach ||
@@ -601,7 +604,7 @@ func (p *ProgramFacts) LiveDefinedFuncsForPkg(pkg *goir.Package, extraLive map[s
 				switch v.Op() {
 				case goir.OpCall, goir.OpFuncAddr, goir.OpMakeClosure, goir.OpGoSpawn, goir.OpDeferPush:
 					if sym := v.SymName(); sym != "" {
-						if pkgPath == "reflect" && sym == "reflect.makeMethodValue" &&
+						if (pkgPath == "reflect" || strings.HasPrefix(fn.Sym(), "reflect.")) && sym == "reflect.makeMethodValue" &&
 							v.Op() == goir.OpCall && p.HasFunc(sym) && !p.Func(sym).Reachable() {
 							continue
 						}

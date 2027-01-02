@@ -31,11 +31,38 @@ var (
 	gcSTW2Cycles   uint64
 )
 
+// rtTypeHasFlatGCData reports whether rt carries a flat pointer bitmap (not a
+// GC program or on-demand mask).
+//
 //go:nosplit
 //go:nowritebarrierrec
 func rtTypeHasFlatGCData(rt *rtABIType) bool {
 	return rt != nil && rt.ptrBytes > 0 && rt.gcData != nil &&
 		(rt.kind&abiKindGCProg) == 0 && (rt.tflag&abiTFlagGCMaskOnDemand) == 0
+}
+
+// rtTypeNeedsSmallHeapBits reports whether a small scan allocation with element
+// type rt needs non-pointer bits cleared in sp.heapBits. Free slots default to
+// all-1s and trailing slot padding is always zeroed, so pure-pointer element
+// types (*T, []*T, any, []any, func()) require zero bitmap writes.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtTypeNeedsSmallHeapBits(rt *rtABIType) bool {
+	if !rtTypeHasFlatGCData(rt) || rt.size == 0 {
+		return false
+	}
+	if rt.ptrBytes == rt.size && (rt.size&(gcPtrSize-1)) == 0 && rt.size <= 8*gcPtrSize {
+		nWords := rt.size >> uint(gcPtrShift)
+		allMask := byte(0xff)
+		if nWords < 8 {
+			allMask = byte((uint(1) << uint(nWords)) - 1)
+		}
+		if (*rt.gcData & allMask) == allMask {
+			return false
+		}
+	}
+	return true
 }
 
 //go:nosplit
@@ -61,7 +88,9 @@ func gcHeapBitsWord(hb *uint64, idx uintptr) *uint64 {
 }
 
 // gcFillHeapBitsAllOnes initializes a freshly allocated or recycled small scan
-// span's inline heapBits tail to all-1s outside gcHeapLock.
+// span's inline heapBits tail to all-1s outside gcHeapLock. Callers hold
+// exclusive ownership of sp with nalloc == 0 (all allocBits == 0), so plain
+// stores allow vectorization without racing any concurrent marker.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -71,7 +100,7 @@ func gcFillHeapBitsAllOnes(sp *gcSpan) {
 	}
 	hbWords := gcSmallHeapBitsBytes(sp.spanBytes) >> 3
 	for i := uintptr(0); i < hbWords; i++ {
-		rtAtomicStoreRelaxed64(gcHeapBitsWord(sp.heapBits, i), ^uint64(0))
+		*gcHeapBitsWord(sp.heapBits, i) = ^uint64(0)
 	}
 }
 
@@ -282,27 +311,61 @@ func gcSetSmallHeapBits(p unsafe.Pointer, size uintptr, rt *rtABIType) {
 	}
 	startWord := (uintptr(p) - sp.start) >> uint(gcPtrShift)
 	slotWords := sp.elemSize >> uint(gcPtrShift)
-	if size == rt.size && slotWords <= 64 {
+	if slotWords <= 64 && (size == rt.size || ((rt.size&(gcPtrSize-1)) == 0 && rt.size <= 64*gcPtrSize)) {
 		ptrWords := gcTypePtrWords(rt)
 		if ptrWords > slotWords {
 			ptrWords = slotWords
 		}
-		nBytes := (ptrWords + 7) >> 3
-		var pat uint64
-		gcData := unsafe.Pointer(rt.gcData)
-		for b := uintptr(0); b < nBytes; b++ {
-			pat |= uint64(*(*byte)(unsafe.Add(gcData, b))) << uint(b<<3)
+		if size != rt.size {
+			elemWords := rt.size >> uint(gcPtrShift)
+			if ptrWords > elemWords {
+				ptrWords = elemWords
+			}
 		}
-		if ptrWords < 64 {
-			pat &= (uint64(1) << uint(ptrWords)) - 1
+		var elemPat uint64
+		if ptrWords <= 8 {
+			elemPat = uint64(*rt.gcData)
+			if ptrWords < 8 {
+				elemPat &= (uint64(1) << uint(ptrWords)) - 1
+			}
+		} else {
+			nBytes := (ptrWords + 7) >> 3
+			gcData := unsafe.Pointer(rt.gcData)
+			for b := uintptr(0); b < nBytes; b++ {
+				elemPat |= uint64(*(*byte)(unsafe.Add(gcData, b))) << uint(b<<3)
+			}
+			if ptrWords < 64 {
+				elemPat &= (uint64(1) << uint(ptrWords)) - 1
+			}
+		}
+		var pat uint64
+		if size == rt.size {
+			pat = elemPat
+		} else {
+			elemWords := rt.size >> uint(gcPtrShift)
+			nWords := size >> uint(gcPtrShift)
+			if nWords > slotWords {
+				nWords = slotWords
+			}
+			off := uintptr(0)
+			for ; off+elemWords <= nWords; off += elemWords {
+				pat |= elemPat << uint(off)
+			}
+			if off < nWords {
+				pat |= ((uint64(1) << uint(nWords-off)) - 1) << uint(off)
+			}
+		}
+		slotMask := ^uint64(0)
+		if slotWords < 64 {
+			slotMask = (uint64(1) << uint(slotWords)) - 1
+		}
+		if pat == slotMask {
+			return
 		}
 		wIdx := startWord >> 6
 		bitOff := uint(startWord & 63)
 		if uintptr(bitOff)+slotWords <= 64 {
-			mask := ^uint64(0)
-			if slotWords < 64 {
-				mask = ((uint64(1) << uint(slotWords)) - 1) << bitOff
-			}
+			mask := slotMask << bitOff
 			wp := gcHeapBitsWord(sp.heapBits, wIdx)
 			rtAtomicStoreRelaxed64(wp, (rtAtomicLoadRelaxed64(wp)&^mask)|(pat<<bitOff))
 			return
@@ -320,18 +383,16 @@ func gcSetSmallHeapBits(p unsafe.Pointer, size uintptr, rt *rtABIType) {
 	gcWriteSmallHeapBitsTiled(sp.heapBits, startWord, slotWords, size, rt)
 }
 
-// gcAllocLargeWithTrigger allocates a large (> 32 KiB) GC-managed span with
-// trigger pacing, mutator assist, optional element RTTI, and MemProfile sampling.
+// gcAllocLargeCore allocates a large (> 32 KiB) GC-managed span with trigger
+// pacing, mutator assist, and optional element RTTI. MemProfile sampling is
+// performed by its //go:noinline caller (gcAllocObjectSlow or
+// gcAllocLargeWithTrigger) so sampled stacks always skip exact allocator frames
+// regardless of tail-call optimization at -O0 or -O2.
 //
 //go:noinline
 //go:nosplit
 //go:nowritebarrierrec
-func gcAllocLargeWithTrigger(mp *mState, size uintptr, noscan bool, mode uintptr, elemType unsafe.Pointer) unsafe.Pointer {
-	extraSkip := int(mode >> 2)
-	mode &= 3
-	if mp == nil {
-		mp = rtCurrentM()
-	}
+func gcAllocLargeCore(mp *mState, size uintptr, noscan bool, mode uintptr, elemType unsafe.Pointer) (unsafe.Pointer, uintptr, bool) {
 	var ns uint8
 	if noscan {
 		ns = 1
@@ -358,6 +419,22 @@ func gcAllocLargeWithTrigger(mp *mState, size uintptr, noscan bool, mode uintptr
 	if rtDSimOn && canCollect {
 		dsimOnGCAllocSlow(mp, spanBytes)
 	}
+	return p, spanBytes, dirty
+}
+
+// gcAllocLargeWithTrigger allocates a large (> 32 KiB) GC-managed span with
+// trigger pacing, mutator assist, optional element RTTI, and MemProfile sampling.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func gcAllocLargeWithTrigger(mp *mState, size uintptr, noscan bool, mode uintptr, elemType unsafe.Pointer) unsafe.Pointer {
+	extraSkip := int(mode >> 2)
+	mode &= 3
+	if mp == nil {
+		mp = rtCurrentM()
+	}
+	p, spanBytes, dirty := gcAllocLargeCore(mp, size, noscan, mode, elemType)
 	if rate := gcMProfRate(); rate > 0 {
 		if profSize := gcMProfSize(size, spanBytes, noscan); gcMProfCharge(mp, profSize, rate, false) {
 			gcMProfSample(mp, p, profSize, rate, extraSkip)

@@ -368,16 +368,17 @@ func cgocallbackEnter(expectInC int32) int32 {
 	if mp == nil {
 		mp = rtAttachForeignM()
 		mp.cbUnwindRoot = nil
+		prevPanic, prevSlot := ehSaveAndClear()
 		st := (*rtCBStack)(mp.cbStack)
 		if st == nil {
 			st = cbStackEnsureForM(mp)
 		}
 		if slot := cbStackPushSlot(st); slot != nil {
 			if mp.id < 0 {
-				*slot = cbSavedFrame{cState: mCStateIdle, curG: gTLS.curG}
+				*slot = cbSavedFrame{cState: mCStateIdle, curG: gTLS.curG, activePanic: prevPanic, ehSlot: prevSlot}
 				return mCStateIdle
 			}
-			*slot = cbSavedFrame{cState: mCStateGo, shadowTop: gTLS.gcFrame, curG: gTLS.curG}
+			*slot = cbSavedFrame{cState: mCStateGo, shadowTop: gTLS.gcFrame, curG: gTLS.curG, activePanic: prevPanic, ehSlot: prevSlot}
 		}
 		if mp.id < 0 {
 			return mCStateIdle
@@ -589,6 +590,7 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	gcExtDrainMCaches(mp)
 	cbStackReset(&node.cbStack)
 	ehWrapRelease(mp)
+	ehSaveRelease(mp)
 	node.extG.status, node.extG.gcFrame = gIdle, nil
 	rtResetGInlineFields(&node.extG)
 	mp.ehPanic, mp.ehSlot, mp.activePanic = nil, nil, nil
@@ -600,7 +602,7 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	cgocallbackExit(mCStateIdle)
 	rtExtCallbackEnd(mp)
 	gTLS.m, gTLS.gcFrame, gTLS.suspFrame, gTLS.closureCtx = nil, nil, nil, nil
-	gTLS.p, gTLS.mcache, gTLS.preemptFlag = nil, nil, 0
+	gTLS.p, gTLS.mcache, gTLS.preemptFlag, gTLS.ehPending = nil, nil, 0, 0
 
 	rtAtomicXadd64(&gcExtThreadDetaches, 1)
 	gcExtMLock.lock()

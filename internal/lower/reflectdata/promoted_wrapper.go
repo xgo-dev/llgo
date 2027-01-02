@@ -90,7 +90,7 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 		bTrap := fn.NewBlock()
 		bOK := fn.NewBlock()
 		cur.Set(lir.BlockIf, []lir.ValueID{isNil}, []lir.BlockID{bTrap.BlockID(), bOK.BlockID()})
-		bTrap.AddValue(lir.OpCall, e.voidT, int64(lir.CCGo), "runtime.checkNil", ptr)
+		bTrap.AddValue(lir.OpCall, e.voidT, int64(lir.CCGo), "runtime.panicNil")
 		bTrap.Set(lir.BlockUnreachable, nil, nil)
 		cur = bOK
 	}
@@ -106,6 +106,7 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 	}
 
 	var curPtr lir.ValueID
+	usedLocalRecvSlot := false
 	if !m.isValRecv {
 		curPtr = recvParam
 		emitNilGuard(curPtr)
@@ -114,6 +115,7 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 	} else if spec.recvT.Size() == 0 {
 		curPtr = cur.AddValue(lir.OpSymAddr, e.ptrT, 0, "runtime.gcZeroBase").ID
 	} else {
+		usedLocalRecvSlot = true
 		slotVal := cur.AddValue(lir.OpStackAlloc, e.ptrT, spec.recvT.Size(), "recv_slot")
 		if align := spec.recvT.Align(); align > e.wordSize {
 			slotVal.AddFlags(lir.EncodeAlignFlag(align))
@@ -146,12 +148,14 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 			}
 		}
 		wrapTok := e.emitEHWrapEnter(cur, needEHWrap)
+		callFlags := lir.FlagNoInline
+		if !needEHWrap && !usedLocalRecvSlot {
+			callFlags |= lir.FlagTail
+		}
 		switch len(rl.Results) {
 		case 0:
 			cv := cur.AddValue(op, e.voidT, int64(cc), sym, args...)
-			if needEHWrap {
-				cv.AddFlags(lir.FlagNoInline)
-			}
+			cv.AddFlags(callFlags)
 			if needSig {
 				fn.SetCallSig(cv.ID, calleeSig)
 			}
@@ -159,9 +163,7 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 			cur.Set(lir.BlockRet, nil, nil)
 		case 1:
 			rv := cur.AddValue(op, rl.Results[0], int64(cc), sym, args...)
-			if needEHWrap {
-				rv.AddFlags(lir.FlagNoInline)
-			}
+			rv.AddFlags(callFlags)
 			if needSig {
 				fn.SetCallSig(rv.ID, calleeSig)
 			}
@@ -169,9 +171,7 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 			cur.Set(lir.BlockRet, []lir.ValueID{rv.ID}, nil)
 		default:
 			tup := cur.AddValue(op, rl.MultiRetStruct, int64(cc), sym, args...)
-			if needEHWrap {
-				tup.AddFlags(lir.FlagNoInline)
-			}
+			tup.AddFlags(callFlags)
 			if needSig {
 				fn.SetCallSig(tup.ID, calleeSig)
 			}
@@ -258,6 +258,9 @@ func (e *emitter) ensurePromotedMethodWrapper(m concreteMethod) {
 func (e *emitter) ehWrapAttr(needEHWrap bool) lir.FuncAttr {
 	if needEHWrap {
 		return lir.AttrWrapper | lir.AttrPreserveFP | lir.AttrNoInline | lir.AttrNoTailCalls
+	}
+	if e.opts.Target == nil || (!e.opts.Target.IsWasm() && !e.opts.Target.IsBareMetal() && !e.opts.Target.IsEmbedded()) {
+		return lir.AttrWrapper | lir.AttrPreserveFPNonLeaf
 	}
 	return lir.AttrWrapper
 }

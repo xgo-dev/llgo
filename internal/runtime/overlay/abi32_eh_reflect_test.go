@@ -49,11 +49,11 @@ func extractIRFuncBody(t *testing.T, ir, sym string) string {
 
 // TestABI32DwarfEHAndWin386ReturnFlagEH verifies:
 //   - Issue #3692 / #3280 (linux/386): __llgo_eh_personality sets the i386 EH
-//     selector in DWARF register 2 (edx, not reg 1 ecx) and llgoUnwindException
+//     selector in DWARF register 2 (edx, not reg 1 ecx) and llgoException
 //     pads its _Unwind_Exception header to 32 bytes matching libgcc on 32-bit.
-//   - Issue #3280 (windows/386): runtime overlay routes to eh_stub.go +
-//     eh_stub_flag_on.go + eh_stub_sched.go, and full runtime IR lowers cleanly
-//     to return-flag EH without invoke/landingpad/resume/personality.
+//   - Issue #3280 (windows/386): runtime overlay routes to eh_retflag_core.go +
+//     eh_retflag_sched.go + eh_bridge_other.go, and full runtime IR lowers
+//     cleanly to return-flag EH without invoke/landingpad/resume/personality.
 func TestABI32DwarfEHAndWin386ReturnFlagEH(t *testing.T) {
 	t.Parallel()
 
@@ -84,43 +84,54 @@ func TestABI32DwarfEHAndWin386ReturnFlagEH(t *testing.T) {
 			t.Fatalf("linux/386 __llgo_eh_personality must not clobber DWARF reg 1 (ecx):\n%s", body)
 		}
 
-		// Verify llgoUnwindException header puts panicVal at offset 32 on 32-bit
+		// Verify llgoException header puts panicVal at offset 32 on 32-bit
 		// (matching libgcc sizeof(struct _Unwind_Exception) == 32 on i386).
 		ps, err := overlay.Resolve("runtime", overlay.Config{Target: spec386, GoMinor: 27})
 		if err != nil {
 			t.Fatalf("Resolve(linux/386): %v", err)
 		}
-		var ehSrc []byte
+		var coreSrc, unixSrc []byte
 		for _, sf := range ps.Sources {
-			if sf.Name == "eh_dwarf.go" {
-				ehSrc = sf.Src
-				break
+			switch sf.Name {
+			case "eh_retflag_core.go":
+				coreSrc = sf.Src
+			case "eh_bridge_unix.go":
+				unixSrc = sf.Src
 			}
 		}
-		if len(ehSrc) == 0 {
-			t.Fatal("missing eh_dwarf.go on linux/386")
+		if len(coreSrc) == 0 || len(unixSrc) == 0 {
+			t.Fatalf("missing eh_retflag_core.go (%dB) or eh_bridge_unix.go (%dB) on linux/386", len(coreSrc), len(unixSrc))
 		}
 		fset := token.NewFileSet()
-		af, err := parser.ParseFile(fset, "eh_dwarf.go", ehSrc, 0)
-		if err != nil {
-			t.Fatalf("parse eh_dwarf.go: %v", err)
-		}
 		var decls []ast.Decl
-		for _, d := range af.Decls {
-			gd, ok := d.(*ast.GenDecl)
-			if !ok || gd.Tok != token.TYPE {
-				continue
+		for _, pair := range []struct {
+			name string
+			src  []byte
+		}{
+			{"eh_retflag_core.go", coreSrc},
+			{"eh_bridge_unix.go", unixSrc},
+		} {
+			af, err := parser.ParseFile(fset, pair.name, pair.src, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", pair.name, err)
 			}
-			for _, sp := range gd.Specs {
-				if ts, ok := sp.(*ast.TypeSpec); ok && ts.Name.Name == "llgoUnwindException" {
-					decls = append(decls, &ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{ts}})
+			for _, d := range af.Decls {
+				gd, ok := d.(*ast.GenDecl)
+				if !ok || gd.Tok != token.TYPE {
+					continue
+				}
+				for _, sp := range gd.Specs {
+					if ts, ok := sp.(*ast.TypeSpec); ok &&
+						(ts.Name.Name == "llgoException" || ts.Name.Name == "ehPlatformHeader") {
+						decls = append(decls, &ast.GenDecl{Tok: token.TYPE, Specs: []ast.Spec{ts}})
+					}
 				}
 			}
 		}
 		stubFile, _ := parser.ParseFile(fset, "stubs.go", `package runtime
 import "unsafe"
 type efaceWord struct { typ, data unsafe.Pointer }
-type ehPanicTrace struct{}
+type ehPlatformTail struct{}
 `, 0)
 		decls = append(stubFile.Decls, decls...)
 		sizes32 := gotypes.SizesFor("gc", "386")
@@ -129,24 +140,34 @@ type ehPanicTrace struct{}
 			Importer: mapImporter{"unsafe": gotypes.Unsafe},
 		}).Check("runtime", fset, []*ast.File{{Name: ast.NewIdent("runtime"), Decls: decls}}, nil)
 		if err != nil {
-			t.Fatalf("typecheck llgoUnwindException on 386: %v", err)
+			t.Fatalf("typecheck llgoException on 386: %v", err)
 		}
-		st := pkg.Scope().Lookup("llgoUnwindException").Type().Underlying().(*gotypes.Struct)
+		hdrSt := pkg.Scope().Lookup("ehPlatformHeader").Type().Underlying().(*gotypes.Struct)
+		hdrFields := make([]*gotypes.Var, hdrSt.NumFields())
+		for i := range hdrFields {
+			hdrFields[i] = hdrSt.Field(i)
+		}
+		hdrOffs := sizes32.Offsetsof(hdrFields)
+		wantHdr := map[string]int64{
+			"exceptionClass":   0,
+			"exceptionCleanup": 8,
+			"private1":         12,
+			"private2":         16,
+		}
+		for i, f := range hdrFields {
+			if exp, ok := wantHdr[f.Name()]; ok && hdrOffs[i] != exp {
+				t.Fatalf("386 ehPlatformHeader.%s offset = %d, want %d", f.Name(), hdrOffs[i], exp)
+			}
+		}
+		st := pkg.Scope().Lookup("llgoException").Type().Underlying().(*gotypes.Struct)
 		fields := make([]*gotypes.Var, st.NumFields())
 		for i := range fields {
 			fields[i] = st.Field(i)
 		}
 		offs := sizes32.Offsetsof(fields)
-		want := map[string]int64{
-			"exceptionClass":   0,
-			"exceptionCleanup": 8,
-			"private1":         12,
-			"private2":         16,
-			"panicVal":         32,
-		}
 		for i, f := range fields {
-			if exp, ok := want[f.Name()]; ok && offs[i] != exp {
-				t.Fatalf("386 llgoUnwindException.%s offset = %d, want %d", f.Name(), offs[i], exp)
+			if f.Name() == "panicVal" && offs[i] != 32 {
+				t.Fatalf("386 llgoException.panicVal offset = %d, want 32", offs[i])
 			}
 		}
 	})
@@ -162,12 +183,12 @@ type ehPanicTrace struct{}
 		for _, sf := range ps.Sources {
 			names = append(names, sf.Name)
 		}
-		for _, want := range []string{"eh_stub.go", "eh_stub_flag_on.go", "eh_stub_sched.go"} {
+		for _, want := range []string{"eh_retflag_core.go", "eh_retflag_sched.go", "eh_bridge_other.go"} {
 			if !slices.Contains(names, want) {
 				t.Fatalf("windows/386 runtime overlay missing %s", want)
 			}
 		}
-		for _, forbid := range []string{"eh_stub_flag_off.go", "eh_dwarf.go", "eh_windows_amd64.go"} {
+		for _, forbid := range []string{"eh_bridge_unix.go", "eh_bridge_windows.go", "eh_retflag_bare.go"} {
 			if slices.Contains(names, forbid) {
 				t.Fatalf("windows/386 runtime overlay must not include %s", forbid)
 			}
@@ -196,7 +217,7 @@ type ehPanicTrace struct{}
 				t.Fatalf("windows/386 runtime IR must not contain %q", forbid)
 			}
 		}
-		for _, want := range []string{`@"runtime.ehUnwindPtr"`, `@"runtime.ehCallDepth"`, `@"runtime.ehCheckUncaught"`} {
+		for _, want := range []string{`@"runtime.gTLS"`, `@"runtime.ehCheckUncaught"`, `@"runtime.ehTakeUnwind"`} {
 			if !strings.Contains(art.ir, want) {
 				t.Fatalf("windows/386 runtime IR missing %s", want)
 			}

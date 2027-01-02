@@ -177,9 +177,13 @@ func (e *resumeEmitter) wireEdge(spec goir.BlockSpec, edgeIdx, fromID int, edge 
 	}
 	var inc []goir.PhiIncoming
 	if mPhi := e.ssa.memPhi[edge.to]; mPhi != nil {
-		mv, err := e.goirValForAbs(mPhi.args[edge.slot])
-		if err != nil {
-			return spec, err
+		mv, ok := e.saveBuf.edgeMem(edge.to, edge.slot)
+		if !ok {
+			var err error
+			mv, err = e.goirValForAbs(mPhi.args[edge.slot])
+			if err != nil {
+				return spec, err
+			}
 		}
 		inc = append(inc, goir.PhiIncoming{Phi: e.absGoIR[mPhi.id], Value: mv})
 	}

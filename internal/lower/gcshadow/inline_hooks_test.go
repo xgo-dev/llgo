@@ -182,7 +182,7 @@ func TestHighWBNonLoopFuncOutlinesOnlyUnderOptimizeSize(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("AttachRuntimeInlineHooksWithOptions(optSize=%v): %v", optSize, err)
 		}
-		want := "__llgo.inline.gcWriteBarrier"
+		want := "__llgo.inline.gcWriteBarrierCond"
 		if optSize {
 			want = "runtime.gcWriteBarrier"
 		}

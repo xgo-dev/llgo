@@ -321,6 +321,34 @@ func runtimeStatementDeferredPanic() {
 	_ = *pointer // DEFERRED_PANIC_MARK
 }
 
+func TestRuntimeIdenticalFunctionsDistinctPanicFrames(t *testing.T) {
+	wantA := runtimeStatementMarkerLine(t, "// IDENTICAL_PANIC_A_MARK")
+	wantB := runtimeStatementMarkerLine(t, "// IDENTICAL_PANIC_B_MARK")
+	cases := []struct {
+		name string
+		fn   func()
+		want int
+	}{
+		{"identicalPanicFrameA", identicalPanicFrameA, wantA},
+		{"identicalPanicFrameB", identicalPanicFrameB, wantB},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			checkRecoveredPanicLine(t, tc.name, tc.want, tc.fn)
+		})
+	}
+}
+
+func identicalPanicFrameA() {
+	var p *int
+	_ = *p // IDENTICAL_PANIC_A_MARK
+}
+
+func identicalPanicFrameB() {
+	var p *int
+	_ = *p // IDENTICAL_PANIC_B_MARK
+}
+
 func runtimeStackLineFor(stack, function string) int {
 	lines := strings.Split(stack, "\n")
 	for i := 0; i+1 < len(lines); i++ {
