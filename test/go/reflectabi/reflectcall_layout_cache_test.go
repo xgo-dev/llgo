@@ -42,6 +42,10 @@ func (r *layoutEntryRecv) MixPtr(a int, f float64, b int32, s string) (int, floa
 	return r.Base, f * r.Scale, fmt.Sprintf("ptr:%s:%d", s, b)
 }
 
+func (r *layoutEntryRecv) BenchMethod(a int, f float64, tag layoutSmallStruct) (int, float64) {
+	return r.Base + a + int(tag.Tag) + int(tag.Bit) + int(tag.Val), f * r.Scale
+}
+
 func (r layoutEntryRecv) MixVal(a int, f float64, b int32, s string) (int, float64, string) {
 	return r.Base + a + int(b), f + r.Scale, fmt.Sprintf("val:%s:%d", s, a)
 }
@@ -167,6 +171,64 @@ func TestReflectCallFullEntryCoverageZeroStringFallback(t *testing.T) {
 	gotSt := dynOut[2].Interface().(layoutSmallStruct)
 	if dynOut[0].Int() != 48 || dynOut[1].Float() != 3.75 || gotSt != (layoutSmallStruct{Tag: 5, Bit: 0, Val: 37}) {
 		t.Fatalf("dynamic FuncOf/MakeFunc = (%d, %v, %+v)", dynOut[0].Int(), dynOut[1].Float(), gotSt)
+	}
+
+	// 1b. Dynamic reflect.FuncOf + MakeFunc with variadic, array, anonymous
+	// struct, map, chan, and func parameters (previously handled by string
+	// token fallback) to verify exact *rtABIFuncType packing covers all kinds.
+	anonStructType := reflect.StructOf([]reflect.StructField{
+		{Name: "X", Type: reflect.TypeOf(int(0))},
+		{Name: "Y", Type: reflect.TypeOf(float64(0))},
+	})
+	dynComplexType := reflect.FuncOf(
+		[]reflect.Type{
+			reflect.TypeOf([2]int{}),
+			anonStructType,
+			reflect.TypeOf(map[string]int(nil)),
+			reflect.TypeOf((chan int)(nil)),
+			reflect.TypeOf((func(int) int)(nil)),
+			reflect.TypeOf([]string(nil)),
+		},
+		[]reflect.Type{
+			reflect.TypeOf(int(0)),
+			reflect.TypeOf(float64(0)),
+		},
+		true,
+	)
+	dynComplexVal := reflect.MakeFunc(dynComplexType, func(args []reflect.Value) []reflect.Value {
+		arr := args[0].Interface().([2]int)
+		ax := int(args[1].Field(0).Int())
+		ay := args[1].Field(1).Float()
+		m := args[2].Interface().(map[string]int)
+		ch := args[3].Interface().(chan int)
+		cb := args[4].Interface().(func(int) int)
+		strs := args[5].Interface().([]string)
+		total := arr[0] + arr[1] + ax + m["k"] + <-ch + cb(len(strs))
+		for _, s := range strs {
+			total += len(s)
+		}
+		return []reflect.Value{
+			reflect.ValueOf(total),
+			reflect.ValueOf(ay * 2.0),
+		}
+	})
+	anonVal := reflect.New(anonStructType).Elem()
+	anonVal.Field(0).SetInt(5)
+	anonVal.Field(1).SetFloat(3.5)
+	ch := make(chan int, 1)
+	ch <- 8
+	dynComplexOut := dynComplexVal.Call([]reflect.Value{
+		reflect.ValueOf([2]int{2, 3}),
+		anonVal,
+		reflect.ValueOf(map[string]int{"k": 7}),
+		reflect.ValueOf(ch),
+		reflect.ValueOf(func(n int) int { return n * 10 }),
+		reflect.ValueOf("ab"),
+		reflect.ValueOf("cde"),
+	})
+	if dynComplexOut[0].Int() != 50 || dynComplexOut[1].Float() != 7.0 {
+		t.Fatalf("dynamic complex FuncOf = (%d, %v), want (50, 7.0)",
+			dynComplexOut[0].Int(), dynComplexOut[1].Float())
 	}
 
 	// 2. Direct-register fast path (directRegOnly): pure scalar register args and returns.
@@ -463,6 +525,27 @@ func BenchmarkReflectCallWideArgs(b *testing.B) {
 	var sf float64
 	for i := 0; i < b.N; i++ {
 		out := fn.Call(args)
+		si += out[0].Int()
+		sf += out[1].Float()
+	}
+	benchReflectSinkInt = si
+	benchReflectSinkFloat = sf
+}
+
+func BenchmarkReflectCallMethod(b *testing.B) {
+	recv := &layoutEntryRecv{Base: 10, Scale: 2.0}
+	m := reflect.ValueOf(recv).MethodByName("BenchMethod")
+	args := []reflect.Value{
+		reflect.ValueOf(7),
+		reflect.ValueOf(3.5),
+		reflect.ValueOf(layoutSmallStruct{Tag: 4, Bit: 1, Val: 30}),
+	}
+	_ = m.Call(args)
+	b.ResetTimer()
+	var si int64
+	var sf float64
+	for i := 0; i < b.N; i++ {
+		out := m.Call(args)
 		si += out[0].Int()
 		sf += out[1].Float()
 	}
