@@ -48,7 +48,13 @@ func syncPowerLock() {
 	if modemSleep {
 		sleep.EnableWiFi()
 		setLightSleep(1, wifiWakeAheadUs)
-		pm.ReleaseNoLightSleep(&noLightSleep)
+		if err := pm.ReleaseNoLightSleep(&noLightSleep); err != nil {
+			// The lock is still held, so automatic light sleep stays
+			// suppressed. Do not leave the WiFi stack configured for a sleep
+			// mode the PM policy did not actually allow.
+			sleep.DisableWiFi()
+			setLightSleep(0, 0)
+		}
 		return
 	}
 	sleep.DisableWiFi()

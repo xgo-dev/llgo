@@ -2,7 +2,7 @@
 
 package radio
 
-// Bare-metal implementation of the llgo_wifi_* C ABI (ABI version 2) consumed
+// Bare-metal implementation of the llgo_wifi_* C ABI (ABI version 3) consumed
 // by pkg/esp/wifi on the C3 flash and S31 flash targets without FreeRTOS or
 // ESP-IDF.
 
@@ -354,12 +354,31 @@ func llgo_wifi_scan(blocking int32) int32 {
 	}
 	cEnsureOSIPtr()
 	cSetCountryEU()
-	rc := cScanStart(blocking)
-	if rc == 0 {
-		wifiScanning.Store(1)
+	// Publish the scan state before calling into the blob: a blocking scan
+	// (or an emulator/test driver) can deliver SCAN_DONE synchronously, and
+	// storing 1 after cScanStart returned would then leave the policy stuck
+	// holding NoLightSleep. On failure undo only the state this call added.
+	alreadyScanning := wifiScanning.Swap(1) != 0
+	if !alreadyScanning {
 		notifyWiFiState()
 	}
-	return rc
+	rc := cScanStart(blocking)
+	if rc != 0 {
+		if !alreadyScanning {
+			wifiScanning.Store(0)
+			notifyWiFiState()
+		}
+		return rc
+	}
+	if blocking != 0 {
+		// A blocking scan has completed when the blob returns; the scan-done
+		// event may still be queued for the mailbox, so clear the policy state
+		// here rather than waiting for the event consumer.
+		if wifiScanning.Swap(0) != 0 {
+			notifyWiFiState()
+		}
+	}
+	return 0
 }
 
 //export llgo_wifi_scan_stop

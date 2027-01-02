@@ -913,9 +913,8 @@ func GetPowerSave() (PowerSaveMode, error) {
 // configuration built by the next SetSTA; call SetSTA again (after
 // SetListenInterval) to apply it to an already configured station, and
 // reconnect for it to take effect on the association. The whole uint16
-// range is accepted: IDF's listen_interval field is uint16.
-//
-// Errors: ESP_ERR_INVALID_ARG (0x102) for a value above 0xFFFF.
+// range is accepted: IDF's listen_interval field is uint16, so there is no
+// out-of-range argument for this API to reject.
 func SetListenInterval(n uint16) error {
 	return errOf(setListenInterval(int32(n)))
 }
