@@ -12,6 +12,40 @@ import "unsafe"
 // while checking STW/done/yield/globLen frequently and parking at 0 Hz once
 // truly idle.
 
+// rtEnableMultiMForce enables multi-M atomically with single-M GC and starts sysmon.
+//
+//go:nosplit
+func rtEnableMultiMForce() {
+	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
+		if rtAtomicLoadRelaxed32(&rtSysmonStarted) == 0 && osSupportsThreads() {
+			rtSysmonEnsureStarted()
+		}
+		return
+	}
+	if !osSupportsThreads() {
+		return
+	}
+	rtRegisterMultiMHooks()
+	for {
+		if rtAtomicLoadSeq32(&rtMultiM) != 0 {
+			rtSysmonEnsureStarted()
+			return
+		}
+		if rtAtomicCas32(&gcInProgress, 0, 2) {
+			break
+		}
+		rtProcPause()
+	}
+	rtAtomicStoreSeq32(&rtSingleMainM, 0)
+	rtAtomicStoreSeq32(&rtMultiM, 1)
+	rtAtomicFence()
+	rtAtomicStoreSeq32(&gcInProgress, 0)
+	rtSysmonEnsureStarted()
+	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
+		rtSysmonWake()
+	}
+}
+
 //go:nosplit
 func rtLeaveWorkerLoop(mp *mState, dispTracked, prevInWorker bool) {
 	mp.inWorkerLoop = prevInWorker

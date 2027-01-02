@@ -73,15 +73,11 @@ var (
 	rtNetpollOwnerM        unsafe.Pointer     // *mState currently holding rtNetpollOwner (atomic)
 	rtWorkerEntryPC        unsafe.Pointer
 	rtSysmonEntryPC        unsafe.Pointer
-	_rtPadMask             [128]byte
 	rtRunningPMask         uint64 // Authoritative atomic bitmask of currently owned Ps
 	rtActivePMask          uint64 // Bitmask of running Ps and idle Ps with local runnable work
-	_rtPadSpin             [112]byte
 	rtSpinningMs           uint32
-	_rtPadPark             [124]byte
 	rtWorkerPark           uint64 // Packed (waiters << 32) | tokens, invariant: tokens <= waiters
 	rtWorkerWakeSeq        uint32 // Futex word incremented strictly when issuing a wake token
-	_rtPadParkEnd          [116]byte
 )
 
 //go:nosplit
@@ -138,40 +134,6 @@ func rtInitMainThread() {
 		}
 	}
 	gTLS.curG = unsafe.Pointer(&rtSched.mainG)
-}
-
-// rtEnableMultiMForce enables multi-M atomically with single-M GC and starts sysmon.
-//
-//go:nosplit
-func rtEnableMultiMForce() {
-	if rtAtomicLoadRelaxed32(&rtMultiM) != 0 {
-		if rtAtomicLoadRelaxed32(&rtSysmonStarted) == 0 && osSupportsThreads() {
-			rtSysmonEnsureStarted()
-		}
-		return
-	}
-	if !osSupportsThreads() {
-		return
-	}
-	rtRegisterMultiMHooks()
-	for {
-		if rtAtomicLoadSeq32(&rtMultiM) != 0 {
-			rtSysmonEnsureStarted()
-			return
-		}
-		if rtAtomicCas32(&gcInProgress, 0, 2) {
-			break
-		}
-		rtProcPause()
-	}
-	rtAtomicStoreSeq32(&rtSingleMainM, 0)
-	rtAtomicStoreSeq32(&rtMultiM, 1)
-	rtAtomicFence()
-	rtAtomicStoreSeq32(&gcInProgress, 0)
-	rtSysmonEnsureStarted()
-	if rtAtomicLoadSeq32(&rtSysmonParked) != 0 {
-		rtSysmonWake()
-	}
 }
 
 //go:nosplit
@@ -457,13 +419,21 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		}
 
 		if curP != nil {
-			if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 && gcWorkerRunDedicatedMark(mp, curP, done) {
-				rtStopSpinning(mp, false)
-				rechecked = false
-				cachesFlushed = false
-				continue
+			if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
+				if mp.spinning {
+					rtStopSpinning(mp, true)
+				}
+				if gcWorkerRunDedicatedMark(mp, curP, done) {
+					rechecked = false
+					cachesFlushed = false
+					continue
+				}
 			}
-			gp := rtFindRunnableWorker(mp, true, false)
+			minBatch := uint32(1)
+			if !rechecked && !rtDSimOn && rtNumProcs() > 2 && rtAtomicLoadRelaxed32(&gcConcMarkingFlag) == 0 {
+				minBatch = 8
+			}
+			gp := rtFindRunnableWorkerBatch(mp, true, false, minBatch)
 			if gp != nil {
 				rechecked = false
 				cachesFlushed = false
@@ -488,21 +458,31 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 		}
 
 		if curP != nil {
-			if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 && gcWorkerRunIdleMark(mp, curP, done) {
-				rtStopSpinning(mp, false)
-				rechecked = false
-				cachesFlushed = false
-				continue
+			if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
+				if mp.spinning {
+					rtStopSpinning(mp, true)
+				}
+				if gcWorkerRunIdleMark(mp, curP, done) {
+					rechecked = false
+					cachesFlushed = false
+					continue
+				}
 			}
-			if gcWorkerRunBgSweep(mp, curP, done) {
-				rtStopSpinning(mp, false)
-				rechecked = false
-				continue
+			if gcHasPendingBgSweep() {
+				if mp.spinning {
+					rtStopSpinning(mp, true)
+				}
+				if gcWorkerRunBgSweep(mp, curP, done) {
+					rechecked = false
+					continue
+				}
 			}
 			hasPollWaiters := rtPollWaiterCount() > 0
 			wantNetpollBlock := hasPollWaiters && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0
 			selfBit := uint64(1) << uint32(curP.id)
 			canSpin := !wantNetpollBlock &&
+				rtAtomicLoadRelaxed32(&gcConcMarkingFlag) == 0 &&
+				rtAtomicLoadRelaxed32(&gcSTWRequested) == 0 &&
 				((rtAtomicLoad64(&rtRunningPMask)&^selfBit) != 0 ||
 					rtAtomicLoadRelaxed32(&rtDetachedMs) != 0 ||
 					rtAtomicLoadRelaxed32(&rtRunnableExtCallbacks) != 0)
@@ -711,6 +691,7 @@ func rtWorkerLoop(mp *mState, done *uint32) bool {
 			rtAtomicStoreSeq32(&rtMainParked, 0)
 		} else {
 			if (canSleep || (rtAtomicLoad64(&rtWorkerPark)&0xFFFFFFFF) != 0) && !mp.spinning &&
+				rtAtomicLoadRelaxed32(&gcConcMarkingFlag) == 0 &&
 				rtAtomicLoadRelaxed32(&rtSpinningMs) == 0 &&
 				rtAtomicCas32(&rtSpinningMs, 0, 1) {
 				mp.spinning = true

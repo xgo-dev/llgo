@@ -51,6 +51,35 @@ func rtInvokeDriveConcCycleHook(mp *mState, seq uint32) {
 	fn(mp, seq)
 }
 
+// gcConcYield yields mp's P to waiting Ms when a P yield ticket is posted,
+// preventing AB-BA starvation between concurrent GC waiters and rtEnsurePForGo,
+// and publishes mCStateIdle across osYield so OS preemption during yield never
+// stalls an incoming STW1/STW2 handshake.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrier
+func gcConcYield(mp *mState) {
+	if mp != nil && mp.id >= 0 && mp.locks == 0 && rtTryYieldPForWaiter(mp) {
+		rtEnsurePForGo(mp)
+		return
+	}
+	if mp != nil && mp.locks == 0 && rtMultiM != 0 && rtAtomicLoadSeq32(&gcSTWRequested) == 0 {
+		prevPanic := mp.activePanic
+		if prevPanic == nil {
+			mp.activePanic = ehActivePanicPtr()
+		}
+		rtSaveSTWFrame(mp)
+		rtPublishIdleAfterSTWSave(mp)
+		osYield()
+		rtExitIdleM(mp)
+		rtClearSTWFrame(mp)
+		mp.activePanic = prevPanic
+		return
+	}
+	osYield()
+}
+
 //go:nosplit
 //go:nowritebarrierrec
 func gcCollectMultiM(fromExplicit bool) {

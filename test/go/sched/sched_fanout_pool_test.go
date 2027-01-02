@@ -86,8 +86,8 @@ func TestSchedSingleChildNoStarvationUnderBatchHysteresis(t *testing.T) {
 				}()
 			}
 			deadline := time.Now().Add(2 * time.Second)
-			for rem.Load() != 0 {
-				if time.Now().After(deadline) {
+			for spins := 0; rem.Load() != 0; spins++ {
+				if (spins&0x3fff) == 0x3fff && time.Now().After(deadline) {
 					t.Fatalf("n=%d round=%d: starved child goroutine (rem=%d)", n, round, rem.Load())
 				}
 			}

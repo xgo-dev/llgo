@@ -669,6 +669,11 @@ func rtFindRunnableLocal(mp *mState) *g {
 
 //go:nosplit
 func rtFindRunnableWorker(mp *mState, pollSys, stealRunNext bool) *g {
+	return rtFindRunnableWorkerBatch(mp, pollSys, stealRunNext, 1)
+}
+
+//go:nosplit
+func rtFindRunnableWorkerBatch(mp *mState, pollSys, stealRunNext bool, minBatch uint32) *g {
 	pp := (*pState)(mp.p)
 	if pp == nil {
 		return nil
@@ -695,9 +700,8 @@ func rtFindRunnableWorker(mp *mState, pollSys, stealRunNext bool) *g {
 			}
 		}
 	}
-	minBatch := uint32(1)
-	if !stealRunNext && !rtDSimOn && rtNumProcs() > 2 {
-		minBatch = 8
+	if stealRunNext || minBatch < 1 {
+		minBatch = 1
 	}
 	if gp := rtStealWorkHysteresis(mp, minBatch, stealRunNext, nil, nil, nil); gp != nil {
 		return gp

@@ -540,18 +540,6 @@ func gcMutatorAssist(mp *mState) {
 
 // --- STW2 Mark Termination & Concurrent Cycle Wait ---
 
-// gcConcYield yields mp's P to waiting Ms when a P yield ticket is posted,
-// preventing AB-BA starvation between concurrent GC waiters and rtEnsurePForGo.
-//
-//go:nosplit
-func gcConcYield(mp *mState) {
-	if mp != nil && mp.id >= 0 && mp.locks == 0 && rtTryYieldPForWaiter(mp) {
-		rtEnsurePForGo(mp)
-		return
-	}
-	osYield()
-}
-
 // gcConcWaitSTWWindow yields mutators while another M holds STW1/STW2 setup.
 //
 //go:nosplit

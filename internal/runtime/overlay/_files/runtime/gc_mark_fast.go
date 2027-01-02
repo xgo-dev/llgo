@@ -73,7 +73,7 @@ func gcMarkPushChunkOverflow(cur *gcMarkChunk, curCount uint32, sp *gcSpan, slot
 func gcShadeCrossSpanSTW(ctx *gcSTWMarkCtx, p unsafe.Pointer, cur *gcMarkChunk, curCount uint32) (*gcMarkChunk, uint32) {
 	addr := uintptr(p)
 	if uint64(addr)-ctx.minAddr < ctx.rangeLen {
-		cacheSlot := (addr >> gcPageCacheShift) & (gcPageCacheSize - 1)
+		cacheSlot := (addr >> uint(gcPageCacheShift)) & (gcPageCacheSize - 1)
 		csp := (*gcSpan)(rtAtomicLoadRelaxedPtr(&gcPageCache[cacheSlot]))
 		if csp == nil || addr < csp.start || addr >= csp.limit {
 			csp = gcFindSpanSTWSlow(addr, cacheSlot)
@@ -131,8 +131,8 @@ func gcShadeCrossSpanSTW(ctx *gcSTWMarkCtx, p unsafe.Pointer, cur *gcMarkChunk, 
 //go:nowritebarrierrec
 func gcDrainSameSpan2Ptr(ctx *gcSTWMarkCtx, sp *gcSpan, slot uint32, cur *gcMarkChunk, curCount uint32) (*gcMarkChunk, uint32) {
 	const (
-		elemShift = gcPtrShift + 1
-		elemBytes = 2 * gcPtrSize
+		elemShift uint    = gcPtrShift + 1
+		elemBytes uintptr = 2 * gcPtrSize
 	)
 	spStart := sp.start
 	spSpanLen := sp.limit - spStart
@@ -143,7 +143,7 @@ func gcDrainSameSpan2Ptr(ctx *gcSTWMarkCtx, sp *gcSpan, slot uint32, cur *gcMark
 	const noNextSlot = ^uint32(0)
 
 	for {
-		objBase := unsafe.Add(unsafe.Pointer(spStart), uintptr(slot)<<elemShift)
+		objBase := unsafe.Add(unsafe.Pointer(spStart), uintptr(slot)<<uint(elemShift))
 		hb := (*gcHeapBitsWord(spHeapBits, uintptr(slot)>>5) >> uint((slot&31)<<1)) & 3
 		var p0, p1 unsafe.Pointer
 		if hb == 3 {
@@ -163,7 +163,7 @@ func gcDrainSameSpan2Ptr(ctx *gcSTWMarkCtx, sp *gcSpan, slot uint32, cur *gcMark
 		if p0 != nil {
 			off0 := uintptr(p0) - spStart
 			if off0 < spSpanLen {
-				idx0 := uint32(off0 >> elemShift)
+				idx0 := uint32(off0 >> uint(elemShift))
 				if idx0 < spNelems {
 					w0 := idx0 >> 6
 					b0 := uint64(1) << uint64(idx0&63)
@@ -184,7 +184,7 @@ func gcDrainSameSpan2Ptr(ctx *gcSTWMarkCtx, sp *gcSpan, slot uint32, cur *gcMark
 		if p1 != nil {
 			off1 := uintptr(p1) - spStart
 			if off1 < spSpanLen {
-				idx1 := uint32(off1 >> elemShift)
+				idx1 := uint32(off1 >> uint(elemShift))
 				if idx1 < spNelems {
 					w1 := idx1 >> 6
 					b1 := uint64(1) << uint64(idx1&63)
