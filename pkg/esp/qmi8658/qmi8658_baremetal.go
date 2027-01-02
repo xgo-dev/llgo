@@ -24,5 +24,6 @@ func Open(bus *i2c.Bus, speedHz int32) (*Device, error) {
 		dev.Close()
 		return nil, err
 	}
+	d.close = dev.Close
 	return d, nil
 }

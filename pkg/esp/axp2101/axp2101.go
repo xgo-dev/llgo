@@ -55,7 +55,8 @@ type Transport interface {
 
 // PMIC is a read-only AXP2101 client bound to an I2C transport.
 type PMIC struct {
-	dev Transport
+	dev   Transport
+	close func() error
 }
 
 // New wraps dev in a PMIC client.  The caller keeps ownership of the I2C
@@ -65,6 +66,17 @@ func New(dev Transport) (*PMIC, error) {
 		return nil, esperr.Wrap("axp2101: new", ErrInvalidArg)
 	}
 	return &PMIC{dev: dev}, nil
+}
+
+// Close releases the transport opened by Open. It is safe on nil, on a
+// handle from New, and after an earlier Close.
+func (p *PMIC) Close() error {
+	if p == nil || p.close == nil {
+		return nil
+	}
+	close := p.close
+	p.close = nil
+	return close()
 }
 
 func (p *PMIC) readReg(reg uint8) (uint8, error) {

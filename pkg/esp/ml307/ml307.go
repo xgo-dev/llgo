@@ -113,6 +113,7 @@ type Modem struct {
 	link  Link
 	ctrl  Control
 	sleep func(time.Duration)
+	close func() error
 	rx    []byte
 	urcs  []URC
 }
@@ -124,6 +125,17 @@ func New(link Link, ctrl Control) (*Modem, error) {
 		return nil, esperr.Wrap("ml307: new", ErrInvalidArg)
 	}
 	return &Modem{link: link, ctrl: ctrl, sleep: time.Sleep}, nil
+}
+
+// Close releases the UART opened by Open. It is safe on nil, on a handle from
+// New, and after an earlier Close.
+func (m *Modem) Close() error {
+	if m == nil || m.close == nil {
+		return nil
+	}
+	close := m.close
+	m.close = nil
+	return close()
 }
 
 // SetSleep overrides the delay function (host tests use a no-op).

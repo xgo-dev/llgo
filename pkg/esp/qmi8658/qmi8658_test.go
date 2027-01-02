@@ -187,3 +187,24 @@ func TestErrorsAndDecode(t *testing.T) {
 	_ = bus
 	_ = esperr.Code(errors.New("x"))
 }
+
+func TestClose(t *testing.T) {
+	var d *Device
+	if err := d.Close(); err != nil {
+		t.Fatalf("nil Close = %v", err)
+	}
+	d, _ = New(&fakeTransport{})
+	if err := d.Close(); err != nil {
+		t.Fatalf("New Close = %v", err)
+	}
+	calls := 0
+	boom := errors.New("close boom")
+	d, _ = New(&fakeTransport{})
+	d.close = func() error { calls++; return boom }
+	if err := d.Close(); !errors.Is(err, boom) || calls != 1 {
+		t.Fatalf("Close = %v calls=%d", err, calls)
+	}
+	if err := d.Close(); err != nil || calls != 1 {
+		t.Fatalf("second Close = %v calls=%d", err, calls)
+	}
+}

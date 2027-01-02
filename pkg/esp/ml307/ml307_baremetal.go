@@ -48,5 +48,11 @@ func Open(cfg Config) (*Modem, error) {
 		_ = uart.Deinit(uart.Port(cfg.Port))
 		return nil, err
 	}
-	return New(uartLink{port: uart.Port(cfg.Port)}, gpioControl{dtr: dtr, power: power})
+	m, err := New(uartLink{port: uart.Port(cfg.Port)}, gpioControl{dtr: dtr, power: power})
+	if err != nil {
+		_ = uart.Deinit(uart.Port(cfg.Port))
+		return nil, err
+	}
+	m.close = func() error { return uart.Deinit(uart.Port(cfg.Port)) }
+	return m, nil
 }
