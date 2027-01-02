@@ -628,7 +628,7 @@ func (fl *funcLowerer) planBlockFreshAllocWBs(bid ssa.BlockID, gb goir.Block) {
 			fl.markFreshSkipWB(sid)
 		}
 		if len(heapStores) == 1 {
-			if !heapStores[0].isSinglePtr {
+			if !heapStores[0].isSinglePtr || fl.useCompactSinglePtrWB() {
 				fl.markFreshPostOnlyWB(heapStores[0].id)
 			}
 		} else if len(heapStores) >= 2 {
@@ -718,15 +718,10 @@ func (fl *funcLowerer) emitLoweredStore(v goir.Value, dstPtr, srcVal ssa.ValueID
 		return
 	}
 	if fl.freshPostOnlyWB[v.ID()] {
-		if isLargeAggregate(valT) {
-			sz := fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, valT.Size(), "")
-			mm := fl.lirFn.AddValue(fl.curBlk, lir.OpMemmove, fl.tl.voidT, align, "", dstPtr, srcVal, sz)
-			fl.setValDebug(mm, v)
-		} else {
-			st := fl.lirFn.AddValue(fl.curBlk, lir.OpStore, fl.tl.voidT, align, "", dstPtr, srcVal)
-			fl.setValDebug(st, v)
-		}
-		fl.emitFreshRangeWB(dstPtr, 0, valT.Size())
+		fl.emitFreshPostOnlyStore(v, dstPtr, srcVal, valT, align)
+		return
+	}
+	if fl.tryEmitCompactStaticWBStore(v, dstPtr, srcVal, valT, align) {
 		return
 	}
 	fl.emitHeapStoreWithBarrier(dstPtr, srcVal, valT, align)

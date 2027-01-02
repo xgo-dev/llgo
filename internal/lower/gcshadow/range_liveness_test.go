@@ -323,3 +323,78 @@ func TestStackRangePerSafepointTrimmingAndDemandTagging(t *testing.T) {
 		}
 	})
 }
+
+func TestPrecomputedRangeAnalysisReuseAndSingleRangeFilter(t *testing.T) {
+	build := func() (*lir.CGU, gcshadow.Types, gcshadow.Input, ssa.ValueID, ssa.ValueID, ssa.ValueID) {
+		cgu := lir.NewCGU("example.com/precomp_ranges", 8)
+		ty := newTestCGUTypes(cgu, 8)
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     "example.com/precomp_ranges.F",
+			Linkage: lir.LinkExternal,
+			Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ty.PtrT}}},
+		})
+		b0 := fn.AddBlock()
+		p := fn.AddValue(b0, lir.OpParam, ty.PtrT, 0, "p")
+		s0 := fn.AddValue(b0, lir.OpStackAlloc, ty.PtrT, 8, "s0")
+		s1 := fn.AddValue(b0, lir.OpStackAlloc, ty.PtrT, 8, "s1")
+		sMulti := fn.AddValue(b0, lir.OpStackAlloc, ty.PtrT, 16, "sMulti")
+		_ = fn.AddValue(b0, lir.OpStore, ty.VoidT, 8, "", s0, p)
+		_ = fn.AddValue(b0, lir.OpStore, ty.VoidT, 8, "", s1, p)
+		_ = fn.AddValue(b0, lir.OpStore, ty.VoidT, 8, "", sMulti, p)
+		gcCall := fn.AddValue(b0, lir.OpCall, ty.VoidT, 0, "runtime.GC")
+		fn.Value(gcCall).AddFlags(lir.FlagNoUnwind)
+		_ = fn.AddValue(b0, lir.OpLoad, ty.PtrT, 8, "", s0)
+		_ = fn.AddValue(b0, lir.OpLoad, ty.PtrT, 8, "", s1)
+		_ = fn.AddValue(b0, lir.OpLoad, ty.PtrT, 8, "", sMulti)
+		fn.SetBlock(b0, lir.BlockRet, nil, nil)
+
+		in := gcshadow.Input{
+			RootInput: liveness.RootInput{
+				Safepoints: map[ssa.ValueID]bool{gcCall: true},
+			},
+			StackRanges: []gcshadow.StackRange{
+				{Slot: s0, Offset: 0, Size: 8, RTTISym: "rtti.s0"},
+				{Slot: s1, Offset: 0, Size: 8, RTTISym: "rtti.s1"},
+				{Slot: sMulti, Offset: 0, Size: 8, RTTISym: "rtti.m0"},
+				{Slot: sMulti, Offset: 8, Size: 8, RTTISym: "rtti.m1"},
+			},
+		}
+		return cgu, ty, in, s0, s1, sMulti
+	}
+
+	cguRef, tyRef, inRef, _, _, _ := build()
+	if err := gcshadow.Apply(cguRef, 0, tyRef, inRef, gc.ProfilePrecise.Caps(), nil); err != nil {
+		t.Fatalf("Apply(baseline): %v", err)
+	}
+	if err := cguRef.Verify(); err != nil {
+		t.Fatalf("Verify(baseline): %v", err)
+	}
+	wantHash := cguRef.ComputeHash()
+
+	for _, invalidate := range []bool{false, true} {
+		cgu, ty, in, s0, s1, sMulti := build()
+		alwaysStrong, _, precomp := gcshadow.ComputeAlwaysStrongRanges(cgu, cgu.Funcs[0], in, nil)
+		if !alwaysStrong[s0] || !alwaysStrong[s1] {
+			t.Fatalf("expected single-range slots s0 and s1 in alwaysStrong, got %v", alwaysStrong)
+		}
+		if alwaysStrong[sMulti] {
+			t.Fatalf("multi-range slot sMulti must be excluded from alwaysStrong, got %v", alwaysStrong)
+		}
+		if precomp == nil {
+			t.Fatal("ComputeAlwaysStrongRanges returned nil PrecomputedRangeAnalysis")
+		}
+		if invalidate {
+			precomp.InvalidateRanges()
+		}
+		in.PrecomputedRanges = precomp
+		if err := gcshadow.Apply(cgu, 0, ty, in, gc.ProfilePrecise.Caps(), nil); err != nil {
+			t.Fatalf("Apply(invalidate=%v): %v", invalidate, err)
+		}
+		if err := cgu.Verify(); err != nil {
+			t.Fatalf("Verify(invalidate=%v): %v", invalidate, err)
+		}
+		if gotHash := cgu.ComputeHash(); gotHash != wantHash {
+			t.Fatalf("Apply(invalidate=%v) hash mismatch: got %x want %x", invalidate, gotHash, wantHash)
+		}
+	}
+}

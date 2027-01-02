@@ -141,9 +141,12 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 		}
 	}
 
-	// 5. Rematerialize ONLY demanded conditionally-pruned pure offsets/projections in topological order.
+	// 5. Rematerialize ONLY demanded (or saveBuf-backed) conditionally-pruned pure
+	//    offsets/projections in topological order, storing saveBuf-backed values
+	//    back into ptrBuf/nonPtrBuf (since DeadPtrSlot zeroed them on suspend).
 	for _, rv := range s.rematValues {
-		if !e.ssa.isValDemanded(nid, rv) {
+		isSB := e.saveBuf != nil && e.plan.isSaveBufVal(rv)
+		if !e.ssa.isValDemanded(nid, rv) && !isSB {
 			continue
 		}
 		if e.saveBuf != nil {
@@ -159,7 +162,17 @@ func (e *resumeEmitter) emitChildDone(n *resumeNode) error {
 			return err
 		}
 		m = mNext
-		e.bindLocal(nid, rv, newID)
+		if isSB {
+			m = e.saveBuf.emitStoreVal(e.fb, blk, m, rv, newID)
+			segSaveVals[rv] = newID
+		} else {
+			e.bindLocal(nid, rv, newID)
+		}
+	}
+	if e.saveBuf != nil {
+		if kills := e.plan.saveBufDead.afterSiteKills(si); len(kills) > 0 {
+			m = e.saveBuf.emitZeroSlots(e.fb, blk, m, kills)
+		}
 	}
 
 	e.absGoIR[e.ssa.memOut[nid]] = m
@@ -186,9 +199,13 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 	if mPhi := e.ssa.memPhi[nid]; mPhi != nil {
 		memArgs := make([]ssa.ValueID, len(wp))
 		for i, pe := range wp {
-			mv, err := e.goirValForAbs(mPhi.args[pe.slot])
-			if err != nil {
-				return err
+			mv, ok := e.saveBuf.edgeMem(nid, pe.slot)
+			if !ok {
+				var err error
+				mv, err = e.goirValForAbs(mPhi.args[pe.slot])
+				if err != nil {
+					return err
+				}
 			}
 			memArgs[i] = mv
 		}
@@ -256,6 +273,7 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 	}
 	var pendingRes map[ssa.ValueID]pendingResStore
 	var pendingSave map[ssa.ValueID][]pendingSaveItem
+	var pendingKAKills map[ssa.ValueID][]int
 	for pos := n.startPos; pos <= n.endPos && pos < ob.NumValues(); pos++ {
 		vid := ob.ValueID(pos)
 		v := e.fn.Value(vid)
@@ -265,6 +283,9 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 		if e.saveBuf != nil {
 			for ai := range v.NumArgs() {
 				curMem = e.ensureSaveBufLoaded(blk, curMem, v.ArgID(ai), segSaveVals)
+			}
+			if kills := e.plan.saveBufDead.beforePosKills(n.origB, pos); len(kills) > 0 {
+				curMem = e.saveBuf.emitZeroSlots(e.fb, blk, curMem, kills)
 			}
 		}
 		newID, nextMem, err := cloneInstruction(e.work, e.fb, blk, v, curMem, e.plan.promotedAllocs[vid], func(old ssa.ValueID) (ssa.ValueID, error) {
@@ -278,6 +299,14 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 				segTuples = make(map[ssa.ValueID]ssa.ValueID)
 			}
 			segTuples[vid] = newID
+			if e.saveBuf != nil {
+				if kills := e.plan.saveBufDead.afterKeepAliveKills(n.origB, pos); len(kills) > 0 {
+					if pendingKAKills == nil {
+						pendingKAKills = make(map[ssa.ValueID][]int)
+					}
+					pendingKAKills[vid] = kills
+				}
+			}
 		} else {
 			e.bindLocal(nid, vid, newID)
 			if e.saveBuf != nil && e.plan.isSaveBufVal(vid) {
@@ -294,6 +323,11 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 					pendingSave[v.ArgID(0)] = append(pendingSave[v.ArgID(0)], pendingSaveItem{origV: vid, val: newID})
 				} else {
 					nextMem = e.saveBuf.emitStoreVal(e.fb, blk, nextMem, vid, newID)
+				}
+			}
+			if e.saveBuf != nil {
+				if kills := e.plan.saveBufDead.afterKeepAliveKills(n.origB, pos); len(kills) > 0 {
+					nextMem = e.saveBuf.emitZeroSlots(e.fb, blk, nextMem, kills)
 				}
 			}
 			if cellSlot, ok := e.namedResCellSlots[vid]; ok && nid == e.g.entrySegID {
@@ -324,6 +358,12 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 						}
 					}
 				}
+				if pendingKAKills != nil {
+					if kills, ok := pendingKAKills[tID]; ok {
+						delete(pendingKAKills, tID)
+						nextMem = e.saveBuf.emitZeroSlots(e.fb, blk, nextMem, kills)
+					}
+				}
 			}
 		}
 		curMem = nextMem
@@ -341,8 +381,12 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 
 		bResusp := e.fb.AddBlock()
 		contEdge := n.succs[0]
+		var afterSiteKills []int
+		if e.saveBuf != nil {
+			afterSiteKills = e.plan.saveBufDead.afterSiteKills(n.endSiteIdx)
+		}
 
-		if len(endSiteSyncVals) > 0 {
+		if len(endSiteSyncVals) > 0 || len(afterSiteKills) > 0 {
 			bSyncStore := e.fb.AddBlock()
 			e.fb.SetBlock(blk, goir.If(isSusp, bResusp, bSyncStore))
 			mSync := curMem
@@ -350,6 +394,9 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 				if val, ok := endSiteSyncVals[rp]; ok {
 					mSync = e.saveBuf.emitStoreVal(e.fb, bSyncStore, mSync, rp, val)
 				}
+			}
+			if len(afterSiteKills) > 0 {
+				mSync = e.saveBuf.emitZeroSlots(e.fb, bSyncStore, mSync, afterSiteKills)
 			}
 			e.absGoIR[e.ssa.memOut[nid]] = mSync
 			e.nodeVisited[nid] = true
@@ -380,6 +427,9 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 		if err != nil {
 			return err
 		}
+		if kills := e.plan.saveBufDead.beforeTermKills(n.origB); len(kills) > 0 {
+			curMem = e.saveBuf.emitZeroSlots(e.fb, blk, curMem, kills)
+		}
 	}
 
 	if mo := e.ssa.memOut[nid]; mo != 0 {
@@ -402,16 +452,38 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 		e.fb.SetBlock(blk, goir.Unreachable())
 		return nil
 	default:
+		edgeTargets := make([]ssa.BlockID, len(n.succs))
+		var edgeTrampolines []struct {
+			bClr ssa.BlockID
+			edge resumeEdge
+		}
+		for edgeIdx, edge := range n.succs {
+			tgtBlk := e.g.nodes[edge.to].fbBlock
+			if e.saveBuf != nil {
+				if kills := e.plan.saveBufDead.edgeKills(n.origB, edgeIdx); len(kills) > 0 {
+					bClr := e.fb.AddBlock()
+					mClr := e.saveBuf.emitZeroSlots(e.fb, bClr, curMem, kills)
+					e.saveBuf.setEdgeMem(edge.to, edge.slot, mClr)
+					edgeTargets[edgeIdx] = bClr
+					edgeTrampolines = append(edgeTrampolines, struct {
+						bClr ssa.BlockID
+						edge resumeEdge
+					}{bClr: bClr, edge: edge})
+					continue
+				}
+			}
+			edgeTargets[edgeIdx] = tgtBlk
+		}
 		var spec goir.BlockSpec
 		switch ob.Kind() {
 		case goir.BlockPlain:
-			spec = goir.Plain(e.g.nodes[n.succs[0].to].fbBlock)
+			spec = goir.Plain(edgeTargets[0])
 		case goir.BlockIf:
 			cond, err := e.lookupAt(nid, segTuples, ob.Control(0))
 			if err != nil {
 				return err
 			}
-			spec = goir.If(cond, e.g.nodes[n.succs[0].to].fbBlock, e.g.nodes[n.succs[1].to].fbBlock)
+			spec = goir.If(cond, edgeTargets[0], edgeTargets[1])
 		case goir.BlockSwitch:
 			tag, err := e.lookupAt(nid, segTuples, ob.Control(0))
 			if err != nil {
@@ -421,21 +493,31 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 			for ci := range cases {
 				cases[ci] = goir.SwitchCase{
 					Value:  ob.SwitchCase(ci),
-					Target: e.g.nodes[n.succs[1+ci].to].fbBlock,
+					Target: edgeTargets[1+ci],
 				}
 			}
-			spec = goir.Switch(tag, e.g.nodes[n.succs[0].to].fbBlock, cases...)
+			spec = goir.Switch(tag, edgeTargets[0], cases...)
 		default:
 			return fmt.Errorf("coro: unsupported block kind %s in %s$resume", ob.Kind(), e.fn.Sym())
 		}
 		var err error
 		for edgeIdx, edge := range n.succs {
+			if edgeTargets[edgeIdx] != e.g.nodes[edge.to].fbBlock {
+				continue
+			}
 			if spec, err = e.wireEdge(spec, edgeIdx, nid, edge); err != nil {
 				return err
 			}
 		}
 		e.fb.SetBlock(blk, spec)
 		e.fb.SetBlockLoc(blk, ob.TermLoc(), ob.TermInlSite())
+		for _, tr := range edgeTrampolines {
+			trSpec, err := e.wireEdge(goir.Plain(e.g.nodes[tr.edge.to].fbBlock), 0, nid, tr.edge)
+			if err != nil {
+				return err
+			}
+			e.fb.SetBlock(tr.bClr, trSpec)
+		}
 		return nil
 	}
 }

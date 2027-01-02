@@ -108,7 +108,7 @@ bb0:
   %v15 = getelementptr i8, ptr %v5, i64 80
   store ptr null, ptr %v15, align 8
   %v16 = getelementptr i8, ptr %v5, i64 88
-  store ptr @"rtti.llgo.gc.<hash>", ptr %v16, align 8
+  store ptr null, ptr %v16, align 8
   %v17 = getelementptr i8, ptr %v4, i64 8
   %v18 = getelementptr i8, ptr %v5, i64 96
   store ptr %v17, ptr %v18, align 8

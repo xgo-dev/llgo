@@ -59,7 +59,7 @@ bb0:
   store ptr %v3, ptr %v12, align 8
   %v13 = getelementptr i8, ptr %v4, i64 24
   store ptr @"rtti.llgo.gc.<hash>", ptr %v13, align 8
-  call void @"runtime.gcPushN"(ptr %arg1, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call preserve_mostcc void @"__llgo.pm.gcPushN"(ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   store volatile i64 0, ptr %v1, align 8
   call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
   store i64 0, ptr %v0, align 8
@@ -75,7 +75,7 @@ bb0:
   br i1 %v20, label %bb3, label %bb2
 bb1:
   %v21 = load i64, ptr %v0, align 8
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v22 = getelementptr i8, ptr %arg1, i64 16
   %v23 = load ptr, ptr %v22, align 8
   %v24 = getelementptr i8, ptr %v23, i64 16
@@ -120,7 +120,7 @@ bb7:
   br label %bb6
 bb8:
   %v42 = load i64, ptr %v0, align 8
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v43 = getelementptr i8, ptr %arg1, i64 16
   %v44 = load ptr, ptr %v43, align 8
   %v45 = getelementptr i8, ptr %v44, i64 16
@@ -129,7 +129,7 @@ bb8:
   store i32 %v47, ptr %v45, align 4
   ret i64 %v42
 bb9:
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v48 = getelementptr i8, ptr %arg1, i64 16
   %v49 = load ptr, ptr %v48, align 8
   %v50 = getelementptr i8, ptr %v49, i64 16
@@ -299,7 +299,7 @@ bb2:
   store ptr null, ptr %v7, align 8
   %v8 = getelementptr i8, ptr %v1, i64 24
   store ptr null, ptr %v8, align 8
-  call void @"runtime.gcPush2"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  call preserve_mostcc void @"__llgo.pm.gcPush2"(ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   %v9 = sext i32 %arg1 to i64
   %v10 = extractvalue { ptr, i64 } %v6, 0
   %v11 = getelementptr i8, ptr %v1, i64 16
@@ -319,7 +319,7 @@ bb2:
   %v23 = add i64 %v17, %v19
   %v24 = insertvalue { ptr, i64 } zeroinitializer, ptr %v22, 0
   %v25 = insertvalue { ptr, i64 } %v24, i64 %v23, 1
-  call void @"runtime.gcPop"(ptr %arg2, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   ret { ptr, i64 } %v25
 }
 

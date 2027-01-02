@@ -152,6 +152,9 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 	if ls.needsCallSig() {
 		fl.lirFn.SetCallSig(callID, ls.sig)
 	}
+	if op == lir.OpCall && sym == "runtime.coroFreeFrame" && (fl.pl.opts.OptimizeSize || fl.pl.opts.MinSize) {
+		fl.lirFn.Value(callID).AddFlags(lir.FlagCold)
+	}
 	fl.applyCallNoUnwind(v, sym, op, callID)
 	if safepoint && fl.enclosingFuncNoSafepoint() {
 		safepoint = false
@@ -336,11 +339,15 @@ func (pl *pkgLowerer) emitCoroEnsureFrameHelper() {
 	if pl.opts.GCCaps.NeedsShadowRoots {
 		params = append(params, lir.ParamSpec{TypeID: pl.tl.ptrT})
 	}
+	attr := lir.AttrNoInline | lir.AttrNoUnwind | lir.AttrCold
+	if pl.opts.OptimizeSize || pl.opts.MinSize {
+		attr |= lir.AttrOptSize
+	}
 	fn := pl.cgu.AddFunc(lir.FuncSpec{
 		Sym:     "__llgo.coro.ensureFrame",
 		Linkage: lir.LinkOnceODR,
 		Vis:     lir.VisHidden,
-		Attr:    lir.AttrNoInline | lir.AttrNoUnwind | lir.AttrCold,
+		Attr:    attr,
 		Sig: lir.FuncSig{
 			CallConv: lir.CCGo,
 			Params:   params,

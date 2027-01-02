@@ -49,8 +49,9 @@ type funcPlan struct {
 	deferStateInline  bool // true when small stack $deferState is embedded inline inside F$frame
 	deferStateByParam bool // true when fn is $deferUnwind taking *F$deferState by param (lazy heap-copy on suspend)
 	dstackAnchorVal   ssa.ValueID
-	tailPassthrough   bool // true when all suspend sites are pure tail calls (no $resume)
-	useSaveBuf        bool // true when single-body wide/multi-site func uses O(S+V) saveBuf hub
+	tailPassthrough   bool             // true when all suspend sites are pure tail calls (no $resume)
+	useSaveBuf        bool             // true when single-body wide/multi-site func uses O(S+V) saveBuf hub
+	saveBufDead       *saveBufDeadPlan // exact live->dead ptrBuf zeroing points
 }
 
 func (p *funcPlan) isSaveBufVal(origV ssa.ValueID) bool {

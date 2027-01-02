@@ -455,6 +455,7 @@ func applyShadowAndTLS(
 		EHSlot:                 meta.ehSlot,
 		DeferDrainBlk:          meta.deferDrainBlk,
 		DeferDrainExPhi:        meta.deferDrainExPhi,
+		PrecomputedRanges:      meta.precomputedRanges,
 		ExtractPaths: func(val ssa.ValueID) [][]int {
 			goTID, ok := meta.rootType[val]
 			if !ok {
