@@ -68,6 +68,7 @@ type Sample struct {
 type Device struct {
 	dev   Transport
 	delay func(time.Duration)
+	close func() error
 }
 
 // New wraps dev in an IMU client.  The caller keeps ownership of the I2C
@@ -77,6 +78,17 @@ func New(dev Transport) (*Device, error) {
 		return nil, esperr.Wrap("qmi8658: new", ErrInvalidArg)
 	}
 	return &Device{dev: dev, delay: time.Sleep}, nil
+}
+
+// Close releases the transport opened by Open. It is safe on nil, on a
+// handle from New, and after an earlier Close.
+func (d *Device) Close() error {
+	if d == nil || d.close == nil {
+		return nil
+	}
+	close := d.close
+	d.close = nil
+	return close()
 }
 
 func (d *Device) readReg(reg uint8) (uint8, error) {
@@ -177,11 +189,9 @@ func (d *Device) ReadStatus() (uint8, error) {
 	return d.readReg(RegStatus)
 }
 
-// Read reads the status register and the 12-byte accel+gyro sample.  A
-// transport returning fewer than 12 bytes cannot be detected through the
-// interface, so callers needing strict bounds should use ReadSample into
-// their own buffer; the fixed-size read below is what the I2C transport
-// contract fills or rejects.
+// Read reads the status register and the 12-byte accel+gyro sample.  The
+// fixed-size read is filled or rejected by the I2C transport contract; use
+// DecodeSample to decode a raw block supplied by another transport.
 func (d *Device) Read() (Sample, error) {
 	if d == nil || d.dev == nil {
 		return Sample{}, esperr.Wrap("qmi8658: read", ErrInvalidArg)
@@ -194,11 +204,12 @@ func (d *Device) Read() (Sample, error) {
 	if err := d.readRegs(RegData, raw[:]); err != nil {
 		return Sample{}, err
 	}
-	return Sample{
-		Accel:  [3]int16{le16(raw[0:2]), le16(raw[2:4]), le16(raw[4:6])},
-		Gyro:   [3]int16{le16(raw[6:8]), le16(raw[8:10]), le16(raw[10:12])},
-		Status: st,
-	}, nil
+	s, err := DecodeSample(raw[:])
+	if err != nil {
+		return Sample{}, err
+	}
+	s.Status = st
+	return s, nil
 }
 
 // DecodeSample decodes a raw 12-byte accel+gyro block into a Sample with

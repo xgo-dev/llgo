@@ -96,7 +96,7 @@ while IFS= read -r d; do INC+=( -I "$d" ); done < <(
   find "$IDF_DIR/components/soc/esp32s3" "$IDF_DIR/components/hal/esp32s3" \
        "$IDF_DIR/components/esp_rom/include/esp32s3" -maxdepth 1 -type d 2>/dev/null )
 
-FLAGS=( -std=gnu++2b "-mdynconfig=$DYN" -O3 -ffast-math
+FLAGS=( -std=gnu++2b "-mdynconfig=$DYN" -O3 -ffast-math -mlongcalls -mtext-section-literals
   -ffunction-sections -fdata-sections -fno-exceptions -fno-rtti
   -fno-unwind-tables -fno-asynchronous-unwind-tables
   -include "$GEN/sdkconfig.h" -include esp_heap_caps.h -include climits -include cstring -DCONFIG_IDF_TARGET_ESP32C3=1
@@ -169,17 +169,17 @@ DYLD_LIBRARY_PATH="$TC/lib" "$TC_GCC" "-mdynconfig=$DYN" -c "$OBJ/cfg_hash.c" -o
 DYLD_LIBRARY_PATH="$TC/lib" "$TC_GCC" "-mdynconfig=$DYN" -c "$OBJ/assert_shim.c" -o "$OBJ/assert_shim.o"
 # heap_caps + _lock shim: keeps the blobs' libidf_heap (and its libc lock
 # family) out of the link; see the shim's header comment.
-DYLD_LIBRARY_PATH="$TC/lib" "$TC_GCC" -std=gnu99 "-mdynconfig=$DYN" -O2 \
+DYLD_LIBRARY_PATH="$TC/lib" "$TC_GCC" -std=gnu99 "-mdynconfig=$DYN" -O2 -mlongcalls \
   -ffunction-sections -fdata-sections -I "$GEN" \
   -c "$DIR/shim_heapcaps.c" -o "$OBJ/shim_heapcaps.o"
 # misc dead-path stubs (picolibc stdio buffers, dl's SPIFFS storage, the
 # model-info dump)
-DYLD_LIBRARY_PATH="$TC/lib" "$TC_GCC" -std=gnu99 "-mdynconfig=$DYN" -O2 \
+DYLD_LIBRARY_PATH="$TC/lib" "$TC_GCC" -std=gnu99 "-mdynconfig=$DYN" -O2 -mlongcalls \
   -ffunction-sections -fdata-sections \
   -c "$DIR/stubs_misc.c" -o "$OBJ/stubs_misc.o"
 # weak S3 stand-ins (esp_log, ROM cache preload, FreeRTOS queue, plain
 # heap_caps trio) - see the file's header
-DYLD_LIBRARY_PATH="$TC/lib" "$TC_GCC" -std=gnu99 "-mdynconfig=$DYN" -O2 \
+DYLD_LIBRARY_PATH="$TC/lib" "$TC_GCC" -std=gnu99 "-mdynconfig=$DYN" -O2 -mlongcalls \
   -ffunction-sections -fdata-sections \
   -c "$DIR/shim_s3.c" -o "$OBJ/shim_s3.o"
 

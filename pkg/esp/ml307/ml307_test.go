@@ -548,3 +548,24 @@ func (c *seqCtrl) SetPower(on bool) error {
 	}
 	return nil
 }
+
+func TestClose(t *testing.T) {
+	var m *Modem
+	if err := m.Close(); err != nil {
+		t.Fatalf("nil Close = %v", err)
+	}
+	m, _ = New(&fakeLink{}, nil)
+	if err := m.Close(); err != nil {
+		t.Fatalf("New Close = %v", err)
+	}
+	calls := 0
+	boom := errors.New("close boom")
+	m, _ = New(&fakeLink{}, nil)
+	m.close = func() error { calls++; return boom }
+	if err := m.Close(); !errors.Is(err, boom) || calls != 1 {
+		t.Fatalf("Close = %v calls=%d", err, calls)
+	}
+	if err := m.Close(); err != nil || calls != 1 {
+		t.Fatalf("second Close = %v calls=%d", err, calls)
+	}
+}

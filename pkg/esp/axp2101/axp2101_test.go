@@ -195,3 +195,24 @@ func TestErrorsAndStub(t *testing.T) {
 		// sentinel identity check; code is zero by design
 	}
 }
+
+func TestClose(t *testing.T) {
+	var p *PMIC
+	if err := p.Close(); err != nil {
+		t.Fatalf("nil Close = %v", err)
+	}
+	p, _ = New(&fakeTransport{})
+	if err := p.Close(); err != nil {
+		t.Fatalf("New Close = %v", err)
+	}
+	calls := 0
+	boom := errors.New("close boom")
+	p, _ = New(&fakeTransport{})
+	p.close = func() error { calls++; return boom }
+	if err := p.Close(); !errors.Is(err, boom) || calls != 1 {
+		t.Fatalf("Close = %v calls=%d", err, calls)
+	}
+	if err := p.Close(); err != nil || calls != 1 {
+		t.Fatalf("second Close = %v calls=%d", err, calls)
+	}
+}
