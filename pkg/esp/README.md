@@ -185,7 +185,7 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   (`esp-http-dev`), Wi-Fi STA/association/IP/coexistence, classic BT/A2DP,
   perf, opus, wakenet, audio, voice-loop, voice-net, BLE, BLE-pair,
   BLE+PM, sleep-s31, SoftAP/APSTA, ESP-NOW and C3 runtime/entropy/vtask probes
-  across their targets (71 build combinations total).
+  across their targets (72 build combinations total).
 - Emulator smoke: `llgo run -force-esp-clang -target=esp32c3-emu
   -emulator` on `_demo/esp-hello-dev` must print `hello esp baremetal`.
   `esp32c3-emu` is `esp32c3-basic` plus the UART0 console hook in
