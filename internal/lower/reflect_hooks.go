@@ -59,10 +59,10 @@ func (fl *funcLowerer) emitReflectEntryHook(bi int, gb goir.Block) {
 	fl.curBlk = bCont
 }
 
-// emitReflectRetHook records the exact (frametype -> *abi.FuncType) mapping at
-// every return of unmodified GOROOT reflect.funcLayout so runtime.reflectcall
-// resolves the callee's exact descriptor identity rather than matching display
-// names across packages.
+// emitReflectRetHook records the exact (frametype -> {ftyp, isMethod}) mapping
+// at every return of unmodified GOROOT reflect.funcLayout so runtime.reflectcall
+// resolves the callee's exact descriptor identity and receiver presence rather
+// than matching display names across packages.
 func (fl *funcLowerer) emitReflectRetHook(gb goir.Block) {
 	if fl.pl.pkg.PkgPath() != "reflect" || fl.goFn.Sym() != "reflect.funcLayout" {
 		return
@@ -84,7 +84,7 @@ func (fl *funcLowerer) emitReflectRetHook(gb goir.Block) {
 	if ctrl := gb.Control(0); ctrl == ssa.NoValue || fl.goFn.Value(ctrl).Op() == goir.OpUndef {
 		return
 	}
-	ftParam, ok := fl.findGoParamLIR(fl.goFn.BlockAt(0), 0)
+	ftParam, rcvrParam, ok := fl.findTwoGoParamLIRs(fl.goFn.BlockAt(0))
 	if !ok {
 		return
 	}
@@ -92,9 +92,9 @@ func (fl *funcLowerer) emitReflectRetHook(gb goir.Block) {
 	if frameType == ssa.NoValue {
 		return
 	}
-	cid := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.rtRecordReflectFuncLayout", frameType, ftParam)
-	keepAlives := make([]ssa.ValueID, 0, gb.NumControls()+1)
-	keepAlives = append(keepAlives, ftParam)
+	cid := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.rtRecordReflectFuncLayout", frameType, ftParam, rcvrParam)
+	keepAlives := make([]ssa.ValueID, 0, gb.NumControls()+2)
+	keepAlives = append(keepAlives, ftParam, rcvrParam)
 	for i := range gb.NumControls() {
 		if rv := fl.getVal(gb.Control(i)); rv != ssa.NoValue {
 			keepAlives = append(keepAlives, rv)
