@@ -19,9 +19,6 @@ func init() {
 		"runtime.rtPprofReadProfile",
 		"runtime.rtReflectCallDispatch",
 		"runtime.rtReflectCallDispatchWide",
-		"runtime.rtWasmCallInvoker4",
-		"runtime.rtWasmInvokeReflectCallback",
-		"runtime.rtWasmMakeFuncCall",
 		"runtime/pprof.readProfile",
 	)
 
@@ -93,6 +90,10 @@ func init() {
 		"runtime.gcCallFinalizerSRetIface",
 		"runtime.gcCallFinalizerSRetPtr",
 		"runtime.rtReflectMakeFuncCall",
+		"runtime.rtWasmCallInvoker4",
+		"runtime.rtWasmInvokeReflectCallback",
+		"runtime.rtWasmMakeFuncCall",
+		"runtime.rtWasmReflectCallInvoke",
 	)
 
 	// Raw callback trampolines that also terminate //go:nowritebarrierrec walks.

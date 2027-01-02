@@ -221,7 +221,8 @@ func isCoroUnwindRetFunc(pkg *goir.Package, goFn goir.Func, fn *lir.Func) bool {
 	switch sym {
 	case "runtime.panicDeferResume", "runtime.goexitDeferResume",
 		"runtime.rtRethrowChildResume", "runtime.rtRecoverWrapResume",
-		"runtime.rtForwardWrapResume", "runtime.rtCallResume":
+		"runtime.rtForwardWrapResume", "runtime.rtCallResume",
+		"runtime.rtReflectMakeFuncResume", "runtime.rtWasmMakeFuncResume", "runtime.rtWasmReflectCallResume":
 		return true
 	}
 	return false

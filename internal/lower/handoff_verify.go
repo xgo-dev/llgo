@@ -85,8 +85,13 @@ func DefaultRuntimePreHandoffRules() []PreHandoffRule {
 			Sym:                "runtime.reflectcall",
 			Mode:               PreHandoffBetweenWindow,
 			WindowStartCallee:  "runtime.rtWasmPackReflectCallArgs",
-			WindowEndCallee:    "runtime.rtWasmCallInvoker4",
+			WindowEndCallee:    "runtime.rtWasmReflectCallInvoke",
 			OnlyWhenSymDefined: "runtime.rtWasmPackReflectCallArgs",
+		},
+		{
+			Sym:            "runtime.rtWasmReflectCallInvoke",
+			Mode:           PreHandoffBeforeBarrier,
+			BarrierCallees: []string{"runtime.rtWasmCallInvoker4"},
 		},
 		// Coroutine initial-launch and resume handoff boundaries.
 		{
@@ -154,6 +159,7 @@ func DefaultRuntimePreHandoffRules() []PreHandoffRule {
 		"runtime.rtWasmStructLayoutKind", "runtime.rtWasmLLVMMetrics",
 		"runtime.rtWasmUnpackToGo", "runtime.rtWasmPackFromGo",
 		"runtime.rtWasmCopyResultGoToSRet", "runtime.rtWasmCopyResultSRetToGo",
+		"runtime.rtWasmCopyResultGoToRetOut", "runtime.rtWasmMultiResultSize",
 		"runtime.rtWasmPatchMakeFunc", "runtime.rtWasmPatchMethodValue",
 		"runtime.rtWasmMethodValueFuncType", "runtime.rtWasmFuncFrameLayout",
 		"runtime.rtWasmWrapDynIfaceMethodLocked", "runtime.rtWasmDynIfaceWrapInsertLocked",
