@@ -95,7 +95,19 @@ func rtAllGFreeDetachedOS(ptr unsafe.Pointer, osb uintptr) { _, _ = ptr, osb }
 func gcCollectSchedStackObjs() {}
 
 //go:nosplit
+//go:nowritebarrierrec
+func rtCollectActiveGStackObjs(curG unsafe.Pointer, activeShadow *shadowFrame) {
+	_, _ = curG, activeShadow
+}
+
+//go:nosplit
 func gcScanSchedRoots() {}
+
+//go:nosplit
+//go:nowritebarrierrec
+func rtScanActiveGExecRoots(curG unsafe.Pointer, activeShadow *shadowFrame) {
+	_, _ = curG, activeShadow
+}
 
 //go:nosplit
 //go:nowritebarrierrec

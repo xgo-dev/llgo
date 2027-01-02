@@ -162,11 +162,11 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, st
 	mp.scratchResumeStatus = coroDone
 	mp.scratchDirectNoRetFrame = nil
 	defer ehCatchStepResume()
-	root := gp.rootFrame
-	af := gp.activeFrame
+	root := (&gp.coro).rootFrame
+	af := (&gp.coro).activeFrame
 	if af == nil {
 		af = root
-		gp.activeFrame = af
+		(&gp.coro).activeFrame = af
 	}
 	remHops := maxHops
 	for {
@@ -202,7 +202,7 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, st
 				rtAdvanceCursor(gp, af)
 			}
 		} else {
-			gp.activeFrame = root
+			(&gp.coro).activeFrame = root
 		}
 		var next *g
 		if startMultiM == 0 && !rtSchedStatsOn && rtAtomicLoadRelaxed32(&rtMultiM) == 0 {
@@ -299,7 +299,7 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, st
 			}
 		}
 		fl := next.flags
-		nextRoot := next.rootFrame
+		nextRoot := (&next.coro).rootFrame
 		if (fl&gFlagStarted) == 0 || nextRoot == nil || next.gcFrame != nil {
 			t.curG = unsafe.Pointer(next)
 			mp.scratchResumeStatus = coroChainNextG
@@ -315,16 +315,16 @@ func rtStepGResume(mp *mState, t *tlsState, gp *g, done *uint32, maxHops int, st
 		rtAtomicStoreRelaxed32(&mp.preemptRunSeq, mp.preemptRunSeq+1)
 		remHops--
 		root = nextRoot
-		af = gp.activeFrame
+		af = (&gp.coro).activeFrame
 		if af == nil {
 			af = root
-			gp.activeFrame = af
+			(&gp.coro).activeFrame = af
 		}
 	}
 }
 
 // rtCommitParkedG finalizes a suspended goroutine's transition after rtStepG
-// anchors gp.rootFrame and saves gp.gcFrame. If another M already called
+// anchors gp.coro.rootFrame and saves gp.gcFrame. If another M already called
 // goready(gp) while gp was unwinding (gParkWoken), gp is re-enqueued right away.
 //
 //go:nosplit
@@ -452,8 +452,8 @@ func rtStepG(gp *g) {
 			gp.gcFrame = nil
 			rtFinishGOnM(mp, gp)
 		} else if susp != nil {
-			// Anchor on g.rootFrame FIRST, clear tls.suspFrame SECOND.
-			gp.rootFrame = susp
+			// Anchor on g.coro.rootFrame FIRST, clear tls.suspFrame SECOND.
+			gp.coro.rootFrame = susp
 			if cframeHasHeader() {
 				cframeSetParent(susp, nil)
 			}
@@ -465,7 +465,7 @@ func rtStepG(gp *g) {
 			gp.gcFrame = nil
 			rtFinishGOnM(mp, gp)
 		}
-	} else if gp.rootFrame != nil {
+	} else if (&gp.coro).rootFrame != nil {
 		prevStatus, prevIsRoot := mp.scratchResumeStatus, mp.scratchResumeIsRoot
 		prevDirectNoRet, prevPendingEx := mp.scratchDirectNoRetFrame, mp.pendingUnwindEx
 		mp.pendingUnwindEx = nil
@@ -473,15 +473,15 @@ func rtStepG(gp *g) {
 		for {
 			rtStepGResume(mp, t, gp, nil, 1, 0)
 			mp.schedResumeFP = 0
-			af := gp.activeFrame
-			isRoot := af == gp.rootFrame
+			af := (&gp.coro).activeFrame
+			isRoot := af == (&gp.coro).rootFrame
 			status := mp.scratchResumeStatus
 			susp := t.suspFrame
 			t.suspFrame = nil
 
 			if gp.hasFlag(gFlagGoexitForceKill) {
-				root := gp.rootFrame
-				gp.rootFrame, gp.activeFrame = nil, nil
+				root := (&gp.coro).rootFrame
+				gp.coro.rootFrame, gp.coro.activeFrame = nil, nil
 				rtClearRetBuf(mp)
 				rtFreeCoroChain(root)
 				rtFreeCoroChain(susp)
@@ -500,8 +500,8 @@ func rtStepG(gp *g) {
 				break
 			}
 			if status == coroDone {
-				root := gp.rootFrame
-				gp.rootFrame, gp.activeFrame = nil, nil
+				root := (&gp.coro).rootFrame
+				gp.coro.rootFrame, gp.coro.activeFrame = nil, nil
 				rtClearRetBuf(mp)
 				rtFreeCoroChain(root)
 				gp.gcFrame = nil

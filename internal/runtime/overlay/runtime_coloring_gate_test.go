@@ -210,7 +210,9 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 	// --- Color 2: Engine / STW / Scheduler Switch Boundaries ---
 	color2 := []string{
 		"runtime.gcStopTheWorld", "runtime.gcStartTheWorld", "runtime.gcSTWPark",
-		"runtime.gcScanOneM", "runtime.gcScanOneG", "runtime.gcScanAllRoots",
+		"runtime.gcScanOneM", "runtime.rtScanGRoots", "runtime.rtScanActiveGExecRoots",
+		"runtime.rtScanActiveGAuxRoots", "runtime.rtScanGCoroRoots", "runtime.gcScanAllRoots",
+		"runtime.rtTraceGStack", "runtime.rtTraceGCoroFrames", "runtime.rtGHasSavedAncestors",
 		"runtime.gcCollect", "runtime.gcCollectImpl",
 		"runtime.rtStepG", "runtime.rtStepGRunInitial", "runtime.rtStepGResume", "runtime.rtRunCoroChain",
 		"runtime.rtCallResume", "runtime.rtScheduleStep", "runtime.rtScheduleStepOnce",

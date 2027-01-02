@@ -86,29 +86,29 @@ func rtRethrowChildResume(tls, frame, retOut unsafe.Pointer) int32 {
 }
 
 // rtAdvanceCursor updates cframeHeader.parent links along any newly suspended
-// suffix below start and positions gp.activeFrame at the deepest eligible frame
-// for O(1) inner-loop resumes.
+// suffix below start and positions gp.coro.activeFrame at the deepest eligible
+// frame for O(1) inner-loop resumes.
 //
 //go:nosplit
 func rtAdvanceCursor(gp *g, start unsafe.Pointer) {
 	if start == nil || !cframeHasHeader() {
-		gp.activeFrame = gp.rootFrame
+		gp.coro.activeFrame = (&gp.coro).rootFrame
 		return
 	}
 	hdr := (*coroFrameHeader)(start)
 	ch := hdr.child
 	if ch == nil {
-		gp.activeFrame = start
+		gp.coro.activeFrame = start
 		return
 	}
 	// Fast path (inner-loop resuspend onto a leaf frame): O(1) with 2 loads.
 	if (*coroFrameHeader)(ch).child == nil {
-		gp.activeFrame = start
+		gp.coro.activeFrame = start
 		return
 	}
 	best := start
-	if best != gp.rootFrame && (hdr.flags&cframeFlagCursorOK) == 0 {
-		best = gp.rootFrame
+	if root := (&gp.coro).rootFrame; best != root && (hdr.flags&cframeFlagCursorOK) == 0 {
+		best = root
 	}
 	pPC := rtLoadPC(&rtPanicDeferResumePC)
 	gPC := rtLoadPC(&rtGoexitDeferResumePC)
@@ -132,20 +132,21 @@ func rtAdvanceCursor(gp *g, start unsafe.Pointer) {
 		}
 		cur = next
 	}
-	gp.activeFrame = best
+	gp.coro.activeFrame = best
 }
 
 // rtPopResumableAncestor walks up from af to the nearest ancestor eligible to
-// execute with mp.coroRetBuf (either gp.rootFrame or a CursorOK frame).
+// execute with mp.coroRetBuf (either gp.coro.rootFrame or a CursorOK frame).
 //
 //go:nosplit
 func rtPopResumableAncestor(gp *g, af unsafe.Pointer) unsafe.Pointer {
+	root := (&gp.coro).rootFrame
 	target := cframeGetParent(af)
-	for target != nil && target != gp.rootFrame && ((*coroFrameHeader)(target).flags&cframeFlagCursorOK) == 0 {
+	for target != nil && target != root && ((*coroFrameHeader)(target).flags&cframeFlagCursorOK) == 0 {
 		target = cframeGetParent(target)
 	}
 	if target == nil {
-		return gp.rootFrame
+		return root
 	}
 	return target
 }
@@ -180,7 +181,7 @@ func rtStepGResumePopParent(mp *mState, gp *g, af, root unsafe.Pointer) unsafe.P
 	} else {
 		nextAF = root
 	}
-	gp.activeFrame = nextAF
+	gp.coro.activeFrame = nextAF
 	return nextAF
 }
 
@@ -422,9 +423,10 @@ func rtStepGHandleUnwind(mp *mState, gp *g, af unsafe.Pointer) bool {
 	}
 	child := af
 	parent := cframeGetParent(child)
-	for parent != nil && parent != gp.rootFrame && ((*coroFrameHeader)(parent).flags&cframeFlagHasDefer) == 0 {
+	root := (&gp.coro).rootFrame
+	for parent != nil && parent != root && ((*coroFrameHeader)(parent).flags&cframeFlagHasDefer) == 0 {
 		(*coroFrameHeader)(parent).child = nil
-		gp.activeFrame = parent
+		gp.coro.activeFrame = parent
 		ehFreePanicDeferWrapIf(child, (*coroFrameHeader)(child).resume)
 		rtFreeRecoverWrapIf(child, (*coroFrameHeader)(child).resume)
 		rtUnwindCoroFrameDStackIf(child, (*coroFrameHeader)(child).flags)
@@ -432,10 +434,9 @@ func rtStepGHandleUnwind(mp *mState, gp *g, af unsafe.Pointer) bool {
 		child = parent
 		parent = cframeGetParent(child)
 	}
-	if parent == nil || (parent == gp.rootFrame && ((*coroFrameHeader)(parent).flags&cframeFlagHasDefer) == 0) {
-		root := gp.rootFrame
-		gp.rootFrame = nil
-		gp.activeFrame = nil
+	if parent == nil || (parent == root && ((*coroFrameHeader)(parent).flags&cframeFlagHasDefer) == 0) {
+		gp.coro.rootFrame = nil
+		gp.coro.activeFrame = nil
 		rtFreeCoroChain(root)
 		ehFinishOrCrashUnwind(ex)
 		gp.gcFrame = nil
@@ -444,7 +445,7 @@ func rtStepGHandleUnwind(mp *mState, gp *g, af unsafe.Pointer) bool {
 	}
 	(*coroFrameHeader)(child).resume = rtGetRethrowChildResumePC()
 	mp.pendingUnwindEx = ex
-	gp.activeFrame = parent
+	gp.coro.activeFrame = parent
 	return false
 }
 
@@ -457,8 +458,8 @@ func rtStepGHandleUnwind(mp *mState, gp *g, af unsafe.Pointer) bool {
 func rtStepGHandleDoneSusp(mp *mState, t *tlsState, gp *g, af, susp unsafe.Pointer, isRoot bool) {
 	rtClearRetBuf(mp)
 	if isRoot {
-		oldRoot := gp.rootFrame
-		gp.rootFrame = susp
+		oldRoot := (&gp.coro).rootFrame
+		gp.coro.rootFrame = susp
 		if cframeHasHeader() {
 			cframeSetParent(susp, nil)
 		}
@@ -469,12 +470,12 @@ func rtStepGHandleDoneSusp(mp *mState, t *tlsState, gp *g, af, susp unsafe.Point
 		if parent != nil {
 			(*coroFrameHeader)(parent).child = susp
 			cframeSetParent(susp, parent)
-			gp.activeFrame = parent
+			gp.coro.activeFrame = parent
 			coroFreeFrame(af)
 			rtAdvanceCursor(gp, susp)
 		} else {
-			oldRoot := gp.rootFrame
-			gp.rootFrame = susp
+			oldRoot := (&gp.coro).rootFrame
+			gp.coro.rootFrame = susp
 			if cframeHasHeader() {
 				cframeSetParent(susp, nil)
 			}

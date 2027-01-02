@@ -16,17 +16,6 @@ const (
 	gcMarkChunkCap = 508 // ~8 KiB per unmanaged mark-stack chunk on 64-bit
 )
 
-// coroFrameHeader mirrors internal/coro/helpers.go and internal/runtime/gc/gc.go:
-// gcGPrefix matches the canonical hot prefix of runtime.g (Proposal 03):
-//
-//	gcFrame @ 0, rootFrame @ wordSize.
-//
-// (coroFrameHeader is defined canonically in sched.go.)
-type gcGPrefix struct {
-	gcFrame   *shadowFrame
-	rootFrame unsafe.Pointer
-}
-
 // gcRootEntry describes one registered static/global GC root range.
 type gcRootEntry struct {
 	addr    unsafe.Pointer
@@ -576,13 +565,7 @@ func gcScanMRoots(allM *mState) {
 			gcScanCoroFrameChain(gTLS.suspFrame)
 		}
 		if gTLS.curG != nil {
-			gp := (*gcGPrefix)(gTLS.curG)
-			if gp.gcFrame != nil && gp.gcFrame != gTLS.gcFrame {
-				gcScanShadowStack(gp.gcFrame)
-			}
-			if gp.rootFrame != nil {
-				gcScanCoroFrameChain(gp.rootFrame)
-			}
+			rtScanActiveGExecRoots(gTLS.curG, gTLS.gcFrame)
 		}
 		if gTLS.closureCtx != nil {
 			gcShade(gTLS.closureCtx)

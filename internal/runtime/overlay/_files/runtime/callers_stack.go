@@ -212,66 +212,6 @@ func rtIsSTWParkLeadFunc(name string) bool {
 	return false
 }
 
-//go:nosplit
-//go:nowritebarrierrec
-func rtIsInternalCoroResume(resumePC uintptr, flags uint32) bool {
-	if resumePC == 0 || (flags&(cframeFlagLeaf|cframeFlagDeferUnwind)) != 0 {
-		return true
-	}
-	return resumePC == rtLoadPC(&rtCompletedChildResumePC) ||
-		resumePC == rtLoadPC(&rtForwardWrapResumePC) ||
-		resumePC == rtLoadPC(&rtRecoverWrapResumePC) ||
-		resumePC == rtLoadPC(&rtRethrowChildResumePC) ||
-		resumePC == rtLoadPC(&rtCoroSwitchWaitResumePC) ||
-		resumePC == rtLoadPC(&rtPanicDeferResumePC) ||
-		resumePC == rtLoadPC(&rtGoexitDeferResumePC)
-}
-
-// rtCollectCoroChainPCs walks [root, stopAt) along coroFrameHeader.child,
-// skips leaf and internal cursor trampolines, and writes (resumePC+1) into
-// dst[0:maxN] in innermost-first order.
-//
-//go:nosplit
-//go:nowritebarrierrec
-func rtCollectCoroChainPCs(root, stopAt unsafe.Pointer, dst *uintptr, maxN int) int {
-	if root == nil || dst == nil || maxN <= 0 {
-		return 0
-	}
-	const ptrSz = unsafe.Sizeof(uintptr(0))
-	base := unsafe.Pointer(dst)
-	n := 0
-	for f := root; f != nil && f != stopAt && n < maxN; {
-		hdr := (*coroFrameHeader)(f)
-		if !rtIsInternalCoroResume(hdr.resume, hdr.flags) {
-			*(*uintptr)(unsafe.Add(base, uintptr(n)*ptrSz)) = hdr.resume + 1
-			n++
-		}
-		next := hdr.child
-		if next == f {
-			break
-		}
-		f = next
-	}
-	for i, j := 0, n-1; i < j; i, j = i+1, j-1 {
-		pi := (*uintptr)(unsafe.Add(base, uintptr(i)*ptrSz))
-		pj := (*uintptr)(unsafe.Add(base, uintptr(j)*ptrSz))
-		*pi, *pj = *pj, *pi
-	}
-	return n
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func rtGEntryPC(gp *g) uintptr {
-	if gp == nil || gp.fn == nil || gp.hasFlag(gFlagHasCachedSelect) {
-		return 0
-	}
-	if gp.isFuncVal {
-		return (*rtFuncVal)(gp.fn).fn
-	}
-	return uintptr(gp.fn)
-}
-
 func rtAppendGoroutineStack(
 	out []byte, maxLen int,
 	goid uint64, statusStr string,
@@ -397,10 +337,9 @@ func rtIsSchedResumeEntry(fnAddr uintptr) bool {
 	return fnAddr != 0 && fnAddr == rtStepGResumeEntryPC()
 }
 
-// rtAppendResumedGoroutineTail splices suspended coroutine ancestor frames
-// from [gp.rootFrame, gp.activeFrame) plus runtime.goexit when Callers stops
-// at runtime.rtStepGResume, matching Go's logical goroutine stack regardless
-// of which OS thread (gMainM vs worker M) resumed gp.
+// rtAppendResumedGoroutineTail splices suspended ancestor frames from gp
+// plus runtime.goexit when Callers stops at runtime.rtStepGResume, matching
+// Go's logical goroutine stack regardless of which OS thread resumed gp.
 func rtAppendResumedGoroutineTail(pc []uintptr, remSkip, written *int) {
 	rtAppendResumedGoroutineTailSkip(pc, remSkip, written, "")
 }
@@ -410,16 +349,16 @@ func rtStopAtCoroOrSchedResume(fnAddr uintptr, flags uint32, pc []uintptr, remSk
 }
 
 func rtCaptureSelfCoroAncestors(gp *g, small *[rtStackSmallCap]uintptr) []uintptr {
-	if gp == nil || gp.rootFrame == nil || gp.activeFrame == nil || gp.rootFrame == gp.activeFrame {
+	res := rtTraceGStack(gp, nil, rtTraceGModeAncestors, &small[0], nil, len(small), false)
+	if res.savedLen == 0 {
 		return nil
 	}
-	n := rtCollectCoroChainPCs(gp.rootFrame, gp.activeFrame, &small[0], len(small))
-	if n < len(small) {
-		return small[:n]
+	if res.savedLen < len(small) {
+		return small[:res.savedLen]
 	}
 	big := make([]uintptr, rtMaxUnwindFrames)
-	n = rtCollectCoroChainPCs(gp.rootFrame, gp.activeFrame, &big[0], len(big))
-	return big[:n]
+	res = rtTraceGStack(gp, nil, rtTraceGModeAncestors, &big[0], nil, len(big), false)
+	return big[:res.savedLen]
 }
 
 //go:noinline
@@ -444,20 +383,6 @@ func rtFormatStack(out []byte, maxLen int) int {
 	}
 	out = rtAppendGoroutineStack(out, maxLen, goid, "running", livePCs, coroPCs, false, creatorPC, creatorGoid)
 	return len(out)
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func rtFindRunningMForG(gp *g, self *mState) *mState {
-	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
-		if mp == self {
-			continue
-		}
-		if t := mp.tls; t != nil && (*g)(t.curG) == gp {
-			return mp
-		}
-	}
-	return nil
 }
 
 // rtLocalSymProbeAnchor is lowered with LinkInternal + VisHidden and referenced
@@ -502,83 +427,27 @@ func rtSnapRecordG(
 	rec.coroOff = uint32(*pcUsed)
 	rec.coroLen = 0
 
-	rem := rtStackSnapMaxPCs - *pcUsed
+	baseUsed := *pcUsed
+	rem := rtStackSnapMaxPCs - baseUsed
 	if rem > rtMaxUnwindFrames {
 		rem = rtMaxUnwindFrames
 	}
-
-	if gp.status == gRunning {
-		if mp := rtFindRunningMForG(gp, self); mp != nil {
-			cSt := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
-			if (cSt == mCStateSTWParked || ((cSt == mCStateDetachedSTW || cSt == mCStateDetachedBoth) && mp.stwFP != 0)) && rem > 0 {
-				dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
-				var flg *byte
-				if flagsBase != nil {
-					flg = (*byte)(unsafe.Add(flagsBase, uintptr(*pcUsed)))
-				}
-				n := rtWalkSTWMStack(mp, dst, flg, rem, dropMarked)
-				rec.liveLen = uint32(n)
-				*pcUsed += n
-				rem -= n
-			} else if cSt == mCStateDetachedSTW || cSt == mCStateDetachedBoth {
-				rec.isSyscall = true
-			}
+	var dst *uintptr
+	var flg *byte
+	if rem > 0 {
+		dst = (*uintptr)(unsafe.Add(pcsBase, uintptr(baseUsed)*ptrSz))
+		if flagsBase != nil {
+			flg = (*byte)(unsafe.Add(flagsBase, uintptr(baseUsed)))
 		}
-		if gp.rootFrame != nil && rem > 0 {
-			rec.coroOff = uint32(*pcUsed)
-			stopAt := gp.activeFrame
-			if rec.liveLen == 0 {
-				stopAt = nil
-			}
-			dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
-			n := rtCollectCoroChainPCs(gp.rootFrame, stopAt, dst, rem)
-			rec.coroLen = uint32(n)
-			*pcUsed += n
-			rem -= n
-		}
-	} else if gp.status == gWaiting {
-		if gp.usesDirectPark() && rem > 0 {
-			if mp := rtFindRunningMForG(gp, self); mp != nil && mp.stwFP != 0 {
-				dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
-				var flg *byte
-				if flagsBase != nil {
-					flg = (*byte)(unsafe.Add(flagsBase, uintptr(*pcUsed)))
-				}
-				n := rtWalkSTWMStack(mp, dst, flg, rem, dropMarked)
-				rec.liveLen = uint32(n)
-				*pcUsed += n
-				rem -= n
-			}
-		}
-		if gp.rootFrame != nil && rem > 0 {
-			rec.coroOff = uint32(*pcUsed)
-			stopAt := unsafe.Pointer(nil)
-			if rec.liveLen > 0 {
-				stopAt = gp.activeFrame
-			}
-			dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
-			n := rtCollectCoroChainPCs(gp.rootFrame, stopAt, dst, rem)
-			rec.coroLen = uint32(n)
-			*pcUsed += n
-			rem -= n
-		}
-	} else if gp.rootFrame != nil && rem > 0 {
-		rec.coroOff = uint32(*pcUsed)
-		dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz))
-		n := rtCollectCoroChainPCs(gp.rootFrame, nil, dst, rem)
-		rec.coroLen = uint32(n)
-		*pcUsed += n
-		rem -= n
+	} else {
+		rem = 0
 	}
-
-	if rec.liveLen == 0 && rec.coroLen == 0 && rem > 0 {
-		if epc := rtGEntryPC(gp); epc != 0 {
-			rec.coroOff = uint32(*pcUsed)
-			*(*uintptr)(unsafe.Add(pcsBase, uintptr(*pcUsed)*ptrSz)) = epc + 1
-			rec.coroLen = 1
-			*pcUsed++
-		}
-	}
+	tr := rtTraceGStack(gp, self, rtTraceGModeSTW, dst, flg, rem, dropMarked)
+	rec.isSyscall = tr.isSyscall
+	rec.liveLen = uint32(tr.liveLen)
+	rec.coroOff = uint32(baseUsed + tr.savedOff)
+	rec.coroLen = uint32(tr.savedLen)
+	*pcUsed = baseUsed + tr.savedOff + tr.savedLen
 	*recCount++
 }
 
