@@ -441,7 +441,7 @@ func cgocallbackEnter(expectInC int32) int32 {
 func rtExtCallbackCleanupBeforeIdle(mp *mState) {
 	if mp.id < 0 {
 		if pp := rtClearMP(mp); pp != nil {
-			rtReleasePCommon(mp, pp, true, true)
+			rtReleasePDetach(mp, pp)
 		}
 	}
 	if mp.extNode != nil {
@@ -582,7 +582,7 @@ func rtExtThreadDestructor(raw unsafe.Pointer) {
 	rtExitIdleM(mp)
 
 	if pp := rtClearMP(mp); pp != nil {
-		rtReleasePCommon(mp, pp, true, true)
+		rtReleasePDetach(mp, pp)
 	}
 	rtPWaitFinish(mp, true)
 	rtPWaitEndWorkerHandoff(mp)

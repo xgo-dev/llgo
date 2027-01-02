@@ -220,12 +220,12 @@ func pwaitParityMutants(
 			name: "Mutant_AliasedPtrWriteRunningPMask",
 			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
 				f := cloneMap(files)
-				replaceOnce(t, f, "sched_p.go",
+				replaceOnce(t, f, "sched_prelease.go",
 					"\trtReleaseRunningBitWithGrantRefresh(bit, pid, np)",
 					"\tp := &rtRunningPMask\n\trtAtomicAnd64(p, ^bit)")
 				return model, f
 			},
-			wantMatch: "sched_p.go:rtReleasePCommonMode mutates or aliases rtRunningPMask",
+			wantMatch: "sched_prelease.go:rtReleasePCore mutates or aliases rtRunningPMask",
 		},
 		{
 			name: "Mutant_PublishMaxProcsOmitsShrinkClear",
@@ -708,6 +708,28 @@ func pwaitParityMutants(
 				return model, f
 			},
 			wantMatch: "rtAttachP must bump mp.preemptRunSeq",
+		},
+		{
+			name: "Mutant_FairYieldWakeFIFOEarly",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_prelease.go",
+					"\treturn rtReleasePCore(mp, pp, true, false, false)",
+					"\treturn rtReleasePCore(mp, pp, true, false, true)")
+				return model, f
+			},
+			wantMatch: "rtReleasePDeferWake must return rtReleasePCore(mp, pp, true, false, false) without waking FIFO waiters",
+		},
+		{
+			name: "Mutant_FairYieldReleasePBeforePublishHandoff",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\tif chooseWorker && rtPWaitBeginWorkerHandoff(mp) {\n\t\trtReleasePDeferWake(mp, pp)",
+					"\trtReleasePDeferWake(mp, pp)\n\tif chooseWorker && rtPWaitBeginWorkerHandoff(mp) {")
+				return model, f
+			},
+			wantMatch: "rtReleasePFairYield must publish worker handoff via rtPWaitBeginWorkerHandoff strictly before calling rtReleasePDeferWake",
 		},
 	}
 }

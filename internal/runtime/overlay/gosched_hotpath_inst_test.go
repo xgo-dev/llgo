@@ -144,7 +144,7 @@ func auditChainCommitMultiMAsm(fn *asmFunc) (errs []string) {
 		return !fn.blockHasAnyCall(id,
 			"runtime.rtCommitParkedG", "runtime.pRunqPut", "runtime.pRunqPutSlow",
 			"runtime.pRunqGet", "runtime.rtWakeP", "runtime.rtChainPopNext",
-			"runtime.globRunqPush", "runtime.rtReleasePCommon",
+			"runtime.globRunqPush", "runtime.rtReleasePCore", "runtime.rtReleasePToIdle", "runtime.rtReleasePIdle",
 		)
 	}
 	pathA, okA := fn.shortestPath(0, func(id int) bool { return id == maskBlk }, func(id int) bool {

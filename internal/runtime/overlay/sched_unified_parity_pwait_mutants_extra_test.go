@@ -142,5 +142,137 @@ func pwaitParityExtraMutants(
 			},
 			wantMatch: "GOMAXPROCS shrink must release self's retired P for any M",
 		},
+		{
+			name: "Mutant_FairYieldCallsSysmonRetake",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\tif chooseWorker && rtPWaitBeginWorkerHandoff(mp) {\n\t\trtReleasePDeferWake(mp, pp)",
+					"\tif chooseWorker && rtPWaitBeginWorkerHandoff(mp) {\n\t\trtReleasePSysmonRetake(mp, pp)")
+				return model, f
+			},
+			wantMatch: "rtReleasePFairYield must release P strictly via rtReleasePDeferWake",
+		},
+		{
+			name: "Mutant_FairYieldWakesFIFOBeforeFence",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\tneedWake := rtReleasePDeferWake(mp, pp)\n\trtAtomicFence()",
+					"\tneedWake := rtReleasePDeferWake(mp, pp)\n\trtWakeOnePWaiter()\n\trtAtomicFence()")
+				return model, f
+			},
+			wantMatch: "rtReleasePFairYield non-worker path must order rtReleasePDeferWake -> rtAtomicFence -> rtWakeOnePWaiter -> rtWakeP without waking FIFO before fence",
+		},
+		{
+			name: "Mutant_FairYieldReleasePInsideBranchBeforePublish",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\tif chooseWorker && rtPWaitBeginWorkerHandoff(mp) {\n\t\trtReleasePDeferWake(mp, pp)",
+					"\tif chooseWorker {\n\t\trtReleasePDeferWake(mp, pp)\n\t\tif rtPWaitBeginWorkerHandoff(mp) {\n\t\t\t_ = mp\n\t\t}")
+				return model, f
+			},
+			wantMatch: "rtReleasePFairYield must publish worker handoff via rtPWaitBeginWorkerHandoff strictly before calling rtReleasePDeferWake",
+		},
+		{
+			name: "Mutant_RogueDirectReleasePCoreCall",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_mexit.go",
+					"\t\trtReleasePDetach(mp, pp)",
+					"\t\trtReleasePCore(mp, pp, true, true, true)")
+				return model, f
+			},
+			wantMatch: "sched_mexit.go:rtExitWorkerMPrepare calls or aliases rtReleasePCore outside named policy entrypoints",
+		},
+		{
+			name: "Mutant_SysmonRetakeEnablesWakeOnWork",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_prelease.go",
+					"\trtReleasePCore(mp, pp, true, false, true)",
+					"\trtReleasePCore(mp, pp, true, true, true)")
+				return model, f
+			},
+			wantMatch: "rtReleasePSysmonRetake must delegate to rtReleasePCore(mp, pp, true, false, true)",
+		},
+		{
+			name: "Mutant_ReleasePToIdleClearsHandoffs",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_prelease.go",
+					"\trtReleasePCore(mp, pp, false, false, true)",
+					"\trtReleasePCore(mp, pp, true, false, true)")
+				return model, f
+			},
+			wantMatch: "rtReleasePToIdle must delegate to rtReleasePCore(mp, pp, false, false, true)",
+		},
+		{
+			name: "Mutant_ReleasePDetachSkipsWakeOnWork",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_prelease.go",
+					"\trtReleasePCore(mp, pp, true, true, true)",
+					"\trtReleasePCore(mp, pp, true, false, true)")
+				return model, f
+			},
+			wantMatch: "rtReleasePDetach must delegate to rtReleasePCore(mp, pp, true, true, true)",
+		},
+		{
+			name: "Mutant_RogueReleaseRunningBitCaller",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_p.go",
+					"\trtReleasePToIdle(mp, pp)",
+					"\trtReleaseRunningBitWithGrantRefresh(1, 0, 1)\n\trtReleasePToIdle(mp, pp)")
+				return model, f
+			},
+			wantMatch: "sched_p.go:rtReacquirePFromSyscall calls or aliases rtReleaseRunningBitWithGrantRefresh outside rtReleasePCore/rtShrinkDetachRetiredPsSTW",
+		},
+		{
+			name: "Mutant_ProductionCallsReleasePQuiet",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_p.go",
+					"\trtReleasePToIdle(mp, pp)",
+					"\trtReleasePQuiet(mp, pp)")
+				return model, f
+			},
+			wantMatch: "sched_p.go:rtReacquirePFromSyscall calls test-only rtReleasePQuiet in production runtime",
+		},
+		{
+			name: "Mutant_ReleasePCoreWakesFIFOUnconditionally",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_prelease.go",
+					"\tif wakePWaiters && pid < np {",
+					"\tif pid < np {")
+				return model, f
+			},
+			wantMatch: "rtReleasePCore must guard rtWakeOnePWaiter strictly under positive wakePWaiters",
+		},
+		{
+			name: "Mutant_SysmonRetakeCallsReleasePDetach",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_sysmon.go",
+					"\t\t\trtReleasePSysmonRetake(mp, pp)",
+					"\t\t\trtReleasePDetach(mp, pp)")
+				return model, f
+			},
+			wantMatch: "rtSysmonRetakeOne must release retaken Ps strictly via rtReleasePSysmonRetake",
+		},
+		{
+			name: "Mutant_FairYieldDropsRetiredPRelease",
+			mutate: func(t *testing.T, model string, files map[string]string) (string, map[string]string) {
+				f := cloneMap(files)
+				replaceOnce(t, f, "sched_phandoff.go",
+					"\tif pp.id >= rtNumProcs() {\n\t\tif rtReleasePDeferWake(mp, pp) {\n\t\t\trtWakeP()\n\t\t}\n\t\treturn false\n\t}",
+					"\tif pp.id >= rtNumProcs() {\n\t\treturn false\n\t}")
+				return model, f
+			},
+			wantMatch: "rtReleasePFairYield must drain and release retired Ps (pp.id >= rtNumProcs()) via if rtReleasePDeferWake(mp, pp) { rtWakeP() }",
+		},
 	}
 }
