@@ -778,6 +778,14 @@ func TestPlanExeEntryMain_RunMainCoro(t *testing.T) {
 		t.Fatalf("bare-metal cooperative entry must dispatch via runtime.rtRunMain:\n%s", c3IR)
 	}
 
+	// A bare-metal main that cannot suspend and uses no concurrency keeps
+	// the direct main.main call: no coroutine entry frame for trivial images.
+	prepC3Min := makePrep(c3Spec, minSum, true)
+	prepC3Min.rtCap = c3Cap
+	if _, o := planExeEntryMain(prepC3Min, nil, build.Config{CoroMode: "cooperative"}, gc.ProfileTiny, false, false); o.runMainSym != "" {
+		t.Fatalf("bare-metal direct-main plan runMainSym = %q, want empty", o.runMainSym)
+	}
+
 	// scheduler=none bare-metal keeps the direct main.main call.
 	noneCap, err := resolveRuntimeCapability(c3Spec, "none", "none")
 	if err != nil {
