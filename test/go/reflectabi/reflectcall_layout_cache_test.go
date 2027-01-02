@@ -6,11 +6,25 @@ import (
 	"fmt"
 	"reflect"
 	"testing"
-	_ "unsafe"
+	"unsafe"
 )
 
 //go:linkname rtReadReflectSigStats runtime.rtReadReflectSigStats
 func rtReadReflectSigStats(stringFallbacks, slowLayoutHits, fastCacheEntries *uint64)
+
+//llgo:cdecl
+type layoutCDeclFastFn func(int, string) (bool, int)
+
+//llgo:cdecl
+type layoutCDeclOverflowFn func(int, float64, string) (bool, int)
+
+func layoutCDeclFastImpl(n int, s string) (bool, int) {
+	return len(s) == n, n*10 + len(s)
+}
+
+func layoutCDeclOverflowImpl(n int, f float64, s string) (bool, int) {
+	return f > 1.0 && len(s) > 0, n + int(f*4) + len(s)
+}
 
 type layoutSmallStruct struct {
 	Tag int16
@@ -253,6 +267,18 @@ func TestReflectCallFullEntryCoverageZeroStringFallback(t *testing.T) {
 		t.Fatalf("bound iface method = (%d, %v, %q, base=%d)", ii, ifl, is, recv.Base)
 	}
 
+	// 5. Native C ABI (//llgo:cdecl) reflect.Value.Call on 64-bit targets.
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		var cFn layoutCDeclFastFn = layoutCDeclFastImpl
+		cOut := reflect.ValueOf(cFn).Call([]reflect.Value{
+			reflect.ValueOf(4),
+			reflect.ValueOf("llgo"),
+		})
+		if len(cOut) != 2 || !cOut[0].Bool() || cOut[1].Int() != 44 {
+			t.Fatalf("cdecl fast Call = (%v, %v), want (true, 44)", cOut[0].Interface(), cOut[1].Interface())
+		}
+	}
+
 	assertZeroStringFallbacks(t, "TestReflectCallFullEntryCoverageZeroStringFallback")
 }
 
@@ -368,10 +394,25 @@ func TestReflectCallFastCacheOverflowSlowMethodPath(t *testing.T) {
 			outIface[0].Int(), outIface[1].Float(), gotIfaceTag, ptrRecv.Accum)
 	}
 
+	wantSlowMin := uint64(6)
+	// 7. Native C ABI (//llgo:cdecl) reflect.Value.Call on saturated slow path (64-bit).
+	if unsafe.Sizeof(uintptr(0)) == 8 {
+		var cOvf layoutCDeclOverflowFn = layoutCDeclOverflowImpl
+		outCOvf := reflect.ValueOf(cOvf).Call([]reflect.Value{
+			reflect.ValueOf(10),
+			reflect.ValueOf(2.25),
+			reflect.ValueOf("cabi"),
+		})
+		if len(outCOvf) != 2 || !outCOvf[0].Bool() || outCOvf[1].Int() != 23 {
+			t.Fatalf("slow cdecl Call = (%v, %v), want (true, 23)", outCOvf[0].Interface(), outCOvf[1].Interface())
+		}
+		wantSlowMin++
+	}
+
 	slowAfter, entriesAfter := assertZeroStringFallbacks(t, "post-overflow methods")
-	if slowAfter < slowBefore+6 {
-		t.Fatalf("expected >= 6 slow layout registry hits on saturated cache, got %d -> %d (entries=%d)",
-			slowBefore, slowAfter, entriesAfter)
+	if slowAfter < slowBefore+wantSlowMin {
+		t.Fatalf("expected >= %d slow layout registry hits on saturated cache, got %d -> %d (entries=%d)",
+			wantSlowMin, slowBefore, slowAfter, entriesAfter)
 	}
 	t.Logf("saturated 256-entry fast cache after %d FuncOf types; slow layout hits %d -> %d; stringFallbacks = 0",
 		registered, slowBefore, slowAfter)

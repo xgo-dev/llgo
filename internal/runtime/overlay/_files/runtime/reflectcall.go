@@ -359,6 +359,7 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 	if ent, ok := rtLookupReflectFuncLayout(stackArgsType); ok {
 		return rtReflectPopulateFromFuncType(ent.ftyp, ent.isMethod)
 	}
+	rtAtomicXadd64(&rtReflectSigStringFallbacks, 1)
 	s := rtTypeName((*rtABIType)(unsafe.Pointer(stackArgsType)))
 	if len(s) == 0 {
 		return rtReflectSigInfo{}
@@ -376,7 +377,6 @@ func rtParseReflectSig(stackArgsType *_type) rtReflectSigInfo {
 	} else {
 		return rtReflectSigInfo{}
 	}
-	rtAtomicXadd64(&rtReflectSigStringFallbacks, 1)
 	var info rtReflectSigInfo
 	info.isMethod = isMethod
 
