@@ -309,6 +309,13 @@ func reAnyNonFPRegOffset(ti asmTargetInfo, off int64) *regexp.Regexp {
 	return regexp.MustCompile(fmt.Sprintf(`(?:^|[^0-9-])%d\(%s(?:ax|bx|cx|dx|si|di|8|9|10|11|12|13|14|15)\)`, off, `%r`))
 }
 
+func reNonSwiftselfNonFPRegOffset(ti asmTargetInfo, off int64) *regexp.Regexp {
+	if ti.arch == asmArchARM64 {
+		return regexp.MustCompile(fmt.Sprintf(`\[x(?:[0-9]|1[0-9]|2[1-8]|30),\s*#%d\]`, off))
+	}
+	return regexp.MustCompile(fmt.Sprintf(`(?:^|[^0-9-])%d\(%s(?:ax|bx|cx|dx|si|di|8|9|10|11|12|14|15)\)`, off, `%r`))
+}
+
 func reSTWFrameCall(ti asmTargetInfo) *regexp.Regexp {
 	if ti.arch == asmArchARM64 {
 		return regexp.MustCompile(`\bbl\s+"?_?runtime\.rtSaveSTWFrame"?\b`)
@@ -442,12 +449,14 @@ func verifyCoreMechTargetContracts(t *testing.T, ct *compiledCoreMechTarget) {
 	enforceAsmContracts(t, ct.mainAsm, ct.mainIR, []asmFuncContract{
 		{
 			Sym: "main.AllocSmallScan", MustCall: []string{allocScanCall}, MustNotCall: allocScanForbid,
-			MustMatchInst: []*regexp.Regexp{reSwiftselfOffset(ti, tls.MCacheOffset), reAnyNonFPRegOffset(ti, cur32Off), reAnyNonFPRegOffset(ti, end32Off)},
+			MustMatchInst: []*regexp.Regexp{reNonSwiftselfNonFPRegOffset(ti, end32Off)},
+			InstOrder:     []*regexp.Regexp{reSwiftselfOffset(ti, tls.MCacheOffset), reNonSwiftselfNonFPRegOffset(ti, cur32Off)},
 			MaxInsts:      60,
 		},
 		{
 			Sym: "main.AllocSmallNoScan", MustCall: []string{allocNoScanCall}, MustNotCall: allocNoScanForbid,
-			MustMatchInst: []*regexp.Regexp{reSwiftselfOffset(ti, tls.MCacheOffset), reAnyNonFPRegOffset(ti, cur64Off), reAnyNonFPRegOffset(ti, end64Off)},
+			MustMatchInst: []*regexp.Regexp{reNonSwiftselfNonFPRegOffset(ti, end64Off)},
+			InstOrder:     []*regexp.Regexp{reSwiftselfOffset(ti, tls.MCacheOffset), reNonSwiftselfNonFPRegOffset(ti, cur64Off)},
 			MaxInsts:      36,
 		},
 		{

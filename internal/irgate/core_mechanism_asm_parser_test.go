@@ -187,7 +187,20 @@ func isAllDigits(s string) bool {
 
 func isFuncEndLabel(raw string, format asmFormat) bool {
 	s := strings.TrimSpace(raw)
-	return strings.HasPrefix(s, ".Lfunc_end") || (format == asmFormatMachO && strings.HasPrefix(s, "Lfunc_end"))
+	return strings.HasPrefix(s, ".Lfunc_end") ||
+		((format == asmFormatMachO || format == asmFormatCOFF) && strings.HasPrefix(s, "Lfunc_end"))
+}
+
+func isCOFFPrivateLabel(s string) bool {
+	for _, pref := range []string{
+		"LBB", "Ltmp", "Lfunc_begin", "Lfunc_end",
+		"LCPI", "LJTI", "Leh_", "L__", "$L",
+	} {
+		if strings.HasPrefix(s, pref) {
+			return true
+		}
+	}
+	return false
 }
 
 func isLocalAsmSym(raw string, format asmFormat, allowDirSuffix bool) bool {
@@ -207,7 +220,7 @@ func isLocalAsmSym(raw string, format asmFormat, allowDirSuffix bool) bool {
 	if format == asmFormatMachO && !strings.HasPrefix(s, "_") && (strings.HasPrefix(s, "L") || strings.HasPrefix(s, "l")) {
 		return true
 	}
-	return format == asmFormatCOFF && (strings.HasPrefix(s, "LBB") || strings.HasPrefix(s, "$L"))
+	return format == asmFormatCOFF && isCOFFPrivateLabel(s)
 }
 
 func isARM64RegOperand(op string) bool {

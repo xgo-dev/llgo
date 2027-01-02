@@ -119,10 +119,19 @@ OUTLINED_FUNCTION_7:
 	}); len(errs) == 0 || !strings.Contains(errs[0], "InstOrder[1]") {
 		t.Fatalf("expected reversed AMD64 InstOrder to fail, got %v", errs)
 	}
-	// Verify reAnyNonFPRegOffset matches 60(%r13) but NOT -60(%rbp).
+	// Verify reAnyNonFPRegOffset matches 60(%r13) but NOT -60(%rbp), and
+	// reNonSwiftselfNonFPRegOffset excludes swiftself (x20 / %r13) when curOff == MCacheOffset (48).
 	re60 := reAnyNonFPRegOffset(elfAmd64, 60)
 	if re60.MatchString("movl -60(%rbp), %ecx") || !re60.MatchString("movl 60(%r13), %eax") {
 		t.Fatalf("reAnyNonFPRegOffset(amd64, 60) failed negative/rbp exclusion")
+	}
+	reCurArm := reNonSwiftselfNonFPRegOffset(elfArm64, 48)
+	if reCurArm.MatchString("ldr x9, [x20, #48]") || !reCurArm.MatchString("ldr x8, [x9, #48]") {
+		t.Fatalf("reNonSwiftselfNonFPRegOffset(arm64, 48) must exclude swiftself x20 and match mcache GPR")
+	}
+	reCurAmd := reNonSwiftselfNonFPRegOffset(elfAmd64, 48)
+	if reCurAmd.MatchString("movq 48(%r13), %rcx") || reCurAmd.MatchString("movq -48(%rbp), %rcx") || !reCurAmd.MatchString("movq 48(%rcx), %rax") {
+		t.Fatalf("reNonSwiftselfNonFPRegOffset(amd64, 48) must exclude swiftself %%r13 and %%rbp")
 	}
 
 	// 4. Mach-O darwin/arm64: bl ___tlv_bootstrap, tail-call b _memset, local LBB0_1 ignore, non-text section closing.
@@ -152,27 +161,41 @@ Lfunc_end0:
 		t.Fatalf("non-text section label runtime.notAFunc must not be parsed as a function")
 	}
 
-	// 5. Windows COFF amd64 with CRLF + .seh_proc/.seh_endproc + call memset + IAT __imp_free.
+	// 5. Windows COFF amd64 with CRLF + bare-L private labels (Lfunc_begin0/Ltmp0/LCPI0_0/Lfunc_end0) + call memset + IAT __imp_free.
 	coffSample := strings.ReplaceAll(`
 	.text
 	.globl "runtime.winHandler"
 "runtime.winHandler":
+Lfunc_begin0:
 .seh_proc "runtime.winHandler"
 	subq $40, %rsp
 	.seh_stackalloc 40
 	.seh_endprologue
+	jmp Ltmp0
+Ltmp0:
 	call memset
+LCPI0_0:
 	callq *__imp_free(%rip)
 	addq $40, %rsp
 	retq
+Lfunc_end0:
 	.seh_endproc
+	.globl LeaveCriticalSection
+LeaveCriticalSection:
+	retq
 `, "\n", "\r\n")
 	mWin := parseTargetAsm(coffSample, coffAmd64)
 	if errs := checkAsmFuncContract(mWin, nil, asmFuncContract{
 		Sym:         "runtime.winHandler",
-		MustNotCall: []string{"memset", "free"},
+		MustNotCall: []string{"memset", "free", "Ltmp0"},
 	}); len(errs) != 2 {
-		t.Fatalf("expected Windows COFF call memset + __imp_free to report 2 violations, got %v", errs)
+		t.Fatalf("expected Windows COFF post-Ltmp0 call memset + post-LCPI0_0 __imp_free to report 2 violations, got %v", errs)
+	}
+	if _, exists := mWin.funcs["LeaveCriticalSection"]; !exists {
+		t.Fatalf("expected Win32 symbol LeaveCriticalSection after Lfunc_end0 to remain parsed as a function")
+	}
+	if _, leaked := mWin.funcs["Ltmp0"]; leaked {
+		t.Fatalf("COFF private label Ltmp0 must not start a separate function")
 	}
 
 	// 6. IR global, decl, and function attribute contracts fail closed and enforce attributes.
