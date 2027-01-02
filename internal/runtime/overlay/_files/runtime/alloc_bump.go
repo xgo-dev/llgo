@@ -21,9 +21,7 @@ const (
 
 type cframeHeader struct {
 	magic  uint32
-	class  uint8
-	flags  uint8
-	_      uint16
+	meta   uint32
 	parent unsafe.Pointer
 }
 
@@ -189,9 +187,6 @@ func gcScanShadowStack(top *shadowFrame) { _ = top }
 func gcScanCoroFrameChain(frame unsafe.Pointer) { _ = frame }
 
 //go:nosplit
-func gcRegisterCoroDescNode(nodeRaw unsafe.Pointer) { _ = nodeRaw }
-
-//go:nosplit
 func gcSweepAllRemaining() {}
 
 //go:nosplit
@@ -205,8 +200,8 @@ func coroAllocFrame(size uintptr) unsafe.Pointer {
 
 //go:nosplit
 //go:nowritebarrierrec
-func coroAllocFrameDesc(size uintptr, descNode unsafe.Pointer) unsafe.Pointer {
-	_ = descNode
+func coroAllocFrameDesc(size uintptr, desc uintptr) unsafe.Pointer {
+	_ = desc
 	return coroAllocFrame(size)
 }
 

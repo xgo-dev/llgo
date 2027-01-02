@@ -62,7 +62,7 @@ func gcHasPendingMarkWork() bool {
 	return rtAtomicLoadRelaxed32(&gcWorkFullCnt) != 0 || rtAtomicLoadRelaxed32(&gcConcTermWanted) != 0
 }
 
-// gcConcPrepareBeforeSTW1 pre-allocates workbuf, WB slabs, and coro desc hash outside STW.
+// gcConcPrepareBeforeSTW1 pre-allocates workbuf and WB slabs outside STW.
 //
 //go:noinline
 //go:nosplit
@@ -70,7 +70,6 @@ func gcHasPendingMarkWork() bool {
 func gcConcPrepareBeforeSTW1() {
 	gcWorkEnsurePrealloc()
 	gcWBEnsureAllMsPrealloc()
-	gcCoroDescEnsureHash()
 }
 
 // gcConcComputeAssistRatio computes fixed-point (scale 256) mutator assist ratio.
@@ -613,7 +612,6 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 		}
 	}
 
-	gcCoroDescEnsureHash()
 	stw2Start := osNanotime()
 	prevPanic := self.activePanic
 	self.activePanic = ehActivePanicPtr()

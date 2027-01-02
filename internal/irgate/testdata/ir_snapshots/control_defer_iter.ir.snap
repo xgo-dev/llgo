@@ -538,7 +538,7 @@ bb2:
   call void @"runtime.gcPop"(ptr %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br i1 %v17, label %bb3, label %bb4
 bb3:
-  %v18 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 24, ptr @"main.$1$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v18 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 24, i64 1, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v19 = getelementptr inbounds i8, ptr %v18, i64 0
   store ptr %v15, ptr %v19, align 8
   %v20 = ptrtoint ptr @"main.ShowcaseSelectGo$resume" to i64

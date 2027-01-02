@@ -64,20 +64,62 @@ func suspendWorker(id uint64, ready, release chan struct{}, finCh chan uint64, l
 	out <- live.id ^ scalarAddr ^ (scalarAddr >> 32)
 }
 
+//go:noinline
+func makeLiveBox(id uint64) *coroBox {
+	return &coroBox{id: id, magic: liveMagic}
+}
+
+//go:noinline
+func suspendWideWorker(id uint64, ready, release chan struct{}, finCh chan uint64, out chan uint64) {
+	// Keep 28 distinct live pointer slots (>26 inline limit) AND a
+	// scalar-disguised dead pointer live across the suspend point to exercise
+	// the deduplicated read-only wide descriptor path end-to-end.
+	p00, p01, p02, p03 := makeLiveBox(id+0), makeLiveBox(id+1), makeLiveBox(id+2), makeLiveBox(id+3)
+	p04, p05, p06, p07 := makeLiveBox(id+4), makeLiveBox(id+5), makeLiveBox(id+6), makeLiveBox(id+7)
+	p08, p09, p10, p11 := makeLiveBox(id+8), makeLiveBox(id+9), makeLiveBox(id+10), makeLiveBox(id+11)
+	p12, p13, p14, p15 := makeLiveBox(id+12), makeLiveBox(id+13), makeLiveBox(id+14), makeLiveBox(id+15)
+	p16, p17, p18, p19 := makeLiveBox(id+16), makeLiveBox(id+17), makeLiveBox(id+18), makeLiveBox(id+19)
+	p20, p21, p22, p23 := makeLiveBox(id+20), makeLiveBox(id+21), makeLiveBox(id+22), makeLiveBox(id+23)
+	p24, p25, p26, p27 := makeLiveBox(id+24), makeLiveBox(id+25), makeLiveBox(id+26), makeLiveBox(id+27)
+	scalarAddr := makeDeadAddr(id, finCh)
+	ready <- struct{}{}
+	<-release
+	ptrs := [...]*coroBox{
+		p00, p01, p02, p03, p04, p05, p06, p07,
+		p08, p09, p10, p11, p12, p13, p14, p15,
+		p16, p17, p18, p19, p20, p21, p22, p23,
+		p24, p25, p26, p27,
+	}
+	var acc uint64
+	for i, b := range ptrs {
+		if b == nil || b.magic != liveMagic || b.id != id+uint64(i) {
+			panic(fmt.Sprintf("live wide coroBox corrupted: id=%d idx=%d got=%+v", id, i, b))
+		}
+		acc += b.id
+	}
+	out <- acc ^ scalarAddr ^ (scalarAddr >> 32)
+}
+
 func main() {
 	runtime.GOMAXPROCS(4)
-	const workers = 16
-	ready := make(chan struct{}, workers)
+	const compactWorkers = 16
+	const wideWorkers = 8
+	const totalWorkers = compactWorkers + wideWorkers
+	ready := make(chan struct{}, totalWorkers)
 	release := make(chan struct{})
-	finCh := make(chan uint64, workers)
-	out := make(chan uint64, workers)
+	finCh := make(chan uint64, totalWorkers)
+	out := make(chan uint64, totalWorkers)
 
-	for i := 0; i < workers; i++ {
+	for i := 0; i < compactWorkers; i++ {
 		id := uint64(i + 1)
 		live := &coroBox{id: id, magic: liveMagic}
 		go suspendWorker(id, ready, release, finCh, live, out)
 	}
-	for i := 0; i < workers; i++ {
+	for i := 0; i < wideWorkers; i++ {
+		id := uint64(compactWorkers + i + 1)
+		go suspendWideWorker(id, ready, release, finCh, out)
+	}
+	for i := 0; i < totalWorkers; i++ {
 		<-ready
 	}
 	// Let all workers settle into the parked channel recv state before GC.
@@ -86,16 +128,16 @@ func main() {
 	var precBefore, fallBefore uint64
 	readGCCoroScanStats(&precBefore, &fallBefore)
 
-	// Trigger GC while all 16 coroutine frames are suspended.
+	// Trigger GC while all 24 compact + wide coroutine frames are suspended.
 	runtime.GC()
 	runtime.GC()
 
 	deadline := time.After(3 * time.Second)
-	for got := 0; got < workers; got++ {
+	for got := 0; got < totalWorkers; got++ {
 		select {
 		case <-finCh:
 		case <-deadline:
-			panic(fmt.Sprintf("only %d/%d scalar-only dead objects finalized while coro frames suspended", got, workers))
+			panic(fmt.Sprintf("only %d/%d scalar-only dead objects finalized while coro frames suspended", got, totalWorkers))
 		}
 	}
 
@@ -104,7 +146,7 @@ func main() {
 
 	close(release)
 	var sum uint64
-	for i := 0; i < workers; i++ {
+	for i := 0; i < totalWorkers; i++ {
 		sum += <-out
 	}
 	if sum == 0 {
@@ -120,8 +162,8 @@ func main() {
 		if m["precise"] == 0 {
 			t.Fatalf("expected precise coroutine frame scans > 0, got %v", m)
 		}
-		if m["finalized"] != 16 {
-			t.Fatalf("expected 16 scalar-disguised dead objects finalized, got %v", m)
+		if m["finalized"] != 24 {
+			t.Fatalf("expected 24 scalar-disguised dead objects finalized (16 compact + 8 wide), got %v", m)
 		}
 	})
 

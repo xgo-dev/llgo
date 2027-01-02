@@ -302,7 +302,7 @@ bb0:
   %v32 = call i1 @"llvm.expect.i1"(i1 %v31, i1 false)
   br i1 %v32, label %bb4, label %bb3
 bb1:
-  %v33 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$4$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  %v33 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, i64 1, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v34 = getelementptr inbounds i8, ptr %v33, i64 0
   store ptr %v35, ptr %v34, align 8
   %v36 = ptrtoint ptr @"main.SuspVariadicCaller$resume" to i64
@@ -517,7 +517,7 @@ bb7:
   call void @"runtime.gcPop"(ptr %arg2, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   ret { ptr, i64 } undef
 bb8:
-  %v102 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 40, ptr @"main.$5$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v102 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 40, i64 3, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v108 = getelementptr inbounds i8, ptr %v102, i64 24
   store { ptr, i64 } %v47, ptr %v108, align 8
   br label %bb7
@@ -1027,7 +1027,7 @@ bb22:
   %v352 = phi i64 [ %v20, %bb23 ], [ %v208, %bb24 ], [ %v224, %bb25 ], [ %v240, %bb26 ], [ %v256, %bb27 ], [ %v272, %bb28 ], [ %v298, %bb29 ], [ %v312, %bb30 ]
   %v353 = phi i64 [ %v21, %bb23 ], [ %v209, %bb24 ], [ %v225, %bb25 ], [ %v241, %bb26 ], [ %v257, %bb27 ], [ %v273, %bb28 ], [ %v289, %bb29 ], [ %v314, %bb30 ]
   %v354 = phi i64 [ %v22, %bb23 ], [ %v210, %bb24 ], [ %v226, %bb25 ], [ %v242, %bb26 ], [ %v258, %bb27 ], [ %v274, %bb28 ], [ %v290, %bb29 ], [ %v306, %bb30 ]
-  %v355 = call ptr @"__llgo.coro.ensureFrame"(ptr %v3, i64 96, ptr @"main.$7$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
+  %v355 = call ptr @"__llgo.coro.ensureFrame"(ptr %v3, i64 96, i64 3, ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v356 = getelementptr inbounds i8, ptr %v355, i64 24
   store ptr %v346, ptr %v356, align 8
   %v357 = getelementptr inbounds i8, ptr %v355, i64 32

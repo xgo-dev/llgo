@@ -366,7 +366,7 @@ func rtPollReset(ctx uintptr, mode int) int {
 func initInlinePollLeaf(gp *g, pd *pollDesc, seq uint64) unsafe.Pointer {
 	gp.setFlag(gFlagInlineLeaf)
 	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
-	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
+	chdr.magic, chdr.meta, chdr.parent = cframeMagicInline, 0, nil
 	f := (*leafPollWaitFrame)(unsafe.Pointer(&gp.inlineLeaf.frame.hdr))
 	f.pd, f.seq = pd, seq
 	return unsafe.Pointer(&f.hdr)
