@@ -720,6 +720,10 @@ func mapiternext(itRaw unsafe.Pointer) {
 	it.elem = nil
 }
 
+func write(fd uintptr, p unsafe.Pointer, n int32) int32 {
+	return osWriteFD(fd, p, n)
+}
+
 //go:linkname fsTimeNano time.runtimeNano
 func fsTimeNano() int64 { return osNanotime() }
 

@@ -244,7 +244,22 @@ func normalizeGoTypesDiagnosticMessage(message string) string {
 	return message
 }
 
+func isWindowsDiagnosticPath(value string) bool {
+	if len(value) >= 3 && value[1] == ':' && (value[2] == '\\' || value[2] == '/') {
+		c := value[0]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') {
+			return true
+		}
+	}
+	return strings.HasPrefix(value, `\\`)
+}
+
 func normalizeDiagnosticPath(value string) string {
+	// Normalize explicit Windows drive/UNC diagnostic paths across host OSes
+	// while preserving literal backslashes in Unix filenames.
+	if isWindowsDiagnosticPath(value) {
+		return path.Clean(strings.ReplaceAll(value, "\\", "/"))
+	}
 	return filepath.ToSlash(filepath.Clean(value))
 }
 
