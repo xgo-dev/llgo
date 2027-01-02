@@ -183,6 +183,10 @@ var cExcluded = []cExclusion{
 		reason: "S3 light-sleep clock switch: BBPLL setup, ROM regi2c writes and analog calibration on fixed SoC MMIO/ROM addresses; no host path",
 	},
 	{
+		path:   "pkg/esp/sleep/sleep_c3.c",
+		reason: "C3 light-sleep clock switch: XTAL park, BBPLL setup and ROM regi2c writes on fixed SoC MMIO/ROM addresses; no host path",
+	},
+	{
 		path:   "pkg/esp/internal/flash/flash_esp32c3.c",
 		reason: "IRAM-resident flash driver calling ROM spiflash/cache primitives at fixed addresses with RISC-V CSR interrupt masking; no host path",
 	},

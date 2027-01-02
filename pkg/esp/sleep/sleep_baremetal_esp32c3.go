@@ -244,36 +244,22 @@ func armGPIOWakeup(mask, level uint32) {
 	}
 }
 
-// c3Regi2cWriteMask is REGI2C_WRITE_MASK: read-modify-write one field of
-// one register on an analog-I2C slave (block, addr, wait idle, issue the
-// transaction word).
-func c3Regi2cWriteMask(block uint32, regAddr uint8, msb, lsb, data uint8) bool {
-	if !c3Regi2cWaitIdle() {
-		return false
-	}
-	mmio.Write32(slC3AnaMstCtrl, block&slC3Regi2cBlkMask|(uint32(regAddr)<<slC3Regi2cAddrSh))
-	if !c3Regi2cWaitIdle() {
-		return false
-	}
-	cur := (mmio.Read32(slC3AnaMstCtrl) >> slC3Regi2cDataSh) & 0xFF
-	width := msb - lsb + 1
-	mask := uint32(1)<<width - 1
-	v := (cur &^ (mask << lsb)) | ((uint32(data) & mask) << lsb)
-	mmio.Write32(slC3AnaMstCtrl, block&slC3Regi2cBlkMask|
-		(uint32(regAddr)<<slC3Regi2cAddrSh)|
-		slC3Regi2cWrCtl|
-		(v<<slC3Regi2cDataSh))
-	return c3Regi2cWaitIdle()
-}
+// The C3 analog-I2C bus is driven by the ROM regi2c entry points (there is
+// no memory-mapped transaction register; 0x6000E040 is I2C_MST_ANA_CONF0,
+// the BBPLL calibration control). The C helper also owns the XTAL/BBPLL
+// park/restore sequence around sleep.
+//
+//go:linkname c3Regi2cWriteMaskC C.llgo_sleep_c3_regi2c_write_mask
+func c3Regi2cWriteMaskC(block, hostID, regAddr, msb, lsb, data uint8)
 
-// c3Regi2cWaitIdle bounds the busy-wait with an iteration cap.
-func c3Regi2cWaitIdle() bool {
-	for i := 0; i < 100_000; i++ {
-		if mmio.Read32(slC3AnaMstCtrl)&slC3Regi2cBusy == 0 {
-			return true
-		}
-	}
-	return false
+//go:linkname c3ClockDownC C.llgo_sleep_c3_clk_down
+func c3ClockDownC(parkedSys uint32)
+
+//go:linkname c3ClockUpC C.llgo_sleep_c3_clk_up
+func c3ClockUpC(savedCPU, restoredSys uint32)
+
+func c3Regi2cWriteMask(block uint32, regAddr uint8, msb, lsb, data uint8) {
+	c3Regi2cWriteMaskC(uint8(block), slC3Regi2cHostID, regAddr, msb, lsb, data)
 }
 
 // c3SleepInit writes the deep-sleep power configuration IDF's
@@ -489,32 +475,36 @@ func hwEnter(req sleepReq) int32 {
 	wakeupOpt := c3WakeupOpt(req.wakeMask)
 
 	if req.deep {
+		savedCPU := mmio.Read32(slC3SystemBase + slC3CpuPerConfOff)
+		savedSys := mmio.Read32(slC3SystemBase + slC3SysClkConfOff)
+		c3ClockDownC(c3ClockParkRegs(savedSys))
 		c3SleepInit()
 		c3SleepLowInit()
 
 		// Deep sleep is forced through with an empty reject mask, and a
 		// real deep sleep resets the core before the poll sees an answer,
-		// so any answer from the RTC domain is a refusal.
+		// so any answer from the RTC domain is a refusal. Restore the clock
+		// before returning that refusal.
 		c3SleepStart(wakeupOpt, 0)
+		restoredSys := c3ClockRestoreRegs(savedSys, mmio.Read32(slC3SystemBase+slC3SysClkConfOff))
+		c3ClockUpC(savedCPU, restoredSys)
 		return errSleepRejected
 	}
 
 	// The C3 flash bootloader boots from the PLL; the light-sleep state
-	// machine expects the 40 MHz XTAL source. Save the CPU clock configuration,
-	// park on XTAL, and restore the saved PLL row after any wake/reject.
+	// machine expects the 40 MHz XTAL source and the BBPLL powered down. Save
+	// the CPU clock configuration, park on XTAL, and restore the saved PLL
+	// row (including BBPLL) after any wake/reject.
 	savedCPU := mmio.Read32(slC3SystemBase + slC3CpuPerConfOff)
 	savedSys := mmio.Read32(slC3SystemBase + slC3SysClkConfOff)
-	curSys := savedSys &^ slC3PreDivCntMsk
-	mmio.Write32(slC3SystemBase+slC3SysClkConfOff, curSys)
-	mmio.Write32(slC3SystemBase+slC3SysClkConfOff, c3ClockParkRegs(savedSys))
+	c3ClockDownC(c3ClockParkRegs(savedSys))
 	c3SleepInitLight()
 	c3SleepLowInitLight(hwSlowClockHz())
 	// Light sleep rejects an already asserted wakeup source instead of
 	// losing it (IDF passes wakeup_triggers & RTC_SLEEP_REJECT_MASK).
 	code := c3SleepStart(wakeupOpt, wakeupOpt&slC3RejectOptMsk)
-	mmio.Write32(slC3SystemBase+slC3CpuPerConfOff, savedCPU)
-	restoredSys := mmio.Read32(slC3SystemBase + slC3SysClkConfOff)
-	mmio.Write32(slC3SystemBase+slC3SysClkConfOff, c3ClockRestoreRegs(savedSys, restoredSys))
+	restoredSys := c3ClockRestoreRegs(savedSys, mmio.Read32(slC3SystemBase+slC3SysClkConfOff))
+	c3ClockUpC(savedCPU, restoredSys)
 	if code != 0 {
 		return code
 	}

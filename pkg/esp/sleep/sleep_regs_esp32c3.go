@@ -8,7 +8,8 @@
 //	soc/esp32c3/register/soc/rtc_cntl_reg.h        RTC_CNTL register offsets (cited per group)
 //	soc/esp32c3/register/soc/rtc_cntl_struct.h     RTC_CNTL field bit positions (cited per constant)
 //	soc/esp32c3/include/soc/soc.h:157-158          RTC slow memory 0x50000000..0x50002000 (8 KiB)
-//	soc/esp32c3/include/soc/regi2c_defs.h:13,17    analog-I2C master I2C_MST_ANA_CONF0 0x6000E040
+//	soc/esp32c3/include/soc/regi2c_defs.h:12-14 I2C_MST_ANA_CONF0 (0x6000E040) is BBPLL calibration control; ANA_CONFIG 0x6000E044
+//	esp_hal_regi2c/esp32c3/rom.regi2c.ld:8-9 ROM _regi2c_impl_write/_write_mask (0x4000195c/0x40001960)
 //	soc/esp32c3/include/soc/regi2c_dig_reg.h:15-44 I2C_DIG_REG block 0x6D, host 0
 //	soc/esp32c3/include/soc/regi2c_lp_bias.h:18-27 I2C_ULP block 0x61, host 0
 //	esp_hw_support/port/esp32c3/rtc_sleep.c        default-config derivation and write order
@@ -34,21 +35,17 @@ const (
 	slC3RtcMemSize  uint32  = 0x2000     // SOC_RTC_DATA_HIGH - SOC_RTC_DATA_LOW
 )
 
-// Analog-I2C (REGI2C) bridge: one master in the APB domain
-// (regi2c_defs.h: I2C_MST_ANA_CONF0 0x6000E040: block [7:0], addr [15:8],
-// data [23:16], wr_ctl b24, busy b25 - the transaction word the ROM-era
-// regi2c_write_mask builds; the C3 has no master root clock gate and no
-// slave select, the block id picks the slave).
+// Analog-side control registers (soc/esp32c3/include/soc/regi2c_defs.h):
+// 0x6000E040 is I2C_MST_ANA_CONF0 (BBPLL calibration start/stop, not a
+// memory-mapped transaction register), 0x6000E044 is ANA_CONFIG (bit 17
+// gates the BBPLL analog-I2C link), 0x6000E048 is ANA_CONFIG2. Analog trims
+// use the ROM _regi2c_impl_write_mask entry point, as IDF does.
 const (
 	slC3AnaMstCtrl uintptr = 0x6000E040
 	slC3AnaConfig  uintptr = 0x6000E044
 	slC3AnaConfig2 uintptr = 0x6000E048
 
-	slC3Regi2cBusy    uint32 = 1 << 25
-	slC3Regi2cWrCtl   uint32 = 1 << 24
-	slC3Regi2cDataSh  uint   = 16
-	slC3Regi2cAddrSh  uint   = 8
-	slC3Regi2cBlkMask uint32 = 0xFF
+	slC3Regi2cHostID uint8 = 0
 
 	// I2C_DIG_REG (0x6D, host 0): the digital/RTC LDO dbias trim registers.
 	slC3I2cDigReg          uint32 = 0x6D
