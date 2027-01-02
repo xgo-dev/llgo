@@ -309,6 +309,40 @@ static void bw_periph_push(int32_t kind, uint16_t conn_handle, uint16_t attr_han
 }
 
 /* Backend helpers used by the shared mailbox and wrappers. */
+/* Stores a stack UUID in the record form: width plus little-endian bytes.
+ * width is 2 (16-bit), 4 (32-bit) or 16 (128-bit). */
+static const uint8_t bw_base_tail_le[12] = {
+    0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00,
+};
+
+static void bw_uuid_store_parts(uint8_t *dst, uint8_t *len_out, uint8_t width,
+                                uint32_t value32, const uint8_t *value128)
+{
+    memset(dst, 0, 16);
+    switch (width) {
+    case 2:
+        dst[0] = (uint8_t)(value32 & 0xFF);
+        dst[1] = (uint8_t)(value32 >> 8);
+        *len_out = 2;
+        break;
+    case 4:
+        memcpy(dst, bw_base_tail_le, sizeof bw_base_tail_le);
+        dst[12] = (uint8_t)(value32 & 0xFF);
+        dst[13] = (uint8_t)((value32 >> 8) & 0xFF);
+        dst[14] = (uint8_t)((value32 >> 16) & 0xFF);
+        dst[15] = (uint8_t)((value32 >> 24) & 0xFF);
+        *len_out = 16;
+        break;
+    case 16:
+        memcpy(dst, value128, 16);
+        *len_out = 16;
+        break;
+    default:
+        *len_out = 0;
+        break;
+    }
+}
+
 static uint32_t bw_conn_id_of(uint16_t raw);
 static uint32_t bw_pconn_id_of(uint16_t raw);
 static int bw_backend_own_addr(uint8_t addr[6]);

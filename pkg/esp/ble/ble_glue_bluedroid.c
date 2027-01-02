@@ -375,33 +375,20 @@ static void bw_conn_timer_cb(void *arg)
  * 32-bit UUID is widened to 128 bits because the Go type has no 32-bit form;
  * its base-form value then matches the 16-bit alias when the upper half is
  * zero, which is what the Bluetooth base-UUID rule says it is. */
-static const uint8_t bw_base_tail_le[12] = {
-    0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00,
-};
-
 static void bw_uuid_store(uint8_t *dst, uint8_t *len_out, const esp_bt_uuid_t *u)
 {
-    memset(dst, 0, 16);
     switch (u->len) {
     case ESP_UUID_LEN_16:
-        dst[0] = (uint8_t)(u->uuid.uuid16 & 0xFF);
-        dst[1] = (uint8_t)(u->uuid.uuid16 >> 8);
-        *len_out = 2;
+        bw_uuid_store_parts(dst, len_out, 2, u->uuid.uuid16, NULL);
         break;
     case ESP_UUID_LEN_32:
-        memcpy(dst, bw_base_tail_le, sizeof bw_base_tail_le);
-        dst[12] = (uint8_t)(u->uuid.uuid32 & 0xFF);
-        dst[13] = (uint8_t)((u->uuid.uuid32 >> 8) & 0xFF);
-        dst[14] = (uint8_t)((u->uuid.uuid32 >> 16) & 0xFF);
-        dst[15] = (uint8_t)((u->uuid.uuid32 >> 24) & 0xFF);
-        *len_out = 16;
+        bw_uuid_store_parts(dst, len_out, 4, u->uuid.uuid32, NULL);
         break;
     case ESP_UUID_LEN_128:
-        memcpy(dst, u->uuid.uuid128, 16);
-        *len_out = 16;
+        bw_uuid_store_parts(dst, len_out, 16, 0, u->uuid.uuid128);
         break;
     default:
-        *len_out = 0;
+        bw_uuid_store_parts(dst, len_out, 0, 0, NULL);
         break;
     }
 }

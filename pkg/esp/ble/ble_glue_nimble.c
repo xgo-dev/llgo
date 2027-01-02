@@ -300,37 +300,20 @@ static void bw_notif_push(uint16_t conn_handle, uint16_t attr_handle, uint8_t in
  * 32-bit UUID is widened to 128 bits because the Go type has no 32-bit form;
  * its base-form value then matches the 16-bit alias when the upper half is
  * zero, which is what the Bluetooth base-UUID rule says it is. */
-static const uint8_t bw_base_tail_le[12] = {
-    0xFB, 0x34, 0x9B, 0x5F, 0x80, 0x00, 0x00, 0x80, 0x00, 0x10, 0x00, 0x00,
-};
-
 static void bw_uuid_store(uint8_t *dst, uint8_t *len_out, const ble_uuid_t *u)
 {
-    memset(dst, 0, 16);
     switch (u->type) {
-    case BLE_UUID_TYPE_16: {
-        const ble_uuid16_t *u16 = (const ble_uuid16_t *)u;
-        dst[0] = (uint8_t)(u16->value & 0xFF);
-        dst[1] = (uint8_t)(u16->value >> 8);
-        *len_out = 2;
+    case BLE_UUID_TYPE_16:
+        bw_uuid_store_parts(dst, len_out, 2, ((const ble_uuid16_t *)u)->value, NULL);
         break;
-    }
-    case BLE_UUID_TYPE_32: {
-        const ble_uuid32_t *u32 = (const ble_uuid32_t *)u;
-        memcpy(dst, bw_base_tail_le, sizeof bw_base_tail_le);
-        dst[12] = (uint8_t)(u32->value & 0xFF);
-        dst[13] = (uint8_t)((u32->value >> 8) & 0xFF);
-        dst[14] = (uint8_t)((u32->value >> 16) & 0xFF);
-        dst[15] = (uint8_t)((u32->value >> 24) & 0xFF);
-        *len_out = 16;
+    case BLE_UUID_TYPE_32:
+        bw_uuid_store_parts(dst, len_out, 4, ((const ble_uuid32_t *)u)->value, NULL);
         break;
-    }
     case BLE_UUID_TYPE_128:
-        memcpy(dst, ((const ble_uuid128_t *)u)->value, 16);
-        *len_out = 16;
+        bw_uuid_store_parts(dst, len_out, 16, 0, ((const ble_uuid128_t *)u)->value);
         break;
     default:
-        *len_out = 0;
+        bw_uuid_store_parts(dst, len_out, 0, 0, NULL);
         break;
     }
 }
