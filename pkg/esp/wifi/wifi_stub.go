@@ -1,10 +1,12 @@
 //go:build !(llgo && baremetal && (esp32c3flash || esp32s31 || esp32s3))
 
-// Host build (go build / go vet / gopls): the C glue only exists in the
-// ESP-IDF link environment, so every binding is a package-level function
-// value whose default returns errUnsupported (or a zero value) and
+// Host build (go build / go vet / gopls), and the bare-metal esp32c3-flash
+// ROM-direct target (no esp32c3flash tag): the C glue only exists in the
+// IDF/bootloader link environment, so every binding is a package-level
+// function value whose default returns errUnsupported (or a zero value) and
 // vTaskDelay is a no-op. Host tests replace the values to drive the
-// wrapper/state-machine paths.
+// wrapper/state-machine paths. For a Wi-Fi-capable C3 image use
+// esp32c3-flash-basic, not esp32c3-flash.
 package wifi
 
 // errUnsupported is what every stub below returns: it lies between the real

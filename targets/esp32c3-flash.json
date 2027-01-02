@@ -2,5 +2,6 @@
 	"inherits": ["esp32c3-basic"],
 	"extra-files": ["targets/device/esp/esp32c3.S", "targets/device/esp/esp32c3.c"],
 	"linkerscript": "targets/esp32c3-flash.ld",
-	"binary-format": "esp32c3-flash"
+	"binary-format": "esp32c3-flash",
+	"comment": "ROM-direct flash target (ROM loads the image from flash offset 0x0; used by QEMU/embedded). It does not set the esp32c3flash build tag, so pkg/esp/wifi, lwip, net and ble fall back to stubs. For an IDF second-stage bootloader C3 app with Wi-Fi, use esp32c3-flash-basic."
 }

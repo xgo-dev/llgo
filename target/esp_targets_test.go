@@ -96,4 +96,11 @@ func TestESPTargetsBringUpMatrix(t *testing.T) {
 	if !strings.HasSuffix(c3Flash.LinkerScript, "targets/esp32c3-flash.ld") || c3Flash.BinaryFormat != "esp32c3-flash" {
 		t.Errorf("esp32c3-flash = (script=%q, format=%q), want dev direct-ROM target", c3Flash.LinkerScript, c3Flash.BinaryFormat)
 	}
+	c3Basic, err := target.ResolveWithTargetsDir("", "", "esp32c3-flash-basic", targetsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c3Basic.FlashSize != 4 || c3Basic.FormatDetail() != "4" {
+		t.Errorf("esp32c3-flash-basic flash-size/detail = %d/%q, want 4/4", c3Basic.FlashSize, c3Basic.FormatDetail())
+	}
 }

@@ -68,3 +68,81 @@ func TestESPDromSkipsPointerTablesAndNonXIPTargets(t *testing.T) {
 		t.Fatalf("non-XIP target must not move tables to .dromdata:\n%s", ir2)
 	}
 }
+
+func emitESPDromGlobal(t *testing.T, g lir.Global) string {
+	t.Helper()
+	cgu := lir.NewCGU("espdrom.test", 4)
+	i32 := cgu.AddType(lir.PhysI32, 4, 4)
+	arrID := cgu.AddArrayType(i32, 4)
+	g.TypeID = arrID
+	if !g.ExternDecl && g.Linkage != lir.LinkExternWeak && len(g.Data) == 0 {
+		g.Data = make([]byte, 16)
+	}
+	cgu.Globals = append(cgu.Globals, g)
+	opts := backend.Options{
+		Target: &target.Spec{GOOS: "none", GOARCH: "riscv32", Triple: "riscv32-esp-elf", BuildTags: []string{"esp32c3flash", "baremetal"}},
+		EmitIR: true,
+	}
+	ir, err := llvm.EmitIR(cgu, opts)
+	if err != nil {
+		t.Fatalf("EmitIR(%s): %v", g.Sym, err)
+	}
+	return ir
+}
+
+func TestESPDromSkipsEligibleGlobalShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		mut  func(*lir.Global)
+	}{
+		{"relocs", func(g *lir.Global) {
+			g.Relocs = []lir.Reloc{{Offset: 0, Sym: "internal/strconv.other", Kind: lir.RelocAbsPtr}}
+		}},
+		{"tls", func(g *lir.Global) { g.TLSModel = lir.TLSInitialExec }},
+		{"section", func(g *lir.Global) { g.Section = ".rodata.custom" }},
+		{"extern_decl", func(g *lir.Global) { g.ExternDecl = true; g.Data = nil }},
+		{"extern_weak", func(g *lir.Global) { g.Linkage = lir.LinkExternWeak; g.Data = nil }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			g := lir.Global{Sym: "internal/strconv.pow10Tab", Linkage: lir.LinkExternal, Data: make([]byte, 16)}
+			tc.mut(&g)
+			ir := emitESPDromGlobal(t, g)
+			if strings.Contains(ir, ".dromdata") {
+				t.Fatalf("%s global moved to DROM:\n%s", tc.name, ir)
+			}
+		})
+	}
+}
+
+func TestESPDromGeneratedNamePatterns(t *testing.T) {
+	allowed := []string{
+		".Lunicode.$static.0",
+		"strconv.isPrint16$slicedata",
+		".Linternal/strconv.$static.60",
+		"unicode._C$data$value$0",
+	}
+	for _, sym := range allowed {
+		t.Run("allow/"+sym, func(t *testing.T) {
+			ir := emitESPDromGlobal(t, lir.Global{Sym: sym, Linkage: lir.LinkExternal})
+			if !strings.Contains(ir, ".dromdata") {
+				t.Fatalf("generated table %q did not move to DROM:\n%s", sym, ir)
+			}
+		})
+	}
+	rejected := []string{
+		"unicode.foo$staticBar",
+		"unicode.foo$slicedata2",
+		".Lmime.$static.0",
+		"mime.foo$slicedata",
+		"unicode.properties",
+	}
+	for _, sym := range rejected {
+		t.Run("reject/"+sym, func(t *testing.T) {
+			ir := emitESPDromGlobal(t, lir.Global{Sym: sym, Linkage: lir.LinkExternal})
+			if strings.Contains(ir, ".dromdata") {
+				t.Fatalf("unexpected DROM move for %q:\n%s", sym, ir)
+			}
+		})
+	}
+}

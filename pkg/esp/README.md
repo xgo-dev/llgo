@@ -137,6 +137,10 @@ dev/check_esp_dev.sh            # full: vet + Go/C coverage + chip-tagged tests 
 dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
 ```
 
+- C3 target choice: `esp32c3-flash` is the ROM-direct/QEMU layout (flash offset 0x0,
+  no `esp32c3flash` build tag); `pkg/esp/wifi`, `lwip`, `net` and `ble` are
+  stubs there. Use `esp32c3-flash-basic` for the IDF second-stage bootloader
+  app layout (flash offset 0x10000, `esp32c3flash` tag, 4 MiB flash header).
 - Go coverage: `go test -cover ./pkg/esp/...` gates every package with
   statements at 90%; the same gate runs for `-tags esp32c3`,
   `-tags esp32s3` and `-tags esp32s31`.

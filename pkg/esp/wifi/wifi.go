@@ -9,8 +9,11 @@
 // port does not provide an IP stack itself; pkg/esp/lwip provides one.
 //
 // The hardware backend is selected by llgo, baremetal and the chip tags
-// (esp32c3flash, esp32s3, esp32s31). Other builds use host stubs. Consume
-// events with either Subscribe or Poll, not both: they share one mailbox.
+// (esp32c3flash, esp32s3, esp32s31). Other builds use host stubs (including
+// the ROM-direct esp32c3-flash target, which intentionally lacks the
+// esp32c3flash tag; use esp32c3-flash-basic for a Wi-Fi-capable C3 image).
+// Consume events with either Subscribe or Poll, not both: they share one
+// mailbox.
 package wifi
 
 import (

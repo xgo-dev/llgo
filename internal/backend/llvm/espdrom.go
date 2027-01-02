@@ -95,7 +95,6 @@ var espDromDataSymbols = map[string]struct{}{
 	"unicode._Other_Alphabetic$data$value$0": {},
 	"unicode._Other_Alphabetic$data$value$1": {},
 	"unicode.asciiFold":                      {},
-	"unicode.properties":                     {},
 	"unicode/utf8.first":                     {},
 	// compress/flate: offset/length code tables.
 	"compress/flate.offsetCodes":   {},
@@ -132,18 +131,27 @@ var espDromDataSymbols = map[string]struct{}{
 // exact allow-list entry, or the compiler-generated backing array of a
 // composite range-table literal in the unicode package
 // ("unicode._X$data$value$N", []Range16/[]Range32 of plain integers).
+//
+// The prefix rules are deliberately limited to compiler-generated literal
+// arrays in packages whose Go tables are immutable (Unicode/IDNA/strconv and
+// internal/godebugs). DROM is flash: a future Go/stdlib update that adds a
+// mutable value-only array under one of these prefixes would be placed in
+// read-only storage and fault on its first store. Re-audit this list when the
+// vendored Go version or x/text version changes; do not broaden it to
+// arbitrary package symbols.
 func espDromDataSafeName(name string) bool {
 	if _, ok := espDromDataSymbols[name]; ok {
 		return true
 	}
-	if strings.HasPrefix(name, "unicode.") && strings.Contains(name, "$data$value$") {
+	if strings.HasPrefix(name, "unicode._") && strings.Contains(name, "$data$value$") {
 		return true
 	}
 	// The backend emits composite literal backing arrays as local
-	// ".L<pkg>.$static.N" / ".L<pkg>.<name>$slicedata" symbols. Only these
-	// compiler-generated literal symbols of the Unicode/IDNA/strconv lookup
-	// packages are eligible; espDromGlobal still requires a value-only type.
-	if !strings.Contains(name, "$static") && !strings.Contains(name, "$slicedata") {
+	// ".L<pkg>.$static.N" / ".L<pkg>.<name>$slicedata" symbols. Require the
+	// compiler's suffix shape here, not an arbitrary symbol merely containing
+	// "$static"; espDromGlobal still requires a value-only type.
+	isGenerated := strings.Contains(name, "$static.") || strings.HasSuffix(name, "$slicedata")
+	if !isGenerated {
 		return false
 	}
 	for _, pkg := range []string{
