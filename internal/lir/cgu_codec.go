@@ -44,6 +44,17 @@ func EncodeCGU(c *CGU) ([]byte, error) {
 // Only decode snapshots from trusted compiler processes. The checksum detects
 // corruption, and the decoded arenas can be much larger than the wire image.
 func DecodeCGU(data []byte) (*CGU, error) {
+	return decodeCGU(data, true)
+}
+
+// DecodeCGUFromCompiler is only for replies from the driver's own executable.
+// Keep the full structural checks but follow the in-process verification
+// policy for dominance checks. Use DecodeCGU for all other inputs.
+func DecodeCGUFromCompiler(data []byte) (*CGU, error) {
+	return decodeCGU(data, VerifyEnabled())
+}
+
+func decodeCGU(data []byte, checkDominance bool) (*CGU, error) {
 	if !bytes.HasPrefix(data, []byte(cguHeader)) || len(data) < len(cguHeader)+sha256.Size {
 		return nil, fmt.Errorf("%w: missing or unsupported header", errInvalidCGU)
 	}
@@ -61,7 +72,7 @@ func DecodeCGU(data []byte) (*CGU, error) {
 	if len(r.buf) != 0 {
 		return nil, fmt.Errorf("%w: trailing data", errInvalidCGU)
 	}
-	if err := c.Verify(); err != nil {
+	if err := c.verify(checkDominance); err != nil {
 		return nil, fmt.Errorf("lir: decoded CGU: %w", err)
 	}
 	if c.ComputeHash() != c.Hash {

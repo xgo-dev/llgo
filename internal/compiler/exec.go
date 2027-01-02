@@ -51,6 +51,8 @@ func (w countedWriter) Write(p []byte) (int, error) {
 type Exec struct {
 	Path string
 	Args []string // Empty selects llgo-compile's -action entry point.
+
+	self os.FileInfo // Set only by NewSelfExec, never received from a worker.
 }
 
 func (*Exec) Close() error { return nil }

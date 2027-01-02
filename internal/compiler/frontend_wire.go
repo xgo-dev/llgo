@@ -71,7 +71,7 @@ func (e *Exec) CompilePackage(ctx context.Context, req *CompileRequest) (*Compil
 		}
 		out.Snapshot = reply.Package
 	} else if !req.ExportOnly {
-		pkg, err := goir.DecodePackage(reply.Package)
+		pkg, err := e.decodePackageReply(reply.Package)
 		reply.Package = nil
 		if err != nil {
 			return nil, err

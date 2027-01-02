@@ -12,6 +12,10 @@ import (
 //  3. Every defined function passes checkFunc (block kinds, cross-linked edges,
 //     OpParam/OpInitMem/OpPhi/OpSelectN invariants, ssa.VerifySSA, and memCheck).
 func (p *Package) Verify() error {
+	return p.verify(true)
+}
+
+func (p *Package) verify(checkDominance bool) error {
 	if p == nil {
 		return nil
 	}
@@ -76,7 +80,7 @@ func (p *Package) Verify() error {
 	}
 	var domCache ssa.Cache
 	for _, r := range p.funcs {
-		if err := checkFuncWithCache(Func{rec: r}, &domCache); err != nil {
+		if err := checkFuncWithCache(Func{rec: r}, &domCache, checkDominance); err != nil {
 			return err
 		}
 	}
@@ -212,10 +216,10 @@ func isSingleWordPtrKind(k TypeKind) bool {
 // checkFunc validates all GoIR, CFG cross-link, SSA, and linear-memory invariants
 // of f (mirroring cmd/compile/internal/ssa/check.go).
 func checkFunc(f Func) error {
-	return checkFuncWithCache(f, nil)
+	return checkFuncWithCache(f, nil, true)
 }
 
-func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
+func checkFuncWithCache(f Func, domCache *ssa.Cache, checkDominance bool) error {
 	if !f.Valid() {
 		return fmt.Errorf("goir: invalid Func")
 	}
@@ -453,6 +457,14 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 		}
 	}
 
+	if !checkDominance {
+		blocks, err := ssa.VerifyStructure(f)
+		if err != nil {
+			return err
+		}
+		return memCheck(f, blocks)
+	}
+
 	// Reuse an already-cached DomTree if present, but do NOT eagerly populate
 	// domCache during Package.Verify() so functions never queried by downstream
 	// passes do not retain a permanent *ssa.DomTree on their funcData record.
@@ -471,7 +483,7 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 	if err := dt.VerifySSA(f); err != nil {
 		return err
 	}
-	return memCheck(f, dt)
+	return memCheck(f, dt.RPO())
 }
 
 type memStateKind uint8
@@ -506,12 +518,13 @@ func joinMemState(a, b memState) memState {
 
 // memCheck enforces single-live-memory-state linearity along every reachable CFG
 // path (mirroring cmd/compile/internal/ssa/check.go:memCheck).
-func memCheck(f Func, dt *ssa.DomTree) error {
+// The fixed point needs every reachable block with the entry first, but
+// does not require reverse postorder or a dominator tree.
+func memCheck(f Func, blocks []ssa.BlockID) error {
 	r := f.rec
 	nBlocks := len(r.blocks)
-	rpo := dt.RPO()
 	reachable := make([]bool, nBlocks)
-	for _, b := range rpo {
+	for _, b := range blocks {
 		reachable[b] = true
 	}
 
@@ -520,7 +533,7 @@ func memCheck(f Func, dt *ssa.DomTree) error {
 	seenInitMem := false
 
 	// Pass 1: Structural uniqueness and final locally-defined memory value per block.
-	for _, b := range rpo {
+	for _, b := range blocks {
 		bd := &r.blocks[b]
 		for _, vid := range bd.values {
 			vd := &r.values[vid]
@@ -560,7 +573,7 @@ func memCheck(f Func, dt *ssa.DomTree) error {
 	} else {
 		outMem[0] = memState{kind: memNone}
 	}
-	for _, b := range rpo[1:] {
+	for _, b := range blocks[1:] {
 		if blockMemPhi[b] != ssa.NoValue {
 			inMem[b] = memState{kind: memKnown, val: blockMemPhi[b]}
 			outMem[b] = memState{kind: memKnown, val: localLastMem[b]}
@@ -570,7 +583,7 @@ func memCheck(f Func, dt *ssa.DomTree) error {
 	changed := true
 	for changed {
 		changed = false
-		for _, b := range rpo[1:] {
+		for _, b := range blocks[1:] {
 			if blockMemPhi[b] != ssa.NoValue {
 				continue
 			}
@@ -598,7 +611,7 @@ func memCheck(f Func, dt *ssa.DomTree) error {
 	}
 
 	// Pass 3: Verify every memory-Phi incoming edge and every in-block memory transition.
-	for _, b := range rpo {
+	for _, b := range blocks {
 		bd := &r.blocks[b]
 		if phiID := blockMemPhi[b]; phiID != ssa.NoValue {
 			phiVal := f.Value(phiID)
