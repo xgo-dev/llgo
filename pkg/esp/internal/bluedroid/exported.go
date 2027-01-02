@@ -146,13 +146,20 @@ func osalTaskCreateCommon(fn, name, param, handleOut uintptr, depth uint32) int3
 	go func() {
 		prev := setCurTask(t.id)
 		t.ready.Store(1) // creator may proceed once identity is installed
-		// Bluedroid's SSP/auth callbacks run C and Go frames on this fixed
-		// vendor stack (unlike the old growable fiber stack). The 8 KiB floor
-		// starved the pairing path in practice; 16 KiB covers BTC/CPU/HCI
-		// tasks while staying within the S31 SRAM arena.
+		// Bluedroid's SSP/auth callbacks run on the host tasks, so BTC_TASK
+		// and BTU_TASK keep the 16 KiB floor that unblocked pairing. The
+		// controller tasks requested only 4 KiB (btdm) and 2.5 KiB (hciT)
+		// and measured ~1.5 KiB/~1 KiB at yield; a 12 KiB floor keeps a wide
+		// margin while freeing 8 KiB of the 144 KiB OSAL arena for the BLE
+		// scan/GATT allocations. Unknown task names stay conservative.
 		depth := depth
-		if depth < 16384 {
-			depth = 16384
+		floor := uint32(16384)
+		switch t.name {
+		case "btdm", "hciT":
+			floor = 12288
+		}
+		if depth < floor {
+			depth = floor
 		}
 		vendortask.Run(unsafe.Pointer(t.fn), unsafe.Pointer(t.arg), depth)
 		setCurTask(prev)
