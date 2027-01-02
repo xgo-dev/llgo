@@ -3,6 +3,7 @@ package irgate_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os/exec"
 	"regexp"
 	"slices"
@@ -10,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/build"
+	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -19,17 +21,70 @@ var (
 	reTrailingAttr  = regexp.MustCompile(`(#\d+)(?:\s+!dbg\s+!\d+)?\s*\{$`)
 	reDirectCallSym = regexp.MustCompile(`\b(?:call|invoke)\b[^@\n]*@(?:"([^"]+)"|([A-Za-z0-9_.$]+))\(`)
 	reAsmCallTarget = regexp.MustCompile(`^\s+(?:bl|b|callq|call|jmp)\s+([^\s.%][^\s/#@]*)`)
+	reTLSAddrDef    = regexp.MustCompile(`^\s*(%[A-Za-z0-9_.$]+)\s*=\s*(?:tail\s+|musttail\s+|notail\s+)?call\b[^\n]*@"?llvm\.threadlocal\.address\.p0"?\(ptr\s+@"?runtime\.gTLS"?\)`)
 )
+
+// hasTLSEHPendingCheck reports whether fnIR loads gTLS.ehPending (at
+// ehPendingOff bytes from the runtime.gTLS / swiftself TLS base pointer).
+func hasTLSEHPendingCheck(fnIR string, ehPendingOff int64) bool {
+	var tlsRegs []string
+	for _, line := range strings.Split(fnIR, "\n") {
+		if m := reTLSAddrDef.FindStringSubmatch(line); m != nil {
+			tlsRegs = append(tlsRegs, m[1])
+		}
+	}
+	if first, _, ok := strings.Cut(fnIR, "\n"); ok {
+		if m := regexp.MustCompile(`swiftself[^%]*?(%[A-Za-z0-9_.$]+)`).FindStringSubmatch(first); m != nil {
+			tlsRegs = append(tlsRegs, m[1])
+		}
+	}
+	if len(tlsRegs) == 0 {
+		return false
+	}
+	escaped := make([]string, len(tlsRegs))
+	for i, r := range tlsRegs {
+		escaped[i] = regexp.QuoteMeta(r)
+	}
+	reGEP := regexp.MustCompile(fmt.Sprintf(
+		`^\s*(%%[A-Za-z0-9_.$]+)\s*=\s*getelementptr\s+(?:inbounds\s+)?(?:nuw\s+)?i8,\s+ptr\s+(?:%s),\s+i64\s+%d\b`,
+		strings.Join(escaped, "|"), ehPendingOff,
+	))
+	var gepRegs []string
+	for _, line := range strings.Split(fnIR, "\n") {
+		if m := reGEP.FindStringSubmatch(line); m != nil {
+			gepRegs = append(gepRegs, m[1])
+		}
+	}
+	if len(gepRegs) == 0 {
+		return false
+	}
+	gepEsc := make([]string, len(gepRegs))
+	for i, r := range gepRegs {
+		gepEsc[i] = regexp.QuoteMeta(r)
+	}
+	reLoad := regexp.MustCompile(fmt.Sprintf(`\bload\s+i32,\s+ptr\s+(?:%s)\b`, strings.Join(gepEsc, "|")))
+	return reLoad.MatchString(fnIR)
+}
+
+func isAsmFuncLabel(line, sym string) bool {
+	for _, prefix := range []string{sym + ":", `"` + sym + `":`} {
+		if strings.HasPrefix(line, prefix) {
+			rest := line[len(prefix):]
+			if rest == "" || rest[0] == ' ' || rest[0] == '\t' {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 func extractELFAsmFuncCalls(asm, sym string) ([]string, bool) {
 	lines := strings.Split(asm, "\n")
-	header1 := sym + ":"
-	header2 := `"` + sym + `":`
 	inFunc := false
 	var calls []string
 	for _, line := range lines {
 		if !inFunc {
-			if strings.HasPrefix(line, header1) || strings.HasPrefix(line, header2) {
+			if isAsmFuncLabel(line, sym) {
 				inFunc = true
 			}
 			continue
@@ -336,14 +391,24 @@ func main() {
 				}
 			}
 
-			// 2a. runtime.rtProfSigHandler must NOT emit a return-flag gTLS.ehActive
+			// 2a. runtime.rtProfSigHandler must NOT emit a return-flag gTLS.ehPending
 			// check after runtime.rtProfRecordSample (which would skip decrementing
 			// rtProfInHandler and deadlock STW if SIGPROF interrupts a panic unwind).
-			if body := parsedByPkg["runtime"].bodies["runtime.rtProfSigHandler"]; body != "" {
-				if strings.Contains(body, "i64 60") {
-					t.Errorf("%s: runtime.rtProfSigHandler must not check gTLS.ehActive (offset 60) after rtProfRecordSample:\n%s",
-						oc.name, body)
-				}
+			ehPendingOff := gc.TLSLayoutForTarget(8, 8).EHPendingOffset
+			profSigBody, hasProfSig := parsedByPkg["runtime"].bodies["runtime.rtProfSigHandler"]
+			if !hasProfSig {
+				t.Errorf("%s: missing runtime.rtProfSigHandler in runtime IR", oc.name)
+			} else if hasTLSEHPendingCheck(profSigBody, ehPendingOff) {
+				t.Errorf("%s: runtime.rtProfSigHandler must not check gTLS.ehPending (offset %d) after rtProfRecordSample:\n%s",
+					oc.name, ehPendingOff, profSigBody)
+			}
+			// Positive sanity check: rtProfWaitWake invokes entersyscallblock and does
+			// emit a gTLS.ehPending check, confirming hasTLSEHPendingCheck stays active.
+			if waitWakeBody, ok := parsedByPkg["runtime"].bodies["runtime.rtProfWaitWake"]; !ok {
+				t.Errorf("%s: missing runtime.rtProfWaitWake in runtime IR", oc.name)
+			} else if !hasTLSEHPendingCheck(waitWakeBody, ehPendingOff) {
+				t.Errorf("%s: expected hasTLSEHPendingCheck to detect gTLS.ehPending (offset %d) in runtime.rtProfWaitWake:\n%s",
+					oc.name, ehPendingOff, waitWakeBody)
 			}
 
 			// 2b. Verify every post-clone callee of syscall.forkAndExecInChild1 omits sanitize_thread,
@@ -451,6 +516,8 @@ func main() {
 						}
 						body, ok := tsanMod.bodies[tc.sym]
 						if !ok {
+							t.Errorf("%s %s: missing expected //go:norace %s in post-Clang %s IR",
+								spec.GOARCH, oc.name, tc.sym, pkgName)
 							continue
 						}
 						if strings.Contains(body, "@__tsan_") {
@@ -490,6 +557,8 @@ func main() {
 						for _, sym := range asmCheckedRuntimeSyms {
 							calls, found := extractELFAsmFuncCalls(asmText, sym)
 							if !found {
+								t.Errorf("%s %s: missing expected //go:norace symbol %s in compiled %s assembly",
+									spec.GOARCH, oc.name, sym, oc.clangFlag)
 								continue
 							}
 							for _, c := range calls {
