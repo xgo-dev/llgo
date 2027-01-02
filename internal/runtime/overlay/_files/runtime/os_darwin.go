@@ -349,7 +349,9 @@ func osFutexWake(addr *uint32, count int32) {
 		return
 	}
 	for i := int32(0); i < count; i++ {
-		darwinUlockWake(op, unsafe.Pointer(addr), 0)
+		if r := darwinUlockWake(op, unsafe.Pointer(addr), 0); r < 0 && r != -darwinEINTR {
+			return
+		}
 	}
 }
 

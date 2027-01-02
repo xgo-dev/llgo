@@ -55,6 +55,8 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 			h.Write(slotBuf[:])
 		}
 	}
+	facts, present := p.packages[pkg.PkgPath]
+	sharedStd := facts.KeepAllSafeStd
 	writeFuncFacts := func(sym string, ff FuncFacts) {
 		writeStr(sym)
 		writeBool(ff.reachable)
@@ -63,6 +65,10 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(ff.mayPanic)
 		writeBool(ff.mayNilFault)
 		writeBool(ff.mayRecover)
+		if !sharedStd {
+			writeBool(ff.mayBareRecover)
+			writeBool(ff.deferBareRecover)
+		}
 		writeBool(ff.noNormalSafepoint)
 		writeBool(ff.baseMaySuspend)
 		writeBool(ff.pkgInternal)
@@ -80,7 +86,6 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	if pkg.PkgPath == "runtime" {
 		writeBool(p.usesMemProfile)
 	}
-	facts, present := p.packages[pkg.PkgPath]
 	writeBool(present)
 	writeBool(facts.Reachable)
 	writeBool(facts.ReachableInit)
@@ -104,7 +109,6 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(p.MethodMetadataObservableForPkg(pkg.PkgPath))
 		h.Write(p.liveMethodNamesHash[:])
 	}
-	sharedStd := facts.KeepAllSafeStd
 	if !sharedStd {
 		writeBool(p.usesNumCgoCall)
 	}
@@ -236,14 +240,8 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 	}
 
 	// Transitively close over cross-package inline candidates, devirtualized
-	// targets (e.g. p.Run -> inlined q.Wrap -> r.Step), and factory edges using
-	// adaptive smaller-side intersection against the pre-indexed adjacency maps:
-	//   - Callee side scans min(deg(c), |S|);
-	//   - Slot side scans min(deg(s), |C|).
-	// Total factory-edge inspection work is bounded by:
-	//   O(sum_{c in C} min(deg(c), |S|) + sum_{s in S} min(deg(s), |C|))
-	// avoiding both the |C| x |S| Cartesian product on sparse graphs AND full global
-	// fan-in scans when a single popular slot has many unrelated factories.
+	// targets, and factory edges using adaptive smaller-side intersection
+	// against the pre-indexed adjacency maps.
 	var byCall map[string][]factorySlotEdge
 	var bySlot map[string][]factoryCallEdge
 	if !sharedStd {
@@ -355,6 +353,7 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 		writeBool(sf.noSafepoint)
 		writeBool(sf.noPanic)
 		writeBool(sf.noRecover)
+		writeBool(sf.noBareRecover)
 		writeEscape(sf.escape)
 		// Both branches iterate matching factory edges in identical ascending CallSym
 		// order (bySlot[sl] is pre-sorted by call; callees is already sorted), while
@@ -491,7 +490,11 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 // never silently produce false negatives. Shared by both
 // NewFactsFromSummariesWithOptions and whole-program RTA solvers.
 func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
-	callersOf := make(map[string][]string, len(p.funcs))
+	type callerEdge struct {
+		caller    string
+		deferOnly bool
+	}
+	callersOf := make(map[string][]callerEdge, len(p.funcs))
 	leafLocal := make(map[string]bool, len(p.funcs))
 	queue := make([]string, 0, len(p.funcs))
 	inQueue := make(map[string]bool, len(p.funcs))
@@ -503,19 +506,6 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 	}
 
 	anyChanged := false
-	mergeCallee := func(ff *FuncFacts, cf FuncFacts) bool {
-		changed := (!ff.maySuspend && cf.maySuspend) ||
-			(!ff.maySafepoint && (cf.maySafepoint || cf.maySuspend)) ||
-			(!ff.mayPanic && cf.mayPanic) ||
-			(!ff.mayRecover && cf.mayRecover) ||
-			(!ff.mayNilFault && cf.mayNilFault)
-		ff.maySuspend = ff.maySuspend || cf.maySuspend
-		ff.maySafepoint = ff.maySafepoint || cf.maySafepoint || cf.maySuspend
-		ff.mayPanic = ff.mayPanic || cf.mayPanic
-		ff.mayRecover = ff.mayRecover || cf.mayRecover
-		ff.mayNilFault = ff.mayNilFault || cf.mayNilFault
-		return changed
-	}
 	for _, s := range summaries {
 		if s == nil {
 			continue
@@ -530,22 +520,23 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 				if callee == "" {
 					continue
 				}
+				deferOnly := slices.Contains(fs.DeferOnlyDirectCalls, callee)
 				cf, known := p.funcs[callee]
 				if !known {
 					ff := p.funcs[fs.Sym]
-					if mergeCallee(&ff, p.Func(callee)) || ff.noNormalSafepoint {
+					if mergeSummaryCalleeFacts(&ff, p.Func(callee), deferOnly) || ff.noNormalSafepoint {
 						ff.noNormalSafepoint = !ff.maySafepoint && leafLocal[fs.Sym]
 						p.funcs[fs.Sym] = ff
 						anyChanged = true
 					}
 					continue
 				}
-				callersOf[callee] = append(callersOf[callee], fs.Sym)
-				if cf.maySuspend || cf.maySafepoint || cf.mayPanic || cf.mayRecover || cf.mayNilFault {
+				callersOf[callee] = append(callersOf[callee], callerEdge{caller: fs.Sym, deferOnly: deferOnly})
+				if cf.maySuspend || cf.maySafepoint || cf.mayPanic || cf.mayRecover || cf.mayBareRecover || cf.mayNilFault {
 					enqueue(callee)
 				}
 			}
-			if ff := p.funcs[fs.Sym]; ff.maySuspend || ff.maySafepoint || ff.mayPanic || ff.mayRecover || ff.mayNilFault {
+			if ff := p.funcs[fs.Sym]; ff.maySuspend || ff.maySafepoint || ff.mayPanic || ff.mayRecover || ff.mayBareRecover || ff.mayNilFault {
 				enqueue(fs.Sym)
 			}
 		}
@@ -555,13 +546,13 @@ func (p *ProgramFacts) propagateDirectCalls(summaries []*goir.RawSummary) bool {
 		callee := queue[head]
 		inQueue[callee] = false
 		cf := p.funcs[callee]
-		for _, caller := range callersOf[callee] {
-			ff := p.funcs[caller]
-			if mergeCallee(&ff, cf) {
-				ff.noNormalSafepoint = !ff.maySafepoint && leafLocal[caller]
-				p.funcs[caller] = ff
+		for _, edge := range callersOf[callee] {
+			ff := p.funcs[edge.caller]
+			if mergeSummaryCalleeFacts(&ff, cf, edge.deferOnly) {
+				ff.noNormalSafepoint = !ff.maySafepoint && leafLocal[edge.caller]
+				p.funcs[edge.caller] = ff
 				anyChanged = true
-				enqueue(caller)
+				enqueue(edge.caller)
 			}
 		}
 	}
@@ -658,9 +649,10 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 				fs.FactoryOwnerParamMask != 0 || len(fs.GlobalFuncCalls) > 0
 			maySusp := fs.LocalSuspend || fs.HasIndirectCall || unresolvedIface || unresolvedIndirect
 			maySP := fs.LocalSafepoint || maySusp || unresolvedIndirectAny
-			mayPan := fs.LocalMayPanic || fs.HasIndirectCall || unresolvedIface || unresolvedIndirectAny || s.Reach == nil
+			mayPan := fs.LocalMayPanic || fs.LocalNilPanicParamMask != 0 || fs.HasIndirectCall || unresolvedIface || unresolvedIndirectAny || s.Reach == nil
 			mayNil := fs.LocalMayNilFault || fs.HasIndirectCall || unresolvedIface || unresolvedIndirectAny || s.Reach == nil
 			mayRec := fs.LocalRecover || dynIndirect || unresolvedIface || unresolvedIndirectAny
+			mayBareRec := seedLocalMayBareRecover(fs, s.PkgPath, isShared, opts, unresolvedIfaceConservative)
 			pureIntrinsic := isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym))
 			if pureIntrinsic {
 				maySusp = false
@@ -668,6 +660,7 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 				mayPan = isStdIntrinsicMayPanic(fs.Sym) || (fs.IsDecl && isArchSIMDMayPanic(fs.Sym))
 				mayNil = false
 				mayRec = false
+				mayBareRec = false
 			}
 			if !fs.IsDecl || !definedFuncs[fs.Sym] {
 				if !fs.IsDecl {
@@ -680,6 +673,8 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 					mayPanic:          mayPan,
 					mayNilFault:       mayNil,
 					mayRecover:        mayRec,
+					mayBareRecover:    mayBareRec,
+					deferBareRecover:  fs.HasDefer && mayRec,
 					noNormalSafepoint: !maySP && (fs.IsLocallyPureLeaf() || pureIntrinsic),
 					baseMaySuspend:    maySusp,
 					escape:            escapeSummaryFromLocal(fs.Escape),

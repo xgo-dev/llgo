@@ -151,11 +151,7 @@ func (a *analyzeState) markMakeFuncUnknownSigs(idx *closedFuncSigIndex, reachFun
 		return
 	}
 	markUnknown := func(sk string) {
-		idx.unknown[sk] = true
-		if idx.makeFuncUnknown == nil {
-			idx.makeFuncUnknown = make(map[string]bool)
-		}
-		idx.makeFuncUnknown[sk] = true
+		idx.markUnknownSig(sk, true, false)
 	}
 
 	visTypes, hasVis := a.callGraphVisibleTypes()
@@ -456,18 +452,14 @@ func (a *analyzeState) markReflectMethodFuncUnknownSigs(
 		return
 	}
 
-	markUnknown := func(sk string) {
-		idx.unknown[sk] = true
-		if idx.makeFuncUnknown == nil {
-			idx.makeFuncUnknown = make(map[string]bool)
-		}
-		idx.makeFuncUnknown[sk] = true
+	markUnknown := func(sk string, isMethodVal bool) {
+		idx.markUnknownSig(sk, false, isMethodVal)
 	}
 
 	visTypes, hasVis := a.callGraphVisibleTypes()
 	if !hasVis {
 		for _, sk := range idx.sigs {
-			markUnknown(sk)
+			markUnknown(sk, false)
 		}
 		return
 	}
@@ -476,7 +468,7 @@ func (a *analyzeState) markReflectMethodFuncUnknownSigs(
 	if hasMethodValue {
 		for _, sk := range idx.sigs {
 			if mIdx.anyVisibleNoRecvSig[sk] || (a.pf.caps.UsesDynamicIfaceMethod && canFuncOfSynthesizeSig(sk, visTypes)) {
-				markUnknown(sk)
+				markUnknown(sk, true)
 			}
 		}
 	}
@@ -491,7 +483,7 @@ func (a *analyzeState) markReflectMethodFuncUnknownSigs(
 			}
 			syms, hasDyn, hasPtrDeref := mIdx.resolveForRecvFrag(recv0, tailSig, a.pf.caps.UsesStructOf)
 			if hasDyn {
-				markUnknown(sk)
+				markUnknown(sk, false)
 				continue
 			}
 			if len(syms) == 0 {
@@ -516,7 +508,7 @@ func (a *analyzeState) markReflectMethodFuncUnknownSigs(
 					// (*reflect.rtype).Method cannot produce a callable pointer to it.
 					continue
 				} else {
-					markUnknown(sk)
+					markUnknown(sk, false)
 					break
 				}
 			}

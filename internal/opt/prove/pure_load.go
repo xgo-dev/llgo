@@ -26,20 +26,22 @@ type pureLoadUndo struct {
 }
 
 type pureLoadScope struct {
-	enabled bool
-	fn      goir.Func
-	byAddr  map[pureLoadKey]ssa.ValueID
-	aliasOf map[ssa.ValueID]ssa.ValueID
-	undo    []pureLoadUndo
+	enabled  bool
+	fn       goir.Func
+	byAddr   map[pureLoadKey]ssa.ValueID
+	aliasOf  map[ssa.ValueID]ssa.ValueID
+	undo     []pureLoadUndo
+	safeLoop map[ssa.BlockID]bool // loop header -> true if single-preheader & strictly read-only
 }
 
-func newPureLoadScope(fn goir.Func, hasUnsafe bool) *pureLoadScope {
+func newPureLoadScope(fn goir.Func, hasUnsafe bool, dt *ssa.DomTree, loops []*ssa.Loop, irred map[ssa.BlockID]bool) *pureLoadScope {
 	if hasUnsafe {
 		return &pureLoadScope{fn: fn}
 	}
 	return &pureLoadScope{
-		enabled: true,
-		fn:      fn,
+		enabled:  true,
+		fn:       fn,
+		safeLoop: findStrictlyReadOnlyLoops(fn, dt, loops, irred),
 	}
 }
 
@@ -152,6 +154,67 @@ func isStrictlyReadOnlyOp(v goir.Value) bool {
 	default:
 		return false
 	}
+}
+
+// findStrictlyReadOnlyLoops identifies natural loops with a single outside-loop
+// entry from IDom(Header) whose blocks contain strictly read-only operations
+// (zero stores, calls, atomics, or memory mutations). Cached loads dominated by
+// the preheader remain invariant across every iteration of such loops.
+func findStrictlyReadOnlyLoops(
+	fn goir.Func,
+	dt *ssa.DomTree,
+	loops []*ssa.Loop,
+	irred map[ssa.BlockID]bool,
+) map[ssa.BlockID]bool {
+	if len(loops) == 0 {
+		return nil
+	}
+	entry := fn.EntryBlock()
+	safe := make(map[ssa.BlockID]bool, len(loops))
+	for _, L := range loops {
+		if irred[L.Header] {
+			continue
+		}
+		inLoop := make(map[ssa.BlockID]bool, len(L.Blocks))
+		for _, bid := range L.Blocks {
+			inLoop[bid] = true
+		}
+		idom := dt.IDom(L.Header)
+		hb := fn.Block(L.Header)
+		extPreds := 0
+		entryOK := true
+		for pi := range hb.NumPreds() {
+			p := hb.Pred(pi)
+			if !dt.Dominates(entry, p) || inLoop[p] {
+				continue
+			}
+			if p != idom {
+				entryOK = false
+				break
+			}
+			extPreds++
+		}
+		if !entryOK || extPreds != 1 {
+			continue
+		}
+		allRO := true
+		for _, bid := range L.Blocks {
+			b := fn.Block(bid)
+			for vi := range b.NumValues() {
+				if !isStrictlyReadOnlyOp(b.Value(vi)) {
+					allRO = false
+					break
+				}
+			}
+			if !allRO {
+				break
+			}
+		}
+		if allRO {
+			safe[L.Header] = true
+		}
+	}
+	return safe
 }
 
 func mergeIsStrictlyReadOnly(fn goir.Func, dt *ssa.DomTree, bid ssa.BlockID) bool {

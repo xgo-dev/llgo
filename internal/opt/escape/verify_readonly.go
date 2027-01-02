@@ -158,15 +158,22 @@ func verifyCallSummary(
 	v goir.Value,
 	facts *ipa.ProgramFacts,
 	specFacts map[string]ipa.FuncFacts,
+	ov *pkgEscapeOverlay,
 ) (ipa.EscapeSummary, int) {
 	switch v.Op() {
 	case goir.OpCall:
+		if ov != nil {
+			return ov.lookupEscape(v.SymName()), 0
+		}
 		return lookupFuncFacts(pkg, facts, specFacts, v.SymName()).Escape(), 0
 	case goir.OpIfaceCall:
 		return facts.IfaceSlotForPkg(pkg.PkgPath(), goir.IfaceCallSlotKey(v)).Escape(), 0
 	case goir.OpCallIndirect:
 		if v.NumArgs() >= 1 {
 			if cSym, _, ok := resolveStaticFuncVal(fn, v.ArgID(0)); ok {
+				if ov != nil {
+					return ov.lookupEscape(cSym), 1
+				}
 				return lookupFuncFacts(pkg, facts, specFacts, cSym).Escape(), 1
 			}
 		}
@@ -226,6 +233,7 @@ func verifyCallEscapeSink(
 	st *allocVerifyState,
 	facts *ipa.ProgramFacts,
 	specFacts map[string]ipa.FuncFacts,
+	ov *pkgEscapeOverlay,
 ) error {
 	vid := v.ID()
 	switch v.Op() {
@@ -245,6 +253,9 @@ func verifyCallEscapeSink(
 			return nil
 		}
 		es := lookupFuncFacts(pkg, facts, specFacts, calleeSym).Escape()
+		if ov != nil {
+			es = ov.lookupEscape(calleeSym)
+		}
 		noEsc := isNoEscapeCall(callee, v)
 		for ai := range v.NumArgs() {
 			arg := v.ArgID(ai)
@@ -278,6 +289,9 @@ func verifyCallEscapeSink(
 				callee := pkg.Func(cSym)
 				if !callee.Valid() || !callee.HasUintptrEscapes() {
 					es := lookupFuncFacts(pkg, facts, specFacts, cSym).Escape()
+					if ov != nil {
+						es = ov.lookupEscape(cSym)
+					}
 					for ai := 1; ai < v.NumArgs(); ai++ {
 						arg := v.ArgID(ai)
 						if st.hasROBytes && st.roBytesTaint[arg] && !es.ParamReadOnly(ai-1) {
@@ -528,7 +542,7 @@ func verifyFuncReadOnlyMask(
 						}
 						continue
 					}
-					es, argOff := verifyCallSummary(pkg, fn, v, facts, specFacts)
+					es, argOff := verifyCallSummary(pkg, fn, v, facts, specFacts, nil)
 					for ai := argOff; ai < v.NumArgs(); ai++ {
 						arg := v.ArgID(ai)
 						dm, drm := directRO[arg], derefRO[arg]

@@ -1,0 +1,256 @@
+; LLGo Canonical Normalized LLVM IR Snapshot (target: linux/amd64, -O2)
+; Regenerate intentionally with: go test ./internal/irgate -run TestIRShowcaseFullSnapshot -update-ir-snapshots
+
+define hidden void @"main.ShowcaseLargeZeroArrayAssign"(ptr captures(none) %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = icmp eq ptr %arg0, null
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  br label %bb3
+bb2:
+  %v2 = getelementptr inbounds i8, ptr %arg0, i64 0
+  call void @"llvm.memset.p0.i64"(ptr align 1 %v2, i8 0, i64 262144, i1 false)
+  ret void
+bb3:
+  ret void
+}
+
+define hidden void @"main.ShowcaseLargeZeroLocalCopy"(ptr captures(none) %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = icmp eq ptr %arg0, null
+  %v1 = call i1 @"llvm.expect.i1"(i1 %v0, i1 false)
+  br i1 %v1, label %bb1, label %bb2
+bb1:
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  br label %bb3
+bb2:
+  %v2 = getelementptr inbounds i8, ptr %arg0, i64 262144
+  call void @"llvm.memset.p0.i64"(ptr align 1 %v2, i8 0, i64 16384, i1 false)
+  ret void
+bb3:
+  ret void
+}
+
+define hidden void @"main.ShowcaseGuardPtrArrayZeroAssign"(ptr captures(none) %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
+bb0:
+  %v0 = alloca [256 x i8], align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 256, i1 false)
+  %v1 = icmp eq ptr %arg0, null
+  %v2 = call i1 @"llvm.expect.i1"(i1 %v1, i1 false)
+  br i1 %v2, label %bb1, label %bb2
+bb1:
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg1) cold
+  br label %bb6
+bb2:
+  %v3 = getelementptr inbounds i8, ptr %arg0, i64 278528
+  %v4 = load i32, ptr @"runtime.gcPhase", align 4
+  %v5 = trunc i32 %v4 to i1
+  %v6 = call i1 @"llvm.expect.i1"(i1 %v5, i1 false)
+  br i1 %v6, label %bb3, label %bb4
+bb3:
+  call preserve_mostcc void @"__llgo.pm.gcWriteBarrierRange"(ptr %v3, i64 256, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  call void @"llvm.memmove.p0.p0.i64"(ptr align 8 %v3, ptr align 8 %v0, i64 256, i1 false)
+  call preserve_mostcc void @"__llgo.pm.gcWriteBarrierRange"(ptr %v3, i64 256, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
+  br label %bb5
+bb4:
+  call void @"llvm.memmove.p0.p0.i64"(ptr align 8 %v3, ptr align 8 %v0, i64 256, i1 false)
+  br label %bb5
+bb5:
+  ret void
+bb6:
+  ret void
+}
+
+define hidden i64 @"main.ShowcaseReadOnlyBinarySearch"(ptr captures(none) readonly %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = getelementptr i8, ptr %arg0, i64 0
+  %v1 = load volatile { ptr, i64, i64 }, ptr %v0, align 8
+  %v2 = extractvalue { ptr, i64, i64 } %v1, 1
+  %v3 = extractvalue { ptr, i64, i64 } %v1, 0
+  br label %bb1
+bb1:
+  %v4 = phi i64 [ 0, %bb0 ], [ %v5, %bb6 ]
+  %v6 = phi i64 [ %v2, %bb0 ], [ %v7, %bb6 ]
+  %v8 = icmp slt i64 %v4, %v6
+  br i1 %v8, label %bb3, label %bb2
+bb2:
+  ret i64 %v4
+bb3:
+  %v9 = add i64 %v4, %v6
+  %v10 = lshr i64 %v9, 1
+  %v11 = getelementptr i8, ptr %arg0, i64 0
+  %v12 = extractvalue { ptr, i64, i64 } %v1, 1
+  %v13 = getelementptr inbounds i64, ptr %v3, i64 %v10
+  %v14 = load ptr, ptr %v13, align 8
+  %v15 = getelementptr i8, ptr %v14, i64 0
+  %v16 = load volatile i64, ptr %v15, align 8
+  %v17 = icmp slt i64 %v16, %arg1
+  br i1 %v17, label %bb5, label %bb4
+bb4:
+  br label %bb6
+bb5:
+  %v18 = add i64 %v10, 1
+  br label %bb6
+bb6:
+  %v5 = phi i64 [ %v4, %bb4 ], [ %v18, %bb5 ]
+  %v7 = phi i64 [ %v10, %bb4 ], [ %v6, %bb5 ]
+  br label %bb1
+}
+
+define hidden i64 @"main.ShowcaseGuardMutatingLoopSearch"(ptr captures(none) %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = getelementptr i8, ptr %arg0, i64 0
+  %v1 = load volatile { ptr, i64, i64 }, ptr %v0, align 8
+  %v2 = extractvalue { ptr, i64, i64 } %v1, 1
+  br label %bb1
+bb1:
+  %v3 = phi i64 [ 0, %bb0 ], [ %v4, %bb6 ]
+  %v5 = phi i64 [ %v2, %bb0 ], [ %v6, %bb6 ]
+  %v7 = icmp slt i64 %v3, %v5
+  br i1 %v7, label %bb3, label %bb2
+bb2:
+  ret i64 %v3
+bb3:
+  %v8 = add i64 %v3, %v5
+  %v9 = lshr i64 %v8, 1
+  %v10 = getelementptr i8, ptr %arg0, i64 0
+  %v11 = load { ptr, i64, i64 }, ptr %v10, align 8
+  %v12 = extractvalue { ptr, i64, i64 } %v11, 1
+  %v13 = icmp uge i64 %v9, %v12
+  %v14 = extractvalue { ptr, i64, i64 } %v11, 0
+  %v15 = call i1 @"llvm.expect.i1"(i1 %v13, i1 false)
+  br i1 %v15, label %bb7, label %bb8
+bb4:
+  br label %bb6
+bb5:
+  %v16 = getelementptr i8, ptr %arg0, i64 0
+  %v17 = extractvalue { ptr, i64, i64 } %v11, 1
+  %v18 = getelementptr inbounds i64, ptr %v14, i64 %v9
+  %v19 = load ptr, ptr %v18, align 8
+  %v20 = getelementptr i8, ptr %v19, i64 8
+  %v21 = load volatile i64, ptr %v20, align 8
+  %v22 = add i64 %v21, 1
+  store i64 %v22, ptr %v20, align 8
+  %v23 = add i64 %v9, 1
+  br label %bb6
+bb6:
+  %v4 = phi i64 [ %v3, %bb4 ], [ %v23, %bb5 ]
+  %v6 = phi i64 [ %v9, %bb4 ], [ %v5, %bb5 ]
+  br label %bb1
+bb7:
+  notail call void @"runtime.checkBounds"(i64 %v9, i64 %v12, ptr swiftself nonnull dereferenceable(64) %arg2) cold
+  br label %bb9
+bb8:
+  %v24 = getelementptr inbounds i64, ptr %v14, i64 %v9
+  %v25 = load ptr, ptr %v24, align 8
+  %v26 = getelementptr i8, ptr %v25, i64 0
+  %v27 = load volatile i64, ptr %v26, align 8
+  %v28 = icmp slt i64 %v27, %arg1
+  br i1 %v28, label %bb5, label %bb4
+bb9:
+  ret i64 0
+}
+
+define hidden void @"(*main.rtTree).applyRec"(ptr captures(none) %arg0, { i64, i64 } %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
+bb0:
+  %v0 = alloca [32 x i8], align 8
+  %v1 = alloca [32 x i8], align 16
+  %v2 = icmp eq ptr %arg0, null
+  br i1 %v2, label %bb2, label %bb1
+bb1:
+  call void @"llvm.memset.p0.i64"(ptr align 1 %v0, i8 0, i64 32, i1 false)
+  %v3 = getelementptr i8, ptr %v1, i64 8
+  store i32 0, ptr %v3, align 4
+  %v4 = getelementptr i8, ptr %v1, i64 12
+  store i32 1, ptr %v4, align 4
+  %v5 = getelementptr i8, ptr %v0, i64 24
+  %v6 = getelementptr i8, ptr %v1, i64 16
+  store ptr %v5, ptr %v6, align 8
+  %v7 = getelementptr i8, ptr %v1, i64 24
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v7, align 8
+  call void @"runtime.gcPushN"(ptr %arg3, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  %v8 = getelementptr inbounds i8, ptr %arg0, i64 0
+  %v9 = load { ptr, i64, i64 }, ptr %v8, align 8
+  %v10 = extractvalue { i64, i64 } %arg1, 0
+  %v11 = extractvalue { i64, i64 } %arg1, 1
+  store ptr @"(*main.rtTree).applyRec$func1", ptr %v0, align 8
+  %v12 = getelementptr i8, ptr %v0, i64 8
+  store { i64, i64 } %arg1, ptr %v12, align 8
+  %v13 = getelementptr i8, ptr %v0, i64 24
+  store ptr %arg2, ptr %v13, align 8
+  notail call void @"(main.rtNodes).visitRange"({ ptr, i64, i64 } %v9, i64 %v10, i64 %v11, ptr captures(none) %v0, ptr swiftself nonnull dereferenceable(64) %arg3)
+  call void @"runtime.gcPop"(ptr %arg3, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg3) nounwind
+  ret void
+bb2:
+  ret void
+}
+
+define hidden i64 @"main.ShowcaseRecursiveClosureApply"(ptr captures(none) %arg0, { i64, i64 } %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = alloca [16 x i8], align 8
+  %v2 = alloca [32 x i8], align 16
+  call void @"llvm.memset.p0.i64"(ptr align 1 %v1, i8 0, i64 16, i1 false)
+  %v3 = getelementptr i8, ptr %v2, i64 8
+  store i32 0, ptr %v3, align 4
+  %v4 = getelementptr i8, ptr %v2, i64 12
+  store i32 1, ptr %v4, align 4
+  %v5 = getelementptr i8, ptr %v1, i64 8
+  %v6 = getelementptr i8, ptr %v2, i64 16
+  store ptr %v5, ptr %v6, align 8
+  %v7 = getelementptr i8, ptr %v2, i64 24
+  store ptr @"rtti.llgo.gc.<hash>", ptr %v7, align 8
+  call void @"runtime.gcPushN"(ptr %arg2, ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
+  store i64 0, ptr %v0, align 8
+  store ptr @"main.ShowcaseRecursiveClosureApply$func1", ptr %v1, align 8
+  %v8 = getelementptr i8, ptr %v1, i64 8
+  store ptr %v0, ptr %v8, align 8
+  notail call void @"(*main.rtTree).applyRec"(ptr captures(none) %arg0, { i64, i64 } %arg1, ptr %v1, ptr swiftself nonnull dereferenceable(64) %arg2)
+  %v9 = getelementptr i8, ptr %arg2, i64 60
+  %v10 = load i32, ptr %v9, align 4
+  %v11 = icmp ne i32 %v10, 0
+  %v12 = call i1 @"llvm.expect.i1"(i1 %v11, i1 false)
+  br i1 %v12, label %bb2, label %bb1
+bb1:
+  %v13 = load i64, ptr %v0, align 8
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  ret i64 %v13
+bb2:
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  ret i64 0
+}
+
+define hidden void @"main.ShowcaseGuardEscapingClosureApply"(ptr captures(none) readonly %arg0, { i64, i64 } %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = call ptr @"runtime.gcAllocNoScan"(i64 24, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  store ptr @"main.ShowcaseGuardEscapingClosureApply$func1", ptr %v0, align 8
+  %v1 = getelementptr i8, ptr %v0, i64 8
+  store { i64, i64 } %arg1, ptr %v1, align 8
+  call void @"__llgo.inline.gcWriteBarrier"(ptr @"main.escapedClosureSink", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
+  store ptr %v0, ptr @"main.escapedClosureSink", align 8
+  ret void
+}
+
+define hidden i64 @"main.ShowcaseByValZeroInitClosure"(i64 %arg0, i1 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
+bb0:
+  %v0 = alloca [8 x i8], align 8
+  %v1 = alloca [16 x i8], align 8
+  call void @"llvm.memset.p0.i64"(ptr align 8 %v0, i8 0, i64 8, i1 false)
+  store i64 0, ptr %v0, align 8
+  %v2 = add i64 %arg0, 7
+  store i64 %v2, ptr %v0, align 8
+  %v3 = xor i1 %arg1, true
+  br i1 %v3, label %bb2, label %bb1
+bb1:
+  store ptr @"main.ShowcaseByValZeroInitClosure$func1", ptr %v1, align 8
+  %v4 = getelementptr i8, ptr %v1, i64 8
+  store ptr %v0, ptr %v4, align 8
+  %v5 = notail call i64 @"main.invokeNoEscape"(ptr captures(none) %v1, i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg2)
+  ret i64 %v5
+bb2:
+  ret i64 0
+}
+

@@ -23,7 +23,7 @@ func (s *safepointSolver) stepDynCalled(uid int, fs *goir.FuncSummary) bool {
 						if s.addActualArg(uid, k, s.slotBits[si], "iface call", ref.slotKey, "slot:"+ref.slotKey) {
 							changed = true
 						}
-					} else if s.addActualArg(uid, k, spBitAll, "unindexed iface call", ref.slotKey, "") {
+					} else if s.addActualArg(uid, k, s.unknownIfaceTargetBits(uid, ref.slotKey), "unindexed iface call", ref.slotKey, "") {
 						changed = true
 					}
 				}
@@ -33,7 +33,7 @@ func (s *safepointSolver) stepDynCalled(uid int, fs *goir.FuncSummary) bool {
 				if s.addActualArg(uid, k, s.sigBits[gi], "indirect call", sk, "sig:"+sk) {
 					changed = true
 				}
-			} else if s.addActualArg(uid, k, spBitAll, "calls callback parameter", "", "") {
+			} else if s.addActualArg(uid, k, s.unknownDynCallBits(uid), "calls callback parameter", "", "") {
 				changed = true
 			}
 		}
@@ -50,7 +50,7 @@ func (s *safepointSolver) stepDynCalled(uid int, fs *goir.FuncSummary) bool {
 				if s.addActualArg(uid, k, s.sigBits[gi], "indirect call", sk, "sig:"+sk) {
 					changed = true
 				}
-			} else if s.addActualArg(uid, k, spBitAll, "calls factory closure", "", "") {
+			} else if s.addActualArg(uid, k, s.unknownDynCallBits(uid), "calls factory closure", "", "") {
 				changed = true
 			}
 		}
@@ -60,12 +60,15 @@ func (s *safepointSolver) stepDynCalled(uid int, fs *goir.FuncSummary) bool {
 
 func (s *safepointSolver) recordTotalAdded(uid int, added uint8) {
 	cr := s.cr
-	pm := cr.paramMask[uid]
 	oid := cr.factoryOwner[uid]
-	for i := range 4 {
+	for i := range spNumBits {
 		bit := uint8(1) << i
-		if added&bit == 0 || s.baseBits[uid]&bit != 0 {
+		if bit == spBitNilFault || added&bit == 0 || s.baseBits[uid]&bit != 0 {
 			continue
+		}
+		pm := cr.paramMask[uid]
+		if bit == spBitBareRecover {
+			pm &^= s.bareMeta.deferOnlyParamMask[uid]
 		}
 		if hit := pm & s.actualArgBits[uid][i]; hit != 0 {
 			for k := uint8(0); k < 64; k++ {
@@ -89,7 +92,7 @@ func (s *safepointSolver) recordTotalAdded(uid int, added uint8) {
 	}
 }
 
-func (s *safepointSolver) applyCalleeParamArgs(uid, cid int, calleeLabel string, args goir.ParamCallEdge) (bool, uint8) {
+func (s *safepointSolver) applyCalleeParamArgs(uid, cid int, calleeLabel string, args goir.ParamCallEdge, deferOnly bool) (bool, uint8) {
 	cr := s.cr
 	changed := false
 	var effBits uint8
@@ -102,14 +105,14 @@ func (s *safepointSolver) applyCalleeParamArgs(uid, cid int, calleeLabel string,
 			}
 			mask &^= bit
 			if ifaceSlots := cIfaceMap[j]; len(ifaceSlots) > 0 {
-				ch, eb := s.applyCalleeIfaceArg(uid, cid, j, args, ifaceSlots)
+				ch, eb := s.applyCalleeIfaceArg(uid, cid, j, args, ifaceSlots, deferOnly)
 				if ch {
 					changed = true
 				}
 				effBits |= eb
 				continue
 			}
-			ch, eb := s.applyCalleeFuncArg(uid, cid, calleeLabel, j, args)
+			ch, eb := s.applyCalleeFuncArg(uid, cid, calleeLabel, j, args, deferOnly)
 			if ch {
 				changed = true
 			}
@@ -119,7 +122,7 @@ func (s *safepointSolver) applyCalleeParamArgs(uid, cid int, calleeLabel string,
 	return changed, effBits
 }
 
-func (s *safepointSolver) applyCalleeIfaceArg(uid, cid int, j uint8, args goir.ParamCallEdge, ifaceSlots []paramIfaceSlotRef) (bool, uint8) {
+func (s *safepointSolver) applyCalleeIfaceArg(uid, cid int, j uint8, args goir.ParamCallEdge, ifaceSlots []paramIfaceSlotRef, deferOnly bool) (bool, uint8) {
 	cr := s.cr
 	changed := false
 	var effBits uint8
@@ -130,15 +133,16 @@ func (s *safepointSolver) applyCalleeIfaceArg(uid, cid int, j uint8, args goir.P
 			if s.addActualArg(cid, j, sb, "iface call", ref.slotKey, "slot:"+ref.slotKey) {
 				changed = true
 			}
-			if s.addBase(uid, sb, "iface call", ref.slotKey, "slot:"+ref.slotKey) {
+			if s.addCallerBase(uid, deferOnly, sb, "iface call", ref.slotKey, "slot:"+ref.slotKey) {
 				changed = true
 			}
 		} else {
-			effBits |= spBitAll
-			if s.addActualArg(cid, j, spBitAll, "unindexed iface call", ref.slotKey, "") {
+			ub := s.unknownIfaceTargetBits(uid, ref.slotKey)
+			effBits |= ub
+			if s.addActualArg(cid, j, ub, "unindexed iface call", ref.slotKey, "") {
 				changed = true
 			}
-			if s.addBase(uid, spBitAll, "unindexed iface call", ref.slotKey, "") {
+			if s.addCallerBase(uid, deferOnly, ub, "unindexed iface call", ref.slotKey, "") {
 				changed = true
 			}
 		}
@@ -161,7 +165,7 @@ func (s *safepointSolver) applyCalleeIfaceArg(uid, cid int, j uint8, args goir.P
 					if s.addActualArg(cid, j, tb, label, "", traceKey) {
 						changed = true
 					}
-					if s.addBase(uid, tb, label, "", traceKey) {
+					if s.addCallerBase(uid, deferOnly, tb, label, "", traceKey) {
 						changed = true
 					}
 				case ifaceTargetSlot:
@@ -170,15 +174,16 @@ func (s *safepointSolver) applyCalleeIfaceArg(uid, cid int, j uint8, args goir.P
 					if s.addActualArg(cid, j, sb, label, "", traceKey) {
 						changed = true
 					}
-					if s.addBase(uid, sb, label, "", traceKey) {
+					if s.addCallerBase(uid, deferOnly, sb, label, "", traceKey) {
 						changed = true
 					}
 				case ifaceTargetUnknown:
-					effBits |= spBitAll
-					if s.addActualArg(cid, j, spBitAll, label, "", "") {
+					ub := s.unknownIfaceTargetBits(uid, ref.slotKey)
+					effBits |= ub
+					if s.addActualArg(cid, j, ub, label, "", "") {
 						changed = true
 					}
-					if s.addBase(uid, spBitAll, label, "", "") {
+					if s.addCallerBase(uid, deferOnly, ub, label, "", "") {
 						changed = true
 					}
 				}
@@ -198,7 +203,7 @@ func (s *safepointSolver) applyCalleeIfaceArg(uid, cid int, j uint8, args goir.P
 	return changed, effBits
 }
 
-func (s *safepointSolver) applyCalleeFuncArg(uid, cid int, calleeLabel string, j uint8, args goir.ParamCallEdge) (bool, uint8) {
+func (s *safepointSolver) applyCalleeFuncArg(uid, cid int, calleeLabel string, j uint8, args goir.ParamCallEdge, deferOnly bool) (bool, uint8) {
 	cr := s.cr
 	changed := false
 	arg := cr.resolveFuncArg(cid, j, args)
@@ -209,7 +214,7 @@ func (s *safepointSolver) applyCalleeFuncArg(uid, cid int, calleeLabel string, j
 		if s.addActualArg(cid, j, spBitAll, "unknown callback", arg.targetSym, "") {
 			changed = true
 		}
-		if s.addBase(uid, spBitAll, "unknown callback", arg.targetSym, "") {
+		if s.addCallerBase(uid, deferOnly, spBitAll, "unknown callback", arg.targetSym, "") {
 			changed = true
 		}
 		return changed, spBitAll
@@ -218,14 +223,17 @@ func (s *safepointSolver) applyCalleeFuncArg(uid, cid int, calleeLabel string, j
 		if cr.paramMask[tid] != 0 && cr.factoryOwner[tid] < 0 {
 			if sites, complete := cr.paramMeta.paramInvokeComplete(cid, j); complete {
 				effBits := s.baseBits[tid]
+				if s.bareMeta.nilParamPanic[tid] != 0 {
+					effBits |= spBitPanic
+				}
 				if s.addActualArg(cid, j, effBits, "cb", arg.targetSym, "fn:"+arg.targetSym) {
 					changed = true
 				}
-				if s.addBase(uid, effBits, "cb", arg.targetSym, "fn:"+arg.targetSym) {
+				if s.addCallerBase(uid, deferOnly, effBits, "cb", arg.targetSym, "fn:"+arg.targetSym) {
 					changed = true
 				}
 				for _, site := range sites {
-					ch, sb := s.applyCalleeParamArgs(uid, tid, arg.targetSym, site.callArgs)
+					ch, sb := s.applyCalleeParamArgs(uid, tid, arg.targetSym, site.callArgs, deferOnly)
 					if ch {
 						changed = true
 					}
@@ -243,7 +251,10 @@ func (s *safepointSolver) applyCalleeFuncArg(uid, cid int, calleeLabel string, j
 			changed = true
 		}
 		nonFactory := s.baseBits[tid] | s.maskBits(tid, cr.paramMask[tid])
-		if s.addBase(uid, nonFactory, "cb", arg.targetSym, "fn:"+arg.targetSym) {
+		if s.bareMeta.nilParamPanic[tid] != 0 {
+			nonFactory |= spBitPanic
+		}
+		if s.addCallerBase(uid, deferOnly, nonFactory, "cb", arg.targetSym, "fn:"+arg.targetSym) {
 			changed = true
 		}
 		return changed, s.totalBits[tid]
@@ -259,18 +270,19 @@ func (s *safepointSolver) applyCalleeFuncArg(uid, cid int, calleeLabel string, j
 			if s.addActualArg(cid, j, sb, "indirect call", arg.sigKey, "sig:"+arg.sigKey) {
 				changed = true
 			}
-			if s.addBase(uid, sb, "indirect call", arg.sigKey, "sig:"+arg.sigKey) {
+			if s.addCallerBase(uid, deferOnly, sb, "indirect call", arg.sigKey, "sig:"+arg.sigKey) {
 				changed = true
 			}
 			return changed, sb
 		}
-		if s.addActualArg(cid, j, spBitAll, "dynamic callback", calleeLabel, "") {
+		ub := s.unknownDynCallBits(uid)
+		if s.addActualArg(cid, j, ub, "dynamic callback", calleeLabel, "") {
 			changed = true
 		}
-		if s.addBase(uid, spBitAll, "dynamic callback", calleeLabel, "") {
+		if s.addCallerBase(uid, deferOnly, ub, "dynamic callback", calleeLabel, "") {
 			changed = true
 		}
-		return changed, spBitAll
+		return changed, ub
 	}
 	return false, 0
 }
@@ -304,7 +316,7 @@ func (s *safepointSolver) feedFactoryArgs(uid, cid int, fMask uint64, e goir.Par
 				if s.addActualArg(cid, j, s.sigBits[gi], "indirect call", sk, "sig:"+sk) {
 					changed = true
 				}
-			} else if s.addActualArg(cid, j, spBitAll, "dynamic factory callback", cr.reachFuncs[cid].fs.Sym, "") {
+			} else if s.addActualArg(cid, j, s.unknownDynCallBits(uid), "dynamic factory callback", cr.reachFuncs[cid].fs.Sym, "") {
 				changed = true
 			}
 		case funcArgSig:
@@ -312,7 +324,7 @@ func (s *safepointSolver) feedFactoryArgs(uid, cid int, fMask uint64, e goir.Par
 				if s.addActualArg(cid, j, s.sigBits[arg.sigID], "indirect call", arg.sigKey, "sig:"+arg.sigKey) {
 					changed = true
 				}
-			} else if s.addActualArg(cid, j, spBitAll, "dynamic factory callback", cr.reachFuncs[cid].fs.Sym, "") {
+			} else if s.addActualArg(cid, j, s.unknownDynCallBits(uid), "dynamic factory callback", cr.reachFuncs[cid].fs.Sym, "") {
 				changed = true
 			}
 		}
@@ -334,7 +346,11 @@ func (s *safepointSolver) stepFactoryCallSite(uid int, fc goir.FactoryCallSite) 
 		}
 		return changed
 	}
-	if s.addBase(uid, s.baseBits[res.c1ID], "factory closure", res.c1Sym, "fn:"+res.c1Sym) {
+	c1Base := s.baseBits[res.c1ID]
+	if s.bareMeta.nilParamPanic[res.c1ID] != 0 {
+		c1Base |= spBitPanic
+	}
+	if s.addBase(uid, c1Base, "factory closure", res.c1Sym, "fn:"+res.c1Sym) {
 		changed = true
 	}
 	if cr.factoryOwner[res.c1ID] == res.fid {
@@ -365,7 +381,7 @@ func (s *safepointSolver) stepFactoryCallSite(uid int, fc goir.FactoryCallSite) 
 					if s.addBase(uid, s.sigBits[arg.sigID], "indirect call", arg.sigKey, "sig:"+arg.sigKey) {
 						changed = true
 					}
-				} else if s.addBase(uid, spBitAll, "dynamic factory callback", fc.FactoryEdge.Callee, "") {
+				} else if s.addBase(uid, s.unknownDynCallBits(uid), "dynamic factory callback", fc.FactoryEdge.Callee, "") {
 					changed = true
 				}
 			}
@@ -376,7 +392,7 @@ func (s *safepointSolver) stepFactoryCallSite(uid int, fc goir.FactoryCallSite) 
 		}
 	}
 	if cr.paramMask[res.c1ID] != 0 {
-		if ch, _ := s.applyCalleeParamArgs(uid, res.c1ID, res.c1Sym, fc.CallArgs); ch {
+		if ch, _ := s.applyCalleeParamArgs(uid, res.c1ID, res.c1Sym, fc.CallArgs, false); ch {
 			changed = true
 		}
 	}

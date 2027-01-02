@@ -11,7 +11,7 @@ import "unsafe"
 
 //go:nosplit
 //go:nowritebarrierrec
-func gcInitSmallSpanLocked(sp *gcSpan, cls int, ns uint8, dirty uint8) {
+func gcInitSmallSpanLocked(sp *gcSpan, cls int, ns uint8, dirty uint8) uint32 {
 	sg := rtAtomicLoad32(&gcSweepGen)
 	elemSize := gcClassSize(cls)
 	usable := sp.spanBytes
@@ -27,14 +27,14 @@ func gcInitSmallSpanLocked(sp *gcSpan, cls int, ns uint8, dirty uint8) {
 	sp.elemSize, sp.reqSize, sp.nelems, sp.nalloc, sp.freeCur = elemSize, elemSize, nelems, 0, 0
 	sp.bumpCur, sp.bumpEnd = sp.base, unsafe.Add(sp.base, uintptr(nelems)*elemSize)
 	sp.bitmapW, sp.kind, sp.class, sp.noscan = bw, gcSpanSmall, uint8(cls), ns
-	sp.inPartial, sp.dead, sp.dirty, sp.idleCycles, sp.scavenged = 0, 0, dirty, 0, 0
+	sp.inPartial, sp.dead, sp.dirty, sp.idleCycles, sp.scavenged, sp.idleSinceNs = 0, 0, dirty, 0, 0, 0
 	rtAtomicStore32(&sp.sweepGen, sg)
 	for w := uint8(0); w < bw; w++ {
 		sp.allocBits[w], sp.markBits[w] = 0, 0
 	}
 	rtAtomicStore32(&sp.active, 1)
-	gcLinkSpan(&gcSmallAll[gcSweepCurIdx(sg)][(cls<<1)|int(ns)], sp)
 	gcLiveSpans++
+	return sg
 }
 
 //go:nosplit
@@ -146,21 +146,6 @@ func gcSweepOneSmallUnlocked(sp *gcSpan) (uint16, bool) {
 	return freed, false
 }
 
-//go:nosplit
-//go:nowritebarrierrec
-func gcPopUnsweptSmallLocked(oldIdx, bin int) *gcSpan {
-	sp := gcSmallAll[oldIdx][bin]
-	if sp == nil {
-		return nil
-	}
-	gcUnlinkSpan(&gcSmallAll[oldIdx][bin], sp)
-	if gcSmallAll[oldIdx][bin] == nil {
-		mask := rtAtomicLoadRelaxed64(&gcUnsweptSmallMask) &^ (uint64(1) << uint(bin))
-		rtAtomicStore64(&gcUnsweptSmallMask, mask)
-	}
-	return sp
-}
-
 // gcMaybeFinishSweepLocked runs once when all unswept spans of the cycle have
 // completed, trimming native idle pools and detaching dead spans for unlocked
 // OS reclamation. Also detaches accumulated dead spans in bounded groups.
@@ -169,25 +154,31 @@ func gcPopUnsweptSmallLocked(oldIdx, bin int) *gcSpan {
 //go:nosplit
 //go:nowritebarrierrec
 func gcMaybeFinishSweepLocked() (deadList, scavList *gcSpan, startedScav bool) {
-	if rtAtomicLoadRelaxed64(&gcUnsweptSmallMask) == 0 &&
-		rtAtomicLoadRelaxed32(&gcUnsweptLargeFlag) == 0 &&
+	if rtAtomicLoad64(&gcUnsweptSmallMask) == 0 &&
+		rtAtomicLoad32(&gcUnsweptLargeFlag) == 0 &&
 		rtAtomicLoadSeq32(&gcSweepInFlight) == 0 {
 		if rtAtomicCas32(&gcSweepIdleTrimNeeded, 1, 0) {
 			if gcIsNativeOS() {
+				curForced := rtAtomicLoad64(&gcNumForcedCycles)
+				forcedCycle := curForced != gcSweepTrimForced
+				gcSweepTrimForced = curForced
 				warmBudget := gcIdleWarmBudget()
 				if rtAtomicLoad64(&gcLiveBytes) == 0 || warmBudget == 0 {
 					gcDrainNativeIdleSpans()
 				} else {
+					pressured := gcMemLimitUnderPressureLocked()
 					agedFloor := gcIdleAgedFloorByte
-					if gcMemLimitUnderPressureLocked() {
+					if pressured {
 						agedFloor = 0
 					} else if agedFloor > warmBudget {
 						agedFloor = warmBudget
 					}
+					now := osNanotime()
+					ageNow := forcedCycle || pressured
 					var scavCount uint32
-					warmBudget, agedFloor, scavList, scavCount = gcTrimIdleLargeLocked(warmBudget, agedFloor, scavList, scavCount)
-					gcIdleSmall64KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall64K, warmBudget, agedFloor, scavList, scavCount)
-					gcIdleSmall16KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall16K, warmBudget, agedFloor, scavList, scavCount)
+					warmBudget, agedFloor, scavList, scavCount = gcTrimIdleLargeLocked(warmBudget, agedFloor, scavList, scavCount, now, ageNow)
+					gcIdleSmall64KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall64K, warmBudget, agedFloor, scavList, scavCount, now, ageNow)
+					gcIdleSmall16KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall16K, warmBudget, agedFloor, scavList, scavCount, now, ageNow)
 				}
 			}
 			deadList = gcDetachDeadSpansLocked()
@@ -219,6 +210,21 @@ func gcMaybeFinishSweepLocked() (deadList, scavList *gcSpan, startedScav bool) {
 
 //go:nosplit
 //go:nowritebarrierrec
+func gcMaybeTryFinishSweepUnlocked() {
+	if rtAtomicLoad64(&gcUnsweptSmallMask) != 0 ||
+		rtAtomicLoad32(&gcUnsweptLargeFlag) != 0 ||
+		rtAtomicLoadSeq32(&gcSweepInFlight) != 0 ||
+		rtAtomicLoadRelaxed32(&gcSweepIdleTrimNeeded) == 0 {
+		return
+	}
+	gcHeapLock.lock()
+	deadList, scavList, startedScav := gcMaybeFinishSweepLocked()
+	gcHeapLock.unlock()
+	gcFlushSweepDetached(deadList, scavList, startedScav)
+}
+
+//go:nosplit
+//go:nowritebarrierrec
 func gcFlushSweepDetached(deadList, scavList *gcSpan, startedScav bool) {
 	if deadList != nil {
 		gcFreeDetachedSpansNoSTW(deadList)
@@ -231,56 +237,47 @@ func gcFlushSweepDetached(deadList, scavList *gcSpan, startedScav bool) {
 	}
 }
 
-// gcSweepOneSmallAny pops one unswept small span from any non-empty bin, sweeps
-// it strictly outside gcHeapLock, and relinks or releases it under gcHeapLock.
+// gcSweepOneSmallAny pops one unswept small span from any non-empty bin using
+// its per-bin gcCentral lock, sweeps it unlocked, and relinks it under the
+// per-bin lock (acquiring gcHeapLock only when returning an empty span or
+// completing the final sweep of the cycle).
 //
 //go:nosplit
 //go:nowritebarrierrec
 func gcSweepOneSmallAny() bool {
-	if rtAtomicLoadRelaxed64(&gcUnsweptSmallMask) == 0 {
-		return false
-	}
-	gcHeapLock.lock()
-	sg := rtAtomicLoadSeq32(&gcSweepGen)
-	mask := rtAtomicLoadRelaxed64(&gcUnsweptSmallMask)
-	if mask == 0 {
-		gcHeapLock.unlock()
-		return false
-	}
-	bin := int(gcTrailingZeros64(mask))
-	oldIdx := gcSweepOldIdx(sg)
-	curIdx := gcSweepCurIdx(sg)
-	sp := gcPopUnsweptSmallLocked(oldIdx, bin)
-	if sp == nil {
-		gcHeapLock.unlock()
-		return false
-	}
-	rtAtomicStore32(&sp.sweepGen, sg-1)
-	rtAtomicXadd32(&gcSweepInFlight, 1)
-	gcHeapLock.unlock()
-
-	_, empty := gcSweepOneSmallUnlocked(sp)
-
-	gcHeapLock.lock()
-	rtAtomicStore32(&sp.sweepGen, sg)
-	if empty {
-		gcReleaseSmallSpan(sp)
-		if gcLiveSpans > 0 {
-			gcLiveSpans--
+	for {
+		mask := rtAtomicLoad64(&gcUnsweptSmallMask)
+		if mask == 0 {
+			return false
 		}
-		gcFreedSpans++
-	} else {
-		gcLinkSpan(&gcSmallAll[curIdx][bin], sp)
-		if sp.nalloc < sp.nelems {
-			gcPushPartialSpan(sp)
+		bin := int(gcTrailingZeros64(mask))
+		sp, sg, curIdx := gcCentralPopUnswept(bin)
+		if sp == nil {
+			continue
 		}
-	}
-	rtAtomicXadd32(&gcSweepInFlight, -1)
-	deadList, scavList, startedScav := gcMaybeFinishSweepLocked()
-	gcHeapLock.unlock()
 
-	gcFlushSweepDetached(deadList, scavList, startedScav)
-	return true
+		_, empty := gcSweepOneSmallUnlocked(sp)
+		if empty {
+			gcHeapLock.lock()
+			rtAtomicStore32(&sp.sweepGen, sg)
+			gcReleaseSmallSpan(sp)
+			if gcLiveSpans > 0 {
+				gcLiveSpans--
+			}
+			gcFreedSpans++
+			rtAtomicXadd32(&gcSweepInFlight, -1)
+			deadList, scavList, startedScav := gcMaybeFinishSweepLocked()
+			gcHeapLock.unlock()
+			gcFlushSweepDetached(deadList, scavList, startedScav)
+			return true
+		}
+
+		gcCentralFinishSweep(bin, curIdx, sg, sp, sp.nalloc < sp.nelems)
+		if rtAtomicXadd32(&gcSweepInFlight, -1) == 0 {
+			gcMaybeTryFinishSweepUnlocked()
+		}
+		return true
+	}
 }
 
 // gcSweepOneLargeAny pops and sweeps one unswept large span, deferring any OS
@@ -331,8 +328,8 @@ func gcSweepOneLargeAny() bool {
 }
 
 // gcAssistSweepForSmallBin sweeps unswept small spans belonging to (cls, ns) on
-// demand during mcache refill, returning a directly reusable empty or partial
-// span (with exclusive caller ownership) when found.
+// demand during mcache refill using only gcCentral[bin].lock (zero gcHeapLock
+// contention), returning a directly reusable empty or partial span when found.
 //
 //go:nosplit
 //go:nowritebarrierrec
@@ -343,27 +340,16 @@ func gcAssistSweepForSmallBin(cls int, ns uint8) *gcSpan {
 		if (rtAtomicLoadRelaxed64(&gcUnsweptSmallMask) & binBit) == 0 {
 			return nil
 		}
-		gcHeapLock.lock()
-		sg := rtAtomicLoadSeq32(&gcSweepGen)
-		oldIdx := gcSweepOldIdx(sg)
-		curIdx := gcSweepCurIdx(sg)
-		sp := gcPopUnsweptSmallLocked(oldIdx, bin)
+		sp, sg, curIdx := gcCentralPopUnswept(bin)
 		if sp == nil {
-			gcHeapLock.unlock()
 			return nil
 		}
-		rtAtomicStore32(&sp.sweepGen, sg-1)
-		rtAtomicXadd32(&gcSweepInFlight, 1)
-		gcHeapLock.unlock()
 
 		_, empty := gcSweepOneSmallUnlocked(sp)
-		if empty && ns == 0 {
-			gcFillHeapBitsAllOnes(sp)
-		}
-
-		gcHeapLock.lock()
-		rtAtomicStore32(&sp.sweepGen, sg)
 		if empty {
+			if ns == 0 {
+				gcFillHeapBitsAllOnes(sp)
+			}
 			elemSize := gcClassSize(cls)
 			usable := sp.spanBytes
 			if ns == 0 {
@@ -372,26 +358,16 @@ func gcAssistSweepForSmallBin(cls int, ns uint8) *gcSpan {
 			nelems := uint16(usable / elemSize)
 			sp.elemSize, sp.reqSize, sp.nelems, sp.nalloc, sp.freeCur = elemSize, elemSize, nelems, 0, 0
 			sp.bumpCur, sp.bumpEnd = sp.base, unsafe.Add(sp.base, uintptr(nelems)*elemSize)
-			sp.inPartial, sp.dead, sp.dirty, sp.idleCycles, sp.scavenged = 0, 0, 1, 0, 0
-			gcLinkSpan(&gcSmallAll[curIdx][bin], sp)
-			rtAtomicXadd32(&gcSweepInFlight, -1)
-			deadList, scavList, startedScav := gcMaybeFinishSweepLocked()
-			gcHeapLock.unlock()
-			gcFlushSweepDetached(deadList, scavList, startedScav)
+			sp.inPartial, sp.dead, sp.dirty, sp.idleCycles, sp.scavenged, sp.idleSinceNs = 0, 0, 1, 0, 0, 0
+		}
+
+		gcCentralFinishSweep(bin, curIdx, sg, sp, false)
+		if rtAtomicXadd32(&gcSweepInFlight, -1) == 0 {
+			gcMaybeTryFinishSweepUnlocked()
+		}
+		if empty || sp.nalloc < sp.nelems {
 			return sp
 		}
-		gcLinkSpan(&gcSmallAll[curIdx][bin], sp)
-		if sp.nalloc < sp.nelems {
-			rtAtomicXadd32(&gcSweepInFlight, -1)
-			deadList, scavList, startedScav := gcMaybeFinishSweepLocked()
-			gcHeapLock.unlock()
-			gcFlushSweepDetached(deadList, scavList, startedScav)
-			return sp
-		}
-		rtAtomicXadd32(&gcSweepInFlight, -1)
-		deadList, scavList, startedScav := gcMaybeFinishSweepLocked()
-		gcHeapLock.unlock()
-		gcFlushSweepDetached(deadList, scavList, startedScav)
 	}
 	return nil
 }

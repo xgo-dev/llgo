@@ -102,210 +102,184 @@ bb0:
   %v12 = load volatile i64, ptr %v1, align 8
   %v13 = or i64 %v12, 1
   store volatile i64 %v13, ptr %v1, align 8
-  %v14 = getelementptr i8, ptr %v4, i64 16
-  store ptr %arg0, ptr %v14, align 8
-  %v15 = extractvalue { ptr, i64, i64 } %arg1, 0
-  %v16 = getelementptr i8, ptr %v4, i64 24
-  store ptr %v15, ptr %v16, align 8
-  %v17 = extractvalue { ptr, ptr } %arg3, 1
-  %v18 = getelementptr i8, ptr %v4, i64 32
-  store ptr %v17, ptr %v18, align 8
-  %v19 = notail call ptr @"main.touchNode"(ptr captures(none) readonly %arg0)
-  %v20 = getelementptr i8, ptr %arg4, i64 60
-  %v21 = load i32, ptr %v20, align 4
-  %v22 = icmp ne i32 %v21, 0
-  %v23 = call i1 @"llvm.expect.i1"(i1 %v22, i1 false)
-  br i1 %v23, label %bb31, label %bb7
+  %v14 = call ptr @"main.touchNode"(ptr captures(none) readonly %arg0) nounwind
+  %v15 = icmp eq ptr %arg0, null
+  %v16 = extractvalue { ptr, i64, i64 } %arg1, 0
+  %v17 = call i1 @"llvm.expect.i1"(i1 %v15, i1 false)
+  br i1 %v17, label %bb7, label %bb8
 bb1:
-  %v24 = load volatile i64, ptr %v0, align 8
-  %v25 = load i64, ptr %v19, align 8
-  %v26 = add i64 %v24, %v25
-  store volatile i64 %v26, ptr %v0, align 8
+  %v18 = load volatile i64, ptr %v0, align 8
+  %v19 = load i64, ptr %v14, align 8
+  %v20 = add i64 %v18, %v19
+  store volatile i64 %v20, ptr %v0, align 8
   br label %bb2
 bb2:
-  %v27 = icmp ne ptr %v28, null
-  br i1 %v27, label %bb3, label %bb4
+  %v21 = icmp ne ptr %v22, null
+  br i1 %v21, label %bb3, label %bb4
 bb3:
-  %v29 = load volatile i64, ptr %v0, align 8
-  %v30 = load i64, ptr %v28, align 8
-  %v31 = add i64 %v29, %v30
-  store volatile i64 %v31, ptr %v0, align 8
+  %v23 = load volatile i64, ptr %v0, align 8
+  %v24 = load i64, ptr %v22, align 8
+  %v25 = add i64 %v23, %v24
+  store volatile i64 %v25, ptr %v0, align 8
   br label %bb4
 bb4:
-  %v32 = icmp ne ptr %v33, null
-  br i1 %v32, label %bb5, label %bb6
+  %v26 = icmp ne ptr %v27, null
+  br i1 %v26, label %bb5, label %bb6
 bb5:
-  %v34 = load volatile i64, ptr %v0, align 8
-  %v35 = load i64, ptr %v33, align 8
-  %v36 = add i64 %v34, %v35
-  store volatile i64 %v36, ptr %v0, align 8
+  %v28 = load volatile i64, ptr %v0, align 8
+  %v29 = load i64, ptr %v27, align 8
+  %v30 = add i64 %v28, %v29
+  store volatile i64 %v30, ptr %v0, align 8
   br label %bb6
 bb6:
-  %v37 = load volatile i64, ptr %v0, align 8
-  %v38 = add i64 %v37, %v39
-  store volatile i64 %v38, ptr %v0, align 8
-  %v40 = load volatile i64, ptr %v0, align 8
-  store volatile i64 %v40, ptr %v0, align 8
-  %v41 = load volatile i64, ptr %v1, align 8
-  %v42 = and i64 %v41, 1
-  %v43 = icmp ne i64 %v42, 0
-  br i1 %v43, label %bb23, label %bb24
+  %v31 = load volatile i64, ptr %v0, align 8
+  %v32 = add i64 %v31, %v33
+  store volatile i64 %v32, ptr %v0, align 8
+  %v34 = load volatile i64, ptr %v0, align 8
+  store volatile i64 %v34, ptr %v0, align 8
+  %v35 = load volatile i64, ptr %v1, align 8
+  %v36 = and i64 %v35, 1
+  %v37 = icmp ne i64 %v36, 0
+  br i1 %v37, label %bb21, label %bb22
 bb7:
-  %v44 = icmp eq ptr %arg0, null
-  %v45 = call i1 @"llvm.expect.i1"(i1 %v44, i1 false)
-  br i1 %v45, label %bb10, label %bb11
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg4) cold
+  br label %bb29
 bb8:
-  %v46 = phi ptr [ %v47, %bb32 ], [ %v48, %bb33 ]
-  store ptr %v4, ptr %arg4, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v46, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br label %bb9
+  %v38 = getelementptr inbounds i8, ptr %arg0, i64 0
+  %v39 = load ptr, ptr %v38, align 8
+  %v22 = call ptr @"main.touchNode"(ptr captures(none) readonly %v39) nounwind
+  %v40 = extractvalue { ptr, i64, i64 } %arg1, 1
+  %v41 = icmp uge i64 %arg2, %v40
+  %v42 = call i1 @"llvm.expect.i1"(i1 %v41, i1 false)
+  br i1 %v42, label %bb12, label %bb13
 bb9:
-  %v49 = phi ptr [ %v46, %bb8 ], [ %v50, %bb25 ]
-  %v51 = load volatile i64, ptr %v1, align 8
-  %v52 = and i64 %v51, 1
-  %v53 = icmp ne i64 %v52, 0
-  br i1 %v53, label %bb26, label %bb27
+  unreachable
 bb10:
-  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg4) cold
-  br label %bb31
+  %v43 = phi ptr [ %v44, %bb30 ], [ %v45, %bb31 ]
+  store ptr %v4, ptr %arg4, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v43, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br label %bb11
 bb11:
-  %v54 = getelementptr inbounds i8, ptr %arg0, i64 0
-  %v55 = load ptr, ptr %v54, align 8
-  %v56 = getelementptr i8, ptr %v4, i64 16
-  store ptr %v19, ptr %v56, align 8
-  %v28 = notail call ptr @"main.touchNode"(ptr captures(none) readonly %v55)
-  %v57 = getelementptr i8, ptr %arg4, i64 60
-  %v58 = load i32, ptr %v57, align 4
-  %v59 = icmp ne i32 %v58, 0
-  %v60 = call i1 @"llvm.expect.i1"(i1 %v59, i1 false)
-  br i1 %v60, label %bb31, label %bb13
+  %v46 = phi ptr [ %v43, %bb10 ], [ %v47, %bb23 ]
+  %v48 = load volatile i64, ptr %v1, align 8
+  %v49 = and i64 %v48, 1
+  %v50 = icmp ne i64 %v49, 0
+  br i1 %v50, label %bb24, label %bb25
 bb12:
-  unreachable
+  notail call void @"runtime.checkBounds"(i64 %arg2, i64 %v40, ptr swiftself nonnull dereferenceable(64) %arg4) cold
+  br label %bb29
 bb13:
-  %v61 = extractvalue { ptr, i64, i64 } %arg1, 1
-  %v62 = icmp uge i64 %arg2, %v61
-  %v63 = call i1 @"llvm.expect.i1"(i1 %v62, i1 false)
-  br i1 %v63, label %bb14, label %bb15
+  %v51 = getelementptr inbounds i64, ptr %v16, i64 %arg2
+  %v27 = load ptr, ptr %v51, align 8
+  %v52 = extractvalue { ptr, ptr } %arg3, 0
+  %v53 = icmp ne ptr %v52, null
+  br i1 %v53, label %bb15, label %bb16
 bb14:
-  %v64 = getelementptr i8, ptr %v4, i64 16
-  store ptr null, ptr %v64, align 8
-  %v65 = getelementptr i8, ptr %v4, i64 24
-  store ptr null, ptr %v65, align 8
-  %v66 = getelementptr i8, ptr %v4, i64 32
-  store ptr null, ptr %v66, align 8
-  notail call void @"runtime.checkBounds"(i64 %arg2, i64 %v61, ptr swiftself nonnull dereferenceable(64) %arg4) cold
-  br label %bb31
+  unreachable
 bb15:
-  %v67 = extractvalue { ptr, i64, i64 } %arg1, 0
-  %v68 = getelementptr inbounds i64, ptr %v67, i64 %arg2
-  %v33 = load ptr, ptr %v68, align 8
-  %v69 = extractvalue { ptr, ptr } %arg3, 0
-  %v70 = icmp ne ptr %v69, null
-  br i1 %v70, label %bb17, label %bb18
+  %v54 = getelementptr i8, ptr %v52, i64 8
+  %v55 = load ptr, ptr %v54, align 8
+  br label %bb16
 bb16:
-  unreachable
+  %v56 = phi ptr [ null, %bb13 ], [ %v55, %bb15 ]
+  %v57 = icmp eq ptr %v56, null
+  %v58 = call i1 @"llvm.expect.i1"(i1 %v57, i1 false)
+  br i1 %v58, label %bb17, label %bb18
 bb17:
-  %v71 = getelementptr i8, ptr %v69, i64 8
-  %v72 = load ptr, ptr %v71, align 8
-  br label %bb18
-bb18:
-  %v73 = phi ptr [ null, %bb15 ], [ %v72, %bb17 ]
-  %v74 = icmp eq ptr %v73, null
-  %v75 = call i1 @"llvm.expect.i1"(i1 %v74, i1 false)
-  br i1 %v75, label %bb19, label %bb20
-bb19:
   notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg4) cold
-  br label %bb31
-bb20:
-  %v76 = extractvalue { ptr, ptr } %arg3, 1
-  %v77 = getelementptr i8, ptr %v4, i64 24
-  store ptr %v28, ptr %v77, align 8
-  %v78 = getelementptr i8, ptr %v4, i64 32
-  store ptr %v33, ptr %v78, align 8
-  %v39 = notail call i64 @"(*main.kindImpl).Kind"(ptr captures(none) readonly %v76, ptr swiftself nonnull dereferenceable(64) %arg4)
-  %v79 = getelementptr i8, ptr %arg4, i64 60
-  %v80 = load i32, ptr %v79, align 4
-  %v81 = icmp ne i32 %v80, 0
-  %v82 = call i1 @"llvm.expect.i1"(i1 %v81, i1 false)
-  br i1 %v82, label %bb31, label %bb22
-bb21:
+  br label %bb29
+bb18:
+  %v59 = extractvalue { ptr, ptr } %arg3, 1
+  %v60 = getelementptr i8, ptr %v4, i64 16
+  store ptr %v14, ptr %v60, align 8
+  %v61 = getelementptr i8, ptr %v4, i64 24
+  store ptr %v22, ptr %v61, align 8
+  %v62 = getelementptr i8, ptr %v4, i64 32
+  store ptr %v27, ptr %v62, align 8
+  %v33 = notail call i64 @"(*main.kindImpl).Kind"(ptr captures(none) readonly %v59, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v63 = getelementptr i8, ptr %arg4, i64 60
+  %v64 = load i32, ptr %v63, align 4
+  %v65 = icmp ne i32 %v64, 0
+  %v66 = call i1 @"llvm.expect.i1"(i1 %v65, i1 false)
+  br i1 %v66, label %bb29, label %bb20
+bb19:
   unreachable
+bb20:
+  %v67 = icmp ne ptr %v14, null
+  br i1 %v67, label %bb1, label %bb2
+bb21:
+  %v68 = and i64 %v35, -2
+  store volatile i64 %v68, ptr %v1, align 8
+  %v69 = load volatile ptr, ptr %v3, align 8
+  %v70 = getelementptr i8, ptr %v4, i64 16
+  store ptr null, ptr %v70, align 8
+  %v71 = getelementptr i8, ptr %v4, i64 24
+  store ptr null, ptr %v71, align 8
+  %v72 = getelementptr i8, ptr %v4, i64 32
+  store ptr null, ptr %v72, align 8
+  notail call void @"main.ColdTrapDeferReadLoopShape$func1"(ptr captures(none) %v69, ptr swiftself nonnull dereferenceable(64) %arg4) noinline
+  %v73 = getelementptr i8, ptr %arg4, i64 60
+  %v74 = load i32, ptr %v73, align 4
+  %v75 = icmp ne i32 %v74, 0
+  %v76 = call i1 @"llvm.expect.i1"(i1 %v75, i1 false)
+  br i1 %v76, label %bb23, label %bb22
 bb22:
-  %v83 = icmp ne ptr %v19, null
-  br i1 %v83, label %bb1, label %bb2
+  %v77 = load volatile i64, ptr %v0, align 8
+  call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  ret i64 %v77
 bb23:
-  %v84 = and i64 %v41, -2
-  store volatile i64 %v84, ptr %v1, align 8
-  %v85 = load volatile ptr, ptr %v3, align 8
-  %v86 = getelementptr i8, ptr %v4, i64 16
-  store ptr null, ptr %v86, align 8
-  %v87 = getelementptr i8, ptr %v4, i64 24
-  store ptr null, ptr %v87, align 8
-  %v88 = getelementptr i8, ptr %v4, i64 32
-  store ptr null, ptr %v88, align 8
-  notail call void @"main.ColdTrapDeferReadLoopShape$func1"(ptr captures(none) %v85, ptr swiftself nonnull dereferenceable(64) %arg4) noinline
-  %v89 = getelementptr i8, ptr %arg4, i64 60
-  %v90 = load i32, ptr %v89, align 4
-  %v91 = icmp ne i32 %v90, 0
-  %v92 = call i1 @"llvm.expect.i1"(i1 %v91, i1 false)
-  br i1 %v92, label %bb25, label %bb24
+  %v47 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  store ptr %v4, ptr %arg4, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v47, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br label %bb11
 bb24:
-  %v93 = load volatile i64, ptr %v0, align 8
-  call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  ret i64 %v93
+  %v78 = and i64 %v48, -2
+  store volatile i64 %v78, ptr %v1, align 8
+  %v79 = load volatile ptr, ptr %v3, align 8
+  %v80 = getelementptr i8, ptr %v4, i64 16
+  store ptr null, ptr %v80, align 8
+  %v81 = getelementptr i8, ptr %v4, i64 24
+  store ptr null, ptr %v81, align 8
+  %v82 = getelementptr i8, ptr %v4, i64 32
+  store ptr null, ptr %v82, align 8
+  %v83 = getelementptr i8, ptr %v4, i64 40
+  store ptr %v3, ptr %v83, align 8
+  notail call void @"main.ColdTrapDeferReadLoopShape$func1"(ptr captures(none) %v79, ptr swiftself nonnull dereferenceable(64) %arg4) noinline
+  %v84 = getelementptr i8, ptr %arg4, i64 60
+  %v85 = load i32, ptr %v84, align 4
+  %v86 = icmp ne i32 %v85, 0
+  %v87 = call i1 @"llvm.expect.i1"(i1 %v86, i1 false)
+  br i1 %v87, label %bb26, label %bb25
 bb25:
-  %v50 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  store ptr %v4, ptr %arg4, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v50, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br label %bb9
+  %v88 = phi ptr [ %v46, %bb11 ], [ %v46, %bb24 ], [ %v89, %bb26 ]
+  %v90 = call i1 @__llgo_eh_end_catch(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br i1 %v90, label %bb27, label %bb28
 bb26:
-  %v94 = and i64 %v51, -2
-  store volatile i64 %v94, ptr %v1, align 8
-  %v95 = load volatile ptr, ptr %v3, align 8
-  %v96 = getelementptr i8, ptr %v4, i64 16
-  store ptr null, ptr %v96, align 8
-  %v97 = getelementptr i8, ptr %v4, i64 24
-  store ptr null, ptr %v97, align 8
-  %v98 = getelementptr i8, ptr %v4, i64 32
-  store ptr null, ptr %v98, align 8
-  %v99 = getelementptr i8, ptr %v4, i64 40
-  store ptr %v3, ptr %v99, align 8
-  notail call void @"main.ColdTrapDeferReadLoopShape$func1"(ptr captures(none) %v95, ptr swiftself nonnull dereferenceable(64) %arg4) noinline
-  %v100 = getelementptr i8, ptr %arg4, i64 60
-  %v101 = load i32, ptr %v100, align 4
-  %v102 = icmp ne i32 %v101, 0
-  %v103 = call i1 @"llvm.expect.i1"(i1 %v102, i1 false)
-  br i1 %v103, label %bb28, label %bb27
-bb27:
-  %v104 = phi ptr [ %v49, %bb9 ], [ %v49, %bb26 ], [ %v105, %bb28 ]
-  %v106 = call i1 @__llgo_eh_end_catch(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br i1 %v106, label %bb29, label %bb30
-bb28:
-  %v105 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  %v89 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
   store ptr %v4, ptr %arg4, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v105, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br label %bb27
-bb29:
-  %v107 = load volatile i64, ptr %v0, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v89, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br label %bb25
+bb27:
+  %v91 = load volatile i64, ptr %v0, align 8
   call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  ret i64 %v107
-bb30:
+  ret i64 %v91
+bb28:
   call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v104, ptr swiftself nonnull dereferenceable(64) %arg4)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v88, ptr swiftself nonnull dereferenceable(64) %arg4)
   ret i64 0
-bb31:
+bb29:
   invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg4) cold noinline
-          to label %bb33 unwind label %bb32
-bb32:
-  %v108 = landingpad { ptr, i32 }
+          to label %bb31 unwind label %bb30
+bb30:
+  %v92 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v109 = extractvalue { ptr, i32 } %v108, 0
-  %v47 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v109, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br label %bb8
-bb33:
-  %v48 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br label %bb8
+  %v93 = extractvalue { ptr, i32 } %v92, 0
+  %v44 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v93, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br label %bb10
+bb31:
+  %v45 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br label %bb10
 }
 
 define internal i32 @"main.SingleBodyDStackCompact$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {
@@ -529,210 +503,184 @@ bb0:
   %v12 = load volatile i64, ptr %v1, align 8
   %v13 = or i64 %v12, 1
   store volatile i64 %v13, ptr %v1, align 8
-  %v14 = getelementptr i8, ptr %v4, i64 16
-  store ptr %arg0, ptr %v14, align 8
-  %v15 = extractvalue { ptr, i64, i64 } %arg1, 0
-  %v16 = getelementptr i8, ptr %v4, i64 24
-  store ptr %v15, ptr %v16, align 8
-  %v17 = extractvalue { ptr, ptr } %arg3, 1
-  %v18 = getelementptr i8, ptr %v4, i64 32
-  store ptr %v17, ptr %v18, align 8
-  %v19 = notail call ptr @"main.touchNode"(ptr captures(none) readonly %arg0)
-  %v20 = getelementptr i8, ptr %arg4, i64 60
-  %v21 = load i32, ptr %v20, align 4
-  %v22 = icmp ne i32 %v21, 0
-  %v23 = call i1 @"llvm.expect.i1"(i1 %v22, i1 false)
-  br i1 %v23, label %bb31, label %bb7
+  %v14 = call ptr @"main.touchNode"(ptr captures(none) readonly %arg0) nounwind
+  %v15 = icmp eq ptr %arg0, null
+  %v16 = extractvalue { ptr, i64, i64 } %arg1, 0
+  %v17 = call i1 @"llvm.expect.i1"(i1 %v15, i1 false)
+  br i1 %v17, label %bb7, label %bb8
 bb1:
-  %v24 = load volatile i64, ptr %v0, align 8
-  %v25 = load i64, ptr %v19, align 8
-  %v26 = add i64 %v24, %v25
-  store volatile i64 %v26, ptr %v0, align 8
+  %v18 = load volatile i64, ptr %v0, align 8
+  %v19 = load i64, ptr %v14, align 8
+  %v20 = add i64 %v18, %v19
+  store volatile i64 %v20, ptr %v0, align 8
   br label %bb2
 bb2:
-  %v27 = icmp ne ptr %v28, null
-  br i1 %v27, label %bb3, label %bb4
+  %v21 = icmp ne ptr %v22, null
+  br i1 %v21, label %bb3, label %bb4
 bb3:
-  %v29 = load volatile i64, ptr %v0, align 8
-  %v30 = load i64, ptr %v28, align 8
-  %v31 = add i64 %v29, %v30
-  store volatile i64 %v31, ptr %v0, align 8
+  %v23 = load volatile i64, ptr %v0, align 8
+  %v24 = load i64, ptr %v22, align 8
+  %v25 = add i64 %v23, %v24
+  store volatile i64 %v25, ptr %v0, align 8
   br label %bb4
 bb4:
-  %v32 = icmp ne ptr %v33, null
-  br i1 %v32, label %bb5, label %bb6
+  %v26 = icmp ne ptr %v27, null
+  br i1 %v26, label %bb5, label %bb6
 bb5:
-  %v34 = load volatile i64, ptr %v0, align 8
-  %v35 = load i64, ptr %v33, align 8
-  %v36 = add i64 %v34, %v35
-  store volatile i64 %v36, ptr %v0, align 8
+  %v28 = load volatile i64, ptr %v0, align 8
+  %v29 = load i64, ptr %v27, align 8
+  %v30 = add i64 %v28, %v29
+  store volatile i64 %v30, ptr %v0, align 8
   br label %bb6
 bb6:
-  %v37 = load volatile i64, ptr %v0, align 8
-  %v38 = add i64 %v37, %v39
-  store volatile i64 %v38, ptr %v0, align 8
-  %v40 = load volatile i64, ptr %v0, align 8
-  store volatile i64 %v40, ptr %v0, align 8
-  %v41 = load volatile i64, ptr %v1, align 8
-  %v42 = and i64 %v41, 1
-  %v43 = icmp ne i64 %v42, 0
-  br i1 %v43, label %bb23, label %bb24
+  %v31 = load volatile i64, ptr %v0, align 8
+  %v32 = add i64 %v31, %v33
+  store volatile i64 %v32, ptr %v0, align 8
+  %v34 = load volatile i64, ptr %v0, align 8
+  store volatile i64 %v34, ptr %v0, align 8
+  %v35 = load volatile i64, ptr %v1, align 8
+  %v36 = and i64 %v35, 1
+  %v37 = icmp ne i64 %v36, 0
+  br i1 %v37, label %bb21, label %bb22
 bb7:
-  %v44 = icmp eq ptr %arg0, null
-  %v45 = call i1 @"llvm.expect.i1"(i1 %v44, i1 false)
-  br i1 %v45, label %bb10, label %bb11
+  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg4) cold
+  br label %bb29
 bb8:
-  %v46 = phi ptr [ %v47, %bb32 ], [ %v48, %bb33 ]
-  store ptr %v4, ptr %arg4, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v46, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br label %bb9
+  %v38 = getelementptr inbounds i8, ptr %arg0, i64 0
+  %v39 = load ptr, ptr %v38, align 8
+  %v22 = call ptr @"main.touchNode"(ptr captures(none) readonly %v39) nounwind
+  %v40 = extractvalue { ptr, i64, i64 } %arg1, 1
+  %v41 = icmp uge i64 %arg2, %v40
+  %v42 = call i1 @"llvm.expect.i1"(i1 %v41, i1 false)
+  br i1 %v42, label %bb12, label %bb13
 bb9:
-  %v49 = phi ptr [ %v46, %bb8 ], [ %v50, %bb25 ]
-  %v51 = load volatile i64, ptr %v1, align 8
-  %v52 = and i64 %v51, 1
-  %v53 = icmp ne i64 %v52, 0
-  br i1 %v53, label %bb26, label %bb27
+  unreachable
 bb10:
-  notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg4) cold
-  br label %bb31
+  %v43 = phi ptr [ %v44, %bb30 ], [ %v45, %bb31 ]
+  store ptr %v4, ptr %arg4, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v43, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br label %bb11
 bb11:
-  %v54 = getelementptr inbounds i8, ptr %arg0, i64 0
-  %v55 = load ptr, ptr %v54, align 8
-  %v56 = getelementptr i8, ptr %v4, i64 16
-  store ptr %v19, ptr %v56, align 8
-  %v28 = notail call ptr @"main.touchNode"(ptr captures(none) readonly %v55)
-  %v57 = getelementptr i8, ptr %arg4, i64 60
-  %v58 = load i32, ptr %v57, align 4
-  %v59 = icmp ne i32 %v58, 0
-  %v60 = call i1 @"llvm.expect.i1"(i1 %v59, i1 false)
-  br i1 %v60, label %bb31, label %bb13
+  %v46 = phi ptr [ %v43, %bb10 ], [ %v47, %bb23 ]
+  %v48 = load volatile i64, ptr %v1, align 8
+  %v49 = and i64 %v48, 1
+  %v50 = icmp ne i64 %v49, 0
+  br i1 %v50, label %bb24, label %bb25
 bb12:
-  unreachable
+  notail call void @"runtime.checkBounds"(i64 %arg2, i64 %v40, ptr swiftself nonnull dereferenceable(64) %arg4) cold
+  br label %bb29
 bb13:
-  %v61 = extractvalue { ptr, i64, i64 } %arg1, 1
-  %v62 = icmp uge i64 %arg2, %v61
-  %v63 = call i1 @"llvm.expect.i1"(i1 %v62, i1 false)
-  br i1 %v63, label %bb14, label %bb15
+  %v51 = getelementptr inbounds i64, ptr %v16, i64 %arg2
+  %v27 = load ptr, ptr %v51, align 8
+  %v52 = extractvalue { ptr, ptr } %arg3, 0
+  %v53 = icmp ne ptr %v52, null
+  br i1 %v53, label %bb15, label %bb16
 bb14:
-  %v64 = getelementptr i8, ptr %v4, i64 16
-  store ptr null, ptr %v64, align 8
-  %v65 = getelementptr i8, ptr %v4, i64 24
-  store ptr null, ptr %v65, align 8
-  %v66 = getelementptr i8, ptr %v4, i64 32
-  store ptr null, ptr %v66, align 8
-  notail call void @"runtime.checkBounds"(i64 %arg2, i64 %v61, ptr swiftself nonnull dereferenceable(64) %arg4) cold
-  br label %bb31
+  unreachable
 bb15:
-  %v67 = extractvalue { ptr, i64, i64 } %arg1, 0
-  %v68 = getelementptr inbounds i64, ptr %v67, i64 %arg2
-  %v33 = load ptr, ptr %v68, align 8
-  %v69 = extractvalue { ptr, ptr } %arg3, 0
-  %v70 = icmp ne ptr %v69, null
-  br i1 %v70, label %bb17, label %bb18
+  %v54 = getelementptr i8, ptr %v52, i64 8
+  %v55 = load ptr, ptr %v54, align 8
+  br label %bb16
 bb16:
-  unreachable
+  %v56 = phi ptr [ null, %bb13 ], [ %v55, %bb15 ]
+  %v57 = icmp eq ptr %v56, null
+  %v58 = call i1 @"llvm.expect.i1"(i1 %v57, i1 false)
+  br i1 %v58, label %bb17, label %bb18
 bb17:
-  %v71 = getelementptr i8, ptr %v69, i64 8
-  %v72 = load ptr, ptr %v71, align 8
-  br label %bb18
-bb18:
-  %v73 = phi ptr [ null, %bb15 ], [ %v72, %bb17 ]
-  %v74 = icmp eq ptr %v73, null
-  %v75 = call i1 @"llvm.expect.i1"(i1 %v74, i1 false)
-  br i1 %v75, label %bb19, label %bb20
-bb19:
   notail call void @"runtime.panicNil"(ptr swiftself nonnull dereferenceable(64) %arg4) cold
-  br label %bb31
-bb20:
-  %v76 = extractvalue { ptr, ptr } %arg3, 1
-  %v77 = getelementptr i8, ptr %v4, i64 24
-  store ptr %v28, ptr %v77, align 8
-  %v78 = getelementptr i8, ptr %v4, i64 32
-  store ptr %v33, ptr %v78, align 8
-  %v39 = notail call i64 @"(*main.kindImpl).Kind"(ptr captures(none) readonly %v76, ptr swiftself nonnull dereferenceable(64) %arg4)
-  %v79 = getelementptr i8, ptr %arg4, i64 60
-  %v80 = load i32, ptr %v79, align 4
-  %v81 = icmp ne i32 %v80, 0
-  %v82 = call i1 @"llvm.expect.i1"(i1 %v81, i1 false)
-  br i1 %v82, label %bb31, label %bb22
-bb21:
+  br label %bb29
+bb18:
+  %v59 = extractvalue { ptr, ptr } %arg3, 1
+  %v60 = getelementptr i8, ptr %v4, i64 16
+  store ptr %v14, ptr %v60, align 8
+  %v61 = getelementptr i8, ptr %v4, i64 24
+  store ptr %v22, ptr %v61, align 8
+  %v62 = getelementptr i8, ptr %v4, i64 32
+  store ptr %v27, ptr %v62, align 8
+  %v33 = notail call i64 @"(*main.kindImpl).Kind"(ptr captures(none) readonly %v59, ptr swiftself nonnull dereferenceable(64) %arg4)
+  %v63 = getelementptr i8, ptr %arg4, i64 60
+  %v64 = load i32, ptr %v63, align 4
+  %v65 = icmp ne i32 %v64, 0
+  %v66 = call i1 @"llvm.expect.i1"(i1 %v65, i1 false)
+  br i1 %v66, label %bb29, label %bb20
+bb19:
   unreachable
+bb20:
+  %v67 = icmp ne ptr %v14, null
+  br i1 %v67, label %bb1, label %bb2
+bb21:
+  %v68 = and i64 %v35, -2
+  store volatile i64 %v68, ptr %v1, align 8
+  %v69 = load volatile ptr, ptr %v3, align 8
+  %v70 = getelementptr i8, ptr %v4, i64 16
+  store ptr null, ptr %v70, align 8
+  %v71 = getelementptr i8, ptr %v4, i64 24
+  store ptr null, ptr %v71, align 8
+  %v72 = getelementptr i8, ptr %v4, i64 32
+  store ptr null, ptr %v72, align 8
+  notail call void @"main.ColdTrapDeferReadLoopShape$func1"(ptr captures(none) %v69, ptr swiftself nonnull dereferenceable(64) %arg4) noinline
+  %v73 = getelementptr i8, ptr %arg4, i64 60
+  %v74 = load i32, ptr %v73, align 4
+  %v75 = icmp ne i32 %v74, 0
+  %v76 = call i1 @"llvm.expect.i1"(i1 %v75, i1 false)
+  br i1 %v76, label %bb23, label %bb22
 bb22:
-  %v83 = icmp ne ptr %v19, null
-  br i1 %v83, label %bb1, label %bb2
+  %v77 = load volatile i64, ptr %v0, align 8
+  call void @"runtime.gcPop"(ptr %arg4, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  ret i64 %v77
 bb23:
-  %v84 = and i64 %v41, -2
-  store volatile i64 %v84, ptr %v1, align 8
-  %v85 = load volatile ptr, ptr %v3, align 8
-  %v86 = getelementptr i8, ptr %v4, i64 16
-  store ptr null, ptr %v86, align 8
-  %v87 = getelementptr i8, ptr %v4, i64 24
-  store ptr null, ptr %v87, align 8
-  %v88 = getelementptr i8, ptr %v4, i64 32
-  store ptr null, ptr %v88, align 8
-  notail call void @"main.ColdTrapDeferReadLoopShape$func1"(ptr captures(none) %v85, ptr swiftself nonnull dereferenceable(64) %arg4) noinline
-  %v89 = getelementptr i8, ptr %arg4, i64 60
-  %v90 = load i32, ptr %v89, align 4
-  %v91 = icmp ne i32 %v90, 0
-  %v92 = call i1 @"llvm.expect.i1"(i1 %v91, i1 false)
-  br i1 %v92, label %bb25, label %bb24
+  %v47 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  store ptr %v4, ptr %arg4, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v47, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br label %bb11
 bb24:
-  %v93 = load volatile i64, ptr %v0, align 8
-  call void @"runtime.gcPop"(ptr %arg4, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  ret i64 %v93
+  %v78 = and i64 %v48, -2
+  store volatile i64 %v78, ptr %v1, align 8
+  %v79 = load volatile ptr, ptr %v3, align 8
+  %v80 = getelementptr i8, ptr %v4, i64 16
+  store ptr null, ptr %v80, align 8
+  %v81 = getelementptr i8, ptr %v4, i64 24
+  store ptr null, ptr %v81, align 8
+  %v82 = getelementptr i8, ptr %v4, i64 32
+  store ptr null, ptr %v82, align 8
+  %v83 = getelementptr i8, ptr %v4, i64 40
+  store ptr %v3, ptr %v83, align 8
+  notail call void @"main.ColdTrapDeferReadLoopShape$func1"(ptr captures(none) %v79, ptr swiftself nonnull dereferenceable(64) %arg4) noinline
+  %v84 = getelementptr i8, ptr %arg4, i64 60
+  %v85 = load i32, ptr %v84, align 4
+  %v86 = icmp ne i32 %v85, 0
+  %v87 = call i1 @"llvm.expect.i1"(i1 %v86, i1 false)
+  br i1 %v87, label %bb26, label %bb25
 bb25:
-  %v50 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  store ptr %v4, ptr %arg4, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v50, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br label %bb9
+  %v88 = phi ptr [ %v46, %bb11 ], [ %v46, %bb24 ], [ %v89, %bb26 ]
+  %v90 = call i1 @__llgo_eh_end_catch(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br i1 %v90, label %bb27, label %bb28
 bb26:
-  %v94 = and i64 %v51, -2
-  store volatile i64 %v94, ptr %v1, align 8
-  %v95 = load volatile ptr, ptr %v3, align 8
-  %v96 = getelementptr i8, ptr %v4, i64 16
-  store ptr null, ptr %v96, align 8
-  %v97 = getelementptr i8, ptr %v4, i64 24
-  store ptr null, ptr %v97, align 8
-  %v98 = getelementptr i8, ptr %v4, i64 32
-  store ptr null, ptr %v98, align 8
-  %v99 = getelementptr i8, ptr %v4, i64 40
-  store ptr %v3, ptr %v99, align 8
-  notail call void @"main.ColdTrapDeferReadLoopShape$func1"(ptr captures(none) %v95, ptr swiftself nonnull dereferenceable(64) %arg4) noinline
-  %v100 = getelementptr i8, ptr %arg4, i64 60
-  %v101 = load i32, ptr %v100, align 4
-  %v102 = icmp ne i32 %v101, 0
-  %v103 = call i1 @"llvm.expect.i1"(i1 %v102, i1 false)
-  br i1 %v103, label %bb28, label %bb27
-bb27:
-  %v104 = phi ptr [ %v49, %bb9 ], [ %v49, %bb26 ], [ %v105, %bb28 ]
-  %v106 = call i1 @__llgo_eh_end_catch(ptr %v2, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br i1 %v106, label %bb29, label %bb30
-bb28:
-  %v105 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  %v89 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
   store ptr %v4, ptr %arg4, align 8
-  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v105, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br label %bb27
-bb29:
-  %v107 = load volatile i64, ptr %v0, align 8
+  call void @__llgo_eh_enter_lpad(ptr %v2, ptr %v89, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br label %bb25
+bb27:
+  %v91 = load volatile i64, ptr %v0, align 8
   call void @"runtime.gcPop"(ptr %arg4, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  ret i64 %v107
-bb30:
+  ret i64 %v91
+bb28:
   call void @"runtime.gcPop"(ptr %arg4, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v104, ptr swiftself nonnull dereferenceable(64) %arg4)
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v88, ptr swiftself nonnull dereferenceable(64) %arg4)
   ret i64 0
-bb31:
+bb29:
   invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg4) cold noinline
-          to label %bb33 unwind label %bb32
-bb32:
-  %v108 = landingpad { ptr, i32 }
+          to label %bb31 unwind label %bb30
+bb30:
+  %v92 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v109 = extractvalue { ptr, i32 } %v108, 0
-  %v47 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v109, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br label %bb8
-bb33:
-  %v48 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  br label %bb8
+  %v93 = extractvalue { ptr, i32 } %v92, 0
+  %v44 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v93, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br label %bb10
+bb31:
+  %v45 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  br label %bb10
 }
 
 define internal i32 @"main.SingleBodyDStackCompact$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {

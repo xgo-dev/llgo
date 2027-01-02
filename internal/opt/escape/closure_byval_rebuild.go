@@ -79,6 +79,10 @@ func rebuildCallerByVal(pkg *goir.Package, fn goir.Func, plans []byValCellPlan) 
 		dropVal[p.ptrID] = true
 		bypassMem[p.memID] = true
 		bypassInMem[p.memID] = fn.Value(p.allocID).MemoryArg()
+		for _, z := range p.zeros {
+			bypassMem[z] = true
+			bypassInMem[z] = fn.Value(z).MemoryArg()
+		}
 		if p.zeroInit {
 			zeroPlanAt[p.allocID] = p
 		} else {

@@ -214,7 +214,7 @@ func convT(rtti, src unsafe.Pointer) unsafe.Pointer {
 	}
 	if noscan && sz > 0 && src != nil {
 		p := gcAllocNoScanUninit(sz)
-		memmove(p, src, sz)
+		convTCopy(p, src, sz)
 		return p
 	}
 	var p unsafe.Pointer
@@ -224,9 +224,33 @@ func convT(rtti, src unsafe.Pointer) unsafe.Pointer {
 		p = gcAllocObject(sz, noscan)
 	}
 	if sz > 0 && src != nil {
-		memmove(p, src, sz)
+		convTCopy(p, src, sz)
 	}
 	return p
+}
+
+// convTCopy copies sz bytes from src into freshly allocated interface payload p,
+// inlining common 8/16/24/32-byte word-aligned copies without a C memmove call.
+//
+//go:nosplit
+func convTCopy(p, src unsafe.Pointer, sz uintptr) {
+	if (uintptr(src)|uintptr(p))&7 == 0 {
+		switch sz {
+		case 8:
+			*(*uint64)(p) = *(*uint64)(src)
+			return
+		case 16:
+			*(*[2]uint64)(p) = *(*[2]uint64)(src)
+			return
+		case 24:
+			*(*[3]uint64)(p) = *(*[3]uint64)(src)
+			return
+		case 32:
+			*(*[4]uint64)(p) = *(*[4]uint64)(src)
+			return
+		}
+	}
+	memmove(p, src, sz)
 }
 
 func Version() string { return defaultGoVersion }
