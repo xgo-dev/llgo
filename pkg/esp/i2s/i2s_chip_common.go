@@ -78,12 +78,7 @@ func bmChipSetClock(reg i2sReg, port int8, tx, slave bool, bits int32, rateHz in
 	// mclk_sel (rx_clkm_conf b29): 0 TX clock, 1 RX clock; a master binds
 	// the mclk output to its own module clock (i2s_ll.h:155-166).
 	if !slave {
-		rxclk := bmChipReg(port, i2sRegRxClkm)
-		if tx {
-			reg.clear(rxclk, i2sClkMclkSel)
-		} else {
-			reg.set(rxclk, i2sClkMclkSel)
-		}
+		bmChipBindMclk(reg, port, tx)
 	}
 	// Small division first (2), zero the fraction, then target.
 	v := reg.read(clkm)
@@ -106,6 +101,18 @@ func bmChipSetClock(reg i2sReg, port int8, tx, slave bool, bits int32, rateHz in
 	cv |= ((bckd - 1) << 7) & i2sConf1BckDivMsk
 	reg.write(conf1, cv)
 	return 0
+}
+
+// bmChipBindMclk binds the MCLK output to the TX (tx=true) or RX
+// (tx=false) module clock. Full-duplex slaves leave MCLK on the running
+// master's clock.
+func bmChipBindMclk(reg i2sReg, port int8, tx bool) {
+	rxclk := bmChipReg(port, i2sRegRxClkm)
+	if tx {
+		reg.clear(rxclk, i2sClkMclkSel)
+	} else {
+		reg.set(rxclk, i2sClkMclkSel)
+	}
 }
 
 // bmChipRouteOut connects one pad to one output signal.

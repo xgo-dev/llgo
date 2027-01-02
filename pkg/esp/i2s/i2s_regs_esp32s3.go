@@ -134,8 +134,10 @@ const (
 	// BCK/WS internally via tx_conf.sig_loopback (i2s_std.c:162-165).
 	bmChipFullDuplexShare = true
 
-	// bmChipDuplexSlave: on the S3 the second master channel of a
-	// full-duplex pair becomes the hardware slave (i2s_common.c:197-204).
+	// bmChipDuplexSlave: when two master channels share one port on the
+	// S3, the second channel enabled while the peer is running becomes the
+	// hardware slave (i2s_common.c:197-204). A half-duplex pair keeps the
+	// active direction as master because its peer is not running.
 	bmChipDuplexSlave = true
 
 	// bmPortCount: the chip has two I2S controllers.

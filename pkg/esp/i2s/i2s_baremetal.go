@@ -87,14 +87,20 @@ const (
 // defines it (i2s_common.c): registered -> (init_std) ready -> (enable)
 // running.
 type bmSlot struct {
-	used    bool
-	port    int8
-	tx      bool
-	slave   bool
-	state   int8 // 0 registered, 1 ready, 2 running
-	gd      int  // AHB-GDMA channel pair
-	fill    int  // ring cursor: next descriptor to fill (TX) / drain (RX)
-	readOff int  // RX: drain offset inside the current descriptor
+	used      bool
+	port      int8
+	tx        bool
+	roleSlave bool // role requested at channel creation (RoleSlave)
+	slave     bool // effective hardware role for the current configuration
+	state     int8 // 0 registered, 1 ready, 2 running
+	gd        int  // AHB-GDMA channel pair
+	fill      int  // ring cursor: next descriptor to fill (TX) / drain (RX)
+	readOff   int  // RX: drain offset inside the current descriptor
+	// Configuration kept so enable() can re-evaluate the duplex role when
+	// a half-duplex pair hands the port between directions.
+	bits   int32
+	stereo bool
+	rate   int32
 	// Pins recorded by initStd so enable() can re-route the clock and data
 	// pads to this direction's matrix signals when a half-duplex pair
 	// hands the port over (the OUT_SEL of a pad holds only one signal).
@@ -143,7 +149,8 @@ func newChannel(handle *uintptr, tx int32, slave int32) int32 {
 		s.used = true
 		s.port = int8(i / 2)
 		s.tx = tx != 0
-		s.slave = slave != 0
+		s.roleSlave = slave != 0
+		s.slave = s.roleSlave
 		s.state = 0
 		s.gd = ch
 		s.fill = 0
@@ -152,6 +159,18 @@ func newChannel(handle *uintptr, tx int32, slave int32) int32 {
 		return 0
 	}
 	return erNotFound
+}
+
+// bmSetSigLoop controls tx_conf.sig_loopback, which shares BCLK/WS between
+// the TX and RX modules of one port. It is enabled only while a duplex pair
+// is active; a half-duplex direction running alone uses its own clock.
+func bmSetSigLoop(port int8, on bool) {
+	addr := bmChipReg(port, i2sRegTxConf)
+	if on {
+		mmio.Set32(addr, i2sConfSigLoop)
+	} else {
+		mmio.Clear32(addr, i2sConfSigLoop)
+	}
 }
 
 // bmRoutePins wires the requested pads. Master drives BCLK/WS as outputs;
@@ -232,22 +251,22 @@ func initStd(chan_ uintptr, mclk int32, bclk int32, ws int32, dout int32,
 	}
 	st := stereo != 0
 	// Full-duplex on one port: TX and RX share the BCLK/WS signals
-	// (tx_conf.sig_loopback, i2s_ll_share_bck_ws). Whichever direction is
-	// configured second sees the other slot already taken.
+	// (tx_conf.sig_loopback, i2s_ll_share_bck_ws). Only a channel whose
+	// peer is already running joins as the hardware slave; a merely
+	// configured peer may never be enabled (a half-duplex pair enables one
+	// direction at a time), and demoting the active direction in that case
+	// would leave it without a clock. enable() re-evaluates the same rule
+	// so the second direction of a full-duplex pair can join later.
 	other := s.port * 2
 	if s.tx {
 		other = s.port*2 + 1
 	}
-	// When both directions ask for the master role, the channel
-	// initialized second runs as the hardware slave on the first one's
-	// clock (i2s_common.c i2s_channel_try_to_constitute_duplex) while its
-	// clock divider is still programmed like a master's. "Second" means
-	// the other slot is already configured (state ready or running).
-	otherReady := bmSlots[other].state != 0
-	slave := s.slave
-	if bmChipDuplexSlave && !slave && otherReady && !bmSlots[other].slave {
-		slave = true
-	}
+	otherRunning := bmSlots[other].state == 2
+	slave := bmEffectiveSlave(s.roleSlave, otherRunning, bmSlots[other].slave, bmChipDuplexSlave)
+	s.slave = slave
+	s.bits = bits
+	s.stereo = st
+	s.rate = sampleRateHz
 	// Slot shape + clocks + pads. The bus clock must be running before the
 	// slot registers are written: a write issued while it is gated is
 	// dropped (the readback keeps the reset defaults).
@@ -256,9 +275,7 @@ func initStd(chan_ uintptr, mclk int32, bclk int32, ws int32, dout int32,
 	if e := bmChipSetClock(hwReg, s.port, s.tx, slave, bits, sampleRateHz); e != 0 {
 		return e
 	}
-	if otherReady && (s.slave || bmSlots[other].slave || slave || bmChipFullDuplexShare) {
-		mmio.Set32(bmChipReg(s.port, i2sRegTxConf), i2sConfSigLoop)
-	}
+	bmSetSigLoop(s.port, bmLoopbackRequired(slave, otherRunning, bmSlots[other].slave, bmChipFullDuplexShare))
 	s.mclk, s.bclk, s.ws, s.dout, s.din = mclk, bclk, ws, dout, din
 	bmRoutePins(s, mclk, bclk, ws, dout, din)
 	// DMA: static ring, peripheral trigger select, GDMA destination, RX
@@ -337,6 +354,29 @@ func enable(chan_ uintptr) int32 {
 		return erInvalidState
 	}
 	si := int(chan_ - 1)
+	other := s.port * 2
+	if s.tx {
+		other = s.port*2 + 1
+	}
+	otherRunning := bmSlots[other].state == 2
+	eff := bmEffectiveSlave(s.roleSlave, otherRunning, bmSlots[other].slave, bmChipDuplexSlave)
+	if eff != s.slave {
+		// The peer became active (or stopped) since initStd; reprogram the
+		// slot/clock role before starting this direction. The clock divider
+		// is recomputed either way, while a slave leaves MCLK on the
+		// running master's module clock.
+		s.slave = eff
+		bmChipSetSlotShape(hwReg, s.port, s.tx, s.slave, s.stereo, s.bits)
+		if e := bmChipSetClock(hwReg, s.port, s.tx, s.slave, s.bits, s.rate); e != 0 {
+			return e
+		}
+	}
+	if !s.slave {
+		bmChipBindMclk(hwReg, s.port, s.tx)
+	} else if otherRunning && !bmSlots[other].slave {
+		bmChipBindMclk(hwReg, s.port, bmSlots[other].tx)
+	}
+	bmSetSigLoop(s.port, bmLoopbackRequired(s.slave, otherRunning, bmSlots[other].slave, bmChipFullDuplexShare))
 	conf := bmConf(s.port, s.tx)
 	// Reset the channel FSM/FIFO (i2s_ll_tx_reset / _reset_fifo pulses).
 	mmio.Set32(conf, i2sConfReset|i2sConfFifoRst)
@@ -379,6 +419,13 @@ func disable(chan_ uintptr) int32 {
 	} else {
 		gdma.StopRX(s.gd)
 		gdma.ResetRX(s.gd)
+	}
+	other := s.port * 2
+	if s.tx {
+		other = s.port*2 + 1
+	}
+	if bmSlots[other].state != 2 {
+		bmSetSigLoop(s.port, false)
 	}
 	s.state = 1
 	return 0

@@ -84,7 +84,10 @@ func NewChannel(tx bool) (*Channel, error) {
 // and rides somebody else's clock - the shape playback needs when the wake
 // engine already owns the codec's single I2S port as master: a second
 // controller in slave mode reads the same pins and shares the 16 kHz frame
-// clock without a second master fighting for them.
+// clock without a second master fighting for them. On C3/S3, a second
+// RoleMaster channel on the same port is demoted to hardware slave only
+// when the peer is already running; a half-duplex pair that enables one
+// direction at a time keeps the active direction as master.
 type Role int32
 
 const (

@@ -263,13 +263,7 @@ func bmChipSetClock(reg i2sReg, port int8, tx, slave bool, bits int32, rateHz in
 	}
 	x, y, z, yn1 := packMclkDiv(d)
 	if !slave {
-		rc := reg.read(bmClk(port, i2sClkRxCtlOff))
-		if tx {
-			rc |= i2sClkMstSel
-		} else {
-			rc &^= i2sClkMstSel
-		}
-		reg.write(bmClk(port, i2sClkRxCtlOff), rc)
+		bmChipBindMclk(reg, port, tx)
 	}
 	r := reg.read(modCtl)
 	r &^= i2sClkDivNMsk
@@ -294,6 +288,18 @@ func bmChipSetClock(reg i2sReg, port int8, tx, slave bool, bits int32, rateHz in
 	cv |= ((div - 1) << 21) & i2sConfBckDivMsk
 	reg.write(conf, cv)
 	return 0
+}
+
+// bmChipBindMclk binds MCLK to the TX (tx=true) or RX module clock. A
+// full-duplex slave leaves MCLK on the running master's clock.
+func bmChipBindMclk(reg i2sReg, port int8, tx bool) {
+	rc := reg.read(bmClk(port, i2sClkRxCtlOff))
+	if tx {
+		rc |= i2sClkMstSel
+	} else {
+		rc &^= i2sClkMstSel
+	}
+	reg.write(bmClk(port, i2sClkRxCtlOff), rc)
 }
 
 // bmChipRouteOut connects one pad to one output signal: pad function GPIO,
