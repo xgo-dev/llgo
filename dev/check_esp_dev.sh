@@ -28,7 +28,7 @@
 # across the ESP32-C3/S3/S31 targets, plus net/tls/sntp/ws, perf, opus,
 # wakenet, audio, voice-loop/voice-net, stdlib net/http (`esp-http-dev`),
 # BLE, Wi-Fi+BLE, sleep, SoftAP/APSTA and ESP-NOW probes (the matrix
-# currently has 54 build combinations), the
+# currently has 69 build combinations), the
 # ESP32-S3 emulator Wi-Fi loop (scan/assoc/DHCP/TCP/UDP/TLS/WS against local
 # host services), and the emulator checks: a hello smoke (esp32c3-emu by
 # default) and an optional ESP32-S31 main-return regression with an IDF boot
@@ -539,6 +539,38 @@ if [[ "$quick" != 1 ]]; then
 			tail -n 20 "$log" | sed 's/^/  /'
 			fail=1
 		fi
+		for spec in \
+			"esp-wifi-ble-s31 esp32s31-f-flash-radio" \
+			"esp-a2dp-sink-s31 esp32s31-f-flash-radio" \
+			"esp-wifi-ble-c3 esp32c3-flash-basic" \
+			"esp-wifi-dev esp32c3-flash-basic" \
+			"esp-wifi-s31 esp32s31-f-flash" \
+			"esp-net-s31 esp32s31-f-flash" \
+			"esp-wifi-ip-c3 esp32c3-flash-basic" \
+			"esp-wifi-assoc-c3 esp32c3-flash-basic" \
+			"esp-callback-c3 esp32c3-emu" \
+			"esp-runtime-c3 esp32c3-flash-basic" \
+			"esp-vtask-c3 esp32c3-flash-basic" \
+			"esp-vtask-isr-c3 esp32c3-flash-basic" \
+			"esp-rand-c3 esp32c3-flash-basic" \
+			"esp-rand-fail-c3 esp32c3-flash-basic" \
+			"esp-entropy-c3 esp32c3-flash-basic"
+		do
+			demo=${spec%% *}
+			target=${spec##* }
+			log="$tmp/build-$demo-$target.log"
+			tag_args=()
+			if [[ -f "$root/_demo/$demo/creds_local.go" ]]; then
+				tag_args=(-tags creds_local)
+			fi
+			if (cd "$root/_demo/$demo" && env LLGO_ROOT="$root" "$llgo_bin" build "${tag_args[@]}" -force-esp-clang -target="$target" -o "$tmp/$demo-$target.elf" .) >"$log" 2>&1; then
+				echo "PASS build $demo ($target)"
+			else
+				echo "FAIL build $demo ($target)"
+				tail -n 20 "$log" | sed 's/^/  /'
+				fail=1
+			fi
+		done
 	fi
 
 	if [[ "$no_emu" != 1 ]]; then
