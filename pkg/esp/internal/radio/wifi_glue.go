@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	wifiGlueABIVersion = 2
+	wifiGlueABIVersion = 3
 
 	// Event kinds matching pkg/esp/wifi.Ev*.
 	evStaStart          = 1
