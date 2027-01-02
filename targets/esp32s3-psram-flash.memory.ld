@@ -151,6 +151,8 @@ SECTIONS
     _irom_start = .;
     KEEP(*(.text._start))
     KEEP(*(SORT_NONE(.init)))
+    KEEP(*(.literal.__wrap_exit))
+    KEEP(*(.text.__wrap_exit))
     *(.literal .literal.* .literal1 .literal1.* .text .stub .text.* .gnu.linkonce.t.*
       .wifi0iram .wifi0iram.* .wifirxiram .wifirxiram.*
       .wifislpiram .wifislpiram.* .wifiorslpiram .wifiorslpiram.*
@@ -158,13 +160,6 @@ SECTIONS
       .coexiram .coexiram.* .coexsleepiram .coexsleepiram.*
       .iram1 .iram1.*)
     *(.gnu.warning)
-    /* crt1-boards.S is pulled late from libcrt0; keep the wrapped exit stub
-       beside it at the end of .text so a large image cannot exceed the
-       Xtensa call8 range. lib.c puts the function in .wrap_exit (not
-       .text.*) so the wildcard above cannot pull it back to its input-file
-       position; its literal section must sit next to it for l32r. */
-    KEEP(*(.wrap_exit.literal))
-    KEEP(*(.wrap_exit))
     KEEP(*(SORT_NONE(.fini)))
     . = ALIGN(4);
     _irom_end = .;
