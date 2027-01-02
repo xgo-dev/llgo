@@ -190,6 +190,7 @@ func main() {
 	{
 		const rounds = 64
 		ch := make(chan int, 1)
+		drained := make(chan struct{})
 		var turn atomic.Int32
 		done := make(chan struct{})
 		go func() {
@@ -205,6 +206,7 @@ func main() {
 					panic("buffered send mismatch")
 				}
 			}
+			close(drained)
 			for i := int32(1); i <= rounds; i++ {
 				for turn.Load() != rounds+i || atomic.LoadUint32(&lockedMs) == 0 {
 				}
@@ -218,6 +220,9 @@ func main() {
 			ch <- int(i)*10 + 1
 			runtime.UnlockOSThread()
 		}
+		// The final send may have filled the buffer before the worker's
+		// second receive. Drain it before reversing the channel direction.
+		<-drained
 		for i := int32(1); i <= rounds; i++ {
 			runtime.LockOSThread()
 			turn.Store(rounds + i)
