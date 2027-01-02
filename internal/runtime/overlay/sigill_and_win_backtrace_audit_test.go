@@ -408,6 +408,26 @@ func TestWindowsOtherFPBacktraceRoutingAndCodegen(t *testing.T) {
 	}
 }
 
+func rewriteWindowsFPWalkerForTest(src string) string {
+	norm := strings.ReplaceAll(src, "\r\n", "\n")
+	norm = strings.ReplaceAll(norm, "\r", "\n")
+	lines := strings.Split(norm, "\n")
+	rewritten := make([]string, 0, len(lines))
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "//go:build ") ||
+			strings.HasPrefix(trimmed, "//go:nowritebarrierrec") ||
+			strings.HasPrefix(trimmed, "//go:nosplit") {
+			continue
+		}
+		if trimmed == "package runtime" {
+			line = "package fpwalktest"
+		}
+		rewritten = append(rewritten, line)
+	}
+	return strings.Join(rewritten, "\n")
+}
+
 // TestWindowsOtherFPWalkerExecution runs the verbatim eh_backtrace_windows_other.go
 // walker implementation against synthetic linked frame-pointer chains to verify
 // exact skip counts, FP/entry capture, bounds/alignment/monotonicity guards,
@@ -433,19 +453,17 @@ func TestWindowsOtherFPWalkerExecution(t *testing.T) {
 		t.Fatal("missing eh_backtrace_windows_other.go in windows/arm64 overlay")
 	}
 	// Strip the llgo/windows build tag and rename package so stock go test compiles
-	// the exact runtime walker verbatim.
-	lines := strings.Split(walkerSrc, "\n")
-	var rewritten []string
-	for _, line := range lines {
-		if strings.HasPrefix(line, "//go:build ") ||
-			strings.HasPrefix(line, "//go:nowritebarrierrec") ||
-			strings.HasPrefix(line, "//go:nosplit") {
-			continue
-		}
-		if line == "package runtime" {
-			line = "package fpwalktest"
-		}
-		rewritten = append(rewritten, line)
+	// the exact runtime walker verbatim (including on Windows CRLF checkouts).
+	rewritten := rewriteWindowsFPWalkerForTest(walkerSrc)
+	crlfSrc := strings.ReplaceAll(strings.ReplaceAll(walkerSrc, "\r\n", "\n"), "\n", "\r\n")
+	if got := rewriteWindowsFPWalkerForTest(crlfSrc); got != rewritten {
+		t.Fatalf("CRLF rewrite mismatch:\n%s", got)
+	}
+	if !strings.Contains(rewritten, "\npackage fpwalktest\n") && !strings.HasPrefix(rewritten, "package fpwalktest\n") {
+		t.Fatalf("rewritten walker missing package fpwalktest:\n%s", rewritten)
+	}
+	if strings.Contains(rewritten, "package runtime") || strings.Contains(rewritten, "\r") {
+		t.Fatalf("rewritten walker retained runtime package or CR:\n%s", rewritten)
 	}
 
 	dir := t.TempDir()
@@ -456,7 +474,7 @@ func TestWindowsOtherFPWalkerExecution(t *testing.T) {
 		}
 	}
 	writeFile("go.mod", "module example.com/fpwalktest\n\ngo 1.24\n")
-	writeFile("walker.go", strings.Join(rewritten, "\n"))
+	writeFile("walker.go", rewritten)
 	writeFile("walker_test.go", `package fpwalktest
 
 import (
