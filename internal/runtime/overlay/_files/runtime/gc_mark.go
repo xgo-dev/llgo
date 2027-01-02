@@ -628,7 +628,7 @@ func gcScanAllRoots() {
 func gcClearAllMarks() {
 	curIdx := gcSweepCurIdx(rtAtomicLoad32(&gcSweepGen))
 	for b := 0; b < gcNumBins; b++ {
-		for sp := gcSmallAll[curIdx][b]; sp != nil; sp = sp.allNext {
+		for sp := gcCentral[b].all[curIdx]; sp != nil; sp = sp.allNext {
 			for w := uint8(0); w < sp.bitmapW; w++ {
 				sp.markBits[w] = 0
 			}
@@ -648,7 +648,7 @@ func gcScanObjectSlot(sp *gcSpan, slot uint32) {
 func gcRescanOverflow() {
 	curIdx := gcSweepCurIdx(rtAtomicLoad32(&gcSweepGen))
 	for b := 0; b < gcNumBins; b++ {
-		for sp := gcSmallAll[curIdx][b]; sp != nil; sp = sp.allNext {
+		for sp := gcCentral[b].all[curIdx]; sp != nil; sp = sp.allNext {
 			if sp.noscan != 0 {
 				continue
 			}

@@ -16,12 +16,13 @@ func VerifySoundness(pkg *goir.Package, facts *ipa.ProgramFacts, specFacts map[s
 	if pkg == nil {
 		return fmt.Errorf("escape verify: nil package")
 	}
+	ov := refinePkgEscape(pkg, facts, specFacts)
 	for fi := range pkg.NumFuncs() {
 		fn := pkg.FuncAt(fi)
 		if !fn.Valid() || !fn.IsDefined() {
 			continue
 		}
-		if err := VerifyFuncSoundness(pkg, fn, facts, specFacts); err != nil {
+		if err := verifyFuncSoundnessWithOverlay(pkg, fn, facts, specFacts, ov); err != nil {
 			return err
 		}
 	}
@@ -34,6 +35,11 @@ func VerifyFuncSoundness(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFact
 	if pkg == nil || !fn.Valid() || !fn.IsDefined() {
 		return nil
 	}
+	ov := refinePkgEscape(pkg, facts, specFacts)
+	return verifyFuncSoundnessWithOverlay(pkg, fn, facts, specFacts, ov)
+}
+
+func verifyFuncSoundnessWithOverlay(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, specFacts map[string]ipa.FuncFacts, ov *pkgEscapeOverlay) error {
 	needAllocCheck := fn.HasFeature(goir.FeatHasAllocSite)
 	roMask := uint64(0)
 	if facts != nil || specFacts != nil {
@@ -57,7 +63,7 @@ func VerifyFuncSoundness(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFact
 	}
 	rootsCache := newStoreRootsCache(fn)
 	if needAllocCheck {
-		if err := verifyFuncAllocEscape(pkg, fn, rpo, rootsCache, facts, specFacts); err != nil {
+		if err := verifyFuncAllocEscape(pkg, fn, rpo, rootsCache, facts, specFacts, ov); err != nil {
 			return err
 		}
 	}
@@ -115,6 +121,7 @@ func verifyFuncAllocEscape(
 	rootsCache *storeRootsCache,
 	facts *ipa.ProgramFacts,
 	specFacts map[string]ipa.FuncFacts,
+	ov *pkgEscapeOverlay,
 ) error {
 	nVals := fn.NumValues()
 	st := &allocVerifyState{
@@ -161,8 +168,8 @@ func verifyFuncAllocEscape(
 		return nil
 	}
 
-	propagateAllocTaint(pkg, fn, rpo, st, facts, specFacts)
-	return checkAllocSinks(pkg, fn, rpo, st, facts, specFacts)
+	propagateAllocTaint(pkg, fn, rpo, st, facts, specFacts, ov)
+	return checkAllocSinks(pkg, fn, rpo, st, facts, specFacts, ov)
 }
 
 func propagateAllocTaint(
@@ -172,6 +179,7 @@ func propagateAllocTaint(
 	st *allocVerifyState,
 	facts *ipa.ProgramFacts,
 	specFacts map[string]ipa.FuncFacts,
+	ov *pkgEscapeOverlay,
 ) {
 	for {
 		changed := false
@@ -398,7 +406,7 @@ func propagateAllocTaint(
 							continue
 						}
 					}
-					es, argOff := verifyCallSummary(pkg, fn, v, facts, specFacts)
+					es, argOff := verifyCallSummary(pkg, fn, v, facts, specFacts, ov)
 					for ai := argOff; ai < v.NumArgs(); ai++ {
 						arg := v.ArgID(ai)
 						if !st.taint[arg] && !st.roBytesTaint[arg] {
@@ -430,6 +438,7 @@ func checkAllocSinks(
 	st *allocVerifyState,
 	facts *ipa.ProgramFacts,
 	specFacts map[string]ipa.FuncFacts,
+	ov *pkgEscapeOverlay,
 ) error {
 	staticDeferNoSusp := facts != nil &&
 		!lookupFuncFacts(pkg, facts, specFacts, fn.Sym()).MaySuspend() &&
@@ -563,7 +572,7 @@ func checkAllocSinks(
 				}
 
 			case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect, goir.OpForeignCall:
-				if err := verifyCallEscapeSink(pkg, fn, v, st, facts, specFacts); err != nil {
+				if err := verifyCallEscapeSink(pkg, fn, v, st, facts, specFacts, ov); err != nil {
 					return err
 				}
 			}

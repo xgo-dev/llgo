@@ -11,4 +11,5 @@ const (
 	gcCoroHashMinCap     = 256   // power of two; open-addressing coro desc hash
 	gcCoroDescsBootCap   = 128   // bootstrap dynamic coro desc entries
 	gcWorkL1Cap          = 256   // 2-level workbuf slab directory L1 cap
+	gcCentralPadBytes    = 96    // pad each gcCentralBin to a 128-byte cache line
 )
