@@ -293,6 +293,7 @@ func (p *funcPlan) enableSaveBufLayout(pkg *goir.Package, fn goir.Func, opts Opt
 	p.valToSlot = valToSlot
 	p.slotCast = slotCast
 	p.useSaveBuf = true
+	p.saveBufDead = buildSaveBufDeadPlan(pkg, fn, p)
 }
 
 // saveBufState manages the O(S+V) entry-block stack mirror buffers for a
@@ -327,6 +328,7 @@ type saveBufState struct {
 	origPhisByBlock  map[ssa.BlockID][]ssa.ValueID // ordered origPhi ValueIDs per origB
 	emittedOrigPhis  map[int]map[ssa.ValueID]ssa.ValueID
 	predOrigPhiArgs  map[int]map[int]map[ssa.ValueID]ssa.ValueID // fromNID -> edgeIdx -> origPhi -> emitted GoIR val
+	edgeMemOverride  map[saveBufEdgeKey]ssa.ValueID
 }
 
 func newSaveBufState(
@@ -417,9 +419,7 @@ func newSaveBufState(
 		return tid, allocRes[0].ID(), bulkOK, span, firstFrm
 	}
 
-	// Suffix synthetic saveBuf mirror structs with "$frame" so reflectdata
-	// skips full reflect RTTI/typelinks (nonPtrBuf emits 0 bytes of RTTI;
-	// ptrBuf uses a content-addressed 48-byte GC-only rtti.llgo.gc.<hash>).
+	// Suffix "$frame" so reflectdata omits full reflect RTTI/typelinks.
 	sb.ptrBufTID, sb.ptrBufPtr, sb.ptrBulkCopy, sb.ptrBulkSpan, sb.ptrFirstFrame = makeStruct(fn.Sym()+"$sbPtr$frame", sb.ptrSlots)
 	sb.nonPtrBufTID, sb.nonPtrBufPtr, sb.nonPtrBulkCopy, sb.nonPtrBulkSpan, sb.nonPtrFirstFrm = makeStruct(fn.Sym()+"$sbVal$frame", sb.nonPtrSlots)
 
@@ -699,6 +699,9 @@ func (e *resumeEmitter) emitSaveBufSegPrologue(
 					curMem = e.saveBuf.emitStoreVal(e.fb, blk, curMem, origPhi, emitted[origPhi])
 				}
 			}
+		}
+		if kills := e.plan.saveBufDead.entryKills(n.origB); len(kills) > 0 {
+			curMem = e.saveBuf.emitZeroSlots(e.fb, blk, curMem, kills)
 		}
 	}
 	return curMem, nil

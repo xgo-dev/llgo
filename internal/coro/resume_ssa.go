@@ -421,6 +421,9 @@ func planResumeSSAImpl(fn goir.Func, plan *funcPlan, g *resumeGraph, singleBody 
 			ob := fn.Block(n.origB)
 			modMem := n.endSiteIdx >= 0 || (useSaveBuf && nid == g.entrySegID)
 			if useSaveBuf && n.segIdx == 0 {
+				if len(plan.saveBufDead.entryKills(n.origB)) > 0 {
+					modMem = true
+				}
 				for pos := range ob.NumValues() {
 					vid := ob.ValueID(pos)
 					if fn.Value(vid).Op() != goir.OpPhi {
@@ -459,6 +462,9 @@ func planResumeSSAImpl(fn goir.Func, plan *funcPlan, g *resumeGraph, singleBody 
 				}
 			}
 			if useSaveBuf && n.endSiteIdx < 0 {
+				if len(plan.saveBufDead.beforeTermKills(n.origB)) > 0 || plan.saveBufDead.hasEdgeKillFrom(n.origB) {
+					modMem = true
+				}
 				for ci := range ob.NumControls() {
 					if plan.isSaveBufVal(ob.Control(ci)) {
 						modMem = true
@@ -638,6 +644,9 @@ func planResumeSSAImpl(fn goir.Func, plan *funcPlan, g *resumeGraph, singleBody 
 		changed = false
 		for _, phi := range allPhis {
 			if phi.replacedBy != 0 {
+				continue
+			}
+			if phi.origVal == ssa.NoValue && useSaveBuf && nodes[phi.nid].segIdx == 0 && plan.saveBufDead.hasIncomingEdgeKillAt(nodes[phi.nid].origB) {
 				continue
 			}
 			var same absVal
