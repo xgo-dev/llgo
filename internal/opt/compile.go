@@ -13,6 +13,7 @@ import (
 	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/opt/countred"
 	"github.com/xgo-dev/llgo/internal/opt/devirtualize"
 	"github.com/xgo-dev/llgo/internal/opt/ehlocal"
 	"github.com/xgo-dev/llgo/internal/opt/escape"
@@ -145,6 +146,17 @@ func DefaultPasses() []Pass {
 					Debug:      opts.DebugOpt,
 					DiagWriter: opts.DiagWriter,
 					SpecFacts:  opts.SpecFacts,
+				})
+			},
+		},
+		{
+			Name: "countred",
+			Fn: func(work *goir.Package, _ *ipa.ProgramFacts, opts Options) error {
+				if opts.FastO0 || opts.OptimizeSize {
+					return nil
+				}
+				return countred.Run(work, countred.Options{
+					Cache: opts.Cache,
 				})
 			},
 		},

@@ -92,6 +92,10 @@ func (e *emitter) emitInst(fs *funcState, v *lir.Value) (bool, error) {
 	case lir.OpFPExt:
 		return false, e.emitCast(fs, v, "fpext")
 	case lir.OpFPTrunc:
+		if xfID, ok := fs.expF32Arg[v.ID]; ok {
+			e.emitExpF32Call(fs, v, xfID)
+			return false, nil
+		}
 		return false, e.emitCast(fs, v, "fptrunc")
 	case lir.OpPtrToInt:
 		return false, e.emitCast(fs, v, "ptrtoint")
@@ -388,7 +392,7 @@ func (e *emitter) emitBinOp(fs *funcState, v *lir.Value, mnem string) error {
 	e.writeValDef(fs, v.ID)
 	e.out.WriteString(" = ")
 	e.out.WriteString(mnem)
-	if v.Flags&FlagContract != 0 && (v.Op == lir.OpFAdd || v.Op == lir.OpFSub || v.Op == lir.OpFMul) {
+	if v.Flags&FlagContract != 0 && !fs.noContractVals[v.ID] && (v.Op == lir.OpFAdd || v.Op == lir.OpFSub || v.Op == lir.OpFMul) {
 		e.out.WriteString(" contract")
 	}
 	e.out.WriteByte(' ')

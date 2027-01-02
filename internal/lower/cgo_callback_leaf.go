@@ -87,6 +87,15 @@ func (pl *pkgLowerer) emitPendingCCallbackTrampolines() error {
 				return err
 			}
 		default:
+			if plan, ok := pl.classifyCCallbackCCall(p.targetSym, p.goSigType, p.cc, cguBySym, tlsGlobals); ok {
+				emitted, err := pl.emitZeroGuardCCallTrampoline(p.wrapSym, plan, p.goSigType, p.cc, cguBySym, tlsGlobals)
+				if err != nil {
+					return err
+				}
+				if emitted {
+					continue
+				}
+			}
 			if err := pl.emitCToGoWrapper(p.wrapSym, p.targetSym, nil, p.goSigType, p.cc, lir.LinkInternal, lir.VisHidden, noRaceAttr, false, true, false); err != nil {
 				return err
 			}

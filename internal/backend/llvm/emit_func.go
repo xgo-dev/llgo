@@ -328,6 +328,7 @@ func (e *emitter) prepareFuncState(fn *lir.Func, cabiPlan *cabi.Plan) (*funcStat
 		// (emit_debug_loc.go) actively read/write fs.valExpr[id].
 		fs.valExpr = make([]string, nVals)
 	}
+	e.prepareFPOpts(fs)
 	if fs.unnamed {
 		e.assignUnnamedSlots(fs)
 	}
@@ -580,6 +581,7 @@ func (e *emitter) emitTerminator(fs *funcState, bid lir.BlockID) error {
 	case lir.BlockPlain:
 		e.out.WriteString("  br label ")
 		e.writeBlockRef(fs, int(fn.BlockSucc(bid, 0)))
+		e.writeLoopMD(fs, bid)
 		e.out.WriteByte('\n')
 		return nil
 
@@ -629,6 +631,7 @@ func (e *emitter) emitTerminator(fs *funcState, bid lir.BlockID) error {
 			e.out.WriteString(", !prof !")
 			e.out.WriteInt(int64(e.internBranchWeightsMD(likely)))
 		}
+		e.writeLoopMD(fs, bid)
 		e.out.WriteByte('\n')
 		return nil
 
