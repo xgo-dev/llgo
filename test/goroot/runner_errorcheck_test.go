@@ -6,7 +6,6 @@ import (
 	"go/token"
 	"os"
 	"path"
-	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -75,7 +74,7 @@ func checkExpectedErrorsForFiles(output string, sources []diagnosticSource) erro
 		if err != nil {
 			return err
 		}
-		sourceLines[normalizeDiagnosticPath(source.short)] = strings.Split(string(data), "\n")
+		sourceLines[normalizeDiagnosticPath(source.short)] = strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	}
 	pathResolver := newDiagnosticPathResolver(sources)
 	lexicalLocations := make(map[string]bool)
@@ -245,7 +244,10 @@ func normalizeGoTypesDiagnosticMessage(message string) string {
 }
 
 func normalizeDiagnosticPath(value string) string {
-	return filepath.ToSlash(filepath.Clean(value))
+	// Normalize both Windows backslash and POSIX forward-slash paths
+	// consistently across host OSes so cross-platform unit tests and
+	// Windows diagnostics match cleanly on Unix hosts as well.
+	return path.Clean(strings.ReplaceAll(value, "\\", "/"))
 }
 
 func diagnosticPathsEqual(left, right string) bool {
@@ -390,7 +392,7 @@ func wantedErrors(fullPath, shortPath string) ([]wantedError, error) {
 	}
 	cache := make(map[string]*regexp.Regexp)
 	var out []wantedError
-	for index, sourceLine := range strings.Split(string(src), "\n") {
+	for index, sourceLine := range strings.Split(strings.ReplaceAll(string(src), "\r\n", "\n"), "\n") {
 		lineNumber := index + 1
 		if strings.Contains(sourceLine, "////") {
 			continue
