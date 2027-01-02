@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/xgo-dev/llgo/internal/execgroup"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
@@ -50,6 +51,8 @@ func (w countedWriter) Write(p []byte) (int, error) {
 type Exec struct {
 	Path string
 	Args []string // Empty selects llgo-compile's -action entry point.
+
+	self os.FileInfo // Set only by NewSelfExec, never received from a worker.
 }
 
 func (*Exec) Close() error { return nil }
@@ -336,6 +339,18 @@ func (e *Exec) exchangeWith(ctx context.Context, kind string, input, output any,
 	if goir.VerifyEnabled() || lir.VerifyEnabled() {
 		cmd.Env = append(cmd.Environ(), "LLGO_VERIFY=1")
 	}
+	cancellableEmit := kind == "emit" && ctx.Done() != nil
+	if emit, ok := input.(*emitInput); ok && cancellableEmit && (emit.Options.EmitObject || emit.Options.EmitBitcode) {
+		// A killed worker can't run deferred cleanups. Give the worker
+		// and clang a private subtree the driver owns until Wait returns.
+		dir, err := os.MkdirTemp(emit.Config.TempDir, "llgo-emit-*")
+		if err != nil {
+			return fmt.Errorf("compiler: create emission directory: %w", err)
+		}
+		defer removeEmitDir(dir)
+		emit.Config.TempDir = dir
+		cmd.Env = append(cmd.Environ(), "TMPDIR="+dir, "TMP="+dir, "TEMP="+dir)
+	}
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = 2 * time.Second
 	in, err := cmd.StdinPipe()
@@ -348,9 +363,20 @@ func (e *Exec) exchangeWith(ctx context.Context, kind string, input, output any,
 		return err
 	}
 	defer out.Close()
+	// Only emission launches external tools. Put the worker and any
+	// clang/cc1/llc descendants in one cancellation scope.
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
+	var release func()
+	if cancellableEmit {
+		release, err = execgroup.StartWorker(cmd)
+	} else {
+		err = cmd.Start()
+	}
+	if err != nil {
 		return fmt.Errorf("compiler: start %s: %w", kind, err)
+	}
+	if release != nil {
+		defer release()
 	}
 	var writer io.Writer = in
 	var reader io.Reader = out

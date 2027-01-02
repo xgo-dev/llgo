@@ -1,13 +1,13 @@
-//go:build llgo && (!freestanding || wasm)
+//go:build llgo
 
 package runtime
 
 import "unsafe"
 
 // Pure-Go cross-package //go:linkname hooks shared identically by hosted
-// (!freestanding) and WebAssembly freestanding (freestanding && wasm) builds.
-// Kept zero-dependency (unsafe only) so freestanding Wasm runtime builds
-// introduce no external package imports.
+// (!freestanding), WebAssembly freestanding (freestanding && wasm), and
+// bare-metal embedded (freestanding && embedded) builds. Kept zero-dependency
+// (unsafe only) so freestanding runtime builds introduce no external imports.
 
 // --- sync & internal/sync ---
 
@@ -16,19 +16,6 @@ func internalSyncFatal(s string) { gopanic(plainError(s)) }
 
 //go:linkname internalSyncThrow internal/sync.throw
 func internalSyncThrow(s string) { gopanic(plainError(s)) }
-
-//go:linkname internalSyncSemacquireMutex internal/sync.runtime_SemacquireMutex
-//go:nosplit
-func internalSyncSemacquireMutex(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
-
-//go:linkname internalSyncSemrelease internal/sync.runtime_Semrelease
-func internalSyncSemrelease(s *uint32, handoff bool, skipframes int) {
-	_ = skipframes
-	rtSemaRelease(s, handoff)
-}
 
 //go:linkname internalSyncNanotime internal/sync.runtime_nanotime
 func internalSyncNanotime() int64 { return osNanotime() }
@@ -39,69 +26,16 @@ func syncFatal(s string) { gopanic(plainError(s)) }
 //go:linkname syncThrow sync.throw
 func syncThrow(s string) { gopanic(plainError(s)) }
 
-//go:linkname syncSemacquire sync.runtime_Semacquire
-//go:nosplit
-func syncSemacquire(s *uint32) { rtSemaAcquire(s, false) }
-
-//go:linkname syncSemacquireMutex sync.runtime_SemacquireMutex
-//go:nosplit
-func syncSemacquireMutex(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
-
-//go:linkname syncSemacquireRWMutex sync.runtime_SemacquireRWMutex
-//go:nosplit
-func syncSemacquireRWMutex(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
-
-//go:linkname syncSemacquireRWMutexR sync.runtime_SemacquireRWMutexR
-//go:nosplit
-func syncSemacquireRWMutexR(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
-
 //go:linkname syncNanotime sync.runtime_nanotime
 func syncNanotime() int64 { return osNanotime() }
 
-//go:linkname syncNotifyListAdd sync.runtime_notifyListAdd
-func syncNotifyListAdd(l unsafe.Pointer) uint32 { return rtNotifyAdd(l) }
-
-//go:linkname syncProcPin sync.runtime_procPin
-//go:nosplit
-func syncProcPin() int { return rtSyncProcPin() }
-
-//go:linkname syncProcUnpin sync.runtime_procUnpin
-//go:nosplit
-func syncProcUnpin() { rtSyncProcUnpin() }
-
-// --- time, internal/poll, os, syscall ---
+// --- time & syscall ---
 
 //go:linkname timeNow time.now
 func timeNow() (sec int64, nsec int32, mono int64) {
 	sec, nsec = osWalltime()
 	return sec, nsec, osNanotime()
 }
-
-//go:linkname pollSemacquire internal/poll.runtime_Semacquire
-//go:nosplit
-func pollSemacquire(sema *uint32) { rtSemaAcquire(sema, false) }
-
-//go:linkname pollSemrelease internal/poll.runtime_Semrelease
-func pollSemrelease(sema *uint32) { rtSemaRelease(sema, false) }
-
-//go:linkname pollWait internal/poll.runtime_pollWait
-//go:nosplit
-func pollWait(ctx uintptr, mode int) int { return rtPollWait(ctx, mode) }
-
-//go:linkname osIgnoreSIGSYS os.ignoreSIGSYS
-func osIgnoreSIGSYS() {}
-
-//go:linkname osRestoreSIGSYS os.restoreSIGSYS
-func osRestoreSIGSYS() {}
 
 //go:linkname syscallNow syscall.now
 func syscallNow() (sec int64, nsec int32) {
@@ -117,6 +51,13 @@ type rtSliceHdr struct {
 	Data unsafe.Pointer
 	Len  int
 	Cap  int
+}
+
+type rtReflectSelectCase struct {
+	dir int
+	typ unsafe.Pointer
+	ch  unsafe.Pointer
+	val unsafe.Pointer
 }
 
 func rtIfaceE2I(t *rtABIType, src any, dst unsafe.Pointer) {
@@ -262,7 +203,7 @@ func reflectChanrecv(ch unsafe.Pointer, nb bool, val unsafe.Pointer) (bool, bool
 func reflectChansend0(ch, val unsafe.Pointer, nb bool) bool { return chansend(ch, val, !nb) }
 
 //go:linkname reflectRselect reflect.rselect
-func reflectRselect(cases []rtSelectCase) (int, bool) {
+func reflectRselect(cases []rtReflectSelectCase) (int, bool) {
 	if len(cases) == 0 {
 		return selectgo(nil, 0)
 	}

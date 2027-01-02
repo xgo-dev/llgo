@@ -12,7 +12,7 @@ import (
 type SymID uint32
 
 // valueData is the compact, pointer-free (Go GC noscan) backing record for one
-// physical SSA instruction in Func.values (48 bytes, 0 pointers).
+// physical SSA instruction in Func.values (56 bytes, 0 pointers).
 type valueData struct {
 	auxInt   int64
 	blockID  ssa.BlockID
@@ -22,29 +22,31 @@ type valueData struct {
 	flags    uint32
 	loc      SrcLoc
 	inlSite  int32
+	scope    int32
 	op       Op
 	argLen   uint16
 }
 
 // blockData is the compact, pointer-free (Go GC noscan) backing record for one
-// basic block in Func.blocks (68 bytes, 0 pointers). All variable-length block
+// basic block in Func.blocks (72 bytes, 0 pointers). All variable-length block
 // lists live in flat pointer-free function-level arenas on Func.
 type blockData struct {
-	valOff  uint32
-	valLen  uint32
-	valCap  uint32
-	predOff uint32
-	predLen uint32
-	predCap uint32
-	succOff uint32
-	succLen uint32
-	ctrlOff uint32
-	ctrlLen uint32
-	caseOff uint32
-	caseLen uint32
-	termLoc SrcLoc
-	termInl int32
-	kind    BlockKind
+	valOff    uint32
+	valLen    uint32
+	valCap    uint32
+	predOff   uint32
+	predLen   uint32
+	predCap   uint32
+	succOff   uint32
+	succLen   uint32
+	ctrlOff   uint32
+	ctrlLen   uint32
+	caseOff   uint32
+	caseLen   uint32
+	termLoc   SrcLoc
+	termInl   int32
+	termScope int32
+	kind      BlockKind
 }
 
 // callSigRef maps one call instruction ValueID to its deduplicated FuncSig
@@ -499,6 +501,7 @@ func (f *Func) ValHasFlag(id ssa.ValueID, flag uint32) bool {
 }
 func (f *Func) ValLoc(id ssa.ValueID) SrcLoc    { return f.values[id].loc }
 func (f *Func) ValInlSite(id ssa.ValueID) int32 { return f.values[id].inlSite }
+func (f *Func) ValScope(id ssa.ValueID) int32   { return f.values[id].scope }
 
 // FillValue populates caller-owned dst from Func.values[id] without heap
 // allocation (for read-only interop with helpers taking *Value).
@@ -514,6 +517,7 @@ func (f *Func) FillValue(id ssa.ValueID, dst *Value) {
 		Flags:   vd.flags,
 		Loc:     vd.loc,
 		InlSite: vd.inlSite,
+		Scope:   vd.scope,
 		fn:      f,
 	}
 }
@@ -553,6 +557,11 @@ func (f *Func) SetValueInlSite(id ssa.ValueID, site int32) {
 	f.values[id].inlSite = site
 }
 
+func (f *Func) SetValueScope(id ssa.ValueID, scope int32) {
+	f.requireMutable()
+	f.values[id].scope = scope
+}
+
 func (f *Func) BlockKind(id ssa.BlockID) BlockKind { return f.blocks[id].kind }
 func (f *Func) BlockNumValues(id ssa.BlockID) int  { return int(f.blocks[id].valLen) }
 func (f *Func) BlockValueID(id ssa.BlockID, i int) ssa.ValueID {
@@ -581,6 +590,7 @@ func (f *Func) BlockSwitchCase(id ssa.BlockID, i int) int64 {
 }
 func (f *Func) BlockTermLoc(id ssa.BlockID) SrcLoc    { return f.blocks[id].termLoc }
 func (f *Func) BlockTermInlSite(id ssa.BlockID) int32 { return f.blocks[id].termInl }
+func (f *Func) BlockTermScope(id ssa.BlockID) int32   { return f.blocks[id].termScope }
 
 // NumCallSigs returns the number of call sites with explicit signatures on f.
 func (f *Func) NumCallSigs() int { return len(f.callSigRefs) }

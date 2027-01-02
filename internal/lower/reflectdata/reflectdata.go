@@ -82,10 +82,11 @@ type Options struct {
 	// DemandDriven restricts RTTI descriptor and itable emission to types
 	// reachable from LiveFuncs, package-owned named types (under OpenWorld),
 	// reflect-visible types, and their transitive descriptor children.
-	DemandDriven  bool
-	LiveFuncs     map[string]bool
-	PrunedGlobals map[string]bool
-	Target        *target.Spec
+	DemandDriven      bool
+	LiveFuncs         map[string]bool
+	PrunedGlobals     map[string]bool
+	DisableMemProfile bool
+	Target            *target.Spec
 	// GoVersion selects Go-version-specific RTTI ABI layouts (Go 1.24-1.26 vs
 	// Go 1.27+ abi.MapType and Go 1.24-1.25 KindDirectIface vs Go 1.26+
 	// TFlagDirectIface). Defaults to the host Go minor version when empty.
@@ -208,6 +209,9 @@ func Lower(pkg *goir.Package, cgu *lir.CGU, opts Options) error {
 		for i := range pkg.NumTypes() {
 			id := goir.TypeID(i)
 			if t := pkg.Type(id); isDataType(t) {
+				if e.isPrunedMemProfileType(t) {
+					continue
+				}
 				if err := e.emitTypeDescriptor(t); err != nil {
 					return err
 				}
@@ -270,6 +274,7 @@ type emitter struct {
 	demandQueue          []goir.Type
 	demandHead           int
 	demandQueued         map[goir.TypeID]bool
+	prunedMProfCache     map[goir.TypeID]bool
 	foreignCalledPkgs    map[string]bool
 	typelinkOwned        map[goir.TypeID]bool
 	explicitRTTIAuxUsed  map[goir.TypeID]bool

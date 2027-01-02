@@ -101,6 +101,7 @@ func isRuntimeSchedSym(name string) bool {
 		strings.HasPrefix(name, "rtFindRunnable") ||
 		strings.HasPrefix(name, "goready") ||
 		strings.HasPrefix(name, "gopark") ||
+		strings.HasPrefix(name, "rtPark") ||
 		strings.HasPrefix(name, "newproc") ||
 		strings.HasPrefix(name, "pRunq") ||
 		strings.HasPrefix(name, "runq") ||

@@ -239,22 +239,35 @@ const (
 	inlineLeafBufSize     = 24
 )
 
+// gCoroState holds the hot stackless coroutine frame-chain cursor on runtime.g.
+// Embedded immediately after gcFrame (+8 on 64-bit, +4 on 32-bit) so rootFrame,
+// activeFrame, and every subsequent g field preserve debugabi layout v4 and
+// cache-line 0 locality bit-for-bit.
+type gCoroState struct {
+	rootFrame   unsafe.Pointer
+	activeFrame unsafe.Pointer
+}
+
 // gInlineLeaf embeds a 16B cframeHeader, 32B leaf frame header, and 24B
-// payload buffer (scalars, pointers, strings, interfaces, slices, time.Time).
+// payload buffer (scalars, pointers, strings, interfaces, slices, time.Time)
+// for zero-alloc stackless blocking leaves. Kept in the cold parking region of
+// g (+152 on 64-bit, +100 on 32-bit) to preserve sizeof(g)=232B, 0B padding,
+// debugabi layout v4 offsets, and cache-line 0-1 locality of hot fields.
 type gInlineLeaf struct {
 	cframeRaw [2]uint64
 	frame     leafChanSendFrame
 	buf       [3]uint64
 }
 
-// g represents a stackless goroutine (232B 64-bit, 0B padding, 256B GC class).
-// Atomic fields sit in isolated uint32 slots; role is immutable; inlineWait
-// overlaps sudog, semaWaiter, and pre-start arg; fn doubles as cachedSelect;
-// timer caches the lazily allocated per-g rtTimer for zero-alloc time.Sleep.
+// g represents a goroutine (232B 64-bit, 164B 32-bit, 0B padding, 256B GC class).
+// Stackless-specific state is isolated into g.coro (frame-chain cursor) and
+// g.inlineLeaf (cold inline leaf frame); atomic fields sit in isolated uint32
+// slots; role is immutable; inlineWait overlaps sudog, semaWaiter, and pre-start
+// arg; fn doubles as cachedSelect; timer caches the lazily allocated per-g
+// rtTimer for zero-alloc time.Sleep.
 type g struct {
 	gcFrame      *shadowFrame
-	rootFrame    unsafe.Pointer
-	activeFrame  unsafe.Pointer
+	coro         gCoroState
 	m            *mState
 	goid         uint64
 	fn           unsafe.Pointer
@@ -277,6 +290,14 @@ type g struct {
 	inlineLeaf   gInlineLeaf
 	timer        *rtTimer
 }
+
+// Compile-time ABI checks: g.gcFrame @0, g.coro.rootFrame @ws, g.coro.activeFrame @2*ws.
+const (
+	_ uintptr = 0 - unsafe.Offsetof(g{}.gcFrame)
+	_ uintptr = unsafe.Sizeof(unsafe.Pointer(nil)) - unsafe.Offsetof(g{}.coro)
+	_ uintptr = 0 - unsafe.Offsetof(gCoroState{}.rootFrame)
+	_ uintptr = unsafe.Sizeof(unsafe.Pointer(nil)) - unsafe.Offsetof(gCoroState{}.activeFrame)
+)
 
 // rtGAlloc appends creator and pull-coro metadata strictly inside the unused
 // tail of g's GC size class (256B on 64-bit; 180B <= 192B on 32-bit),

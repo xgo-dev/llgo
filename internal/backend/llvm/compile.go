@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/execgroup"
 )
 
 const (
@@ -534,12 +535,12 @@ func (b *Backend) CompileIRToAsm(ctx context.Context, irText string, opts backen
 	args = append(args, "-S", "-o", "-", "-")
 
 	cmd := exec.CommandContext(ctx, b.clangPath, args...)
-	configureCompileAsmProc(cmd)
 	cmd.WaitDelay = compileAsmWaitDelay
 	cmd.Stdin = strings.NewReader(irText)
 	var stdout, stderr strings.Builder
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
+	execgroup.ConfigureTool(cmd)
 	err = cmd.Run()
 	return stdout.String(), stderr.String(), err
 }

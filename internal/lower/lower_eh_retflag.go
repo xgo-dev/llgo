@@ -185,7 +185,11 @@ func rewriteFuncReturnFlagEH(
 	}
 
 	postFn := cgu.NewDetachedFunc(spec)
-	postFn.Reserve(preFn.NumBlocks()+12, preFn.NumValues()+32, preFn.NumValues()*2+16)
+	nPreBlks := preFn.NumBlocks()
+	nPreVals := preFn.NumValues()
+	extraBlks := min(nPreBlks+2, 12)
+	extraVals := min(nPreVals/2+6, 32)
+	postFn.Reserve(nPreBlks+extraBlks, nPreVals+extraVals, nPreVals*2+min(nPreVals+4, 16))
 
 	pureDStack := analyzePureDStackCleanup(preFn, needs)
 	dstackAnchor := findDStackAnchorSlot(preFn)
@@ -200,6 +204,8 @@ func rewriteFuncReturnFlagEH(
 		}
 		newBlk[bi] = postFn.AddBlock()
 	}
+	exitBlk := make([]ssa.BlockID, nBlocks)
+	copy(exitBlk, newBlk)
 
 	dt := preFn.DomTree()
 	rpo := dt.RPO()
@@ -694,6 +700,7 @@ func rewriteFuncReturnFlagEH(
 			postFn.SetBlock(curBlk, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
 			copyRetFlagBlockDebug(postFn.Block(curBlk), ob)
 		}
+		exitBlk[origBID] = curBlk
 	}
 
 	if pureDStack.active {
@@ -730,6 +737,6 @@ func rewriteFuncReturnFlagEH(
 		postFn.SetValueArgs(pp.postPhi, argBuf...)
 	}
 
-	postFn.DebugMeta = remapRetFlagDebugMeta(preFn.DebugMeta, valMap)
+	postFn.DebugMeta = remapRetFlagDebugMeta(preFn.DebugMeta, valMap, exitBlk)
 	return postFn, usedGTLS, usedGlobalDepth
 }

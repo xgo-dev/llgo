@@ -285,6 +285,8 @@ func Apply(
 	for bi := range nBlocks {
 		newBlk[bi] = postFn.AddBlock()
 	}
+	exitBlk := make([]ssa.BlockID, nBlocks)
+	copy(exitBlk, newBlk)
 
 	valMap := make([]ssa.ValueID, preFn.NumValues())
 	var frameVal ssa.ValueID
@@ -718,6 +720,7 @@ func Apply(
 				postFn.SetBlock(r.preheaderBlk, lir.BlockPlain, nil, []ssa.BlockID{newBlk[ph.origSucc]})
 			}
 		}
+		exitBlk[origBID] = curBlk
 		copyBlockDebug(postFn.Block(curBlk), ob)
 	}
 
@@ -735,6 +738,6 @@ func Apply(
 		postFn.SetValueArgs(pp.postPhi, argBuf...)
 	}
 
-	postFn.DebugMeta = remapFuncDebugMeta(preFn.DebugMeta, valMap)
+	postFn.DebugMeta = remapFuncDebugMeta(preFn.DebugMeta, valMap, exitBlk)
 	return nil
 }

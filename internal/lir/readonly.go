@@ -370,6 +370,7 @@ func (b FrozenBlock) NumSwitchCases() int       { return int(b.raw().caseLen) }
 func (b FrozenBlock) SwitchCase(i int) int64    { return b.fn.BlockSwitchCase(b.id, i) }
 func (b FrozenBlock) TermLoc() SrcLoc           { return b.raw().termLoc }
 func (b FrozenBlock) TermInlSite() int32        { return b.raw().termInl }
+func (b FrozenBlock) TermScope() int32          { return b.raw().termScope }
 
 // FrozenValue is an immutable handle to one SSA instruction in a Func.
 type FrozenValue struct {
@@ -389,6 +390,7 @@ func (v FrozenValue) Flags() uint32            { return v.raw().flags }
 func (v FrozenValue) HasFlag(flag uint32) bool { return v.raw().flags&flag != 0 }
 func (v FrozenValue) Loc() SrcLoc              { return v.raw().loc }
 func (v FrozenValue) InlSite() int32           { return v.raw().inlSite }
+func (v FrozenValue) Scope() int32             { return v.raw().scope }
 func (v FrozenValue) NumArgs() int             { return int(v.raw().argLen) }
 func (v FrozenValue) ArgID(i int) ssa.ValueID {
 	r := v.raw()

@@ -319,9 +319,7 @@ type outlineAnalysis struct {
 	hasForbidden    []bool
 	subVals         []int
 	subHasForbidden []bool
-	blockDepth      []int
-	isLoopHeader    []bool
-	loopHeaderOf    []ssa.BlockID
+	loopInfo        ssa.LoopInfo
 	boolTID         goir.TypeID
 	parentResBytes  int64
 	totalVals       int
@@ -362,22 +360,7 @@ func findOutlineRegions(
 	}
 
 	pdt := buildPostDomTree(fn, rpo, inRPO)
-	loops := fn.Loops()
-	blockDepth := make([]int, nBlocks)
-	isLoopHeader := make([]bool, nBlocks)
-	loopHeaderOf := make([]ssa.BlockID, nBlocks)
-	for i := range loopHeaderOf {
-		loopHeaderOf[i] = ssa.NoBlock
-	}
-	for _, lp := range loops {
-		isLoopHeader[lp.Header] = true
-		for _, b := range lp.Blocks {
-			if int(b) < nBlocks {
-				blockDepth[b]++
-				loopHeaderOf[b] = lp.Header
-			}
-		}
-	}
+	loopInfo := dt.LoopInfo(fn)
 
 	hasDefer := fn.HasFeature(goir.FeatHasDefer)
 	hasForbidden := make([]bool, nBlocks)
@@ -453,9 +436,7 @@ func findOutlineRegions(
 		hasForbidden:    hasForbidden,
 		subVals:         subVals,
 		subHasForbidden: subHasForbidden,
-		blockDepth:      blockDepth,
-		isLoopHeader:    isLoopHeader,
-		loopHeaderOf:    loopHeaderOf,
+		loopInfo:        loopInfo,
 		parentResBytes:  parentResBytes,
 		totalVals:       totalVals,
 		blkMark:         make([]uint32, nBlocks),
@@ -484,10 +465,11 @@ func findOutlineRegions(
 	var tmpBlocks []ssa.BlockID
 
 	for _, e := range rpo[1:] {
-		if isLoopHeader[e] || blockDepth[e] > 1 || hasForbidden[e] {
+		eDepth := loopInfo.LoopDepth(e)
+		if loopInfo.IsLoopHeader(e) || eDepth > 1 || hasForbidden[e] {
 			continue
 		}
-		if blockDepth[e] == 1 && pdt.postDominates(e, loopHeaderOf[e]) {
+		if eDepth == 1 && pdt.postDominates(e, loopInfo.LoopHeader(e)) {
 			continue
 		}
 
@@ -503,7 +485,7 @@ func findOutlineRegions(
 		if subVals[e] >= cfg.minRegionVals {
 			x := pdt.idom[e]
 			for hops := 0; hops < outlineMaxPostDomWalk && x != ssa.NoBlock && x != pdt.vExit; hops++ {
-				if !dt.Dominates(e, x) || blockDepth[x] != blockDepth[e] || isLoopHeader[x] {
+				if !dt.Dominates(e, x) || loopInfo.LoopDepth(x) != eDepth || loopInfo.IsLoopHeader(x) {
 					break
 				}
 				est := subVals[e] - subVals[x]

@@ -5,7 +5,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"os"
 
 	"github.com/xgo-dev/llgo/internal/backend/llvm"
 	"github.com/xgo-dev/llgo/internal/compiler"
@@ -39,11 +38,11 @@ func (m compilerMode) client() (compiler.Compiler, error) {
 	if m != modeExec {
 		return nil, nil // The driver and package tool provide their own local compiler.
 	}
-	path, err := os.Executable()
+	child, err := compiler.NewSelfExec("tool", "compile", "-action")
 	if err != nil {
 		return nil, fmt.Errorf("locate llgo for compiler actions: %w", err)
 	}
-	return &compiler.Exec{Path: path, Args: []string{"tool", "compile", "-action"}}, nil
+	return child, nil
 }
 
 // The private action entry point reserves stdout for framed results. Only

@@ -291,7 +291,7 @@ func rtAttachForeignM() *mState {
 	if mp.randState == 0 {
 		mp.randState = 0x2545f4914f6cdd1d
 	}
-	node.extG.m, node.extG.gcFrame, node.extG.rootFrame, node.extG.activeFrame = mp, nil, nil, nil
+	node.extG.m, node.extG.gcFrame, node.extG.coro.rootFrame, node.extG.coro.activeFrame = mp, nil, nil, nil
 	node.extG.status = gRunning
 
 	gTLS.gcFrame, gTLS.suspFrame, gTLS.closureCtx = nil, nil, nil
@@ -621,15 +621,7 @@ func rtExtThreadDtorCodePtr() unsafe.Pointer {
 	return *(*unsafe.Pointer)(fv)
 }
 
-//go:nosplit
-func gcScanExtGAuxRoots(gp *g) {
-	if ch := rtGDStackGet(gp); ch != nil && ch.top != nil {
-		gcScanDStackFrames(ch.top)
-	}
-	gcScanGAuxRoots(gp)
-}
-
-// gcScanExtThreadRoots scans nested callback stacks and active external
+// gcScanExtThreadRootsImpl scans nested callback stacks and active external
 // goroutine roots during STW mark without re-walking chains scanned by gcScanOneM.
 //
 //go:nosplit
@@ -647,9 +639,9 @@ func gcScanExtThreadRootsImpl() {
 			extGPtr = unsafe.Pointer(&node.extG)
 			if node.extG.status != gIdle {
 				if activeCurG == extGPtr {
-					gcScanExtGAuxRoots(&node.extG)
+					rtScanActiveGAuxRoots(&node.extG)
 				} else {
-					gcScanOneG(&node.extG)
+					rtScanGRoots(&node.extG)
 				}
 			} else if node.extG.hasFlag(gFlagHasCachedSelect) && node.extG.fn != nil {
 				gcShade(node.extG.fn)
@@ -664,7 +656,7 @@ func gcScanExtThreadRootsImpl() {
 		}
 		// Nested callbacks push onto t.gcFrame without breaking its prev link,
 		// so gcScanOneM already walked every outer shadowTop when activeGC != nil
-		// (and gcScanSchedRoots / gcScanOneG(&node.extG) already walk switched-out
+		// (and gcScanSchedRoots / rtScanGRoots(&node.extG) already walk switched-out
 		// curGs). Only detached Ms (or nil activeGC) need a single walk from the
 		// topmost saved shadowTop.
 		walkedShadow := activeGC != nil
@@ -688,13 +680,7 @@ func gcScanExtThreadRootsImpl() {
 				gcShade(f.unwindRoot)
 			}
 			if f.curG != nil && f.curG != activeCurG && f.curG != lastCurG && f.curG != extGPtr {
-				gp := (*g)(f.curG)
-				if gp.gcFrame != nil && gp.gcFrame != activeGC {
-					gcScanShadowStack(gp.gcFrame)
-				}
-				if gp.rootFrame != nil {
-					gcScanCoroFrameChain(gp.rootFrame)
-				}
+				rtScanActiveGExecRoots(f.curG, activeGC)
 				lastCurG = f.curG
 			}
 		}

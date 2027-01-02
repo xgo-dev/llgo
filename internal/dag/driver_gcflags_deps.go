@@ -369,10 +369,13 @@ func computePkgCodegenConfig(baseCodegenCfg [32]byte, cfg build.Config, prep *pr
 	if cfg.OptLevel != build.OptO0 && !pkgGC.DisableOpt && !pkgGC.DisableInline && !rtHooksDisabled && pkgUsesRuntimeInlineHelpers(prep, pPath) {
 		pkgCfg = runtimeInlineConfig(pkgCfg, prep.l2ByPkg["runtime"].l2Key)
 	}
-	if prep != nil && prep.memProfilePruned && pPath != "runtime" &&
-		cfg.OptLevel != build.OptO0 && cfg.OptLevel != build.OptOs && cfg.OptLevel != build.OptOz &&
-		!pkgGC.DisableOpt && !pkgGC.DisableInline && !rtHooksDisabled && !cfg.SanitizerEnabled() {
-		pkgCfg = sha256.Sum256(append(pkgCfg[:], 'M'))
+	if prep != nil && prep.memProfilePruned {
+		if pPath == "runtime" {
+			pkgCfg = sha256.Sum256(append(pkgCfg[:], 'P'))
+		} else if cfg.OptLevel != build.OptO0 && cfg.OptLevel != build.OptOs && cfg.OptLevel != build.OptOz &&
+			!pkgGC.DisableOpt && !pkgGC.DisableInline && !rtHooksDisabled && !cfg.SanitizerEnabled() {
+			pkgCfg = sha256.Sum256(append(pkgCfg[:], 'M'))
+		}
 	}
 	return pkgCfg, nil
 }

@@ -28,12 +28,12 @@ func TestAVRRuntimeOverlaySelectionAndMemoryABI(t *testing.T) {
 		t.Fatalf("Resolve(atmega328p): %v", err)
 	}
 	avrNames := sourceNames(avrPS)
-	for _, want := range []string{"os_baremetal_avr.go", "freestanding_zero_avr.go"} {
+	for _, want := range []string{"os_baremetal_avr.go", "freestanding_zero_avr.go", "freestanding_typelinks_stub.go", "baremetal_typelinks_avr.go"} {
 		if !slices.Contains(avrNames, want) {
 			t.Errorf("atmega328p runtime overlay missing %s", want)
 		}
 	}
-	for _, forbid := range []string{"os_baremetal_other.go", "freestanding_zero_default.go"} {
+	for _, forbid := range []string{"os_baremetal_other.go", "freestanding_zero_default.go", "typelinks.go"} {
 		if slices.Contains(avrNames, forbid) {
 			t.Errorf("atmega328p runtime overlay must not include %s", forbid)
 		}

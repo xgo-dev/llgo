@@ -1,6 +1,7 @@
 package overlay_test
 
 import (
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
@@ -316,5 +317,211 @@ func TestBareMetalStdioOverlayTagAndGOOSNone(t *testing.T) {
 	}
 	if !foundGOOS {
 		t.Fatal("BuildOverlayMap missing internal/goos/llgo_overlay_zgoos_none.go for bare-metal target")
+	}
+}
+
+func TestBareMetalStdlibOverlaysAndHooks(t *testing.T) {
+	goroot := runtime.GOROOT()
+	if goroot == "" {
+		t.Skip("runtime.GOROOT() is empty")
+	}
+	for _, targetName := range []string{"cortex-m-mps2", "esp32c3"} {
+		t.Run(targetName, func(t *testing.T) {
+			spec, err := target.Resolve("", "", targetName)
+			if err != nil {
+				t.Fatalf("target.Resolve(%s): %v", targetName, err)
+			}
+			ps, err := overlay.Resolve("runtime", overlay.Config{Target: spec, GoMinor: 27})
+			if err != nil {
+				t.Fatalf("overlay.Resolve(runtime): %v", err)
+			}
+			var rtNames []string
+			hasRuntimeWrite := false
+			for _, sf := range ps.Sources {
+				rtNames = append(rtNames, sf.Name)
+				if strings.Contains(string(sf.Src), "func write(fd uintptr, p unsafe.Pointer, n int32) int32") {
+					hasRuntimeWrite = true
+				}
+				if strings.Contains(string(sf.Src), "internal/godebug.write") {
+					t.Fatalf("%s runtime overlay %s must export runtime.write, not internal/godebug.write", targetName, sf.Name)
+				}
+			}
+			if !hasRuntimeWrite {
+				t.Fatalf("%s runtime overlay missing runtime.write for internal/godebug", targetName)
+			}
+			for _, want := range []string{"stdlib_hooks_common.go", "baremetal_stdlib_hooks.go", "baremetal_sync_atomic.go", "typelinks.go"} {
+				if !slices.Contains(rtNames, want) {
+					t.Fatalf("%s missing runtime hook %s in %v", targetName, want, rtNames)
+				}
+			}
+			for _, forbid := range []string{"stdlib_hooks_poll_os.go", "stdlib_hooks.go", "wasm_stdlib_hooks.go", "freestanding_typelinks_stub.go"} {
+				if slices.Contains(rtNames, forbid) {
+					t.Fatalf("%s unexpectedly selected %s", targetName, forbid)
+				}
+			}
+
+			ov, err := overlay.BuildOverlayMap(overlay.Config{
+				GOROOT:  goroot,
+				Target:  spec,
+				GoMinor: 27,
+			})
+			if err != nil {
+				t.Fatalf("BuildOverlayMap: %v", err)
+			}
+			wantOverlays := map[string]string{
+				"llgo_overlay_syscall_none.go": "type Timespec struct",
+				"llgo_overlay_time_none.go":    "func initLocal()",
+				"llgo_overlay_os_none.go":      "func (f *File) Readdir(",
+				"llgo_overlay_atomic_none.go":  "func Load(",
+				"llgo_overlay_maps_none.go":    "func (it *Iter) Init(typ *abi.MapType",
+			}
+			seen := make(map[string]bool, len(wantOverlays))
+			deletedSyncAtomicAsm := false
+			for path, src := range ov {
+				slash := filepath.ToSlash(path)
+				if strings.HasSuffix(slash, "sync/atomic/asm.s") && src == nil {
+					deletedSyncAtomicAsm = true
+				}
+				for suffix, needle := range wantOverlays {
+					if strings.HasSuffix(slash, suffix) {
+						seen[suffix] = true
+						if !strings.Contains(string(src), needle) {
+							t.Fatalf("%s overlay %s missing %q", targetName, suffix, needle)
+						}
+					}
+				}
+			}
+			for suffix := range wantOverlays {
+				if !seen[suffix] {
+					t.Fatalf("%s BuildOverlayMap missing %s", targetName, suffix)
+				}
+			}
+			if !deletedSyncAtomicAsm {
+				t.Fatalf("%s BuildOverlayMap did not suppress sync/atomic/asm.s", targetName)
+			}
+		})
+	}
+}
+
+func TestBareMetalMapsGoVersionAndGOARCHOverlays(t *testing.T) {
+	goroot := runtime.GOROOT()
+	if goroot == "" {
+		t.Skip("runtime.GOROOT() empty")
+	}
+
+	// 1. Go 1.24/1.25 use abi.SwissMapType; Go 1.26/1.27 use abi.MapType.
+	specARM, err := target.Resolve("", "", "cortex-m-mps2")
+	if err != nil {
+		t.Fatalf("target.Resolve(cortex-m-mps2): %v", err)
+	}
+	for _, tc := range []struct {
+		goMinor int
+		wantSig string
+	}{
+		{24, "func (it *Iter) Init(typ *abi.SwissMapType, m *Map)"},
+		{25, "func (it *Iter) Init(typ *abi.SwissMapType, m *Map)"},
+		{26, "func (it *Iter) Init(typ *abi.MapType, m *Map)"},
+		{27, "func (it *Iter) Init(typ *abi.MapType, m *Map)"},
+	} {
+		ov, err := overlay.BuildOverlayMap(overlay.Config{
+			GOROOT:  goroot,
+			Target:  specARM,
+			GoMinor: tc.goMinor,
+		})
+		if err != nil {
+			t.Fatalf("BuildOverlayMap(go1.%d): %v", tc.goMinor, err)
+		}
+		var mapsSrc string
+		for path, src := range ov {
+			if strings.HasSuffix(filepath.ToSlash(path), "llgo_overlay_maps_none.go") {
+				mapsSrc = string(src)
+				break
+			}
+		}
+		if !strings.Contains(mapsSrc, tc.wantSig) {
+			t.Fatalf("go1.%d maps overlay missing %q:\n%s", tc.goMinor, tc.wantSig, mapsSrc)
+		}
+	}
+
+	// 2. riscv32-unknown-none-elf (GOARCH=riscv32) gets internal/goarch overlay.
+	specRV32, err := target.Resolve("", "", "riscv32-unknown-none-elf")
+	if err != nil {
+		t.Fatalf("target.Resolve(riscv32-unknown-none-elf): %v", err)
+	}
+	ovRV32, err := overlay.BuildOverlayMap(overlay.Config{
+		GOROOT:  goroot,
+		Target:  specRV32,
+		GoMinor: 27,
+	})
+	if err != nil {
+		t.Fatalf("BuildOverlayMap(riscv32): %v", err)
+	}
+	var zgoarchSrc, goarchSrc, cpuSrc, osSrc string
+	for path, src := range ovRV32 {
+		slash := filepath.ToSlash(path)
+		switch {
+		case strings.HasSuffix(slash, "internal/goarch/llgo_overlay_zgoarch_riscv32.go"):
+			zgoarchSrc = string(src)
+		case strings.HasSuffix(slash, "internal/goarch/llgo_overlay_goarch_riscv32.go"):
+			goarchSrc = string(src)
+		case strings.HasSuffix(slash, "internal/cpu/llgo_overlay_cpu_riscv32.go"):
+			cpuSrc = string(src)
+		case strings.HasSuffix(slash, "os/llgo_overlay_os_none.go"):
+			osSrc = string(src)
+		}
+	}
+	if !strings.Contains(zgoarchSrc, "const GOARCH = `riscv32`") || !strings.Contains(zgoarchSrc, "const IsRiscv = 1") {
+		t.Fatalf("riscv32 zgoarch overlay mismatch:\n%s", zgoarchSrc)
+	}
+	if !strings.Contains(goarchSrc, "_ArchFamily          = RISCV64") || !strings.Contains(goarchSrc, "_StackAlign          = PtrSize") {
+		t.Fatalf("riscv32 goarch overlay mismatch:\n%s", goarchSrc)
+	}
+	if !strings.Contains(cpuSrc, "CacheLinePadSize") || !strings.Contains(cpuSrc, "func doinit()") {
+		t.Fatalf("riscv32 cpu overlay mismatch:\n%s", cpuSrc)
+	}
+	for _, needle := range []string{"closed bool", "CreateTemp(", "MkdirTemp(", "func (f *File) Readdir(", "ErrClosed"} {
+		if !strings.Contains(osSrc, needle) {
+			t.Fatalf("os overlay missing %q", needle)
+		}
+	}
+
+	// 3. Verify fail-closed contention panic (-scheduler=none), board-clock check
+	//    (cooperative), and interrupt critical-section wrappers in sync/atomic.
+	psNoSched, err := overlay.Resolve("runtime", overlay.Config{
+		Target: specRV32, GoMinor: 27, GCProfile: "none", Scheduler: "none",
+	})
+	if err != nil {
+		t.Fatalf("Resolve(riscv32 sched_none): %v", err)
+	}
+	var noSchedSrc, syncAtomicSrc string
+	for _, sf := range psNoSched.Sources {
+		switch sf.Name {
+		case "baremetal_stdlib_hooks_nosched.go":
+			noSchedSrc = string(sf.Src)
+		case "baremetal_sync_atomic.go":
+			syncAtomicSrc = string(sf.Src)
+		}
+	}
+	if !strings.Contains(noSchedSrc, `sync: blocking synchronization requires a scheduler`) {
+		t.Fatalf("nosched hooks must fail closed on sync contention:\n%s", noSchedSrc)
+	}
+	if !strings.Contains(syncAtomicSrc, "bmCriticalEnter()") || !strings.Contains(syncAtomicSrc, "bmCriticalExit(") {
+		t.Fatalf("baremetal_sync_atomic.go must wrap RMW ops with bmCriticalEnter/bmCriticalExit")
+	}
+
+	psCoop, err := overlay.Resolve("runtime", overlay.Config{
+		Target: specARM, GoMinor: 27, GCProfile: "compact", Scheduler: "cooperative",
+	})
+	if err != nil {
+		t.Fatalf("Resolve(cortex-m-mps2 cooperative): %v", err)
+	}
+	var schedSrc string
+	for _, sf := range psCoop.Sources {
+		if sf.Name == "baremetal_stdlib_hooks_sched.go" {
+			schedSrc = string(sf.Src)
+		}
+	}
+	if !strings.Contains(schedSrc, "bmHasBoardClock()") {
+		t.Fatalf("cooperative bmTimeNewTimer must guard against missing board clock:\n%s", schedSrc)
 	}
 }

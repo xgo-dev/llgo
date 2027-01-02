@@ -54,18 +54,12 @@ func rtSynctestSleepNsImpl(ns int64) {
 	tm.when = b.now + ns
 	tm.next = b.timers
 	b.timers = tm
-	if rtCanSuspend() {
-		gopark(waitReasonSleep)
-		b.mu.unlock()
-		rtSynctestDurableBlock(b, gp, &tm.fired)
-		rtSynctestParkOnFlag(&tm.fired, waitReasonSleep)
-		return
-	}
-	tm.direct = true
+	canSusp := rtCanSuspend()
+	tm.direct = !canSusp
+	rtParkPrepare(gp, waitReasonSleep, canSusp)
 	b.mu.unlock()
 	rtSynctestDurableBlock(b, gp, &tm.fired)
-	rtMainWaitFlag(&tm.fired)
-	rtWaitDirectWakeDone(&tm.fired, rtDirectWakeDone)
+	rtSynctestParkOnFlag(canSusp, &tm.fired)
 }
 
 //go:noinline
@@ -392,18 +386,12 @@ func rtSynctestSemaAcquireWGImpl(s *uint32, synctestDurable bool) {
 	}
 	w.next = rtSynctestSemaHead
 	rtSynctestSemaHead = w
-	if rtCanSuspend() {
-		gopark(waitReasonSema)
-		rtSynctestSemaLock.unlock()
-		rtSynctestDurableBlock(b, gp, &w.woken)
-		rtSynctestParkOnFlag(&w.woken, waitReasonSema)
-		return
-	}
-	w.direct = true
+	canSusp := rtCanSuspend()
+	w.direct = !canSusp
+	rtParkPrepare(gp, waitReasonSema, canSusp)
 	rtSynctestSemaLock.unlock()
 	rtSynctestDurableBlock(b, gp, &w.woken)
-	rtMainWaitFlag(&w.woken)
-	rtWaitDirectWakeDone(&w.woken, rtDirectWakeDone)
+	rtSynctestParkOnFlag(canSusp, &w.woken)
 }
 
 func rtSynctestSemaReleaseImpl(s *uint32, handoff bool) {
@@ -481,18 +469,12 @@ func rtSynctestNotifyWaitImpl(l unsafe.Pointer, t uint32) {
 	}
 	w.next = rtSynctestCondHead
 	rtSynctestCondHead = w
-	if rtCanSuspend() {
-		gopark(waitReasonNotifyList)
-		rtSynctestCondLock.unlock()
-		rtSynctestDurableBlock(b, gp, &w.woken)
-		rtSynctestParkOnFlag(&w.woken, waitReasonNotifyList)
-		return
-	}
-	w.direct = true
+	canSusp := rtCanSuspend()
+	w.direct = !canSusp
+	rtParkPrepare(gp, waitReasonNotifyList, canSusp)
 	rtSynctestCondLock.unlock()
 	rtSynctestDurableBlock(b, gp, &w.woken)
-	rtMainWaitFlag(&w.woken)
-	rtWaitDirectWakeDone(&w.woken, rtDirectWakeDone)
+	rtSynctestParkOnFlag(canSusp, &w.woken)
 }
 
 func rtSynctestNotifyOneImpl(l unsafe.Pointer) {

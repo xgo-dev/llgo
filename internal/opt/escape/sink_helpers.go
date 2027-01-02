@@ -54,46 +54,6 @@ func hasBeforeFork(fn goir.Func) bool {
 	return false
 }
 
-// buildBlockLoops indexes every block's enclosing natural loops.
-func buildBlockLoops(nBlocks int, loops []*ssa.Loop) [][]*ssa.Loop {
-	blockLoops := make([][]*ssa.Loop, nBlocks)
-	for _, L := range loops {
-		for _, bid := range L.Blocks {
-			blockLoops[bid] = append(blockLoops[bid], L)
-		}
-	}
-	return blockLoops
-}
-
-// sameOrOuterLoops reports whether every loop containing targetBlk also
-// contains srcBlk (ensuring sinking never moves an allocation into a deeper loop).
-func sameOrOuterLoops(blockLoops [][]*ssa.Loop, srcBlk, targetBlk ssa.BlockID) bool {
-	if len(blockLoops) == 0 {
-		return true
-	}
-	tLoops := blockLoops[targetBlk]
-	if len(tLoops) == 0 {
-		return true
-	}
-	sLoops := blockLoops[srcBlk]
-	if len(sLoops) < len(tLoops) {
-		return false
-	}
-	for _, tl := range tLoops {
-		found := false
-		for _, sl := range sLoops {
-			if sl == tl {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
-}
-
 // funcDeferMayRecover reports whether fn has any reachable OpDeferPush and
 // whether any deferred function could directly invoke recover(). Per the Go
 // spec, recover() only intercepts a panic when called directly by the deferred

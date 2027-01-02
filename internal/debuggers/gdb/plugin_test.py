@@ -302,9 +302,11 @@ class PluginTests(unittest.TestCase):
         self.mem.put(0x5000, struct.pack("<Q", 0x6000))
         self.mem.put(0x5010, struct.pack("<Q", 0x6010))
         self.mem.put(0x5020, struct.pack("<Q", 0x6020))
+        self.mem.put(0x5030, struct.pack("<Q", 0x6030))
         self.addr_to_sym[0x6000] = "main.addOne"
         self.addr_to_sym[0x6010] = "main.debuggerFixtures$func1"
         self.addr_to_sym[0x6020] = "(*main.Counter).Add$bound"
+        self.addr_to_sym[0x6030] = "main.debuggerFixtures$mval1"
         fn_t = FakeType("func(int) int", code=gdb.TYPE_CODE_PTR, sizeof=8)
         self.assertEqual(
             plugin.FunctionPrinter(FakeValue(fn_t, int_val=0), self.layout, self.info).to_string(),
@@ -318,6 +320,9 @@ class PluginTests(unittest.TestCase):
         self.assertEqual(
             plugin.FunctionPrinter(FakeValue(fn_t, int_val=0x5020), self.layout, self.info).to_string(),
             "(*main.Counter).Add$bound (bound method)")
+        self.assertEqual(
+            plugin.FunctionPrinter(FakeValue(fn_t, int_val=0x5030), self.layout, self.info).to_string(),
+            "main.debuggerFixtures$mval1 (bound method)")
 
     def test_swissmap_small_and_directory(self):
         i64_t = FakeType("int64", sizeof=8, alignof=8)

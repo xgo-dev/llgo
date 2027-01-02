@@ -184,6 +184,9 @@ func filterShardDebugFromPlanWithMove(
 					cp.Vars[vi].TypeID = tr.remap(cp.Vars[vi].TypeID)
 					cp.Vars[vi].DebugType = dr.mapDebugType(cp.Vars[vi].DebugType)
 					cp.Vars[vi].Loc = dr.mapLoc(cp.Vars[vi].Loc)
+					for ui := range cp.Vars[vi].Updates {
+						cp.Vars[vi].Updates[ui].Loc = dr.mapLoc(cp.Vars[vi].Updates[ui].Loc)
+					}
 				}
 			} else {
 				cp.Vars = make([]DebugVar, len(sp.Vars))
@@ -191,6 +194,14 @@ func filterShardDebugFromPlanWithMove(
 					dv.TypeID = tr.remap(dv.TypeID)
 					dv.DebugType = dr.mapDebugType(dv.DebugType)
 					dv.Loc = dr.mapLoc(dv.Loc)
+					if len(dv.Updates) > 0 {
+						ups := make([]DebugVarUpdate, len(dv.Updates))
+						for ui, u := range dv.Updates {
+							u.Loc = dr.mapLoc(u.Loc)
+							ups[ui] = u
+						}
+						dv.Updates = ups
+					}
 					cp.Vars[vi] = dv
 				}
 			}
@@ -207,6 +218,19 @@ func filterShardDebugFromPlanWithMove(
 					inl.CalleeLoc = dr.mapLoc(inl.CalleeLoc)
 					inl.CallLoc = dr.mapLoc(inl.CallLoc)
 					cp.InlSites[ii] = inl
+				}
+			}
+		}
+		if len(sp.Scopes) > 0 {
+			if ownedMove {
+				for si := range cp.Scopes {
+					cp.Scopes[si].Loc = dr.mapLoc(cp.Scopes[si].Loc)
+				}
+			} else {
+				cp.Scopes = make([]DebugLexicalScope, len(sp.Scopes))
+				for si, sc := range sp.Scopes {
+					sc.Loc = dr.mapLoc(sc.Loc)
+					cp.Scopes[si] = sc
 				}
 			}
 		}
@@ -231,10 +255,16 @@ func filterShardDebugFromPlanWithMove(
 			for vi := range fn.DebugMeta.Vars {
 				fn.DebugMeta.Vars[vi].Loc = dr.mapLoc(fn.DebugMeta.Vars[vi].Loc)
 				fn.DebugMeta.Vars[vi].DebugType = dr.mapDebugType(fn.DebugMeta.Vars[vi].DebugType)
+				for ui := range fn.DebugMeta.Vars[vi].Updates {
+					fn.DebugMeta.Vars[vi].Updates[ui].Loc = dr.mapLoc(fn.DebugMeta.Vars[vi].Updates[ui].Loc)
+				}
 			}
 			for ii := range fn.DebugMeta.InlSites {
 				fn.DebugMeta.InlSites[ii].CalleeLoc = dr.mapLoc(fn.DebugMeta.InlSites[ii].CalleeLoc)
 				fn.DebugMeta.InlSites[ii].CallLoc = dr.mapLoc(fn.DebugMeta.InlSites[ii].CallLoc)
+			}
+			for si := range fn.DebugMeta.Scopes {
+				fn.DebugMeta.Scopes[si].Loc = dr.mapLoc(fn.DebugMeta.Scopes[si].Loc)
 			}
 		}
 	}

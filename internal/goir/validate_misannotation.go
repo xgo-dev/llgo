@@ -158,9 +158,10 @@ func (b *pkgBuilder) typeContainsNativeFunc(t gotypes.Type, visiting map[gotypes
 
 // validateDirectNoSplitSuspend enforces the direct compile-time //go:nosplit
 // check: any defined //go:nosplit function that directly emits a blocking
-// channel operation, OpCoroSuspend, or calls runtime.rtPublishLeafFrame
-// fails compilation unless it is an audited package runtime leaf suspend
-// initiator in internal/rtcontract.
+// channel operation, OpCoroSuspend, or calls any runtime leaf park/suspend
+// boundary (runtime.rtPublishLeafFrame or runtime.rtParkCurrent*, as defined
+// by rtcontract.IsRuntimeLeafParkBoundary) fails compilation unless it is an
+// audited package runtime leaf suspend initiator in internal/rtcontract.
 func (b *pkgBuilder) validateDirectNoSplitSuspend() error {
 	isRuntime := b.pkg.PkgPath() == "runtime"
 	for fi := range b.pkg.NumFuncs() {
@@ -190,10 +191,10 @@ func (b *pkgBuilder) validateDirectNoSplitSuspend() error {
 						sym,
 					)
 				case OpCall:
-					if v.SymName() == "runtime.rtPublishLeafFrame" {
+					if rtcontract.IsRuntimeLeafParkBoundary(v.SymName()) {
 						return fmt.Errorf(
-							"LLGO0173: //go:nosplit function %s directly calls runtime.rtPublishLeafFrame without an audited runtime leaf-suspend contract",
-							sym,
+							"LLGO0173: //go:nosplit function %s directly calls %s without an audited runtime leaf-suspend contract",
+							sym, v.SymName(),
 						)
 					}
 				}

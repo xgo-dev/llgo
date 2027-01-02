@@ -121,7 +121,7 @@ for mode in c-shared c-archive; do
 				runner_cflags+=("-DGO_C_SHARED=1")
 			fi
 			clang -x c -c "${runner_source}" \
-				"${runner_cflags[@]}" \
+				${runner_cflags[@]+"${runner_cflags[@]}"} \
 				-o "${runner_base}.o"
 
 			if [[ "${mode}" == c-shared ]]; then

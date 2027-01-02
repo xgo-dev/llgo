@@ -232,6 +232,11 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 		}
 		newPhi := e.fb.AddPhi(blk, e.fn.Value(phi.origVal).TypeID(), args...)
 		e.absGoIR[phi.id] = newPhi
+		if e.origDefMap != nil {
+			if origV := e.fn.Value(phi.origVal); origV.Op() == goir.OpPhi && origV.BlockID() == n.origB {
+				e.origDefMap[phi.origVal] = newPhi
+			}
+		}
 	}
 
 	var segSaveVals map[ssa.ValueID]ssa.ValueID
@@ -309,6 +314,9 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 			}
 		} else {
 			e.bindLocal(nid, vid, newID)
+			if e.origDefMap != nil {
+				e.origDefMap[vid] = newID
+			}
 			if e.saveBuf != nil && e.plan.isSaveBufVal(vid) {
 				segSaveVals[vid] = newID
 				if endSiteProjs[vid] {
@@ -447,6 +455,9 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 		}
 		e.fb.SetBlock(blk, goir.Exit(payload))
 		e.fb.SetBlockLoc(blk, ob.TermLoc(), ob.TermInlSite())
+		if sc := ob.TermScope(); sc != 0 {
+			e.fb.Block(blk).SetTermScope(sc)
+		}
 		return nil
 	case goir.BlockUnreachable:
 		e.fb.SetBlock(blk, goir.Unreachable())
@@ -511,6 +522,9 @@ func (e *resumeEmitter) emitResumeSegment(n *resumeNode) error {
 		}
 		e.fb.SetBlock(blk, spec)
 		e.fb.SetBlockLoc(blk, ob.TermLoc(), ob.TermInlSite())
+		if sc := ob.TermScope(); sc != 0 {
+			e.fb.Block(blk).SetTermScope(sc)
+		}
 		for _, tr := range edgeTrampolines {
 			trSpec, err := e.wireEdge(goir.Plain(e.g.nodes[tr.edge.to].fbBlock), 0, nid, tr.edge)
 			if err != nil {
@@ -607,6 +621,9 @@ func (e *resumeEmitter) emitResumeReturn(blk ssa.BlockID, curMem ssa.ValueID, ob
 		}
 		e.fb.SetBlock(blk, goir.Ret(rets...))
 		e.fb.SetBlockLoc(blk, ob.TermLoc(), ob.TermInlSite())
+		if sc := ob.TermScope(); sc != 0 {
+			e.fb.Block(blk).SetTermScope(sc)
+		}
 		return nil
 	}
 	h := e.h
@@ -614,6 +631,9 @@ func (e *resumeEmitter) emitResumeReturn(blk ssa.BlockID, curMem ssa.ValueID, ob
 		cDone := e.fb.AddConstInt(blk, h.i32TID, int64(CoroDone))
 		e.fb.SetBlock(blk, goir.Ret(cDone))
 		e.fb.SetBlockLoc(blk, ob.TermLoc(), ob.TermInlSite())
+		if sc := ob.TermScope(); sc != 0 {
+			e.fb.Block(blk).SetTermScope(sc)
+		}
 		return nil
 	}
 
@@ -638,6 +658,9 @@ func (e *resumeEmitter) emitResumeReturn(blk ssa.BlockID, curMem ssa.ValueID, ob
 	}
 	e.fb.SetBlock(blk, goir.Plain(e.retMergeBlk))
 	e.fb.SetBlockLoc(blk, ob.TermLoc(), ob.TermInlSite())
+	if sc := ob.TermScope(); sc != 0 {
+		e.fb.Block(blk).SetTermScope(sc)
+	}
 	return nil
 }
 

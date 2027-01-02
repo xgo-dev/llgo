@@ -116,6 +116,7 @@ type runtimeFrontendArtifact struct {
 
 type runtimePipelineConfig struct {
 	freestanding, sanitizer   bool
+	disableMemProfile         bool
 	goMinor                   int
 	gcProfile, scheduler      string
 	openWorld, includeDepSums bool
@@ -404,9 +405,10 @@ func runtimeOptPassesForLevel(optLevel backend.OptLevel) []opt.Pass {
 }
 
 type runtimePipelineKey struct {
-	ipa           runtimeIPAKey
-	optLevel      backend.OptLevel
-	gcCapsProfile gc.Profile
+	ipa               runtimeIPAKey
+	optLevel          backend.OptLevel
+	gcCapsProfile     gc.Profile
+	disableMemProfile bool
 }
 
 type runtimePipelineArtifact struct {
@@ -438,7 +440,11 @@ func runRuntimePipelineFromFrontend(spec *target.Spec, fe *runtimeFrontendArtifa
 	runtimePipelineSem <- struct{}{}
 	defer func() { <-runtimePipelineSem }()
 
-	optPkg, oerr := opt.Run(fe.goPkg, facts, opt.Options{Target: spec, Passes: runtimeOptPassesForLevel(cfg.optLevel)})
+	optPkg, oerr := opt.Run(fe.goPkg, facts, opt.Options{
+		Target:            spec,
+		Passes:            runtimeOptPassesForLevel(cfg.optLevel),
+		DisableMemProfile: cfg.disableMemProfile,
+	})
 	if oerr != nil {
 		return nil, fmt.Errorf("opt.Run(runtime): %w", oerr)
 	}
@@ -449,7 +455,11 @@ func runRuntimePipelineFromFrontend(spec *target.Spec, fe *runtimeFrontendArtifa
 	if ferr := coroPkg.VerifyAndFreeze(); ferr != nil {
 		return nil, fmt.Errorf("coro.VerifyAndFreeze(runtime): %w", ferr)
 	}
-	cgu, lerr := lower.Run(coroPkg, facts, lower.Options{Target: spec, GCCaps: cfg.gcCapsProfile.Caps()})
+	cgu, lerr := lower.Run(coroPkg, facts, lower.Options{
+		Target:            spec,
+		GCCaps:            cfg.gcCapsProfile.Caps(),
+		DisableMemProfile: cfg.disableMemProfile,
+	})
 	if lerr != nil {
 		return nil, fmt.Errorf("lower.Run(runtime): %w", lerr)
 	}
@@ -475,7 +485,12 @@ func loadRuntimePipeline(spec *target.Spec, cfg runtimePipelineConfig) (runtimeP
 	if err != nil {
 		return runtimePipelineKey{}, nil, err
 	}
-	pipeKey := runtimePipelineKey{ipa: ipaKey, optLevel: cfg.optLevel, gcCapsProfile: cfg.gcCapsProfile}
+	pipeKey := runtimePipelineKey{
+		ipa:               ipaKey,
+		optLevel:          cfg.optLevel,
+		gcCapsProfile:     cfg.gcCapsProfile,
+		disableMemProfile: cfg.disableMemProfile,
+	}
 	retainCoro := cfg.freestanding && cfg.openWorld && cfg.optLevel == backend.OptO2 &&
 		spec.GOOS == runtime.GOOS && spec.GOARCH == runtime.GOARCH
 	if !shouldCacheRuntimePipeline(spec, cfg) {

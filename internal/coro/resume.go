@@ -96,6 +96,7 @@ type resumeEmitter struct {
 	nodeReachesSafepoint []bool
 	sharedResusp         *sharedResuspCollector
 	singleBody           bool
+	origDefMap           map[ssa.ValueID]ssa.ValueID
 	sbSave               *singleBodySaveCollector
 	saveBuf              *saveBufState
 	curSegSaveVals       map[ssa.ValueID]ssa.ValueID
@@ -255,6 +256,7 @@ func buildResumeFunc(
 	fb.SetPolicy(resPolicy)
 	fb.SetLoc(fn.Loc())
 	fn.CopyInlSites(fb)
+	fn.CopyScopes(fb)
 
 	// Allocate blocks in RPO order so dispatchID is strictly b0 (BlockID 0).
 	for _, nid := range g.rpoNodes {

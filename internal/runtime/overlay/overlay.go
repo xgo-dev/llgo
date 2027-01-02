@@ -61,10 +61,6 @@ type platformOverlay struct {
 
 var platformOverlays = []platformOverlay{
 	{
-		ImportPath: "internal/goos",
-		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
-	},
-	{
 		ImportPath: "crypto/tls",
 		Delete:     []string{"alert.go", "auth.go", "cache.go", "cipher_suites.go", "common_string.go", "common.go", "conn.go", "defaults_boring.go", "defaults_fips140.go", "defaults.go", "ech.go", "generate_cert.go", "handshake_client_tls13.go", "handshake_client.go", "handshake_messages.go", "handshake_server_tls13.go", "handshake_server.go", "key_agreement.go", "key_schedule.go", "policy.go", "prf.go", "quic.go", "ticket.go", "tls.go"},
 		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
@@ -78,15 +74,7 @@ var platformOverlays = []platformOverlay{
 		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
 	},
 	{
-		// GOOS=none has no socket port; net_baremetal.go replaces GOROOT's
-		// unix socket layer with the lwIP glue.
 		ImportPath: "net",
-		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
-	},
-	{
-		// GOOS=none has no syscall port; syscall_baremetal.go supplies the
-		// types, errno table and process/file stubs os and time need.
-		ImportPath: "syscall",
 		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
 	},
 	{
@@ -96,71 +84,10 @@ var platformOverlays = []platformOverlay{
 		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
 	},
 	{
-		// time's zoneinfo file hooks (initLocal, platformZoneSources,
-		// open/read/closefd) are gated on the unix GOOS tag.
-		ImportPath: "time",
-		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
-	},
-	{
 		// internal/poll's FD type lives in platform files that GOOS=none has
 		// none of; a minimal FD keeps the package compiling for os.
 		ImportPath: "internal/poll",
 		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
-	},
-	{
-		// os's platform layer (file_posix.go, file_unix.go, stat_unix.go,
-		// exec_posix.go, root_unix.go, ...) is tagged unix; GOOS=none needs
-		// its own implementation.
-		ImportPath: "os",
-		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
-	},
-	{
-		ImportPath: "internal/goarch",
-		Applies:    needsBareMetalGoarch,
-	},
-	{
-		ImportPath: "internal/cpu",
-		Applies:    needsBareMetalGoarch,
-	},
-	{
-		ImportPath: "internal/runtime/atomic",
-		// stubs.go declares the primitives without bodies (assembly backends
-		// provide them); atomic_baremetal.go defines them in pure Go.
-		Delete:  []string{"stubs.go"},
-		Applies: needsBareMetalGoarch,
-	},
-	{
-		// abi_test.s defines FuncPCTestFn/FuncPCTestFnAddr, referenced only
-		// from internal/abi's own tests. Its hand-written PTRSIZE switch has
-		// no riscv32/xtensa case (it would emit an 8-byte pointer slot) and
-		// its GLOBL/DATA pointer relocations need an assembler backend.
-		ImportPath: "internal/abi",
-		Delete:     []string{"abi_test.s"},
-		Applies:    needsBareMetalGoarch,
-	},
-	{
-		// compare_generic.go is selected for GOARCH values Go has no port
-		// for and pushes a //go:linkname definition of runtime.cmpstring that
-		// collides with LLGo's runtime overlay; compare_baremetal.go supplies
-		// Compare and CompareString without the linkname push.
-		ImportPath: "internal/bytealg",
-		Delete:     []string{"compare_generic.go"},
-		Applies:    needsBareMetalGoarch,
-	},
-	{
-		// runtime_hash32.go/runtime_hash64.go gate the map hash fallbacks on
-		// an enumerated GOARCH list that has no riscv32/xtensa entry;
-		// hash32_baremetal.go carries the 32-bit fallback for them.
-		//
-		// runtime.go/runtime_fast32.go/runtime_fast64.go/runtime_faststr.go
-		// push //go:linkname definitions of runtime.mapaccess*/mapassign*/
-		// mapdelete*, which collide with the map implementation in the
-		// freestanding runtime overlay (runtime/freestanding.go). They are
-		// removed for bare metal; runtime_baremetal.go keeps the external
-		// helper declarations the swissmap package still needs.
-		ImportPath: "internal/runtime/maps",
-		Delete:     []string{"runtime.go", "runtime_fast32.go", "runtime_fast64.go", "runtime_faststr.go"},
-		Applies:    needsBareMetalGoarch,
 	},
 	{
 		// native_endian_little.go/native_endian_big.go gate NativeEndian on an
@@ -205,8 +132,8 @@ var platformOverlays = []platformOverlay{
 }
 
 // needsBareMetalGoarch reports whether a bare-metal target's GOARCH has no
-// upstream GOROOT port, so internal/goarch, internal/cpu and
-// internal/runtime/atomic need LLGo's bare-metal sources.
+// upstream GOROOT port, so the GOOS=none platform and architecture overlays
+// are needed for its stdlib build.
 func needsBareMetalGoarch(spec *target.Spec) bool {
 	if spec == nil || !spec.IsBareMetal() {
 		return false
@@ -227,7 +154,7 @@ func platformOverlayFor(pkgPath string) (platformOverlay, bool) {
 	return platformOverlay{}, false
 }
 
-//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go _files/internal/runtime/maps/*.go _files/internal/strconv/*.go _files/syscall/*.go _files/net/*.go _files/path/filepath/*.go _files/crypto/x509/*.go _files/crypto/tls/*.go _files/internal/filepathlite/*.go _files/time/*.go _files/internal/poll/*.go _files/os/*.go _files/encoding/binary/*.go _files/crypto/internal/sysrand/*.go _files/crypto/internal/entropy/v1.0.0/*.go _files/math/big/*.go
+//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/strconv/*.go _files/net/*.go _files/path/filepath/*.go _files/crypto/x509/*.go _files/crypto/tls/*.go _files/internal/filepathlite/*.go _files/internal/poll/*.go _files/encoding/binary/*.go _files/crypto/internal/sysrand/*.go _files/crypto/internal/entropy/v1.0.0/*.go _files/math/big/*.go
 var embeddedFS embed.FS
 
 // IsOverlaid reports whether pkgPath is one of the three overlaid stdlib packages.
@@ -237,16 +164,15 @@ func IsOverlaid(pkgPath string) bool {
 
 // Config configures resolution of overlaid stdlib packages and GOROOT reuse.
 type Config struct {
-	Target            *target.Spec
-	GOROOT            string   // Optional GOROOT path for reusing unmodified pure-Go runtime files & BuildOverlayMap
-	GoVersion         string   // Optional version string (e.g. "go1.27.4" or "1.24")
-	GoMinor           int      // Optional explicit minor version override (>= 24); 0 auto-detects
-	Freestanding      bool     // Force freestanding zero-dependency runtime (auto-true for wasm/embedded)
-	GCProfile         string   // Optional GC profile ("none", "compact", "precise"); defaults to Target.GC
-	Scheduler         string   // Optional scheduler mode ("none", "stackless", "cooperative"); defaults to Target.Scheduler
-	Sanitizer         bool     // True for -asan/-race/-msan builds (selects pthread_create workers on Linux)
-	DisableMemProfile bool     // True when closed-world IPA proves MemProfile is unreachable (selects llgo_mprof_pruned)
-	BuildTags         []string // Optional user build tags (normalized; protected target/runtime tags are ignored)
+	Target       *target.Spec
+	GOROOT       string   // Optional GOROOT path for reusing unmodified pure-Go runtime files & BuildOverlayMap
+	GoVersion    string   // Optional version string (e.g. "go1.27.4" or "1.24")
+	GoMinor      int      // Optional explicit minor version override (>= 24); 0 auto-detects
+	Freestanding bool     // Force freestanding zero-dependency runtime (auto-true for wasm/embedded)
+	GCProfile    string   // Optional GC profile ("none", "compact", "precise"); defaults to Target.GC
+	Scheduler    string   // Optional scheduler mode ("none", "stackless", "cooperative"); defaults to Target.Scheduler
+	Sanitizer    bool     // True for -asan/-race/-msan builds (selects pthread_create workers on Linux)
+	BuildTags    []string // Optional user build tags (normalized; protected target/runtime tags are ignored)
 }
 
 // CacheKey returns a deterministic cache key for BuildOverlayMap / Resolve
@@ -309,7 +235,6 @@ func (c Config) CacheKey() string {
 	writeField(gcProfile)
 	writeField(scheduler)
 	writeField(strconv.FormatBool(c.Sanitizer))
-	writeField(strconv.FormatBool(c.DisableMemProfile))
 	tags := NormalizeBuildTags(c.BuildTags)
 	writeField(strconv.Itoa(len(tags)))
 	for _, tag := range tags {
@@ -336,26 +261,25 @@ var protectedArch = map[string]bool{
 }
 
 var protectedRuntimeTags = map[string]bool{
-	"unix":              true,
-	"llgo":              true,
-	"gc":                true,
-	"gccgo":             true,
-	"cgo":               true,
-	"embedded":          true,
-	"baremetal":         true,
-	"baremetal_stdio":   true,
-	"freestanding":      true,
-	"32bit":             true,
-	"64bit":             true,
-	"asan":              true,
-	"race":              true,
-	"msan":              true,
-	"tsan":              true,
-	"llgo_sanitizer":    true,
-	"llgo_mprof_pruned": true,
-	"wasm_emscripten":   true,
-	"go1":               true,
-	"goexperiment":      true,
+	"unix":            true,
+	"llgo":            true,
+	"gc":              true,
+	"gccgo":           true,
+	"cgo":             true,
+	"embedded":        true,
+	"baremetal":       true,
+	"baremetal_stdio": true,
+	"freestanding":    true,
+	"32bit":           true,
+	"64bit":           true,
+	"asan":            true,
+	"race":            true,
+	"msan":            true,
+	"tsan":            true,
+	"llgo_sanitizer":  true,
+	"wasm_emscripten": true,
+	"go1":             true,
+	"goexperiment":    true,
 }
 
 // IsProtectedBuildTag reports whether tag is reserved for target, OS, arch,
@@ -412,19 +336,18 @@ type SourceFile struct {
 // PackageSet is the deterministic set of source files and metadata for one
 // resolved overlaid standard library package.
 type PackageSet struct {
-	ImportPath        string
-	Dir               string
-	GoVersion         string
-	GoMinor           int
-	Freestanding      bool
-	GCProfile         string
-	Scheduler         string
-	Sanitizer         bool
-	DisableMemProfile bool
-	BuildTags         []string
-	Sources           []SourceFile
-	ReusedGOROOT      []string
-	Hash              [32]byte
+	ImportPath   string
+	Dir          string
+	GoVersion    string
+	GoMinor      int
+	Freestanding bool
+	GCProfile    string
+	Scheduler    string
+	Sanitizer    bool
+	BuildTags    []string
+	Sources      []SourceFile
+	ReusedGOROOT []string
+	Hash         [32]byte
 }
 
 // Resolve selects and materializes the Go source files for pkgPath ("runtime",
@@ -486,19 +409,18 @@ func resolvePackageSet(pkgPath string, cfg Config, needHash bool) (*PackageSet, 
 	})
 
 	buildTags := NormalizeBuildTags(cfg.BuildTags)
-	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, rtCap, cfg.Sanitizer, cfg.DisableMemProfile, buildTags)
+	eval := makeTagEvaluator(cfg.Target, goMinor, freestanding, rtCap, cfg.Sanitizer, buildTags)
 
 	ps := &PackageSet{
-		ImportPath:        pkgPath,
-		Dir:               "<llgo/overlay/" + pkgPath + ">",
-		GoVersion:         goVer,
-		GoMinor:           goMinor,
-		Freestanding:      freestanding,
-		GCProfile:         rtCap.GCName,
-		Scheduler:         rtCap.SchedName,
-		Sanitizer:         cfg.Sanitizer,
-		DisableMemProfile: cfg.DisableMemProfile,
-		BuildTags:         buildTags,
+		ImportPath:   pkgPath,
+		Dir:          "<llgo/overlay/" + pkgPath + ">",
+		GoVersion:    goVer,
+		GoMinor:      goMinor,
+		Freestanding: freestanding,
+		GCProfile:    rtCap.GCName,
+		Scheduler:    rtCap.SchedName,
+		Sanitizer:    cfg.Sanitizer,
+		BuildTags:    buildTags,
 	}
 
 	if pkgPath == "runtime" {
@@ -566,10 +488,14 @@ const (
 }
 
 // BuildOverlayMap constructs a virtual file overlay map suitable for
-// packages.Config.Overlay covering all three overlaid stdlib packages
-// ("runtime", "plugin", "runtime/cgo") under cfg.GOROOT/src/.
+// packages.Config.Overlay covering the three overlaid stdlib packages
+// ("runtime", "plugin", "runtime/cgo") under cfg.GOROOT/src/, plus minimal
+// GOOS="none" bare-metal stdlib overlays ("internal/goos", "internal/goarch",
+// "internal/cpu", "internal/runtime/atomic", "sync/atomic",
+// "internal/runtime/maps", "syscall", "time", "os") when targeting embedded
+// bare-metal boards.
 //
-// Existing non-reused GOROOT .go/.s files in those three directories are marked
+// Existing non-reused GOROOT .go/.s files in overlaid directories are marked
 // deleted (nil bytes), unmodified reused pure-Go GOROOT files are preserved,
 // and selected overlay files are materialized with their //go:build gate
 // stripped so downstream loaders need no custom build tags.
@@ -579,6 +505,10 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 	}
 	if cfg.Target == nil {
 		return nil, fmt.Errorf("overlay: BuildOverlayMap requires Config.Target")
+	}
+	goMinor, _, err := resolveGoVersion(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	ov := make(map[string][]byte, 256)
@@ -617,10 +547,8 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 			ov[vpath] = stripLeadingBuildTag(sf.Src)
 		}
 	}
-
-	goMinor, _, err := resolveGoVersion(cfg)
-	if err != nil {
-		return nil, err
+	if cfg.Target.IsBareMetal() {
+		addBareMetalStdlibOverlays(ov, cfg.GOROOT, cfg.Target, goMinor)
 	}
 	for _, po := range platformOverlays {
 		if !po.Applies(cfg.Target) || goMinor < po.MinGoMinor {
@@ -768,7 +696,7 @@ func isBareMetalStdioSpec(spec *target.Spec) bool {
 		slices.Contains(spec.BuildTags, "esp")
 }
 
-func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, rtCap rtcontract.RuntimeCapability, sanitizer, disableMemProfile bool, buildTags []string) func(string) bool {
+func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, rtCap rtcontract.RuntimeCapability, sanitizer bool, buildTags []string) func(string) bool {
 	isWasm := spec.IsWasm()
 	isEmscripten := isEmscriptenWasmSpec(spec)
 	isEmbedded := spec.IsBareMetal()
@@ -832,8 +760,6 @@ func makeTagEvaluator(spec *target.Spec, goMinor int, freestanding bool, rtCap r
 			return rtCap.SchedMode == rtcontract.SchedMultiM
 		case "llgo_sanitizer":
 			return sanitizer
-		case "llgo_mprof_pruned":
-			return disableMemProfile
 		case "32bit":
 			return is32BitTarget(spec)
 		case "64bit":
@@ -918,11 +844,6 @@ func computePackageHashWithTag(ps *PackageSet, tag string) [32]byte {
 		h.Write([]byte{0})
 	}
 	if ps.Sanitizer {
-		h.Write([]byte{1})
-	} else {
-		h.Write([]byte{0})
-	}
-	if ps.DisableMemProfile {
 		h.Write([]byte{1})
 	} else {
 		h.Write([]byte{0})

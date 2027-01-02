@@ -343,3 +343,45 @@ func BenchmarkGenerateCode_4096FuncChain_OptSize(b *testing.B) {
 		}
 	}
 }
+
+// BenchmarkDecodeCompilerReplies compares the same frontend and lowering
+// outputs under strict artifact and production compiler-reply verification.
+func BenchmarkDecodeCompilerReplies(b *testing.B) {
+	pkg, facts, spec := compileFixturePkg(b, makeMultiFuncLoopWBSrc(64))
+	out, err := new(compiler.Local).GenerateCode(b.Context(), &compiler.CodegenRequest{
+		Package: pkg, Facts: facts, Options: compiler.LowerOptions{
+			Target: spec, GCCaps: gc.ProfilePrecise.Caps(), CoroMode: coro.ModeStackless, OptimizeSize: true,
+		},
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	snapshot, err := goir.EncodePackage(pkg)
+	if err != nil {
+		b.Fatal(err)
+	}
+	unit, err := lir.EncodeCGU(out.CGU)
+	if err != nil {
+		b.Fatal(err)
+	}
+	goir.SetVerifyModeForTest(-1)
+	lir.SetVerifyModeForTest(-1)
+	defer goir.SetVerifyModeForTest(0)
+	defer lir.SetVerifyModeForTest(0)
+	benchmarkDecode(b, "GoIR/Strict", snapshot, goir.DecodePackage)
+	benchmarkDecode(b, "LIR/Strict", unit, lir.DecodeCGU)
+	benchmarkDecode(b, "GoIR/Reply", snapshot, goir.DecodePackageFromCompiler)
+	benchmarkDecode(b, "LIR/Reply", unit, lir.DecodeCGUFromCompiler)
+}
+
+func benchmarkDecode[T any](b *testing.B, name string, data []byte, decode func([]byte) (T, error)) {
+	b.Run(name, func(b *testing.B) {
+		b.ReportAllocs()
+		b.SetBytes(int64(len(data)))
+		for b.Loop() {
+			if _, err := decode(data); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

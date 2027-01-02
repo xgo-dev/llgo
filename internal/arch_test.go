@@ -76,9 +76,10 @@ var packageLayerRules = map[string]layerRule{
 	},
 
 	"cmd/llgo-compile":  {allowedModuleImports: []string{"internal/compiler", "internal/toolcompile", "internal/backend", "internal/backend/llvm"}, allowLLVM: true},
-	"internal/compiler": {allowedModuleImports: []string{"internal/goir", "internal/ipa", "diag", "directive", "target", "types", "internal/parser", "internal/midway", "internal/plan9asm", "internal/backend", "internal/lir", "internal/coro", "internal/opt", "internal/opt/inline", "internal/pgo", "internal/lower", "internal/rtcontract", "internal/runtime/gc", "internal/ssa"}},
+	"internal/compiler": {allowedModuleImports: []string{"internal/execgroup", "internal/goir", "internal/ipa", "diag", "directive", "target", "types", "internal/parser", "internal/midway", "internal/plan9asm", "internal/backend", "internal/lir", "internal/coro", "internal/opt", "internal/opt/inline", "internal/pgo", "internal/lower", "internal/rtcontract", "internal/runtime/gc", "internal/ssa"}},
 
 	// Internal strictly one-way compiler pipeline
+	"internal/execgroup":                  {stdlibOnly: true},
 	"internal/pgo":                        {stdlibOnly: true},
 	"internal/cover":                      {stdlibOnly: true},
 	"internal/bincodec":                   {stdlibOnly: true},
@@ -138,7 +139,7 @@ var packageLayerRules = map[string]layerRule{
 	"internal/objpcln":                    {allowedModuleImports: []string{"target", "internal/lir"}},
 	"internal/backend/llvm/cabi":          {allowedModuleImports: []string{"target", "internal/lir"}},
 	"internal/backend/llvm": {
-		allowedModuleImports: []string{"internal/lir", "internal/llvmfmv", "internal/backend", "internal/backend/llvm/cabi", "internal/debugabi", "internal/objpcln", "target"},
+		allowedModuleImports: []string{"internal/lir", "internal/llvmfmv", "internal/backend", "internal/execgroup", "internal/backend/llvm/cabi", "internal/debugabi", "internal/objpcln", "target"},
 		allowLLVM:            true,
 	},
 	"internal/plan9asm":        {allowedModuleImports: []string{"diag", "directive", "target", "toolchain", "types"}},

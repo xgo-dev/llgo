@@ -169,13 +169,13 @@ func findHoistedMatSite(
 	dt *ssa.DomTree,
 	allocBlk ssa.BlockID,
 	startBlk ssa.BlockID,
-	blockLoops [][]*ssa.Loop,
+	loopInfo ssa.LoopInfo,
 	writesByBlk map[ssa.BlockID][]ssa.ValueID,
 	origInMem []ssa.ValueID,
 	reachable []bool,
 ) (allocMatSite, bool) {
 	for cur := startBlk; cur != allocBlk && cur != ssa.NoBlock && dt.Dominates(allocBlk, cur); cur = dt.IDom(cur) {
-		if !sameOrOuterLoops(blockLoops, allocBlk, cur) {
+		if !loopInfo.SameOrOuterLoops(allocBlk, cur) {
 			continue
 		}
 		if ws := writesByBlk[cur]; len(ws) > 0 {

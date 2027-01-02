@@ -209,8 +209,8 @@ func rtJSRunMain(mainFn unsafe.Pointer) {
 	}
 	gp.fn = mainFn
 	gp.isFuncVal = false
-	gp.rootFrame = nil
-	gp.activeFrame = nil
+	gp.coro.rootFrame = nil
+	gp.coro.activeFrame = nil
 	gp.gcFrame = nil
 	gp.flags = 0
 	gp.status = gRunnable
@@ -246,7 +246,7 @@ func gcCollectJSEventGStackObjsImpl() {
 //go:nosplit
 func gcScanJSEventGRootsImpl() {
 	if jsEventG.status != gIdle && jsEventG.status != gDead {
-		gcScanOneG(&jsEventG)
+		rtScanGRoots(&jsEventG)
 	}
 }
 

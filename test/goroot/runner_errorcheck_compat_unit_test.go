@@ -107,14 +107,11 @@ func TestClearedErrorcheckAndCompatExpectations(t *testing.T) {
 		}
 	}
 
-	// SIGILL instruction-bytes xfail is scoped to amd64/386 platforms.
+	// SIGILL instruction-bytes dump is cleared across all native Unix platforms.
 	sigill := testCase{RelPath: "fixedbugs/issue37513.go", Directive: "buildrundir"}
-	for _, plat := range []string{"linux/amd64", "darwin/amd64", "linux/386"} {
-		if match, _ := xfails.Match("go1.27.0", plat, sigill); !match {
-			t.Errorf("issue37513.go missing xfail on %s", plat)
+	for _, plat := range []string{"linux/amd64", "darwin/amd64", "linux/386", "darwin/arm64", "linux/arm64"} {
+		if match, reason := xfails.Match("go1.27.0", plat, sigill); match {
+			t.Errorf("issue37513.go unexpectedly matched xfail on %s: %s", plat, reason)
 		}
-	}
-	if match, reason := xfails.Match("go1.27.0", "darwin/arm64", sigill); match {
-		t.Errorf("issue37513.go unexpectedly matched xfail on darwin/arm64: %s", reason)
 	}
 }

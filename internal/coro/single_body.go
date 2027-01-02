@@ -234,6 +234,7 @@ func lowerSingleBodyFunc(
 	fb := fn.CloneInto(work)
 	fb.ResetCFG()
 	fn.CopyInlSites(fb)
+	fn.CopyScopes(fb)
 
 	for _, nid := range g.rpoNodes {
 		g.nodes[nid].fbBlock = fb.AddBlock()
@@ -371,6 +372,7 @@ func lowerSingleBodyFunc(
 		retMergeBlk:          ssa.NoBlock,
 		nodeReachesSafepoint: nodeReachesSafepoint,
 		singleBody:           true,
+		origDefMap:           make(map[ssa.ValueID]ssa.ValueID),
 		sbSave:               sbSave,
 		saveBuf:              saveBuf,
 		namedResCellSlots:    namedResCellSlots,
@@ -382,7 +384,9 @@ func lowerSingleBodyFunc(
 		vid := ob0.ValueID(pos)
 		v := fn.Value(vid)
 		if v.Op() == goir.OpParam {
-			em.bindLocal(g.entryID, vid, fb.Param(int(v.AuxInt())))
+			pVal := fb.Param(int(v.AuxInt()))
+			em.bindLocal(g.entryID, vid, pVal)
+			em.origDefMap[vid] = pVal
 		}
 	}
 	em.absGoIR[ssaPlan.memOut[g.entryID]] = mAfterEntry
@@ -417,24 +421,49 @@ func lowerSingleBodyFunc(
 		return err
 	}
 
-	// Remap VarDebug entries uniquely defined in entryID or entrySeg.
-	// Single-body functions never contain recover() (checked by
-	// shouldUseSingleBody), so explicit ResultSlots are unneeded and would
-	// violate GoIR's entry-block b0 requirement for allocations inside entrySeg.
-	remap := func(id ssa.ValueID) ssa.ValueID {
-		if av, ok := ssaPlan.curDef[g.entryID][id]; ok {
-			if gid := em.absGoIR[ssaPlan.deref(av)]; gid != ssa.NoValue {
-				return gid
+	// Remap VarDebug entries strictly to their original definitions in entryID
+	// or rnSeg (never rnChildDone frame reloads), falling back to the defining
+	// rnSeg's curDef only for simplified original OpPhis. Single-body functions
+	// never contain recover() (checked by shouldUseSingleBody), so explicit
+	// ResultSlots are unneeded and would violate GoIR's entry-block b0
+	// requirement for allocations inside entrySeg.
+	origPhiSeg := make(map[ssa.BlockID]int)
+	origExitSegIdx := make(map[ssa.BlockID]int)
+	origExitBlk := make(map[ssa.BlockID]ssa.BlockID)
+	for _, nid := range g.rpoNodes {
+		n := g.nodes[nid]
+		if n.kind == rnSeg {
+			if n.segIdx == 0 {
+				origPhiSeg[n.origB] = nid
+			}
+			if prev, ok := origExitSegIdx[n.origB]; !ok || n.segIdx >= prev {
+				origExitSegIdx[n.origB] = n.segIdx
+				origExitBlk[n.origB] = n.fbBlock
 			}
 		}
-		if av, ok := ssaPlan.curDef[g.entrySegID][id]; ok {
-			if gid := em.absGoIR[ssaPlan.deref(av)]; gid != ssa.NoValue {
-				return gid
+	}
+	remap := func(id ssa.ValueID) ssa.ValueID {
+		if gid, ok := em.origDefMap[id]; ok && gid != ssa.NoValue {
+			return gid
+		}
+		if origV := fn.Value(id); origV.Op() == goir.OpPhi {
+			if nid, ok := origPhiSeg[origV.BlockID()]; ok {
+				if av, ok := ssaPlan.curDef[nid][id]; ok {
+					if gid := em.absGoIR[ssaPlan.deref(av)]; gid != ssa.NoValue {
+						return gid
+					}
+				}
 			}
 		}
 		return ssa.NoValue
 	}
-	fn.RemapVars(fb, remap)
+	lookupBlk := func(b ssa.BlockID) ssa.BlockID {
+		if nb, ok := origExitBlk[b]; ok {
+			return nb
+		}
+		return ssa.NoBlock
+	}
+	fn.RemapVarsWith(fb, remap, goir.RemapVarUpdateSimple(remap, lookupBlk))
 	work.ReplaceFunc(fb)
 
 	return buildSingleBodyResumeTrampoline(work, fn, plan, h)

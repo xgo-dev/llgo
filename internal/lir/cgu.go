@@ -318,8 +318,10 @@ func (c *CGU) CloneMutable() *CGU {
 			sp.Vars = slices.Clone(sp.Vars)
 			for vi := range sp.Vars {
 				sp.Vars[vi].TypeID = tr.remap(sp.Vars[vi].TypeID)
+				sp.Vars[vi].Updates = slices.Clone(sp.Vars[vi].Updates)
 			}
 			sp.InlSites = slices.Clone(sp.InlSites)
+			sp.Scopes = slices.Clone(sp.Scopes)
 			d.Subprograms[i] = sp
 		}
 		dst.Debug = &d

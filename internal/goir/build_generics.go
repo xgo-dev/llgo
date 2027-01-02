@@ -295,6 +295,26 @@ func (b *pkgBuilder) loadExternalGenericUnit(gp *types.GenericPackage) (*extGene
 	}, nil
 }
 
+func (b *pkgBuilder) drainInstQueue(start int) error {
+	for i := start; ; {
+		if err := b.materializeStaticInitFuncs(); err != nil {
+			return err
+		}
+		if i >= len(b.instQueue) {
+			break
+		}
+		inst := b.instQueue[i]
+		i++
+		if b.pkg.Func(inst.sym).IsDefined() {
+			continue
+		}
+		if err := b.buildGenericInst(inst); err != nil {
+			return err
+		}
+	}
+	return b.extGenericErr
+}
+
 func (b *pkgBuilder) enqueueGenericFuncOrExternal(orig *gotypes.Func, targs []gotypes.Type, sig *gotypes.Signature) (string, bool) {
 	if orig == nil || len(targs) == 0 || sig == nil {
 		return "", false
@@ -356,7 +376,7 @@ func (b *pkgBuilder) enqueueBoxedGenericMethods(concreteGoT gotypes.Type) {
 		}
 		orig := fn.Origin()
 		origSig, _ := orig.Type().(*gotypes.Signature)
-		if origSig == nil || origSig.RecvTypeParams().Len() == 0 {
+		if origSig == nil || origSig.RecvTypeParams().Len() == 0 || origSig.TypeParams().Len() > 0 {
 			continue
 		}
 		instSig, ok := fn.Type().(*gotypes.Signature)

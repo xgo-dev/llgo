@@ -184,11 +184,13 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 		lst.tail = w
 	}
 
-	w.direct = !rtCanSuspend()
-	if !w.direct {
-		gopark(waitReasonSema)
-		lst.lock.unlock()
-		var frameRaw unsafe.Pointer
+	canSusp := rtCanSuspend()
+	w.direct = !canSusp
+	rtParkPrepare(gp, waitReasonSema, canSusp)
+	lst.lock.unlock()
+	var frameRaw unsafe.Pointer
+	var resumePC uintptr
+	if canSusp {
 		if gp != nil && !gp.hasFlag(gFlagInlineLeaf) {
 			frameRaw = initInlineSemaLeaf(gp, w)
 		} else {
@@ -196,19 +198,15 @@ func rtSemaAcquire(s *uint32, lifo bool) {
 			frame.w = w
 			frameRaw = unsafe.Pointer(frame)
 		}
-		pc := rtLoadPC(&rtLeafSemaResumePC)
-		if pc == 0 {
-			pc = rtResumeCodePtr(leafSemaResume)
-			rtStorePC(&rtLeafSemaResumePC, pc)
+		resumePC = rtLoadPC(&rtLeafSemaResumePC)
+		if resumePC == 0 {
+			resumePC = rtResumeCodePtr(leafSemaResume)
+			rtStorePC(&rtLeafSemaResumePC, resumePC)
 		}
-		rtPublishLeafFrame(frameRaw, pc)
+	}
+	if rtParkCurrent(canSusp, frameRaw, resumePC, 0, &w.woken, semaWakeDone) {
 		return
 	}
-	lst.lock.unlock()
-	rtMainWaitFlag(&w.woken)
-	// The flag can be observed before the waker finishes touching this G.
-	// Do not recycle the G or its inline waiter until the wake has returned.
-	rtWaitDirectWakeDone(&w.woken, semaWakeDone)
 	if w.isInline {
 		w.addr, w.g, w.next, w.woken, w.isInline, w.direct = nil, nil, nil, 0, false, false
 		gp.clearFlag(gFlagInlineSema)
@@ -393,11 +391,13 @@ func rtNotifyWait(l unsafe.Pointer, t uint32) {
 	w.next = rtNotifyTable[b]
 	rtNotifyTable[b] = w
 
-	w.direct = !rtCanSuspend()
-	if !w.direct {
-		gopark(waitReasonNotifyList)
-		lk.unlock()
-		var frameRaw unsafe.Pointer
+	canSusp := rtCanSuspend()
+	w.direct = !canSusp
+	rtParkPrepare(gp, waitReasonNotifyList, canSusp)
+	lk.unlock()
+	var frameRaw unsafe.Pointer
+	var resumePC uintptr
+	if canSusp {
 		if gp != nil && !gp.hasFlag(gFlagInlineLeaf) {
 			frameRaw = initInlineNotifyLeaf(gp, w)
 		} else {
@@ -405,17 +405,15 @@ func rtNotifyWait(l unsafe.Pointer, t uint32) {
 			frame.w = w
 			frameRaw = unsafe.Pointer(frame)
 		}
-		pc := rtLoadPC(&rtLeafNotifyResumePC)
-		if pc == 0 {
-			pc = rtResumeCodePtr(leafNotifyResume)
-			rtStorePC(&rtLeafNotifyResumePC, pc)
+		resumePC = rtLoadPC(&rtLeafNotifyResumePC)
+		if resumePC == 0 {
+			resumePC = rtResumeCodePtr(leafNotifyResume)
+			rtStorePC(&rtLeafNotifyResumePC, resumePC)
 		}
-		rtPublishLeafFrame(frameRaw, pc)
+	}
+	if rtParkCurrent(canSusp, frameRaw, resumePC, 0, &w.woken, semaWakeDone) {
 		return
 	}
-	lk.unlock()
-	rtMainWaitFlag(&w.woken)
-	rtWaitDirectWakeDone(&w.woken, semaWakeDone)
 	if w.isInline {
 		w.list, w.g, w.next, w.ticket, w.woken, w.isInline, w.direct = nil, nil, nil, 0, 0, false, false
 		gp.clearFlag(gFlagInlineNotify)

@@ -1,4 +1,4 @@
-//go:build llgo && (!freestanding || wasm || baremetal)
+//go:build llgo && (!freestanding || wasm || ((embedded || baremetal) && !avr))
 
 package runtime
 
@@ -120,6 +120,9 @@ func rtBuildSortedTypelinks() []unsafe.Pointer {
 	}
 	ptrSz := unsafe.Sizeof(uintptr(0))
 	buf := rtAllocZeroed(total * ptrSz)
+	if buf == nil {
+		return nil
+	}
 	all := unsafe.Slice((*unsafe.Pointer)(buf), int(total))
 	idx := 0
 	for n := head; n != nil && idx < int(total); n = n.next {
@@ -174,7 +177,7 @@ func reflectTypelinks() ([]unsafe.Pointer, [][]int32) {
 	if c := (*rtTypelinkOffCache)(rtAtomicLoadPtr(&rtTypelinkOffPtr)); c != nil && c.gen == gen {
 		return c.sections, c.offsets
 	}
-	const maxSpan = uintptr(0x7fffffff)
+	const maxSpan = uint64(0x7fffffff)
 	minPtr := all[0]
 	minAddr := uintptr(minPtr)
 	maxAddr := minAddr
@@ -190,7 +193,7 @@ func reflectTypelinks() ([]unsafe.Pointer, [][]int32) {
 	}
 	var secs []unsafe.Pointer
 	var offs [][]int32
-	if maxAddr-minAddr <= maxSpan {
+	if uint64(maxAddr-minAddr) <= maxSpan {
 		o := make([]int32, len(all))
 		for i, p := range all {
 			o[i] = int32(uintptr(p) - minAddr)

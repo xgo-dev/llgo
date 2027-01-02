@@ -541,9 +541,7 @@ func rtSignalSigpipe() {
 //
 //go:nosplit
 func rtPollArmSignalWait(pd *pollDesc, gp *g, suspend bool) {
-	if suspend {
-		goparkOnG(gp, waitReasonNetpoll)
-	}
+	rtParkPrepare(gp, waitReasonNetpoll, suspend)
 	rtPollAdjustWaiters(1)
 	if old := rtAtomicXchgPtr(&pd.rg, unsafe.Pointer(gp)); old == unsafe.Pointer(gp) {
 		rtPollAdjustWaiters(-1)
@@ -615,23 +613,13 @@ func rtSignalRecv() uint32 {
 		}
 		pd := (*pollDesc)(rtAtomicLoadPtr((*unsafe.Pointer)(unsafe.Pointer(&rtSigPollCtx))))
 		if pd == nil {
-			if rtCanSuspend() {
-				gopark(waitReasonSema)
-				frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
-				rtPublishLeafFrame(frame, rtResumeCodePtr(leafSignalRecvResume))
-				return 0
-			}
-			rtBlockForeverDeadlock()
+			rtParkCurrentForever(waitReasonSema, rtResumeCodePtr(leafSignalRecvResume))
 			return 0
 		}
 		mp := rtCurrentM()
 		gp := rtCurrentG()
-		canSusp := rtCanSuspend()
-		var parkSeq uint32
-		directPark := !canSusp && rtMultiM != 0 && rtNeedsDirectMPark(mp, gp)
-		if directPark {
-			parkSeq = rtAtomicLoadSeq32(&gp.mParkFutex)
-		}
+		canSusp := rtCanSuspendOn(mp, gp)
+		directPark, parkSeq := rtParkPreparePoll(gp, canSusp)
 		rtPollArmSignalWait(pd, gp, canSusp)
 		rtAtomicStoreSeq32(&rtSigRecvIdle, 1)
 		rtAtomicFence()
@@ -640,24 +628,22 @@ func rtSignalRecv() uint32 {
 			rtPollCancelSignalWait(pd, gp, canSusp)
 			return sig
 		}
+		rtSysmonWake()
+		rtSigWakeIdleWaiters()
+		var frame unsafe.Pointer
+		var resumePC uintptr
 		if canSusp {
-			rtSysmonWake()
-			rtSigWakeIdleWaiters()
-			frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
+			frame = coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
+			resumePC = rtResumeCodePtr(leafSignalRecvResume)
 			netpollArm(pd, 'r')
 			if rtMultiM != 0 && rtAtomicLoadRelaxed32(&rtNetpollOwner) == 0 {
 				rtWakeP()
 			}
-			rtPublishLeafFrame(frame, rtResumeCodePtr(leafSignalRecvResume))
-			return 0
-		}
-		rtSysmonWake()
-		rtSigWakeIdleWaiters()
-		if directPark {
+		} else if directPark {
 			netpollArm(pd, 'r')
-			rtLockedMParkPoll(mp, gp, parkSeq, true)
-		} else {
-			rtScheduleStep(true)
+		}
+		if rtParkCurrentPoll(mp, gp, canSusp, frame, resumePC, 0, directPark, parkSeq, true) {
+			return 0
 		}
 		rtAtomicStoreSeq32(&rtSigRecvIdle, 0)
 	}
@@ -700,33 +686,10 @@ func rtSignalWaitUntilIdle() {
 	if rtSigIsIdle() {
 		return
 	}
+	gp := rtCurrentG()
 	w := (*rtSigIdleWaiter)(rtAllocZeroed(unsafe.Sizeof(rtSigIdleWaiter{})))
-	w.g = rtCurrentG()
-	rtSigIdleLock.lock()
-	if rtSigIsIdle() {
-		rtSigIdleLock.unlock()
-		return
-	}
-	w.next = rtSigIdleHead
-	rtSigIdleHead = w
-	w.direct = !rtCanSuspend()
-	if !w.direct {
-		gopark(waitReasonSema)
-		rtSigIdleLock.unlock()
-		frame := (*leafSignalIdleFrame)(coroPoolAlloc(unsafe.Sizeof(leafSignalIdleFrame{})))
-		frame.w = w
-		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafSignalIdleResume))
-		return
-	}
-	rtSigIdleLock.unlock()
+	w.g = gp
 	for {
-		if rtAtomicLoad32(&w.woken) == 0 {
-			rtMainWaitFlag(&w.woken)
-		}
-		rtWaitDirectWakeDone(&w.woken, rtDirectWakeDone)
-		if rtSigIsIdle() {
-			return
-		}
 		rtSigIdleLock.lock()
 		if rtSigIsIdle() {
 			rtSigIdleLock.unlock()
@@ -735,6 +698,23 @@ func rtSignalWaitUntilIdle() {
 		rtAtomicStore32(&w.woken, 0)
 		w.next = rtSigIdleHead
 		rtSigIdleHead = w
+		canSusp := rtCanSuspend()
+		w.direct = !canSusp
+		rtParkPrepare(gp, waitReasonSema, canSusp)
 		rtSigIdleLock.unlock()
+		var frame unsafe.Pointer
+		var resumePC uintptr
+		if canSusp {
+			f := (*leafSignalIdleFrame)(coroPoolAlloc(unsafe.Sizeof(leafSignalIdleFrame{})))
+			f.w = w
+			frame = unsafe.Pointer(f)
+			resumePC = rtResumeCodePtr(leafSignalIdleResume)
+		}
+		if rtParkCurrent(canSusp, frame, resumePC, 0, &w.woken, rtDirectWakeDone) {
+			return
+		}
+		if rtSigIsIdle() {
+			return
+		}
 	}
 }

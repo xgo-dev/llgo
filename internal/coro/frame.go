@@ -226,13 +226,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	uncondRemat := scan.uncondRemat
 
 	// 2. Natural loop analysis (HasLoopSuspend + post-suspend loop/body policy).
-	loopInfo := fn.LoopInfoWithCache(opts.Cache)
-	loops := fn.Loops()
+	loopInfo := dt.LoopInfo(fn)
 
 	postSuspendBlocks := computePostSuspendBlocks(fn, sites, reachable)
 	postSuspendHasLoop := false
-	for _, L := range loops {
-		if postSuspendBlocks[L.Header] {
+	for li := range loopInfo.NumLoops() {
+		if postSuspendBlocks[loopInfo.HeaderAt(li)] {
 			postSuspendHasLoop = true
 			break
 		}
@@ -335,7 +334,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 	// 4. Analyze address-taken / self-referential / loop-crossing OpAllocs and
 	//    mark unsafe cross-suspend allocas for promotion before splitting.
 	promotedAllocs, promotedList := findPromotedAllocs(
-		pkg, fn, rpo, loops, sites, sitesByBlock, rawLive,
+		pkg, fn, rpo, loopInfo, sites, sitesByBlock, rawLive,
 		scan.hasNonDStackAlloc, facts,
 	)
 	var deferStateTID goir.TypeID
@@ -380,8 +379,8 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 
 		postSuspendBlocks = computePostSuspendBlocks(fn, sites, reachable)
 		postSuspendHasLoop = false
-		for _, L := range loops {
-			if postSuspendBlocks[L.Header] {
+		for li := range loopInfo.NumLoops() {
+			if postSuspendBlocks[loopInfo.HeaderAt(li)] {
 				postSuspendHasLoop = true
 				break
 			}
@@ -441,7 +440,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 			StateID:    int32(si + 1),
 			CallValue:  sites[si].callVal,
 			Block:      sites[si].block,
-			inLoop:     loopInfo.IsInLoop(sites[si].block),
+			inLoop:     loopInfo.InLoop(sites[si].block),
 			LiveAcross: siteLiveLists[si],
 		}
 	}

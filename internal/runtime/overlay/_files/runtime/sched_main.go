@@ -555,8 +555,8 @@ func rtRunMain(mainFn unsafe.Pointer) {
 	}
 	gp.fn = mainFn
 	gp.isFuncVal = false
-	gp.rootFrame = nil
-	gp.activeFrame = nil
+	gp.coro.rootFrame = nil
+	gp.coro.activeFrame = nil
 	gp.gcFrame = nil
 	gp.flags = 0
 	gp.status = gRunnable

@@ -340,6 +340,7 @@ func rebuildUnboxedDeferCallee(pkg *goir.Package, plan *deferUnboxCalleePlan, ca
 	fb.SetSigID(newSigTID)
 	fb.ResetCFG()
 	fn.CopyInlSites(fb)
+	fn.CopyScopes(fb)
 
 	rw := goir.NewCFGRewriterInto(fb, fn, nil, ssa.NoBlock)
 	fb.InitMem()

@@ -41,7 +41,11 @@ build_project "$package_path" || exit 1
 
 (
     cd "$package_path"
-    "$LLGO" build "${LLDB_TEST_OPTLEVEL}" -g -ldflags=-w=false -o "debug-mixed.out" ./mixed
+    cache_args=()
+    if [ -n "${LLGO_CACHE:-}" ]; then
+        cache_args+=("-cache-dir=${LLGO_CACHE}")
+    fi
+    "$LLGO" build "${LLDB_TEST_OPTLEVEL}" -g -ldflags=-w=false "${cache_args[@]}" -o "debug-mixed.out" ./mixed
 ) || exit 1
 
 # Set up private paths for test results and auxiliary fixtures.

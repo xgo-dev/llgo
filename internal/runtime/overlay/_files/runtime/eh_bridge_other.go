@@ -169,25 +169,4 @@ func ehWrapReset(mp *mState) { _ = mp }
 func ehWrapRelease(mp *mState) { _ = mp }
 
 //go:nosplit
-func ehBacktraceSupported() bool { return false }
-
-//go:nosplit
-func ehBacktrace(skip int, pcs, entries *uintptr, maxFrames, maxEntries int) int {
-	_, _, _, _, _ = skip, pcs, entries, maxFrames, maxEntries
-	return 0
-}
-
-//go:nosplit
-func ehBacktraceWithFP(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntries int) int {
-	_, _, _, _, _, _ = skip, pcs, entries, fps, maxFrames, maxEntries
-	return 0
-}
-
-//go:nosplit
-func ehBacktraceUnwindWithFP(skip int, pcs, entries, fps *uintptr, maxFrames, maxEntries int) int {
-	_, _, _, _, _, _ = skip, pcs, entries, fps, maxFrames, maxEntries
-	return 0
-}
-
-//go:nosplit
 func winInitEH() {}

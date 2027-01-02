@@ -59,12 +59,23 @@ spec.loader.exec_module(plugin)
 
 
 class ValueType:
-    def __init__(self, name, typedef=False, pointee=None, size=8, fields=()):
+    def __init__(self, name, typedef=False, pointee=None, size=8, fields=(),
+                 array_elem=None):
         self.name = name
         self.typedef = typedef
         self.pointee = pointee
         self._size = size
-        self._fields = [SimpleNamespace(GetName=lambda n=f: n) for f in fields]
+        self._array_elem = array_elem
+        self._fields = []
+        for f in fields:
+            if isinstance(f, tuple):
+                fname, ftype = f
+                self._fields.append(SimpleNamespace(
+                    GetName=lambda n=fname: n,
+                    GetType=lambda t=ftype: t,
+                ))
+            else:
+                self._fields.append(SimpleNamespace(GetName=lambda n=f: n))
 
     def IsValid(self):
         return True
@@ -81,11 +92,20 @@ class ValueType:
     def GetPointeeType(self):
         return self.pointee
 
+    def GetPointerType(self):
+        return ValueType(f"{self.name} *", pointee=self, size=8)
+
+    def IsArrayType(self):
+        return self._array_elem is not None
+
+    def GetArrayElementType(self):
+        return self._array_elem
+
     def IsTypedefType(self):
-        return self.typedef
+        return bool(self.typedef)
 
     def GetTypedefedType(self):
-        return self
+        return self.typedef if isinstance(self.typedef, ValueType) else self
 
     def GetNumberOfFields(self):
         return len(self._fields)
@@ -452,6 +472,12 @@ class DevRuntimeLayoutV3Tests(unittest.TestCase):
                              self.target, self.process, int_val=0x4000)
         self.assertEqual(plugin.function_summary(fn_val, {}), "main.work$func1 (closure)")
 
+        self.mem.put(0x4010, struct.pack("<Q", 0x4110))
+        self.addr_to_sym[0x4110] = "main.work$mval1"
+        mval_fn = FakeSBValue("b", ValueType("func(int) int", pointee=ValueType("void")),
+                              self.target, self.process, int_val=0x4010)
+        self.assertEqual(plugin.function_summary(mval_fn, {}), "main.work$mval1 (bound method)")
+
         # SwissMap multi-table directory with shared table deduplication
         grp = bytearray(136)
         grp[0:8] = bytes([0x80, 0x11, 0xFE, 0x22, 0x80, 0x80, 0x80, 0x80])
@@ -484,6 +510,105 @@ class DevRuntimeLayoutV3Tests(unittest.TestCase):
         c_prov = plugin.ChannelSyntheticProvider(c_val, {})
         self.assertEqual(c_prov.num_children(), 2)
         self.assertEqual([c_prov.get_child_at_index(i).GetValueAsUnsigned() for i in range(2)], [44, 55])
+
+        # Typedef-wrapped map/chan/func over void* (matching DWARF output under Clang/LLDB)
+        void_ptr = ValueType("void *", pointee=ValueType("void"))
+        td_map = ValueType("main.NamedMap", typedef=ValueType("map[int64]int64", typedef=void_ptr))
+        m_td = FakeSBValue("nm", td_map, self.target, self.process, int_val=0x5000)
+        self.assertEqual(plugin.map_summary(m_td, {}), "len=2")
+        self.assertEqual(plugin.MapSyntheticProvider(m_td, {}).num_children(), 4)
+
+        td_chan = ValueType("main.NamedChan", typedef=ValueType("chan int64", typedef=void_ptr))
+        c_td = FakeSBValue("nc", td_chan, self.target, self.process, int_val=0x6000)
+        self.assertEqual(plugin.channel_summary(c_td, {}), "len=2 cap=3")
+        self.assertEqual(plugin.ChannelSyntheticProvider(c_td, {}).num_children(), 2)
+
+        td_fn = ValueType("main.IntFunc", typedef=ValueType("func(int) int", typedef=void_ptr))
+        f_td = FakeSBValue("nf", td_fn, self.target, self.process, int_val=0x4000)
+        self.assertEqual(plugin.function_summary(f_td, {}), "main.work$func1 (closure)")
+
+        # Pointer element fallback when FindFirstType("*T") is absent but "T" exists.
+        ptr_t = plugin._find_go_type(self.target, "*int64")
+        self.assertIsNotNone(ptr_t)
+        self.assertTrue(ptr_t.IsPointerType())
+        self.assertEqual(plugin.map_type_name(None), "")
+
+    def test_container_descriptor_cross_package_and_anonymous_types(self):
+        # Force FindFirstType to fail for model.Entry and anonymous aggregates so
+        # resolution must come unambiguously from descriptor struct fields.
+        self.target.FindFirstType.side_effect = lambda _name: None
+
+        entry_a = ValueType("model.Entry", size=8, fields=(("A", self.types["int64"]),))
+        entry_b = ValueType("model.Entry", size=16, fields=(
+            ("B1", self.types["int64"]), ("B2", self.types["int64"]),
+        ))
+
+        def make_map_type(disp, key_t, elem_t):
+            desc = ValueType("", size=16, fields=(
+                ("key", key_t.GetPointerType()),
+                ("elem", elem_t.GetPointerType()),
+            ))
+            return ValueType(disp, typedef=desc.GetPointerType())
+
+        # SwissMap A: map[int64]model.Entry (pkg a, 8B value -> slot 16B)
+        grp_a = bytearray(8 + 8 * 16)
+        grp_a[0:8] = bytes([0x11, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80])
+        struct.pack_into("<qq", grp_a, 8, 1, 111)
+        self.mem.put(0x9000, grp_a)
+        self.mem.put(0x9100, struct.pack("<QQQqBBBB4xQ", 1, 1, 0x9000, 0, 0, 64, 0, 0, 0))
+        m_a = FakeSBValue("mA", make_map_type("map[int64]model.Entry", self.types["int64"], entry_a),
+                          self.target, self.process, int_val=0x9100)
+        prov_a = plugin.MapSyntheticProvider(m_a, {})
+        self.assertEqual(prov_a.num_children(), 2)
+        self.assertIs(prov_a.get_child_at_index(1).GetType(), entry_a)
+        self.assertEqual(prov_a.get_child_at_index(1).GetValueAsUnsigned(), 111)
+
+        # SwissMap B: map[int64]model.Entry (pkg b, 16B value -> slot 24B)
+        grp_b = bytearray(8 + 8 * 24)
+        grp_b[0:8] = bytes([0x22, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80])
+        struct.pack_into("<qQQ", grp_b, 8, 2, 222, 333)
+        self.mem.put(0x9200, grp_b)
+        self.mem.put(0x9300, struct.pack("<QQQqBBBB4xQ", 1, 1, 0x9200, 0, 0, 64, 0, 0, 0))
+        m_b = FakeSBValue("mB", make_map_type("map[int64]model.Entry", self.types["int64"], entry_b),
+                          self.target, self.process, int_val=0x9300)
+        prov_b = plugin.MapSyntheticProvider(m_b, {})
+        self.assertEqual(prov_b.num_children(), 2)
+        self.assertIs(prov_b.get_child_at_index(1).GetType(), entry_b)
+        self.assertEqual(prov_b.get_child_at_index(1).GetValueAsUnsigned(), 222 | (333 << 64))
+
+        # Anonymous [5]uint8 array key (align=1, size=5) + anonymous struct{ B uint8 } (align=1, size=1)
+        arr5_t = ValueType("unsigned char[5]", size=5, array_elem=self.types["uint8"])
+        anon_st_t = ValueType("", size=1, fields=(("B", self.types["uint8"]),))
+        # slot_align=1, keys_off=8, slot_size=6 (5B key + 1B elem)
+        grp_c = bytearray(8 + 8 * 6)
+        grp_c[0:8] = bytes([0x33, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80])
+        grp_c[8:13] = bytes([1, 2, 3, 4, 5])
+        grp_c[13] = 99
+        self.mem.put(0x9400, grp_c)
+        self.mem.put(0x9500, struct.pack("<QQQqBBBB4xQ", 1, 1, 0x9400, 0, 0, 64, 0, 0, 0))
+        m_c = FakeSBValue("mC", make_map_type("map[[5]uint8]struct{ B uint8 }", arr5_t, anon_st_t),
+                          self.target, self.process, int_val=0x9500)
+        prov_c = plugin.MapSyntheticProvider(m_c, {})
+        self.assertEqual(prov_c.num_children(), 2)
+        self.assertIs(prov_c.get_child_at_index(0).GetType(), arr5_t)
+        self.assertIs(prov_c.get_child_at_index(1).GetType(), anon_st_t)
+        self.assertEqual(prov_c.get_child_at_index(1).GetValueAsUnsigned(), 99)
+
+        # Anonymous [5]uint8 channel via descriptor struct
+        ch_desc = ValueType("", size=8, fields=(("elem", arr5_t.GetPointerType()),))
+        ch_type = ValueType("chan [5]uint8", typedef=ch_desc.GetPointerType())
+        self.mem.put(0x9600, bytes([10, 20, 30, 40, 50]))
+        ch_hdr = bytearray(88)
+        struct.pack_into("<IIQQqqqBB2xI", ch_hdr, 0, 0, 1, 0x9600, 5, 1, 0, 0, 0, 0, 0)
+        self.mem.put(0x9700, ch_hdr)
+        c_anon = FakeSBValue("cAnon", ch_type, self.target, self.process, int_val=0x9700)
+        c_prov = plugin.ChannelSyntheticProvider(c_anon, {})
+        self.assertEqual(c_prov.num_children(), 1)
+        self.assertIs(c_prov.get_child_at_index(0).GetType(), arr5_t)
+        self.assertEqual(
+            c_prov.get_child_at_index(0).GetValueAsUnsigned(),
+            int.from_bytes(bytes([10, 20, 30, 40, 50]), "little"),
+        )
 
     def test_stackless_goroutines_and_coro_backtrace(self):
         self.symbols["runtime.rtSched"] = 0x7000

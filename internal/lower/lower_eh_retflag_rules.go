@@ -221,7 +221,8 @@ func isCoroUnwindRetFunc(pkg *goir.Package, goFn goir.Func, fn *lir.Func) bool {
 	switch sym {
 	case "runtime.panicDeferResume", "runtime.goexitDeferResume",
 		"runtime.rtRethrowChildResume", "runtime.rtRecoverWrapResume",
-		"runtime.rtForwardWrapResume", "runtime.rtCallResume":
+		"runtime.rtForwardWrapResume", "runtime.rtCallResume",
+		"runtime.rtReflectMakeFuncResume", "runtime.rtWasmMakeFuncResume", "runtime.rtWasmReflectCallResume":
 		return true
 	}
 	return false
@@ -691,58 +692,4 @@ func findB1AnchorBlock(preFn *lir.Func, dt *ssa.DomTree, targetLPad ssa.BlockID)
 		}
 	}
 	return anchor
-}
-
-func copyRetFlagValDebug(dst, src *lir.Value) {
-	if src.Loc.FileIdx != 0 || src.Loc.Line != 0 || src.Loc.Col != 0 {
-		dst.SetLoc(src.Loc)
-	}
-	if src.InlSite != 0 {
-		dst.SetInlSite(src.InlSite)
-	}
-}
-
-func copyRetFlagBlockDebug(dst, src *lir.Block) {
-	if tl := src.TermLoc(); tl.FileIdx != 0 || tl.Line != 0 || tl.Col != 0 {
-		dst.SetTermLoc(tl)
-	}
-	if ti := src.TermInlSite(); ti != 0 {
-		dst.SetTermInlSite(ti)
-	}
-}
-
-func remapRetFlagDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.FuncDebugMeta {
-	if src == nil {
-		return nil
-	}
-	dst := &lir.FuncDebugMeta{Name: src.Name, Loc: src.Loc, IsGlue: src.IsGlue, RetDebugType: src.RetDebugType}
-	lookup := func(id ssa.ValueID) ssa.ValueID {
-		if id == ssa.NoValue || int(id) >= len(valMap) {
-			return ssa.NoValue
-		}
-		return valMap[id]
-	}
-	if len(src.Vars) > 0 {
-		dst.Vars = make([]lir.FuncVarMeta, 0, len(src.Vars))
-		for _, vm := range src.Vars {
-			cp := vm
-			if vm.LocKind == lir.DebugLocValue || vm.LocKind == lir.DebugLocAddr {
-				cp.ValueID = lookup(vm.ValueID)
-				if cp.ValueID == ssa.NoValue && (vm.LocKind == lir.DebugLocAddr || cp.ArgIdx == 0) {
-					continue
-				}
-			}
-			dst.Vars = append(dst.Vars, cp)
-		}
-	}
-	if len(src.InlSites) > 0 {
-		dst.InlSites = make([]lir.DebugInlSite, len(src.InlSites))
-		for i, inl := range src.InlSites {
-			if inl.CallVal != ssa.NoValue {
-				inl.CallVal = lookup(inl.CallVal)
-			}
-			dst.InlSites[i] = inl
-		}
-	}
-	return dst
 }

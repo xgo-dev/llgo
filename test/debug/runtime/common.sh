@@ -16,6 +16,8 @@ find_lldb() {
     lldb_paths+=(
         "/opt/homebrew/bin/lldb"
         "/usr/local/bin/lldb"
+        "/usr/bin/lldb-23"
+        "lldb-23"
         "/usr/bin/lldb"
         "lldb"  # This will use the system PATH
     )
@@ -58,7 +60,11 @@ build_project() {
         return 1
     fi
 
-    "$LLGO" build "${LLDB_TEST_OPTLEVEL}" -g -ldflags=-w=false -o "debug.out" . || {
+    local cache_args=()
+    if [ -n "${LLGO_CACHE:-}" ]; then
+        cache_args+=("-cache-dir=${LLGO_CACHE}")
+    fi
+    "$LLGO" build "${LLDB_TEST_OPTLEVEL}" -g -ldflags=-w=false "${cache_args[@]}" -o "debug.out" . || {
         local ret=$?
         cd "$current_dir" || return
         return $ret

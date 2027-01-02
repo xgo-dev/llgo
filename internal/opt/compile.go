@@ -27,24 +27,25 @@ import (
 // Options configures Stage 4 optimization passes, cross-package body lookup,
 // debug flags, and verification.
 type Options struct {
-	Target          *target.Spec
-	CallConv        directive.CallConv
-	Cache           *ssa.Cache
-	ReadBody        inline.BodyReader        // L2-cache-backed cross-package callee body lookup for inline/devirtualize
-	ReadRuntimeBody inline.BodyReader        // Optional audited runtime helper body lookup for inline
-	DisableInline   bool                     // Honor per-package -gcflags=-l by skipping GoIR inlining
-	FastO0          bool                     // Unoptimized (-O0) non-runtime build: skip optional devirtualize and prove passes
-	OptimizeSize    bool                     // -Os/-Oz: apply size-conscious GoIR inlining discipline
-	Race            bool                     // -race: preserve //go:norace boundaries during GoIR inlining
-	PGO             *pgo.Profile             // Optional parsed Go CPU pprof profile for hot-edge inlining
-	Passes          []Pass                   // Optional pass list override (defaults to DefaultPasses())
-	SSAFuncDump     string                   // LLGOSSAFUNC=<sym>: dump textual IR after each pass
-	DumpWriter      io.Writer                // Output sink for SSAFuncDump
-	DiagWriter      io.Writer                // Output sink for -m / -d=prove diagnostics
-	DebugOpt        int                      // -m verbosity (inline, escape, devirtualize)
-	DebugProve      int                      // -d=prove verbosity
-	CheckIR         bool                     // -d=checkir: run work.Verify() after every pass
-	SpecFacts       map[string]ipa.FuncFacts // Optional overlay populated by devirtualize and consumed by escape
+	Target            *target.Spec
+	CallConv          directive.CallConv
+	Cache             *ssa.Cache
+	ReadBody          inline.BodyReader        // L2-cache-backed cross-package callee body lookup for inline/devirtualize
+	ReadRuntimeBody   inline.BodyReader        // Optional audited runtime helper body lookup for inline
+	DisableInline     bool                     // Honor per-package -gcflags=-l by skipping GoIR inlining
+	DisableMemProfile bool                     // Closed-world MemProfile-pruned runtime: prune gcMProf* hooks/funcs/globals in midend
+	FastO0            bool                     // Unoptimized (-O0) non-runtime build: skip optional devirtualize and prove passes
+	OptimizeSize      bool                     // -Os/-Oz: apply size-conscious GoIR inlining discipline
+	Race              bool                     // -race: preserve //go:norace boundaries during GoIR inlining
+	PGO               *pgo.Profile             // Optional parsed Go CPU pprof profile for hot-edge inlining
+	Passes            []Pass                   // Optional pass list override (defaults to DefaultPasses())
+	SSAFuncDump       string                   // LLGOSSAFUNC=<sym>: dump textual IR after each pass
+	DumpWriter        io.Writer                // Output sink for SSAFuncDump
+	DiagWriter        io.Writer                // Output sink for -m / -d=prove diagnostics
+	DebugOpt          int                      // -m verbosity (inline, escape, devirtualize)
+	DebugProve        int                      // -d=prove verbosity
+	CheckIR           bool                     // -d=checkir: run work.Verify() after every pass
+	SpecFacts         map[string]ipa.FuncFacts // Optional overlay populated by devirtualize and consumed by escape
 }
 
 // Pass describes one strictly forward Stage 4 optimization pass mutating the
@@ -59,6 +60,16 @@ type Pass struct {
 // DefaultPasses returns the canonical one-way Stage 4 pass pipeline.
 func DefaultPasses() []Pass {
 	return []Pass{
+		{
+			Name:     "mprofprune",
+			Required: true,
+			Fn: func(work *goir.Package, _ *ipa.ProgramFacts, opts Options) error {
+				if !opts.DisableMemProfile || work.PkgPath() != "runtime" {
+					return nil
+				}
+				return PruneMemProfile(work)
+			},
+		},
 		{
 			Name: "devirtualize",
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
@@ -176,8 +187,8 @@ func DefaultPasses() []Pass {
 		{
 			Name:     "reflect-hooks",
 			Required: true,
-			Fn: func(work *goir.Package, _ *ipa.ProgramFacts, opts Options) error {
-				return runReflectHooks(work, opts)
+			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				return runReflectHooks(work, facts, opts)
 			},
 		},
 	}

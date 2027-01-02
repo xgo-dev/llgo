@@ -66,6 +66,14 @@ func (b *pkgBuilder) mapIterBufType() TypeID {
 }
 
 func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
+	prevRange := fl.pushScope(s.Pos())
+	defer fl.popScope(prevRange)
+	lowerBody := func() {
+		prevBody := fl.pushScope(s.Body.Lbrace)
+		fl.lowerBlockStmt(s.Body)
+		fl.popScope(prevBody)
+	}
+
 	rangeT := fl.exprConcreteType(s.X)
 	intTID := fl.b.types.basic(TypeInt)
 	boolTID := fl.b.types.basic(TypeBool)
@@ -183,7 +191,7 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 		}
 		fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: postBlk})
 		assignKV(idx, gotypes.Typ[gotypes.Int], hasVal, elemVal, elemGoT)
-		fl.lowerBlockStmt(s.Body)
+		lowerBody()
 		if fl.curBlk >= 0 {
 			fl.termPlain(postBlk)
 		}
@@ -222,7 +230,7 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 			fl.emitStore(nextSlot.ptrVal, decRes[1], s.Pos())
 			fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: postBlk})
 			assignKV(curPos, gotypes.Typ[gotypes.Int], true, decRes[0], gotypes.Typ[gotypes.Int32])
-			fl.lowerBlockStmt(s.Body)
+			lowerBody()
 			if fl.curBlk >= 0 {
 				fl.termPlain(postBlk)
 			}
@@ -256,7 +264,7 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 		fl.curBlk = bodyBlk
 		fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: postBlk})
 		assignKV(cur, rangeT, false, 0, nil)
-		fl.lowerBlockStmt(s.Body)
+		lowerBody()
 		if fl.curBlk >= 0 {
 			fl.termPlain(postBlk)
 		}
@@ -296,7 +304,7 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 		fl.curBlk = bodyBlk
 		fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: headBlk})
 		assignKV(nextRes[1], keyGoT, true, nextRes[2], valGoT)
-		fl.lowerBlockStmt(s.Body)
+		lowerBody()
 		if fl.curBlk >= 0 {
 			fl.termPlain(headBlk)
 		}
@@ -321,7 +329,7 @@ func (fl *funcLowerer) lowerRangeStmt(s *ast.RangeStmt, label string) {
 		fl.curBlk = bodyBlk
 		fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: headBlk})
 		assignKV(recvRes[0], elemGoT, false, 0, nil)
-		fl.lowerBlockStmt(s.Body)
+		lowerBody()
 		if fl.curBlk >= 0 {
 			fl.termPlain(headBlk)
 		}
@@ -406,12 +414,14 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 
 	if len(commCases) == 0 && defaultClause != nil {
 		fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: -1})
+		prevCase := fl.pushScope(defaultClause.Pos())
 		for _, stmt := range defaultClause.Body {
 			fl.lowerStmt(stmt)
 		}
 		if fl.curBlk >= 0 {
 			fl.termPlain(doneBlk)
 		}
+		fl.popScope(prevCase)
 		fl.cfStack = fl.cfStack[:len(fl.cfStack)-1]
 		fl.curBlk = doneBlk
 		return
@@ -561,6 +571,7 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 	fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: -1})
 	for _, ci := range commCases {
 		fl.curBlk = ci.bodyBlk
+		prevCase := fl.pushScope(ci.clause.Pos())
 		if ci.dir == selectDirRecv && ci.recvStmt != nil {
 			isDef := ci.recvStmt.Tok == token.DEFINE
 			var recvVal int
@@ -594,9 +605,11 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 		if fl.curBlk >= 0 {
 			fl.termPlain(doneBlk)
 		}
+		fl.popScope(prevCase)
 	}
 	if defaultClause != nil {
 		fl.curBlk = defaultBlk
+		prevCase := fl.pushScope(defaultClause.Pos())
 		if inLoop {
 			fl.emitMemTuple(OpMemZero, 0, 0, 0, 0, nil, defaultClause.Pos(), bufPtr)
 		}
@@ -606,6 +619,7 @@ func (fl *funcLowerer) lowerSelectStmt(s *ast.SelectStmt, label string) {
 		if fl.curBlk >= 0 {
 			fl.termPlain(doneBlk)
 		}
+		fl.popScope(prevCase)
 	}
 	fl.cfStack = fl.cfStack[:len(fl.cfStack)-1]
 	fl.curBlk = doneBlk

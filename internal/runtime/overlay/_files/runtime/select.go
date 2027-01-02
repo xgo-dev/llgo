@@ -295,6 +295,24 @@ func initInlineSelectLeaf(gp *g, st *selectWaitState) unsafe.Pointer {
 }
 
 //go:nosplit
+func selectBuildLeafFrame(gp *g, st *selectWaitState) (unsafe.Pointer, uintptr) {
+	var frameRaw unsafe.Pointer
+	if !gp.hasFlag(gFlagInlineLeaf) {
+		frameRaw = initInlineSelectLeaf(gp, st)
+	} else {
+		frame := (*leafSelectFrame)(coroPoolAlloc(unsafe.Sizeof(leafSelectFrame{})))
+		frame.st = st
+		frameRaw = unsafe.Pointer(frame)
+	}
+	pc := rtLoadPC(&rtLeafSelectResumePC)
+	if pc == 0 {
+		pc = rtResumeCodePtr(leafSelectResume)
+		rtStorePC(&rtLeafSelectResumePC, pc)
+	}
+	return frameRaw, pc
+}
+
+//go:nosplit
 func selectScrubInlineSudog(sg *sudog) {
 	sg.g, sg.next, sg.prev, sg.elem, sg.ch, sg.selectState = nil, nil, nil, nil, nil, nil
 	sg.completed, sg.meta = 0, 0
@@ -587,54 +605,29 @@ func selectgoSmall(cas0 unsafe.Pointer, ncases int, pass1Done bool) (int, bool) 
 		}
 	}
 
-	if canSusp {
-		goparkOnG(gp, waitReasonSelect)
-		selectUnlockOrderM(locksPtr, nLocks, mp)
-		if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
-			rtSynctestSelectBlock(cas0, ncases, gp, &st.done)
-		}
-		var frameRaw unsafe.Pointer
-		if !gp.hasFlag(gFlagInlineLeaf) {
-			frameRaw = initInlineSelectLeaf(gp, st)
-		} else {
-			frame := (*leafSelectFrame)(coroPoolAlloc(unsafe.Sizeof(leafSelectFrame{})))
-			frame.st = st
-			frameRaw = unsafe.Pointer(frame)
-		}
-		pc := rtLoadPC(&rtLeafSelectResumePC)
-		if pc == 0 {
-			pc = rtResumeCodePtr(leafSelectResume)
-			rtStorePC(&rtLeafSelectResumePC, pc)
-		}
-		hdr := (*coroFrameHeader)(frameRaw)
-		hdr.child, hdr.resume, hdr.state, hdr.flags = nil, pc, 1, cframeFlagCFrame|cframeFlagLeaf
-		t.suspFrame = frameRaw
-		return -1, false
-	}
-
+	rtParkPrepare(gp, waitReasonSelect, canSusp)
 	selectUnlockOrderM(locksPtr, nLocks, mp)
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestSelectBlock(cas0, ncases, gp, &st.done)
 	}
-	return selectMainWait(gp, mp, st)
+	var frameRaw unsafe.Pointer
+	var resumePC uintptr
+	if canSusp {
+		frameRaw, resumePC = selectBuildLeafFrame(gp, st)
+	}
+	if rtParkCurrent(canSusp, frameRaw, resumePC, 0, &st.done, rtDirectWakeDone) {
+		return -1, false
+	}
+	return selectFinishDirectWait(mp, st)
 }
 
 //go:nosplit
 func selectgo(cas0 unsafe.Pointer, ncases int) (int, bool) {
 	if cas0 == nil || ncases <= 0 {
-		if rtCanSuspend() {
-			gopark(waitReasonSelect)
-			if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
-				rtSynctestChanBlock(nil, rtCurrentG(), nil)
-			}
-			pc := rtGetLeafChanNilResumePC()
-			rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc)
-			return -1, false
-		}
 		if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 			rtSynctestChanBlock(nil, rtCurrentG(), nil)
 		}
-		rtBlockForeverDeadlock()
+		rtParkCurrentForever(waitReasonSelect, rtGetLeafChanNilResumePC())
 		return -1, false
 	}
 

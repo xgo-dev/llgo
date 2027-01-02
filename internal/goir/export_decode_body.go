@@ -13,6 +13,27 @@ func decodeFuncBody(
 	rec *funcData,
 	checkTypeID func(uint64) TypeID,
 ) error {
+	maxFile := uint32(len(p.srcFiles))
+	nScopes := d.ReadCount(1<<16, 4)
+	if d.Err() != nil {
+		return d.Err()
+	}
+	if nScopes > 0 {
+		rec.scopes = make([]LexicalScope, nScopes)
+		for i := range nScopes {
+			parent := d.ReadVarint()
+			loc := readSrcLoc(d, maxFile)
+			if d.Err() == nil && (parent < 0 || parent > int64(nScopes) || parent == int64(i+1)) {
+				d.Failf("lexical scope parent %d out of range", parent)
+			}
+			if d.Err() != nil {
+				return d.Err()
+			}
+			rec.scopes[i] = LexicalScope{Parent: int32(parent), Loc: loc}
+		}
+	}
+	hasScopes := nScopes > 0
+
 	if nArgs := d.ReadCount(1<<22, 1); nArgs > 0 {
 		rec.args = make([]ssa.ValueID, nArgs)
 		for i := range nArgs {
@@ -31,7 +52,6 @@ func decodeFuncBody(
 		return d.Err()
 	}
 	rec.values = make([]valueData, nVals+1)
-	maxFile := uint32(len(p.srcFiles))
 	for i := 1; i <= nVals; i++ {
 		bid := d.ReadUvarint()
 		opRaw := d.ReadUvarint()
@@ -84,6 +104,13 @@ func decodeFuncBody(
 		}
 		if mask&(1<<7) != 0 {
 			vd.inlSite = int32(d.ReadUvarint())
+		}
+		if hasScopes {
+			sc := d.ReadUvarint()
+			if d.Err() == nil && sc > uint64(nScopes) {
+				d.Failf("value scope %d out of range", sc)
+			}
+			vd.scope = int32(sc)
 		}
 		if d.Err() != nil {
 			return d.Err()
@@ -159,6 +186,13 @@ func decodeFuncBody(
 		}
 		b.termLoc = readSrcLoc(d, maxFile)
 		b.termInl = int32(d.ReadUvarint())
+		if hasScopes {
+			sc := d.ReadUvarint()
+			if d.Err() == nil && sc > uint64(nScopes) {
+				d.Failf("block termScope %d out of range", sc)
+			}
+			b.termScope = int32(sc)
+		}
 		if d.Err() != nil {
 			return d.Err()
 		}
@@ -180,6 +214,7 @@ func decodeFuncDebug(
 	checkTypeID func(uint64) TypeID,
 ) error {
 	maxFile := uint32(len(p.srcFiles))
+	nScopes := uint64(len(rec.scopes))
 	if nVars := d.ReadCount(1<<16, 5); nVars > 0 {
 		rec.vars = make([]VarDebug, nVars)
 		for i := range nVars {
@@ -187,11 +222,59 @@ func decodeFuncDebug(
 			tid := checkTypeID(d.ReadUvarint())
 			argIdx := d.ReadVarint()
 			loc := readSrcLoc(d, maxFile)
+			sc := d.ReadUvarint()
+			if d.Err() == nil && sc > nScopes {
+				d.Failf("var scope %d out of range", sc)
+			}
 			vid := d.ReadUvarint()
 			if d.Err() == nil && vid >= uint64(len(rec.values)) {
 				d.Failf("var ValueID %d out of range", vid)
 			}
 			isAddr := d.ReadBool()
+			var updates []VarUpdate
+			if nUp := d.ReadCount(1<<16, 6); nUp > 0 {
+				updates = make([]VarUpdate, nUp)
+				for ui := range nUp {
+					uvid := d.ReadUvarint()
+					uflags := d.ReadUint8()
+					if d.Err() == nil && uflags&^0x3 != 0 {
+						d.Failf("var update flags %#x invalid", uflags)
+					}
+					ubef := uflags&(1<<0) != 0
+					uatEnd := uflags&(1<<1) != 0
+					uanc := d.ReadUvarint()
+					uloc := readSrcLoc(d, maxFile)
+					usc := d.ReadUvarint()
+					if d.Err() == nil {
+						if uvid >= uint64(len(rec.values)) || usc > nScopes {
+							d.Failf("var update (%d,%d) out of range", uvid, usc)
+						} else if uatEnd {
+							if uanc >= uint64(len(rec.blocks)) {
+								d.Failf("var update block %d out of range", uanc)
+							}
+						} else if uanc >= uint64(len(rec.values)) {
+							d.Failf("var update anchor %d out of range", uanc)
+						}
+					}
+					if d.Err() != nil {
+						return d.Err()
+					}
+					up := VarUpdate{
+						ValueID:    ssa.ValueID(uvid),
+						Before:     ubef,
+						AtBlockEnd: uatEnd,
+						Loc:        uloc,
+						Scope:      int32(usc),
+					}
+					if uatEnd {
+						up.AnchorBlk = ssa.BlockID(uanc)
+					} else {
+						up.AnchorID = ssa.ValueID(uanc)
+						up.AnchorBlk = ssa.NoBlock
+					}
+					updates[ui] = up
+				}
+			}
 			if d.Err() != nil {
 				return d.Err()
 			}
@@ -200,23 +283,29 @@ func decodeFuncDebug(
 				TypeID:  tid,
 				ArgIdx:  int32(argIdx),
 				Loc:     loc,
+				Scope:   int32(sc),
 				ValueID: ssa.ValueID(vid),
 				IsAddr:  isAddr,
+				Updates: updates,
 			}
 		}
 	}
 	if d.Err() != nil {
 		return d.Err()
 	}
-	if nInl := d.ReadCount(1<<16, 4); nInl > 0 {
+	if nInl := d.ReadCount(1<<16, 5); nInl > 0 {
 		rec.inlSites = make([]InlSite, nInl)
 		for i := range nInl {
 			csym := d.ReadString(0)
 			calleeLoc := readSrcLoc(d, maxFile)
 			callLoc := readSrcLoc(d, maxFile)
 			parent := d.ReadVarint()
+			callScope := d.ReadUvarint()
 			if d.Err() == nil && (parent < -1 || parent >= int64(nInl)) {
 				d.Failf("inlSite parent %d out of range", parent)
+			}
+			if d.Err() == nil && (callScope > nScopes || (parent >= 0 && callScope != 0)) {
+				d.Failf("inlSite callScope %d out of range", callScope)
 			}
 			if d.Err() != nil {
 				return d.Err()
@@ -226,6 +315,7 @@ func decodeFuncDebug(
 				CalleeLoc: calleeLoc,
 				CallLoc:   callLoc,
 				Parent:    int32(parent),
+				CallScope: int32(callScope),
 			}
 		}
 	}

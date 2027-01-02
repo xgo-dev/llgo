@@ -48,10 +48,24 @@ var schedStructBudgets64 = []schedStructBudget{
 		requireZeroPad: true,
 		requiredOffsets: map[string]int64{
 			"gcFrame":    0,
-			"rootFrame":  8,
+			"coro":       8,
+			"m":          24,
+			"execKind":   64,
+			"role":       92,
 			"inlineWait": 96,
 			"inlineLeaf": 152,
 			"timer":      224,
+		},
+	},
+	{
+		goirName:       "runtime.gCoroState",
+		shortName:      "gCoroState",
+		maxSize:        16, // rootFrame (+0) + activeFrame (+8); embedded at g+8 for bit-for-bit debugabi v4 parity.
+		align:          8,
+		requireZeroPad: true,
+		requiredOffsets: map[string]int64{
+			"rootFrame":   0,
+			"activeFrame": 8,
 		},
 	},
 	{

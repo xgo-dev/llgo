@@ -380,20 +380,20 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 			}
 		}
 	}
-	if leafInitiators != 26 {
-		t.Errorf("expected 26 leaf suspend initiators, got %d", leafInitiators)
+	if leafInitiators != 31 {
+		t.Errorf("expected 31 leaf suspend initiators, got %d", leafInitiators)
 	}
-	if nosplitWrappers != 26 {
-		t.Errorf("expected 26 nosplit suspend wrappers, got %d", nosplitWrappers)
+	if nosplitWrappers != 25 {
+		t.Errorf("expected 25 nosplit suspend wrappers, got %d", nosplitWrappers)
 	}
-	if rawCallbacks != 5 {
-		t.Errorf("expected 5 raw callback suspend trampolines, got %d", rawCallbacks)
+	if rawCallbacks != 9 {
+		t.Errorf("expected 9 raw callback suspend trampolines, got %d", rawCallbacks)
 	}
-	if coroutines != 15 {
-		t.Errorf("expected 15 coroutine suspend functions, got %d", coroutines)
+	if coroutines != 12 {
+		t.Errorf("expected 12 coroutine suspend functions, got %d", coroutines)
 	}
-	if expectsSuspend != 67 {
-		t.Errorf("expected 67 ExpectsSuspendWhenSchedActive contracts, got %d", expectsSuspend)
+	if expectsSuspend != 68 {
+		t.Errorf("expected 68 ExpectsSuspendWhenSchedActive contracts, got %d", expectsSuspend)
 	}
 	if nonSuspIndir != 82 {
 		t.Errorf("expected 82 SuspendNonSuspendingIndirect contracts, got %d", nonSuspIndir)
@@ -520,6 +520,34 @@ func TestClosedWorldRuntimeRegistryInvariants(t *testing.T) {
 	}
 	if rtcontract.IsSyntheticRuntimeSym("runtime.rtPublishLeafFrame") {
 		t.Error("runtime.rtPublishLeafFrame must not be synthetic")
+	}
+	for _, sym := range []string{
+		"runtime.rtPublishLeafFrame",
+		"runtime.rtParkCurrent",
+		"runtime.rtParkCurrentPoll",
+		"runtime.rtParkCurrentForever",
+		"runtime.rtParkCurrentYield",
+	} {
+		if !rtcontract.IsRuntimeLeafParkBoundary(sym) {
+			t.Errorf("expected %q to be a runtime leaf park boundary", sym)
+		}
+		if !rtcontract.IsRuntimeLeafSuspendInitiator(sym) {
+			t.Errorf("expected %q to be a runtime leaf suspend initiator", sym)
+		}
+	}
+	for _, sym := range []string{
+		"runtime.rtParkPrepare",
+		"runtime.rtParkPreparePoll",
+		"runtime.rtParkWaitFlagDirect",
+		"runtime.rtParkPollDirect",
+		"runtime.rtParkYieldDirect",
+	} {
+		if rtcontract.IsRuntimeLeafParkBoundary(sym) {
+			t.Errorf("non-suspending helper %q must not be a leaf park boundary", sym)
+		}
+		if rtcontract.IsRuntimeLeafSuspendInitiator(sym) {
+			t.Errorf("non-suspending helper %q must not be a leaf suspend initiator", sym)
+		}
 	}
 	if got := rtcontract.CanonicalRuntimeBaseSym("runtime.AddCleanup[int, string]"); got != "runtime.AddCleanup" {
 		t.Errorf("CanonicalRuntimeBaseSym generic func = %q", got)
