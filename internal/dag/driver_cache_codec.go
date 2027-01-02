@@ -43,35 +43,69 @@ func (e *l1Entry) diskLocation() (compiler.ExportFileRef, bool) {
 	return compiler.ExportFileRef{}, false
 }
 
+func readL1ExportFromDisk(path string, off int64) []byte {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() < off {
+		return nil
+	}
+	n := info.Size() - off
+	if n == 0 {
+		return []byte{}
+	}
+	buf := make([]byte, n)
+	if _, err := f.ReadAt(buf, off); err != nil && err != io.EOF {
+		return nil
+	}
+	return buf
+}
+
 func (e *l1Entry) ExportData() []byte {
 	if e == nil {
 		return nil
 	}
-	if e.diskPath == "" {
-		return e.exportData
+	e.dataMu.Lock()
+	if e.exportData != nil {
+		data := e.exportData
+		e.dataMu.Unlock()
+		return data
 	}
-	e.loadOnce.Do(func() {
-		f, err := os.Open(e.diskPath)
-		if err != nil {
-			return
-		}
-		defer f.Close()
-		info, err := f.Stat()
-		if err != nil || info.Size() < e.dataOff {
-			return
-		}
-		n := info.Size() - e.dataOff
-		if n == 0 {
-			e.exportData = []byte{}
-			return
-		}
-		buf := make([]byte, n)
-		if _, err := f.ReadAt(buf, e.dataOff); err != nil && err != io.EOF {
-			return
-		}
-		e.exportData = buf
-	})
-	return e.exportData
+	path, off := e.diskPath, e.dataOff
+	if loc := e.diskLoc.Load(); loc != nil && loc.path != "" {
+		path, off = loc.path, loc.off
+	}
+	e.dataMu.Unlock()
+	if path == "" {
+		return nil
+	}
+	loaded := readL1ExportFromDisk(path, off)
+	if loaded == nil {
+		return nil
+	}
+	e.dataMu.Lock()
+	if e.exportData == nil {
+		e.exportData = loaded
+	}
+	data := e.exportData
+	e.dataMu.Unlock()
+	return data
+}
+
+func (e *l1Entry) releaseExportDataIfSaved() {
+	if e == nil {
+		return
+	}
+	loc := e.diskLoc.Load()
+	if (loc == nil || loc.path == "") && e.diskPath == "" {
+		return
+	}
+	e.dataMu.Lock()
+	e.exportData = nil
+	e.dataMu.Unlock()
 }
 
 // loadDiskL1 reads only the compact L1 header (magic, exportHash, goVersion)

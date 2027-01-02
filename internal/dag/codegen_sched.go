@@ -294,7 +294,9 @@ func estimatePkgAsmWorkBytes(node *packages.GraphNode, overlay map[string][]byte
 func estimatePkgCodegenWorkBytes(node *packages.GraphNode, l2 *l2Entry, overlay map[string][]byte) int64 {
 	var total int64
 	if l2 != nil {
-		if pkg := l2.pkgSnapshot(); pkg != nil {
+		if l2.goirEstBytes > 0 {
+			total = l2.goirEstBytes
+		} else if pkg := l2.pkgSnapshot(); pkg != nil {
 			total = estimateGoIRBytes(pkg)
 		} else if l2.srcBytes > 0 {
 			total = l2.srcBytes * 16
@@ -318,9 +320,12 @@ func estimatePkgCodegenWorkBytes(node *packages.GraphNode, l2 *l2Entry, overlay 
 const (
 	// giantEntrySourceThreshold selects wider adaptive micro-sharding
 	// (MaxShards=giantPkgMaxShards, MaxShardWeight=giantPkgMaxShardWeight) for
-	// huge generated packages (e.g. 6 MiB rangegen.go) using a deterministic
-	// source-size predicate identical across cold and warm builds.
-	giantEntrySourceThreshold int64 = 2 << 20
+	// large and generated packages (e.g. internal/goir, go/types, rangegen.go)
+	// using a deterministic source-size predicate identical across cold and
+	// warm builds. Packages whose ordinary LIR weight stays within
+	// MaxShardWeight keep their normal bucket count; oversized packages scale
+	// across more buckets to bound single-clang RSS and break straggler tails.
+	giantEntrySourceThreshold int64 = 512 << 10
 	giantPkgMaxShards               = 96
 	giantPkgMaxShardWeight          = lir.DefaultMaxBucketWeight
 
@@ -653,9 +658,11 @@ func pendingPlanSlots(cap int, memEstBytes int64) int {
 		return 1
 	}
 	switch {
-	case memEstBytes >= 16<<20:
+	case memEstBytes >= 8<<20:
 		return min(max(cap/2, 2), cap)
-	case memEstBytes >= 4<<20:
+	case memEstBytes >= 2<<20:
+		return min(max(cap/3, 2), cap)
+	case memEstBytes >= 512<<10:
 		return min(max(cap/4, 2), cap)
 	default:
 		return 1

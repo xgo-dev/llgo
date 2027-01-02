@@ -24,6 +24,8 @@ type DomTree struct {
 	tout         []int32
 	frontierOnce sync.Once
 	frontier     atomic.Pointer[frontierTable] // Populated lazily by ComputeFrontiers
+	loopOnce     sync.Once
+	loopTbl      atomic.Pointer[loopTable] // Populated lazily by ComputeLoops / LoopInfo / Loops
 }
 
 // BuildDomTree computes Cooper-Harvey-Kennedy immediate dominators over f's
