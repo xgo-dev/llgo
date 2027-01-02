@@ -185,10 +185,6 @@ type uartReg interface {
 	clear(addr uintptr, mask uint32)
 }
 
-// uartUpdate is a no-op on the S3: its UART registers have no synchronous
-// shadow and no REG_UPDATE handshake.
-func uartUpdate(reg uartReg, base uintptr) { _, _ = reg, base }
-
 // uartPortClockInit enables the port's APB bus clock, pulses its reset with
 // the S3 rst_core workaround (uart_ll_reset_register), forces the UART
 // memory on and programs APB as the source clock with the baud pre-divider.
@@ -221,20 +217,6 @@ func uartPortClockInit(reg uartReg, idx int32, base uintptr, baud uint32) (uint3
 	return sclkDiv, true
 }
 
-// uartPortClockSetBaud updates the SCLK pre-divider for a new baud.
-func uartPortClockSetBaud(reg uartReg, idx int32, base uintptr, baud uint32) (uint32, bool) {
-	_ = idx
-	sclkDiv, ok := uartSclkDiv(baud)
-	if !ok {
-		return 0, false
-	}
-	v := reg.read(base + uartRegClkConf)
-	v &^= uartClkConfSclkDivNumMsk
-	v |= (sclkDiv - 1) << uartClkConfSclkDivNumShift
-	reg.write(base+uartRegClkConf, v)
-	return sclkDiv, true
-}
-
 // uartPortClockDeinit resets the port's registers with the same rst_core
 // sequence the init uses.
 func uartPortClockDeinit(reg uartReg, idx int32, base uintptr) {
@@ -247,13 +229,4 @@ func uartPortClockDeinit(reg uartReg, idx int32, base uintptr) {
 	reg.set(rstReg, bit)
 	reg.clear(rstReg, bit)
 	reg.clear(base+uartRegClkConf, uartClkConfRstCore)
-}
-
-// uartSetRxTimeoutHw arms the RX idle timeout at 100 bit times (10 symbol
-// times of an 8N1 frame): threshold in MEM_CONF.rx_tout_thrhd and enable in
-// CONF1.rx_tout_en, the S3 uart_ll_set_rx_tout shape.
-func uartSetRxTimeoutHw(reg uartReg, base uintptr) {
-	reg.clear(base+uartRegMemConf, uartMemConfRxToutMsk)
-	reg.set(base+uartRegMemConf, 100<<uartMemConfRxToutShift)
-	reg.set(base+uartRegConf1, uartConf1RxToutEn)
 }
