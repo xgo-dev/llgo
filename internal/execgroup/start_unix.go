@@ -1,6 +1,6 @@
 //go:build unix
 
-package llvm
+package execgroup
 
 import (
 	"errors"
@@ -9,10 +9,17 @@ import (
 	"syscall"
 )
 
-// configureCompileAsmProc isolates the clang driver and any child -cc1
-// subprocesses in their own process group so context cancellation or timeout
-// terminates the entire group rather than leaving an orphaned -cc1 behind.
-func configureCompileAsmProc(cmd *exec.Cmd) {
+// Start runs a CommandContext in a separate process group. On success
+// the caller must call release after cmd.Wait.
+func Start(cmd *exec.Cmd) (release func(), err error) {
+	configure(cmd)
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	return func() {}, nil
+}
+
+func configure(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.Cancel = func() error {
 		if cmd.Process == nil || cmd.Process.Pid <= 0 {

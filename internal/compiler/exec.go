@@ -13,10 +13,12 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
 
+	"github.com/xgo-dev/llgo/internal/execgroup"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 )
@@ -321,6 +323,17 @@ func (e *Exec) exchange(ctx context.Context, kind string, input, output any, bod
 	return e.exchangeWith(ctx, kind, input, output, "body", onMsg)
 }
 
+// On Windows a canceled clang may still hold its output open briefly
+// after the worker exits. Retry sharing failures for at most 630 ms.
+func removeEmitDir(dir string) {
+	for delay := 10 * time.Millisecond; ; delay *= 2 {
+		if os.RemoveAll(dir) == nil || runtime.GOOS != "windows" || delay > 320*time.Millisecond {
+			return
+		}
+		time.Sleep(delay)
+	}
+}
+
 func (e *Exec) exchangeWith(ctx context.Context, kind string, input, output any, reqKind string, onMsg func(*frame, io.Writer) error) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -336,6 +349,18 @@ func (e *Exec) exchangeWith(ctx context.Context, kind string, input, output any,
 	if goir.VerifyEnabled() || lir.VerifyEnabled() {
 		cmd.Env = append(cmd.Environ(), "LLGO_VERIFY=1")
 	}
+	cancellableEmit := kind == "emit" && ctx.Done() != nil
+	if emit, ok := input.(*emitInput); ok && cancellableEmit && (emit.Options.EmitObject || emit.Options.EmitBitcode) {
+		// A killed worker can't run deferred cleanups. Give the worker
+		// and clang a private subtree the driver owns until Wait returns.
+		dir, err := os.MkdirTemp(emit.Config.TempDir, "llgo-emit-*")
+		if err != nil {
+			return fmt.Errorf("compiler: create emission directory: %w", err)
+		}
+		defer removeEmitDir(dir)
+		emit.Config.TempDir = dir
+		cmd.Env = append(cmd.Environ(), "TMPDIR="+dir, "TMP="+dir, "TEMP="+dir)
+	}
 	cmd.Stderr = &stderr
 	cmd.WaitDelay = 2 * time.Second
 	in, err := cmd.StdinPipe()
@@ -348,9 +373,20 @@ func (e *Exec) exchangeWith(ctx context.Context, kind string, input, output any,
 		return err
 	}
 	defer out.Close()
+	// Only emission launches external tools. Put the worker and any
+	// clang/cc1/llc descendants in one cancellation scope.
 	start := time.Now()
-	if err := cmd.Start(); err != nil {
+	var release func()
+	if cancellableEmit {
+		release, err = execgroup.Start(cmd)
+	} else {
+		err = cmd.Start()
+	}
+	if err != nil {
 		return fmt.Errorf("compiler: start %s: %w", kind, err)
+	}
+	if release != nil {
+		defer release()
 	}
 	var writer io.Writer = in
 	var reader io.Reader = out
