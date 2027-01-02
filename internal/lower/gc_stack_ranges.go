@@ -331,6 +331,7 @@ func buildReflectDataOptions(pkg *goir.Package, facts *ipa.ProgramFacts, opts Op
 		SharedStd:                    facts != nil && facts.IsSharedStdPkg(pkgPath),
 		DemandDriven:                 facts != nil,
 		LiveFuncs:                    liveFuncs,
+		DisableMemProfile:            opts.DisableMemProfile && pkgPath == "runtime",
 		Target:                       opts.Target,
 		GoVersion:                    opts.GoVersion,
 		CallConv:                     opts.CallConv,

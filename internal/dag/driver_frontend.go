@@ -203,8 +203,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	if err != nil {
 		return nil, err
 	}
-	currentDisableMProf := canSpeculativelyPruneRuntimeMemProfile(ctx, cfg, spec, goTC, preloaded, userOverlay)
-	effectiveOverlay, ovIndex, err := d.effectiveOverlayWithIndex(spec, goTC, rtCap.GCName, rtCap.SchedName, cfg.SanitizerEnabled(), cfg.BuildTags, currentDisableMProf, userOverlay)
+	effectiveOverlay, ovIndex, err := d.effectiveOverlayWithIndex(spec, goTC, rtCap.GCName, rtCap.SchedName, cfg.SanitizerEnabled(), cfg.BuildTags, userOverlay)
 	if err != nil {
 		return nil, err
 	}
@@ -299,10 +298,6 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 		idxByPkg[p] = i
 	}
 	entryPkgPath := pkgPathByID[entryNode.ID]
-	effectiveOverlay, ovIndex, currentDisableMProf, err = d.maybeDisableSpeculativeMProfPreStage12(cfg, spec, rtCap, goTC, graph, entryNode, topo, nodeByPkg, idxByPkg, userOverlay, effectiveOverlay, ovIndex, currentDisableMProf)
-	if err != nil {
-		return nil, err
-	}
 	transDepsByPkg := computeTransitiveDeps(topo, pkgPathByID, nodeByPkg)
 	srcEnv, err := newSourceDigestEnv(cfg, d.statIndex)
 	if err != nil {
@@ -472,9 +467,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	}
 	prep.reachableOrder = reachableOrder
 	prep.pgoProfile, prep.pgoDigest = pgoProf, pgoDigest
-	if err := d.syncRuntimeMemProfileVariantAndIPA(ctx, cfg, spec, prep, diskCache, sched, effectiveTags, currentDisableMProf, trace); err != nil {
-		return nil, err
-	}
+	prep.memProfilePruned = computeRuntimeMemProfilePruned(cfg, spec, prep)
 	releaseUnreachableL2Pkgs(prep)
 	if goirSpillStoreFrom(ctx) != nil {
 		for _, l2 := range prep.l2ByPkg {
@@ -692,6 +685,16 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 		l2.pkgMu.Unlock()
 		return p, nil
 	}
+	l2pkgCorrupt := false
+	if pkgPath == "runtime" && !cfg.ForceRebuild {
+		var ok bool
+		var p *goir.Package
+		if p, ok, l2pkgCorrupt = loadDiskL2FullPkg(diskCache, l2.l2Key); ok {
+			l2.pkg = p
+			l2.pkgMu.Unlock()
+			return p, nil
+		}
+	}
 	node := prep.nodeByPkg[pkgPath]
 	if node == nil {
 		l2.pkgMu.Unlock()
@@ -718,6 +721,9 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 	pkg, l2Key := l2.pkg, l2.l2Key
 	l2.pkgMu.Unlock()
 	enqueueSaveDiskL2ExportIR(prep.diskWriter, diskCache, l2Key, pkg, l2)
+	if pkgPath == "runtime" {
+		enqueueSaveDiskL2FullPkg(prep.diskWriter, diskCache, l2Key, pkg, l2pkgCorrupt || cfg.ForceRebuild)
+	}
 	return pkg, nil
 }
 

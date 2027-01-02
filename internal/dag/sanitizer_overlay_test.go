@@ -154,9 +154,8 @@ func TestLinuxAMD64SanitizerOverlayParityAcrossPaths(t *testing.T) {
 			testHostRTFiles := extractOverlayRuntimeFiles(testHostOv, goroot)
 
 			// 3. Frontend path (driver_frontend.go: prepareFrontendAndIPA).
-			// Use ModeCShared so maybePruneRuntimeMemProfile does not alter the
-			// overlay after initial frontend resolution, giving an exact 1:1
-			// comparison against testRunHost / LoadPackageGraph.
+			// Use ModeCShared for an exact 1:1 comparison against testRunHost /
+			// LoadPackageGraph.
 			frontCfg := cfg
 			frontCfg.Mode = build.ModeCShared
 			sched := drv.newSessionScheduler(2)
