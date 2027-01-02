@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 	"github.com/xgo-dev/llgo/target"
@@ -39,81 +38,6 @@ func WasmSigHash(sig string) uint64 {
 		h *= prime64
 	}
 	return h
-}
-
-// emitWasmMakeFuncReturnPatch injects a call right before BlockRet in
-// unmodified GOROOT reflect.MakeFunc, reflect.makeMethodValue, and
-// reflect.funcLayout on Wasm targets to patch returned closure code pointers
-// to the matching normalized Wasm signature adapter and register
-// reflect.callReflect / reflect.callMethod / frametype->funcType mappings
-// without modifying GOROOT sources.
-func (fl *funcLowerer) emitWasmMakeFuncReturnPatch(gb goir.Block) {
-	if fl.pl.opts.Target == nil || !fl.pl.opts.Target.IsWasm() {
-		return
-	}
-	if fl.goFn.Sym() == "reflect.funcLayout" {
-		if gb.NumControls() < 1 {
-			return
-		}
-		var tParam, rcvrParam ssa.ValueID
-		gb0 := fl.goFn.BlockAt(0)
-		for vi := range gb0.NumValues() {
-			v := gb0.Value(vi)
-			if v.Op() != goir.OpParam {
-				continue
-			}
-			switch v.AuxInt() {
-			case 0:
-				tParam = fl.getVal(v.ID())
-			case 1:
-				rcvrParam = fl.getVal(v.ID())
-			}
-		}
-		if tParam == ssa.NoValue || rcvrParam == ssa.NoValue {
-			return
-		}
-		frameType := fl.getVal(gb.Control(0))
-		callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.rtWasmRegisterFuncLayout", frameType, tParam, rcvrParam)
-		fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
-		return
-	}
-	if gb.NumControls() != 1 {
-		return
-	}
-	var patchSym, cbSym string
-	switch fl.goFn.Sym() {
-	case "reflect.MakeFunc":
-		patchSym = "runtime.rtWasmPatchMakeFunc"
-		cbSym = "reflect.callReflect"
-	case "reflect.makeMethodValue":
-		patchSym = "runtime.rtWasmPatchMethodValue"
-		cbSym = "reflect.callMethod"
-	default:
-		return
-	}
-	if fl.pl.facts != nil && !fl.pl.facts.Func(cbSym).Reachable() {
-		return
-	}
-	rv := fl.getVal(gb.Control(0))
-	rt := fl.goFn.Sig().Result(0)
-	var typPtr, implPtr ssa.ValueID
-	if isLargeAggregate(rt) {
-		typPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", rv)
-		implAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpFieldPtr, fl.tl.ptrT, fl.tl.wordSize, "", rv)
-		implPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpLoad, fl.tl.ptrT, fl.tl.addrSize, "", implAddr)
-	} else {
-		ptrMemT := fl.tl.tm.GoPtrMemT
-		typField := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, ptrMemT, 0, "", rv)
-		ptrField := fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, ptrMemT, 1, "", rv)
-		typPtr, implPtr = typField, ptrField
-		if fl.tl.addrSize < fl.tl.wordSize {
-			typPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", typField)
-			implPtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSelectN, fl.tl.ptrT, 0, "", ptrField)
-		}
-	}
-	cbAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, cbSym)
-	callID := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, patchSym, typPtr, implPtr, cbAddr)
-	fl.lirFn.Value(callID).AddFlags(lir.FlagNoUnwind)
 }
 
 func wasmPtrChar(addrSize int64) byte {
