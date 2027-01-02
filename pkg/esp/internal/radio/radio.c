@@ -482,6 +482,14 @@ esp_err_t espradio_set_country_eu_manual(void) {
     return esp_wifi_set_country(&c);
 }
 
+static uint16_t s_sta_listen_interval;
+
+void espradio_sta_set_listen_interval(int32_t n) {
+    if (n < 0) n = 0;
+    if (n > 0xFFFF) n = 0xFFFF;
+    s_sta_listen_interval = (uint16_t)n;
+}
+
 esp_err_t espradio_sta_set_config(const char *ssid, int ssid_len,
                                   const char *pwd, int pwd_len) {
     if (ssid_len < 0 || pwd_len < 0 || ssid_len > 32 || pwd_len > 64) {
@@ -491,6 +499,7 @@ esp_err_t espradio_sta_set_config(const char *ssid, int ssid_len,
     memset(&cfg, 0, sizeof(cfg));
     if (ssid_len) memcpy(cfg.sta.ssid, ssid, ssid_len);
     if (pwd_len) memcpy(cfg.sta.password, pwd, pwd_len);
+    cfg.sta.listen_interval = s_sta_listen_interval;
     cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
     cfg.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
     if (pwd_len > 0)

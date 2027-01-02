@@ -1441,10 +1441,19 @@ int32_t llgo_wifi_lock_bssid(const uint8_t *bssid, int32_t channel) {
     return 0;
 }
 
+static uint16_t s_sta_listen_interval;
+
+void espradio_sta_set_listen_interval(int32_t n) {
+    if (n < 0) n = 0;
+    if (n > 0xFFFF) n = 0xFFFF;
+    s_sta_listen_interval = (uint16_t)n;
+}
+
 int32_t espradio_sta_set_config(const uint8_t *ssid, int32_t ssid_len,
                                 const uint8_t *pwd, int32_t pwd_len) {
     wifi_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
+    cfg.sta.listen_interval = s_sta_listen_interval;
     if (s_bssid_lock_en) {
         memcpy(cfg.sta.bssid, s_bssid_lock, 6);
         cfg.sta.bssid_set = true;

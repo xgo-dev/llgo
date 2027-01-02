@@ -320,7 +320,7 @@ func (a *ApInfo) SsidString() string {
 // glueABIVersion is the contract version this package speaks; the C glue
 // reports the version it implements (llgo_wifi_glue_abi). It changes whenever a
 // Go-facing signature or field set does.
-const glueABIVersion = 2
+const glueABIVersion = 3
 
 // Setup initializes the bare-metal Wi-Fi driver. It first checks the glue ABI
 // and returns ErrGlueABI on a mismatch.
@@ -885,6 +885,30 @@ func GetPowerSave() (PowerSaveMode, error) {
 		return 0, errOf(e)
 	}
 	return PowerSaveMode(ps), nil
+}
+
+// SetListenInterval sets wifi_sta_config_t.sta.listen_interval, the number
+// of AP beacon intervals between wake-ups in PowerSaveMaxModem. It is the
+// knob behind the receive-latency/current trade-off the PowerSaveMode docs
+// describe: 0 selects the driver's default of 3 beacons, larger values wake
+// less often. The value is stored in the glue and written into the station
+// configuration built by the next SetSTA; call SetSTA again (after
+// SetListenInterval) to apply it to an already configured station, and
+// reconnect for it to take effect on the association. The whole uint16
+// range is accepted: IDF's listen_interval field is uint16.
+//
+// Errors: ESP_ERR_INVALID_ARG (0x102) for a value above 0xFFFF.
+func SetListenInterval(n uint16) error {
+	return errOf(setListenInterval(int32(n)))
+}
+
+// GetListenInterval returns the listen interval SetListenInterval last
+// accepted (0 when it was never called, meaning the driver's default of 3
+// beacons). It reports the value held by the glue, not a driver readback:
+// wifi_sta_config_t is not readable back through esp_wifi_get_config in a
+// form this binding exposes.
+func GetListenInterval() uint16 {
+	return uint16(getListenInterval())
 }
 
 // SetMaxTxPower caps the Wi-Fi transmit power. qdbm is esp_wifi_set_max_tx_power's

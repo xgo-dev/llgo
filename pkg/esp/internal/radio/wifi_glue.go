@@ -417,6 +417,26 @@ func llgo_wifi_get_ps(ps *int32) int32 {
 	return cGetPS(ps)
 }
 
+// staListenInterval is the station listen_interval (AP beacon intervals)
+// written into the config espradio_sta_set_config builds. 0 keeps the
+// driver's default of 3 beacons.
+var staListenInterval atomic.Uint32
+
+//export llgo_wifi_set_listen_interval
+func llgo_wifi_set_listen_interval(n int32) int32 {
+	if n < 0 || n > 0xFFFF {
+		return espErrInvalidArg
+	}
+	staListenInterval.Store(uint32(n))
+	cSTASetListenInterval(n)
+	return 0
+}
+
+//export llgo_wifi_get_listen_interval
+func llgo_wifi_get_listen_interval() int32 {
+	return int32(staListenInterval.Load())
+}
+
 // cSetMaxTxPower caps the PA output: qdbm is in 0.25 dBm units (valid
 // [8, 84] = 2..20 dBm).
 //

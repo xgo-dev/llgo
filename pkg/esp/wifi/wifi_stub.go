@@ -64,6 +64,11 @@ var getPowerSave = func(ps *int32) int32 {
 	_ = ps
 	return errUnsupported
 }
+var setListenInterval = func(n int32) int32 {
+	_ = n
+	return errUnsupported
+}
+var getListenInterval = func() int32 { return 0 }
 
 var setMaxTxPower = func(qdbm int32) int32 {
 	_ = qdbm
