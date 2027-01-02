@@ -35,6 +35,7 @@ gitignored `creds_local.go`; nothing in this tree contains real credentials.
 | [`esp-net-c3`](esp-net-c3/README.md) | TCP/UDP/SNTP/TLS/WS probe | `esp32c3-flash-basic` |
 | [`esp-net-s3`](esp-net-s3/README.md) | S3 network + emu Wi-Fi gate | `esp32s3`, `esp32s3-psram` |
 | [`esp-net-s31`](esp-net-s31/README.md) | S31 STA + TCP/UDP/SNTP/TLS/WS | `esp32s31-f-flash` |
+| [`esp-http-dev`](esp-http-dev/README.md) | stdlib `net`/`net/http` server + client smoke | `esp32c3-flash-basic`, `esp32s3-psram`, `esp32s31-f-flash` |
 | [`esp-tls-c3`](esp-tls-c3/README.md) | TLS client probe | `esp32c3-flash-basic` |
 | [`esp-tls-dev`](esp-tls-dev/README.md) | TLS link probe | C3 flash-basic, S31 f-flash |
 | [`esp-sntp-c3`](esp-sntp-c3/README.md) | SNTP + wall clock | `esp32c3-flash-basic` |
@@ -61,6 +62,7 @@ gitignored `creds_local.go`; nothing in this tree contains real credentials.
 | [`esp-voice-loop-s31`](esp-voice-loop-s31/README.md) | WakeNet + VAD + Opus + I2S voice loop | `esp32s31-f-flash` |
 | [`esp-voice-net-s31`](esp-voice-net-s31/README.md) | Voice loop + Wi-Fi/TLS/WS | `esp32s31-f-flash-voice` |
 | [`esp-periph-dev`](esp-periph-dev/README.md) | Peripheral smoke + link probes | C3 flash-basic, S3, S31 flash |
+| [`esp-xatom-probe`](esp-xatom-probe/README.md) | xatom S3 peripheral probe (AXP2101/QMI8658/ML307Y/radar/LED/button) | `esp32s3-psram` |
 | [`esp-opus-dev`](esp-opus-dev/README.md) | Opus encode/decode probe | C3/S3/S31 |
 
 The `c/`, `go/` and `py/` directories hold upstream language/FFI demos, not
