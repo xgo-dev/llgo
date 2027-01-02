@@ -25,17 +25,53 @@ func rtReflectCallDispatchWide(fn, stackArgs unsafe.Pointer, stackArgsSize, stac
 	}
 	switch len(p.stkDyn) {
 	case 0:
-		switch sretKind {
-		case rtReflectSRetKindMid:
-			var f func(uintptr, uintptr, uintptr, [rtReflectInlineWords]uintptr) [rtReflectSRetTierMidWords]uintptr
+		if shape == rtRetShapeSRet {
+			switch sretKind {
+			case rtReflectSRetKindMid:
+				var f func(uintptr, uintptr, uintptr, [rtReflectInlineWords]uintptr) [rtReflectSRetTierMidWords]uintptr
+				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+				res := f(p.ints[0], p.ints[1], p.ints[2], *(*[rtReflectInlineWords]uintptr)(buf))
+				rtReflectFinishWideGenericSRet(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, unsafe.Pointer(&res[0]), unsafe.Sizeof(res))
+			case rtReflectSRetKindMax:
+				var f func(uintptr, uintptr, uintptr, [rtReflectInlineWords]uintptr) [rtReflectSRetMaxWords]uintptr
+				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+				res := f(p.ints[0], p.ints[1], p.ints[2], *(*[rtReflectInlineWords]uintptr)(buf))
+				rtReflectFinishWideGenericSRet(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, unsafe.Pointer(&res[0]), unsafe.Sizeof(res))
+			default:
+				var f func(uintptr, uintptr, uintptr, [rtReflectInlineWords]uintptr) [rtReflectInlineSRetWords]uintptr
+				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+				res := f(p.ints[0], p.ints[1], p.ints[2], *(*[rtReflectInlineWords]uintptr)(buf))
+				rtReflectFinishWideGenericSRet(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, unsafe.Pointer(&res[0]), unsafe.Sizeof(res))
+			}
+		} else if GOARCH == "386" {
+			switch shape {
+			case rtRetShapeFloat1:
+				var f func(uintptr, uintptr, uintptr, uintptr, [rtReflectInlineWords]uintptr) (uintptr, uintptr, uintptr, float64)
+				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+				r0, r1, r2, rf0 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], *(*[rtReflectInlineWords]uintptr)(buf))
+				intBuf := [3]uintptr{r0, r1, r2}
+				fltBuf := [1]uint64{rtReflectFloat64ToBits(rf0)}
+				rtReflectFinishWideGenericRegs(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, intBuf[:], fltBuf[:])
+			case rtRetShapeFloat2:
+				var f func(uintptr, uintptr, uintptr, uintptr, [rtReflectInlineWords]uintptr) (uintptr, uintptr, uintptr, float64, float64)
+				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+				r0, r1, r2, rf0, rf1 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], *(*[rtReflectInlineWords]uintptr)(buf))
+				intBuf := [3]uintptr{r0, r1, r2}
+				fltBuf := [2]uint64{rtReflectFloat64ToBits(rf0), rtReflectFloat64ToBits(rf1)}
+				rtReflectFinishWideGenericRegs(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, intBuf[:], fltBuf[:])
+			default:
+				var f func(uintptr, uintptr, uintptr, uintptr, [rtReflectInlineWords]uintptr) (uintptr, uintptr, uintptr)
+				*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
+				r0, r1, r2 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], *(*[rtReflectInlineWords]uintptr)(buf))
+				intBuf := [3]uintptr{r0, r1, r2}
+				rtReflectFinishWideGenericRegs(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, intBuf[:], nil)
+			}
+		} else {
+			var f func(uintptr, uintptr, uintptr, uintptr, [rtReflectInlineWords]uintptr) (uintptr, uintptr, uintptr, uintptr)
 			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			res := f(p.ints[0], p.ints[1], p.ints[2], *(*[rtReflectInlineWords]uintptr)(buf))
-			rtReflectFinishWideGenericSRet(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, unsafe.Pointer(&res[0]), unsafe.Sizeof(res))
-		default:
-			var f func(uintptr, uintptr, uintptr, [rtReflectInlineWords]uintptr) [rtReflectSRetMaxWords]uintptr
-			*(*unsafe.Pointer)(unsafe.Pointer(&f)) = fn
-			res := f(p.ints[0], p.ints[1], p.ints[2], *(*[rtReflectInlineWords]uintptr)(buf))
-			rtReflectFinishWideGenericSRet(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, unsafe.Pointer(&res[0]), unsafe.Sizeof(res))
+			r0, r1, r2, r3 := f(p.ints[0], p.ints[1], p.ints[2], p.ints[3], *(*[rtReflectInlineWords]uintptr)(buf))
+			intBuf := [4]uintptr{r0, r1, r2, r3}
+			rtReflectFinishWideGenericRegs(stackArgs, stackArgsSize, stackRetOffset, regArgs, info, intBuf[:], nil)
 		}
 	case rtReflectWideTier64:
 		if shape == rtRetShapeSRet {

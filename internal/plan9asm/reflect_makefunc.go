@@ -41,7 +41,7 @@ func emitReflectMakeFuncIR(triple string, spec *target.Spec, funcSyms []string, 
 	case goarch == "amd64":
 		emitReflectMakeFuncSysVAMD64(&sb, funcSyms, liveTargets)
 	case goarch == "386":
-		emitReflectMakeFunc386(&sb, funcSyms, liveTargets)
+		emitReflectMakeFunc386(&sb, goos, funcSyms, liveTargets)
 	case goarch == "arm":
 		emitReflectMakeFuncARM32(&sb, funcSyms, liveTargets)
 	case goarch == "wasm":
@@ -266,13 +266,74 @@ func emitAMD64ReturnLoad(sb *strings.Builder, retTy string) {
 	fmt.Fprintf(sb, "  ret %s %s\n}\n", retTy, prev)
 }
 
-func emitReflectMakeFunc386(sb *strings.Builder, funcSyms []string, liveTargets map[string]bool) {
-	emitReflectCommonDecls(sb, true, true, funcSyms, liveTargets)
+func emitReflectMakeFunc386(sb *strings.Builder, goos string, funcSyms []string, liveTargets map[string]bool) {
+	sysvPopSRet := goos != "windows"
+	emitReflectCommonDecls(sb, !sysvPopSRet, true, funcSyms, liveTargets)
 	const retTy = "{ i32, i32, i32 }"
+	var usedBodies []string
 	for _, sym := range funcSyms {
 		callSym, isMethod, known := reflectMakeFuncTarget(sym)
 		if !known || !reflectTargetEnabled(callSym, liveTargets) {
 			emitReflectTrapStub(sb, sym)
+			continue
+		}
+		if sysvPopSRet {
+			bodySym := sym + ".__llgo_body"
+			usedBodies = append(usedBodies, bodySym)
+			fmt.Fprintf(sb, "define hidden %s @%q(ptr %%stk, ptr %%popSRetOut) #0 {\n", retTy, bodySym)
+			sb.WriteString("entry:\n")
+			sb.WriteString("  %rawArgs = alloca [104 x i8], align 8\n")
+			sb.WriteString("  %rawRets = alloca [96 x i8], align 8\n")
+			sb.WriteString("  call void @llvm.memset.p0.i32(ptr align 8 %rawArgs, i8 0, i32 104, i1 false)\n")
+			sb.WriteString("  call void @llvm.memset.p0.i32(ptr align 8 %rawRets, i8 0, i32 96, i1 false)\n")
+			sb.WriteString("  %astk = getelementptr i8, ptr %rawArgs, i32 100\n")
+			sb.WriteString("  store ptr %stk, ptr %astk, align 4\n")
+			fmt.Fprintf(sb, "  call void @\"runtime.rtReflectMakeFuncCall\"(ptr %%rawArgs, ptr %%rawRets, ptr @%q, ptr @\"reflect.moveMakeFuncArgPtrs\", i1 %v)\n", callSym, isMethod)
+			sb.WriteString("  %popp = getelementptr i8, ptr %rawRets, i32 24\n")
+			sb.WriteString("  %popv = load i32, ptr %popp, align 4\n")
+			sb.WriteString("  store i32 %popv, ptr %popSRetOut, align 4\n")
+			emitReflect386ReturnTail(sb)
+			// SysV i386 requires callee-popped hidden sret (retl $4) while
+			// non-sret calls return with plain retl. Keep the entry trampoline
+			// in DWARF-CFI module asm so it dispatches retl vs retl $4 based
+			// on rawRets.ints[6] while preserving eax, edx, ecx, and x87 st(0..1).
+			asmLines := []string{
+				`.section .text.` + sym + `,"ax",@progbits`,
+				".p2align 4",
+				".globl " + sym,
+				".type " + sym + ",@function",
+				sym + ":",
+				"  .cfi_startproc",
+				"  pushl %ebp",
+				"  .cfi_def_cfa_offset 8",
+				"  .cfi_offset %ebp, -8",
+				"  movl %esp, %ebp",
+				"  .cfi_def_cfa_register %ebp",
+				"  subl $24, %esp",
+				"  movl $0, -4(%ebp)",
+				"  leal -4(%ebp), %eax",
+				"  movl %eax, 4(%esp)",
+				"  leal 8(%ebp), %eax",
+				"  movl %eax, (%esp)",
+				"  call " + bodySym,
+				"  cmpl $0, -4(%ebp)",
+				"  movl %ebp, %esp",
+				"  popl %ebp",
+				"  .cfi_def_cfa %esp, 4",
+				"  .cfi_restore %ebp",
+				"  jne 1f",
+				"  retl",
+				"1:",
+				"  retl $4",
+				"  .cfi_endproc",
+				".size " + sym + ", . - " + sym,
+				".text",
+			}
+			for _, line := range asmLines {
+				sb.WriteString(`module asm "`)
+				sb.WriteString(strings.ReplaceAll(line, `"`, `\22`))
+				sb.WriteString("\"\n")
+			}
 			continue
 		}
 		fmt.Fprintf(sb, "define %s @%q() #0 {\n", retTy, sym)
@@ -286,33 +347,47 @@ func emitReflectMakeFunc386(sb *strings.Builder, funcSyms []string, liveTargets 
 		sb.WriteString("  %astk = getelementptr i8, ptr %rawArgs, i32 100\n")
 		sb.WriteString("  store ptr %stk, ptr %astk, align 4\n")
 		fmt.Fprintf(sb, "  call void @\"runtime.rtReflectMakeFuncCall\"(ptr %%rawArgs, ptr %%rawRets, ptr @%q, ptr @\"reflect.moveMakeFuncArgPtrs\", i1 %v)\n", callSym, isMethod)
-		sb.WriteString("  %fcp = getelementptr i8, ptr %rawRets, i32 28\n")
-		sb.WriteString("  %fc = load i32, ptr %fcp, align 4\n")
-		sb.WriteString("  %hasF1 = icmp uge i32 %fc, 1\n")
-		sb.WriteString("  br i1 %hasF1, label %load_fp, label %done\n")
-		sb.WriteString("load_fp:\n")
-		sb.WriteString("  %hasF2 = icmp uge i32 %fc, 2\n")
-		sb.WriteString("  br i1 %hasF2, label %load_f2, label %load_f1\n")
-		sb.WriteString("load_f2:\n")
-		sb.WriteString("  %fp1 = getelementptr i8, ptr %rawRets, i32 40\n")
-		sb.WriteString("  call void asm sideeffect \"fldl ($0)\", \"r\"(ptr %fp1)\n")
-		sb.WriteString("  br label %load_f1\n")
-		sb.WriteString("load_f1:\n")
-		sb.WriteString("  %fp0 = getelementptr i8, ptr %rawRets, i32 32\n")
-		sb.WriteString("  call void asm sideeffect \"fldl ($0)\", \"r\"(ptr %fp0)\n")
-		sb.WriteString("  br label %done\n")
-		sb.WriteString("done:\n")
-		sb.WriteString("  %rv0 = load i32, ptr %rawRets, align 4\n")
-		sb.WriteString("  %ri1 = getelementptr i8, ptr %rawRets, i32 4\n")
-		sb.WriteString("  %rv1 = load i32, ptr %ri1, align 4\n")
-		sb.WriteString("  %ri2 = getelementptr i8, ptr %rawRets, i32 8\n")
-		sb.WriteString("  %rv2 = load i32, ptr %ri2, align 4\n")
-		sb.WriteString("  %agg0 = insertvalue { i32, i32, i32 } zeroinitializer, i32 %rv0, 0\n")
-		sb.WriteString("  %agg1 = insertvalue { i32, i32, i32 } %agg0, i32 %rv1, 1\n")
-		sb.WriteString("  %agg2 = insertvalue { i32, i32, i32 } %agg1, i32 %rv2, 2\n")
-		sb.WriteString("  ret { i32, i32, i32 } %agg2\n}\n")
+		emitReflect386ReturnTail(sb)
+	}
+	if len(usedBodies) > 0 {
+		fmt.Fprintf(sb, "@llvm.used = appending global [%d x ptr] [", len(usedBodies))
+		for i, bsym := range usedBodies {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			fmt.Fprintf(sb, "ptr @%q", bsym)
+		}
+		sb.WriteString("], section \"llvm.metadata\"\n")
 	}
 	sb.WriteString("attributes #0 = { noinline \"frame-pointer\"=\"all\" }\n")
+}
+
+func emitReflect386ReturnTail(sb *strings.Builder) {
+	sb.WriteString("  %fcp = getelementptr i8, ptr %rawRets, i32 28\n")
+	sb.WriteString("  %fc = load i32, ptr %fcp, align 4\n")
+	sb.WriteString("  %hasF1 = icmp uge i32 %fc, 1\n")
+	sb.WriteString("  br i1 %hasF1, label %load_fp, label %done\n")
+	sb.WriteString("load_fp:\n")
+	sb.WriteString("  %hasF2 = icmp uge i32 %fc, 2\n")
+	sb.WriteString("  br i1 %hasF2, label %load_f2, label %load_f1\n")
+	sb.WriteString("load_f2:\n")
+	sb.WriteString("  %fp1 = getelementptr i8, ptr %rawRets, i32 40\n")
+	sb.WriteString("  call void asm sideeffect \"fldl ($0)\", \"r\"(ptr %fp1)\n")
+	sb.WriteString("  br label %load_f1\n")
+	sb.WriteString("load_f1:\n")
+	sb.WriteString("  %fp0 = getelementptr i8, ptr %rawRets, i32 32\n")
+	sb.WriteString("  call void asm sideeffect \"fldl ($0)\", \"r\"(ptr %fp0)\n")
+	sb.WriteString("  br label %done\n")
+	sb.WriteString("done:\n")
+	sb.WriteString("  %rv0 = load i32, ptr %rawRets, align 4\n")
+	sb.WriteString("  %ri1 = getelementptr i8, ptr %rawRets, i32 4\n")
+	sb.WriteString("  %rv1 = load i32, ptr %ri1, align 4\n")
+	sb.WriteString("  %ri2 = getelementptr i8, ptr %rawRets, i32 8\n")
+	sb.WriteString("  %rv2 = load i32, ptr %ri2, align 4\n")
+	sb.WriteString("  %agg0 = insertvalue { i32, i32, i32 } zeroinitializer, i32 %rv0, 0\n")
+	sb.WriteString("  %agg1 = insertvalue { i32, i32, i32 } %agg0, i32 %rv1, 1\n")
+	sb.WriteString("  %agg2 = insertvalue { i32, i32, i32 } %agg1, i32 %rv2, 2\n")
+	sb.WriteString("  ret { i32, i32, i32 } %agg2\n}\n")
 }
 
 func emitReflectMakeFuncARM32(sb *strings.Builder, funcSyms []string, liveTargets map[string]bool) {

@@ -244,6 +244,37 @@ func TestABI32ReflectCallReturnShapesAndWasmNativePtr(t *testing.T) {
 		if !strings.Contains(art.ir, "{ i32, i32, i32, double }") {
 			t.Fatal("linux/386 runtime IR missing 3i+1f register return { i32, i32, i32, double } for reflectcall")
 		}
+		// Verify rtReflectCallDispatchWide handles len(stkDyn)==0 ([16 x i32] inline
+		// tail after splitting 4 leading words, i.e. 17..20-word calls like 10x float64)
+		// for non-sret register returns on linux/386 instead of forcing sret.
+		wideBody := extractIRFuncBody(t, art.ir, "runtime.rtReflectCallDispatchWide")
+		for _, want := range []string{
+			"{ i32, i32, i32 } (i32, i32, i32, i32, [16 x i32])",
+			"{ i32, i32, i32, double } (i32, i32, i32, i32, [16 x i32])",
+			"{ i32, i32, i32, double, double } (i32, i32, i32, i32, [16 x i32])",
+		} {
+			if !strings.Contains(wideBody, want) {
+				t.Fatalf("linux/386 rtReflectCallDispatchWide missing case-0 inline-tail dispatch %q", want)
+			}
+		}
+		// Verify rtReflectMakeFuncCall sets rawRets.ints[6] (offset 6*4 = 24) on
+		// SysV 386 when plan.usesSRet is true so reflect.makeFuncStub returns via retl $4.
+		mfBody := extractIRFuncBody(t, art.ir, "runtime.rtReflectMakeFuncCall")
+		hasSlot6 := strings.Contains(mfBody, "mul i32 6, 4") ||
+			strings.Contains(mfBody, "ptr %p1, i32 24")
+		if !hasSlot6 || !strings.Contains(mfBody, "store i32 1, ptr ") || !strings.Contains(mfBody, "br i1 true, label %") {
+			t.Fatalf("linux/386 rtReflectMakeFuncCall missing enabled rawRets.ints[6] (+24) SysV sret-pop flag store:\n%s", mfBody)
+		}
+	})
+
+	t.Run("Windows386MakeFuncNoSysVSRetPop", func(t *testing.T) {
+		t.Parallel()
+		spec := resolveSpec(t, "windows", "386")
+		art := getSharedRuntimeIR(t, spec, fullOpenWorldConfig(backend.OptO2), backend.OptO2)
+		mfBody := extractIRFuncBody(t, art.ir, "runtime.rtReflectMakeFuncCall")
+		if strings.Contains(mfBody, "br i1 true, label %") || !strings.Contains(mfBody, "br i1 false, label %") {
+			t.Fatalf("windows/386 rtReflectMakeFuncCall must constant-fold SysV retl $4 guard to false:\n%s", mfBody)
+		}
 	})
 
 	t.Run("LinuxARMReflectCall4RegReturn", func(t *testing.T) {
@@ -291,6 +322,10 @@ func TestABI32ReflectCallReturnShapesAndWasmNativePtr(t *testing.T) {
 		}
 		if !hasSGT(planBody, "4") || !hasSGT(planBody, "0") {
 			t.Fatalf("linux/arm rtPlanCCGoReturn missing >4 int / >0 float hiddenSRet checks:\n%s", planBody)
+		}
+		wideBody := extractIRFuncBody(t, art.ir, "runtime.rtReflectCallDispatchWide")
+		if !strings.Contains(wideBody, "{ i32, i32, i32, i32 } (i32, i32, i32, i32, [16 x i32])") {
+			t.Fatalf("linux/arm rtReflectCallDispatchWide missing case-0 inline-tail 4-reg dispatch")
 		}
 	})
 
