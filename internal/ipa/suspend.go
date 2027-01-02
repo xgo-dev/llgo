@@ -3,10 +3,43 @@ package ipa
 import (
 	"encoding/binary"
 	"hash"
+	"maps"
 	"slices"
+	"strconv"
 
 	"github.com/xgo-dev/llgo/internal/goir"
 )
+
+// ParamFuncFieldFact publishes one parametric struct func-field requirement
+// for a pure parametric function (!BaseMaySuspend && ParamSuspendMask != 0)
+// so ipa.ValueMaySuspend evaluates global/local struct receiver arguments
+// identically to IPA.
+type ParamFuncFieldFact struct {
+	ParamIdx        uint8
+	FieldIdxPlus1   uint16
+	FieldMaySuspend bool
+}
+
+// ParamFuncFields returns the verified parametric struct func-field
+// requirements for sym, if any.
+func (p *ProgramFacts) ParamFuncFields(sym string) []ParamFuncFieldFact {
+	if p == nil {
+		return nil
+	}
+	p.ensureDetails()
+	return p.paramFuncFields[sym]
+}
+
+// GlobalFuncSlotTargets returns the closed target function symbols for a
+// global struct-field slot ("pkg.var#fi"), if proven immutable and closed.
+func (p *ProgramFacts) GlobalFuncSlotTargets(slotSym string) ([]string, bool) {
+	if p == nil {
+		return nil, false
+	}
+	p.ensureDetails()
+	ts, ok := p.globalFuncTargets[slotSym]
+	return ts, ok
+}
 
 // SlotRecvMaySuspend reports whether concreteRecv may suspend when dispatched
 // through slotKey (reusing IPA's closed-world slotSuspRecvs table).
@@ -98,6 +131,28 @@ func (p *ProgramFacts) writeParametricSliceHash(h hash.Hash, sharedStd bool, cal
 				}
 			}
 		}
+		ffields := p.paramFuncFields[c]
+		writeU64(uint64(len(ffields)))
+		for _, ff := range ffields {
+			writeU64(uint64(ff.ParamIdx))
+			writeU64(uint64(ff.FieldIdxPlus1))
+			writeBool(ff.FieldMaySuspend)
+		}
+	}
+	if len(p.globalFuncTargets) > 0 {
+		gKeys := slices.Sorted(maps.Keys(p.globalFuncTargets))
+		writeU64(uint64(len(gKeys)))
+		for _, gk := range gKeys {
+			writeStr(gk)
+			ts := p.globalFuncTargets[gk]
+			writeU64(uint64(len(ts)))
+			for _, t := range ts {
+				writeStr(t)
+				writeBool(p.funcs[t].maySuspend)
+			}
+		}
+	} else {
+		writeU64(0)
 	}
 }
 
@@ -122,6 +177,7 @@ func evalParametricCallMaySuspend(
 	}
 	mask := ff.ParamSuspendMask()
 	ifaceSlots := facts.ParamIfaceSlots(sym)
+	funcFields := facts.ParamFuncFields(sym)
 	for k := uint8(0); mask != 0 && k < 64; k++ {
 		bit := uint64(1) << k
 		if mask&bit == 0 {
@@ -138,6 +194,12 @@ func evalParametricCallMaySuspend(
 		for _, sf := range ifaceSlots {
 			if sf.ParamIdx == k {
 				kSlots = append(kSlots, sf)
+			}
+		}
+		var kFuncFields []ParamFuncFieldFact
+		for _, pff := range funcFields {
+			if pff.ParamIdx == k {
+				kFuncFields = append(kFuncFields, pff)
 			}
 		}
 		if len(kSlots) > 0 {
@@ -204,6 +266,54 @@ func evalParametricCallMaySuspend(
 					return checkSym(sym)
 				}
 			}
+		}
+		if len(kFuncFields) > 0 {
+			var localArgs []goir.ParamStaticArg
+			localResolved := false
+			ptrArg := arg
+			if ptrArg.Type().Valid() && ptrArg.Type().Kind() == goir.TypeStruct && ptrArg.Op() == goir.OpLoad && ptrArg.NumArgs() >= 1 {
+				ptrArg = ptrArg.Arg(0)
+			}
+			for _, ref := range kFuncFields {
+				if ptrArg.Op() == goir.OpGlobalAddr && ptrArg.SymName() != "" {
+					slotSym := ptrArg.SymName() + "#" + strconv.Itoa(int(ref.FieldIdxPlus1-1))
+					if ts, ok := facts.GlobalFuncSlotTargets(slotSym); ok {
+						for _, tSym := range ts {
+							if checkSym(tSym) {
+								return checkSym(sym)
+							}
+						}
+						continue
+					}
+				}
+				if !localResolved {
+					localArgs, _ = goir.ResolveLocalStructFieldFuncArgs(fn, v, ptrArg, k)
+					localResolved = true
+				}
+				matched := false
+				for _, sa := range localArgs {
+					if sa.FieldIdxPlus1 != ref.FieldIdxPlus1 {
+						continue
+					}
+					matched = true
+					targetSym := sa.TargetSym
+					if sa.IsFactoryRet && targetSym != "" {
+						targetSym = facts.FactoryClosureSym(targetSym)
+						if targetSym == "" {
+							return checkSym(sym)
+						}
+					}
+					if targetSym != "" && checkSym(targetSym) {
+						return checkSym(sym)
+					}
+					break
+				}
+				if !matched && ref.FieldMaySuspend {
+					return checkSym(sym)
+				}
+			}
+		}
+		if len(kSlots) > 0 || len(kFuncFields) > 0 {
 			continue
 		}
 
@@ -264,7 +374,8 @@ func ValueMaySuspend(
 			sym == "runtime.dstackTop" || sym == "runtime.dstackUnwindTo" ||
 			sym == "runtime.dstackPopOnRecover" ||
 			isPureStdIntrinsic(sym) || isArchSIMDIntrinsic(sym) ||
-			goir.IsNoReturnTrapSym(sym) {
+			goir.IsNoReturnTrapSym(sym) ||
+			facts.IsPrunedInitHelperCall(pkgPath, sym) {
 			return false
 		}
 		if facts != nil && !facts.IsSharedStdPkg(pkgPath) && !facts.caps.PluginHostOpenWorld {

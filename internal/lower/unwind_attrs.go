@@ -25,7 +25,16 @@ func applyResumeFuncAttrs(pkg *goir.Package, fn goir.Func, spec *lir.FuncSpec, o
 	}
 	if isLowerInitSym(pkg.PkgPath(), sym) {
 		if !pkg.Policy().IsRuntimePkg() {
-			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize | lir.AttrNoInline
+			spec.Attr |= lir.AttrCold | lir.AttrOptSize | lir.AttrMinSize
+			if isLowerPureVarInitSym(pkg.PkgPath(), sym) {
+				spec.Linkage = lir.LinkInternal
+				spec.Vis = lir.VisHidden
+				if fn.NumValues() <= hugeLoopFreeInitOptSizeThreshold {
+					spec.OwnerSym = pkg.PkgPath() + ".init"
+				}
+			} else {
+				spec.Attr |= lir.AttrNoInline
+			}
 		}
 		return
 	}

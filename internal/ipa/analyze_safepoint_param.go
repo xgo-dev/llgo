@@ -10,6 +10,7 @@ func (s *safepointSolver) stepDynCalled(uid int, fs *goir.FuncSummary) bool {
 	cr := s.cr
 	changed := false
 	uIfaceMap := cr.paramIface.funcSlots[uid]
+	uFieldMap := cr.paramFieldFuncs.funcFields[uid]
 	if mask := cr.paramMask[uid]; mask != 0 {
 		for k := uint8(0); mask != 0 && k < 64; k++ {
 			bit := uint64(1) << k
@@ -27,6 +28,13 @@ func (s *safepointSolver) stepDynCalled(uid int, fs *goir.FuncSummary) bool {
 						changed = true
 					}
 				}
+			}
+			if refs := uFieldMap[k]; len(refs) > 0 {
+				if s.stepDynCalledFieldFuncs(uid, k, refs) {
+					changed = true
+				}
+			}
+			if cr.paramDirectFuncMask[uid]&bit == 0 {
 				continue
 			}
 			if gi, sk, closed := cr.resolveParamSig(uid, k); closed {
@@ -97,6 +105,7 @@ func (s *safepointSolver) applyCalleeParamArgs(uid, cid int, calleeLabel string,
 	changed := false
 	var effBits uint8
 	cIfaceMap := cr.paramIface.funcSlots[cid]
+	cFieldMap := cr.paramFieldFuncs.funcFields[cid]
 	for mask := cr.paramMask[cid]; mask != 0; {
 		for j := uint8(0); mask != 0 && j < 64; j++ {
 			bit := uint64(1) << j
@@ -110,6 +119,15 @@ func (s *safepointSolver) applyCalleeParamArgs(uid, cid int, calleeLabel string,
 					changed = true
 				}
 				effBits |= eb
+			}
+			if fieldRefs := cFieldMap[j]; len(fieldRefs) > 0 {
+				ch, eb := s.applyCalleeFieldFuncArgs(uid, cid, j, args, fieldRefs, deferOnly)
+				if ch {
+					changed = true
+				}
+				effBits |= eb
+			}
+			if cr.paramDirectFuncMask[cid]&bit == 0 {
 				continue
 			}
 			ch, eb := s.applyCalleeFuncArg(uid, cid, calleeLabel, j, args, deferOnly)
@@ -552,4 +570,5 @@ func (a *analyzeState) publishParametricFacts(cr *callResolution, suspRes parame
 			a.pf.slotSafeRecvs[sl] = safeRecvs
 		}
 	}
+	a.publishFuncSlotFacts(cr, suspRes)
 }

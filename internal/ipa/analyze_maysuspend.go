@@ -167,7 +167,9 @@ func (s *parametricEffectSolver) initSeeds(loopsNoSusp []bool) {
 		}
 
 		for _, c := range fs.DirectCalls {
-			if c == "" || isPureStdIntrinsic(c) || goir.IsNoReturnTrapSym(c) || a.shouldDeferMakeMethodVal(rec.pkgPath, fs.Sym, c) {
+			if c == "" || isPureStdIntrinsic(c) || goir.IsNoReturnTrapSym(c) ||
+				a.shouldDeferMakeMethodVal(rec.pkgPath, fs.Sym, c) ||
+				a.isPrunedPureInitCall(rec.pkgPath, fs.Sym, c) {
 				continue
 			}
 			if _, ok := cr.funcID[c]; !ok && !isArchSIMDIntrinsic(c) {
@@ -201,19 +203,9 @@ func (s *parametricEffectSolver) initSeeds(loopsNoSusp []bool) {
 			}
 		}
 		for _, gc := range fs.GlobalFuncCalls {
-			rg := cr.resolveGlobalFuncCall(uid, gc)
-			switch rg.kind {
-			case globalFuncNil, globalFuncFactory:
-			case globalFuncDirect:
-				if _, okC := cr.funcID[rg.targetSym]; !okC && !isPureStdIntrinsic(rg.targetSym) && !isArchSIMDIntrinsic(rg.targetSym) {
-					s.setBase(uid, "unknown-callee:"+rg.targetSym, "")
-				}
-			case globalFuncSig:
-				if _, kind, reason := cr.resolveIndirectSig(uid, rg.sigKey); kind == indirectSigOpen {
-					s.setBase(uid, reason, "")
-				}
-			}
+			s.seedResolvedFuncCall(uid, cr.resolveGlobalFuncCall(uid, gc))
 		}
+		s.seedFieldFuncCalls(uid)
 		if s.base[uid] {
 			s.may[uid] = true
 		}
@@ -406,28 +398,17 @@ func (s *parametricEffectSolver) stepFunc(uid int, rec funcRecord) bool {
 		}
 	}
 	for _, gc := range fs.GlobalFuncCalls {
-		rg := cr.resolveGlobalFuncCall(uid, gc)
-		switch rg.kind {
-		case globalFuncNil:
-		case globalFuncDirect:
-			stepDirectEdge(rg.targetSym, rg.callArgs)
-		case globalFuncFactory:
-			if s.stepFactoryCallSite(uid, rg.factorySite) {
-				changed = true
-			}
-		case globalFuncSig:
-			if !s.base[uid] {
-				if gi, kind, _ := cr.resolveIndirectSig(uid, rg.sigKey); kind == indirectSigClosed && s.sigMay[gi] {
-					if s.setBaseParts(uid, "funcsig:", rg.sigKey, "sig:", rg.sigKey) {
-						changed = true
-					}
-				}
-			}
+		if s.stepResolvedFuncCall(uid, cr.resolveGlobalFuncCall(uid, gc), stepDirectEdge) {
+			changed = true
 		}
+	}
+	if s.stepFieldFuncCalls(uid, stepDirectEdge) {
+		changed = true
 	}
 
 	if cr.paramMeta.dynCalled[uid] {
 		uIfaceMap := cr.paramIface.funcSlots[uid]
+		uFieldMap := cr.paramFieldFuncs.funcFields[uid]
 		if mask := cr.paramMask[uid]; mask != 0 {
 			for k := uint8(0); mask != 0 && k < 64; k++ {
 				bit := uint64(1) << k
@@ -449,6 +430,13 @@ func (s *parametricEffectSolver) stepFunc(uid int, rec funcRecord) bool {
 							break
 						}
 					}
+				}
+				if refs := uFieldMap[k]; len(refs) > 0 && s.actualArg[uid]&bit == 0 {
+					if s.stepDynCalledFieldFuncs(uid, k, refs) {
+						changed = true
+					}
+				}
+				if cr.paramDirectFuncMask[uid]&bit == 0 || s.actualArg[uid]&bit != 0 {
 					continue
 				}
 				if hasSig, sk := s.paramSigHasEffect(uid, k); hasSig {

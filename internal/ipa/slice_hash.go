@@ -210,6 +210,9 @@ func (p *ProgramFacts) ComputeSliceHash(pkg *goir.RawSummary, buildConfigSalt [3
 				addCallee(sa.TargetSym)
 			}
 		}
+		for _, ffc := range fs.FieldFuncCalls {
+			addIndirectSig(ffc.SigKey)
+		}
 		for _, gi := range fs.GlobalIfaceCalls {
 			addSlot(gi.SlotKey)
 		}
@@ -633,7 +636,7 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 			}
 			unresolvedIface := (len(fs.IfaceCallSlots) > 0 || len(fs.ParamIfaceCalls) > 0 || len(fs.GlobalIfaceCalls) > 0) &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared)
-			hasUnknownIndirectSusp := len(fs.GlobalFuncCalls) > 0
+			hasUnknownIndirectSusp := len(fs.GlobalFuncCalls) > 0 || len(fs.FieldFuncCalls) > 0
 			for _, sk := range fs.IndirectCallSigs {
 				if sk != "" && !isNonSuspendingRuntimeSig(fs.Sym, s.PkgPath, sk) {
 					hasUnknownIndirectSusp = true
@@ -642,11 +645,11 @@ func seedFactsFromSummaries(summaries []*goir.RawSummary, opts PlanOptions, unre
 			}
 			unresolvedIndirect := hasUnknownIndirectSusp &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared || s.PkgPath == "runtime")
-			unresolvedIndirectAny := (len(fs.IndirectCallSigs) > 0 || len(fs.GlobalFuncCalls) > 0) &&
+			unresolvedIndirectAny := (len(fs.IndirectCallSigs) > 0 || len(fs.GlobalFuncCalls) > 0 || len(fs.FieldFuncCalls) > 0) &&
 				(unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared || s.PkgPath == "runtime")
 			dynIndirect := fs.HasIndirectCall || fs.ParamCallMask != 0 ||
 				len(fs.ParamIfaceCalls) > 0 || len(fs.FactoryClosureCalls) > 0 ||
-				fs.FactoryOwnerParamMask != 0 || len(fs.GlobalFuncCalls) > 0
+				fs.FactoryOwnerParamMask != 0 || len(fs.GlobalFuncCalls) > 0 || len(fs.FieldFuncCalls) > 0
 			maySusp := fs.LocalSuspend || fs.HasIndirectCall || unresolvedIface || unresolvedIndirect
 			maySP := fs.LocalSafepoint || maySusp || unresolvedIndirectAny
 			mayPan := fs.LocalMayPanic || fs.LocalNilPanicParamMask != 0 || fs.HasIndirectCall || unresolvedIface || unresolvedIndirectAny || s.Reach == nil

@@ -464,6 +464,8 @@ func compareParamCallEdge(a, b ParamCallEdge) int {
 	for i := range a.StaticArgs {
 		if c := cmp.Or(
 			cmp.Compare(a.StaticArgs[i].ParamIdx, b.StaticArgs[i].ParamIdx),
+			cmp.Compare(a.StaticArgs[i].FieldIdxPlus1, b.StaticArgs[i].FieldIdxPlus1),
+			cmpBoolOrder(a.StaticArgs[i].IsGlobalSlot, b.StaticArgs[i].IsGlobalSlot),
 			cmp.Compare(a.StaticArgs[i].TargetSym, b.StaticArgs[i].TargetSym),
 			cmpBoolOrder(a.StaticArgs[i].IsFactoryRet, b.StaticArgs[i].IsFactoryRet),
 		); c != 0 {

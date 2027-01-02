@@ -100,6 +100,12 @@ func Apply(
 
 	sfLayout := gc.ShadowFrameLayoutForTarget(types.WordSize)
 
+	// runtime.dstackUnwindIncluding is //go:nosplit //go:nowritebarrierrec and
+	// emitted only inside cleanup landingpads; strip any accidental safepoint
+	// tag inherited from an enclosing GoIR op so dead slot/range zeroing is
+	// never emitted right before dstack cleanup.
+	in.RootInput.Safepoints = stripDStackUnwindSafepoints(preFn, in.RootInput.Safepoints)
+
 	var plan *liveness.Plan
 	if caps.NeedsShadowRoots && len(in.RootInput.Safepoints) > 0 && len(in.RootInput.GCRoots) > 0 {
 		var err error

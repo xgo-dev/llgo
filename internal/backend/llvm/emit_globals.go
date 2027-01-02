@@ -261,19 +261,23 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 		return err
 	}
 
-	if section != "" {
+	align := int64(g.Align)
+	if align == 0 {
+		align = e.cgu.Type(g.TypeID).Align()
+	}
+	sec := section
+	if sec == "" && e.shouldUseMachORO1Section(g, align) {
+		sec = machoAlign1ROSection
+	}
+	if sec != "" {
 		e.out.WriteString(", section \"")
-		e.out.WriteString(escapeLLVMString(section))
+		e.out.WriteString(escapeLLVMString(sec))
 		e.out.WriteByte('"')
 	}
 	if e.rt.isCOFF && needsCOFFComdat(g.Linkage) {
 		e.out.WriteString(", comdat")
 	}
 
-	align := int64(g.Align)
-	if align == 0 {
-		align = e.cgu.Type(g.TypeID).Align()
-	}
 	if align > 0 {
 		e.out.WriteString(", align ")
 		e.out.WriteString(strconv.FormatInt(align, 10))
@@ -288,9 +292,9 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 
 func isUnnamedAddrConstGlobal(sym string) bool {
 	return strings.HasPrefix(sym, "rtti.name.") ||
-		strings.HasSuffix(sym, "$gcdata") ||
-		strings.HasSuffix(sym, "$strdata") ||
-		strings.Contains(sym, ".$str.")
+		strings.HasPrefix(sym, "rtti.mname.") ||
+		strings.HasPrefix(sym, "rtti.gcdata.") ||
+		isContentDedupConstSym(sym)
 }
 
 func (e *emitter) writeEscapedLLVMBytes(data []byte) {

@@ -161,7 +161,6 @@ func gcCollectMultiM(fromExplicit bool) {
 	if gcHasPendingSweepWork() {
 		gcSweepAllRemaining()
 	}
-	gcCoroDescEnsureHash()
 
 	startNs := osNanotime()
 	self.activePanic = ehActivePanicPtr()

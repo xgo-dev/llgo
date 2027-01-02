@@ -1,8 +1,9 @@
 package lower
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
-	"fmt"
+	"encoding/hex"
 	"strconv"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -332,146 +333,177 @@ func emitGlobalGCRoots(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *type
 	return nil
 }
 
-type coroDescEmit struct {
-	nodeSym string
-	meta    goir.CoroFrameMeta
+const coroDescInlineSpillBits = 26
+
+type coroDescInfo struct {
+	valid     bool
+	isInline  bool
+	inlineVal uint64
+	wideSym   string
+}
+
+type coroWideDescEmit struct {
+	sym  string
+	data []byte
 }
 
 type coroDescTable struct {
-	byOrig map[string]string
-	items  []coroDescEmit
+	byOrig map[string]coroDescInfo
+	bySym  map[string]bool
+	wide   []coroWideDescEmit
 }
 
-// coroDescNodeFor lazily assigns a package-qualified LinkPrivate descriptor
-// node symbol (`<pkg>.$<idx>$gcCoroNode`) for origSym when origSym has a
-// lowered coroutine frame bitmap descriptor. Because the node is referenced
-// only by origSym's cold frame-allocation call (coroAllocFrameDesc /
-// __llgo.coro.ensureFrame), dead coroutines and their $resume bodies remain
-// 100% strippable by linker --gc-sections / -dead_strip / /OPT:REF.
-func (pl *pkgLowerer) coroDescNodeFor(origSym string) string {
+// coroDescFor computes the compact coroutine frame GC pointer-bitmap descriptor
+// for origSym when origSym has a lowered coroutine frame layout:
+//   - Fast path (>99% of coroutines): all pointer spill words fit in 26 bits
+//     immediately after coroFrameHeader (words [hdrWords .. hdrWords+25]).
+//     Encoded as an odd uintptr immediate (spillMask<<1)|1 with ZERO globals,
+//     ZERO writable data, and ZERO relocations.
+//   - Wide fallback (>26 pointer spill words): content-addressed read-only
+//     LinkOnceODR constant `rtti.corodesc.<hex>` ([uint32 nWords, bitmap...],
+//     align 4, zero relocations, zero writable data).
+func (pl *pkgLowerer) coroDescFor(origSym string) coroDescInfo {
 	if !pl.opts.GCCaps.NeedsShadowRoots || pl.pkg == nil || origSym == "" {
-		return ""
+		return coroDescInfo{}
 	}
 	if pl.coroDescs != nil {
-		if sym, ok := pl.coroDescs.byOrig[origSym]; ok {
-			return sym
+		if info, ok := pl.coroDescs.byOrig[origSym]; ok {
+			return info
 		}
 	}
 	meta, ok := pl.pkg.CoroFrameMeta(origSym)
 	if !ok || meta.ResumeSym == "" || meta.PtrData <= 0 || len(meta.PtrBitmap) == 0 {
-		return ""
+		return coroDescInfo{}
 	}
 	resFn := pl.pkg.Func(meta.ResumeSym)
 	if !resFn.Valid() || !resFn.IsDefined() {
-		return ""
+		return coroDescInfo{}
 	}
+	ws := pl.pkg.WordSize()
+	if ws <= 0 || meta.HeaderBytes <= 0 || meta.HeaderBytes%ws != 0 {
+		return coroDescInfo{}
+	}
+	hdrWords := meta.HeaderBytes / ws
+	nWords := meta.PtrData / ws
+	maxBit := int64(len(meta.PtrBitmap)) * 8
+	if nWords > maxBit {
+		nWords = maxBit
+	}
+	if nWords <= 0 {
+		return coroDescInfo{}
+	}
+
+	bitAt := func(w int64) bool {
+		return meta.PtrBitmap[w>>3]&(1<<uint(w&7)) != 0
+	}
+	canInline := bitAt(0) && nWords <= hdrWords+coroDescInlineSpillBits
+	if canInline {
+		for w := int64(1); w < hdrWords && w < nWords; w++ {
+			if bitAt(w) {
+				canInline = false
+				break
+			}
+		}
+	}
+
 	if pl.coroDescs == nil {
-		pl.coroDescs = &coroDescTable{byOrig: make(map[string]string)}
+		pl.coroDescs = &coroDescTable{
+			byOrig: make(map[string]coroDescInfo),
+			bySym:  make(map[string]bool),
+		}
 	}
-	nodeSym := pl.pkg.PkgPath() + ".$" + strconv.Itoa(len(pl.coroDescs.items)) + "$gcCoroNode"
-	pl.seenGlobals[nodeSym] = true
-	pl.coroDescs.byOrig[origSym] = nodeSym
-	pl.coroDescs.items = append(pl.coroDescs.items, coroDescEmit{
-		nodeSym: nodeSym,
-		meta:    meta,
-	})
-	return nodeSym
+
+	if canInline {
+		var spillMask uint32
+		for w := hdrWords; w < nWords; w++ {
+			if bitAt(w) {
+				spillMask |= uint32(1) << uint(w-hdrWords)
+			}
+		}
+		info := coroDescInfo{
+			valid:     true,
+			isInline:  true,
+			inlineVal: (uint64(spillMask) << 1) | 1,
+		}
+		pl.coroDescs.byOrig[origSym] = info
+		return info
+	}
+
+	bmLen := (nWords + 7) / 8
+	payload := make([]byte, 4+bmLen)
+	binary.LittleEndian.PutUint32(payload[:4], uint32(nWords))
+	copy(payload[4:], meta.PtrBitmap[:bmLen])
+	var sym string
+	if len(payload) <= 16 {
+		sym = "rtti.corodesc." + hex.EncodeToString(payload)
+	} else {
+		sum := sha256.Sum256(payload)
+		sym = "rtti.corodesc.sha." + hex.EncodeToString(sum[:12])
+	}
+	if !pl.coroDescs.bySym[sym] {
+		pl.coroDescs.bySym[sym] = true
+		if !pl.seenGlobals[sym] {
+			pl.seenGlobals[sym] = true
+			pl.coroDescs.wide = append(pl.coroDescs.wide, coroWideDescEmit{
+				sym:  sym,
+				data: payload,
+			})
+		}
+	}
+	info := coroDescInfo{
+		valid:   true,
+		wideSym: sym,
+	}
+	pl.coroDescs.byOrig[origSym] = info
+	return info
+}
+
+func (fl *funcLowerer) emitCoroDescArg() (ssa.ValueID, bool) {
+	info := fl.pl.coroDescFor(fl.goFn.Sym())
+	if !info.valid {
+		return ssa.NoValue, false
+	}
+	if info.isInline {
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, int64(info.inlineVal), ""), true
+	}
+	symPtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, info.wideSym)
+	if fl.tl.addrSize < fl.tl.wordSize {
+		addrIntT := fl.tl.i32T
+		if fl.tl.addrSize == 2 {
+			addrIntT = fl.tl.i16T
+		}
+		pAddr := fl.lirFn.AddValue(fl.curBlk, lir.OpPtrToInt, addrIntT, 0, "", symPtr)
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpZExt, fl.tl.wordT, 0, "", pAddr), true
+	}
+	return fl.lirFn.AddValue(fl.curBlk, lir.OpPtrToInt, fl.tl.wordT, 0, "", symPtr), true
 }
 
 func (fl *funcLowerer) emitCoroAllocCall(szVal ssa.ValueID) ssa.ValueID {
-	if nodeSym := fl.pl.coroDescNodeFor(fl.goFn.Sym()); nodeSym != "" {
-		nodePtr := fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, nodeSym)
-		return fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrameDesc", szVal, nodePtr)
+	if descVal, ok := fl.emitCoroDescArg(); ok {
+		return fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrameDesc", szVal, descVal)
 	}
 	return fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "runtime.coroAllocFrame", szVal)
 }
 
-// emitCoroFrameDescs materializes the packed bitmap blob (`<pkg>.$gcCoroBitmaps`)
-// and per-coroutine 6-word intrusive descriptor nodes (`<pkg>.$<idx>$gcCoroNode`)
-// requested by live lowered coroutine allocation sites. Each node is LinkPrivate
-// and referenced strictly by its owner coroutine so lir.ShardCGU co-locates the
-// owner, node, and LinkInternal $resume in one shard while preserving full linker
-// dead-stripping while omitting local symtab/STABS entries on Mach-O.
+// emitCoroFrameDescs materializes the deduplicated read-only wide coroutine
+// frame bitmap descriptors (`rtti.corodesc.*`, LinkOnceODR, Const, UnnamedAddr,
+// align 4, zero relocations) requested by wide coroutines (>26 pointer spill
+// words). Compact coroutines encode their bitmap inline as an odd uintptr
+// immediate and emit zero globals.
 func emitCoroFrameDescs(pkg *goir.Package, cgu *lir.CGU, pl *pkgLowerer, tl *typeLowerer, caps gc.GCModeCaps) error {
-	if !caps.NeedsShadowRoots || pkg == nil || pl.coroDescs == nil || len(pl.coroDescs.items) == 0 {
+	if !caps.NeedsShadowRoots || pkg == nil || pl.coroDescs == nil || len(pl.coroDescs.wide) == 0 {
 		return nil
 	}
-
-	funcBySym := make(map[string]*lir.Func, len(cgu.Funcs))
-	for _, fn := range cgu.Funcs {
-		if fn != nil && fn.Spec.Sym != "" {
-			funcBySym[fn.Spec.Sym] = fn
-		}
-	}
-
-	items := pl.coroDescs.items
-	bitmapOffs := make([]int64, len(items))
-	var bitmapBlob []byte
-	for i, it := range items {
-		rf := funcBySym[it.meta.ResumeSym]
-		if rf == nil || rf.NumBlocks() == 0 {
-			return fmt.Errorf("coro desc %s: missing lowered resume func %s", it.nodeSym, it.meta.ResumeSym)
-		}
-		bitmapOffs[i] = int64(len(bitmapBlob))
-		bitmapBlob = append(bitmapBlob, it.meta.PtrBitmap...)
-	}
-
-	ws := pkg.WordSize()
-	putWord := func(dst []byte, v uint64) {
-		if ws == 8 {
-			binary.LittleEndian.PutUint64(dst, v)
-		} else {
-			binary.LittleEndian.PutUint32(dst, uint32(v))
-		}
-	}
-
-	goPtrMemT := tl.goPtrMemT
-	goPtrAlign := tl.tm.GoPtrAlign
-
-	bitmapsSym := pkg.PkgPath() + ".$gcCoroBitmaps"
-	pl.seenGlobals[bitmapsSym] = true
-	bitmapsT := cgu.AddArrayType(tl.i8T, int64(len(bitmapBlob)))
-	cgu.Globals = append(cgu.Globals, lir.Global{
-		Sym:     bitmapsSym,
-		TypeID:  bitmapsT,
-		Linkage: lir.LinkPrivate,
-		Vis:     lir.VisHidden,
-		Const:   true,
-		Align:   1,
-		Data:    bitmapBlob,
-	})
-
-	// runtime.gcCoroDescNode = struct {
-	//   next *gcCoroDescNode; registered uint32 (+pad);
-	//   resumePC uintptr; ptrData uintptr; ptrBitmap *byte; bitmapLen uintptr
-	// }
-	nodeSize := 6 * ws
-	nodeT := cgu.AddStructType(nodeSize, goPtrAlign, false, goPtrMemT, tl.wordT, goPtrMemT, tl.wordT, goPtrMemT, tl.wordT)
-	for i, it := range items {
-		nodeData := make([]byte, nodeSize)
-		putWord(nodeData[3*ws:4*ws], uint64(it.meta.PtrData))
-		putWord(nodeData[5*ws:6*ws], uint64(len(it.meta.PtrBitmap)))
+	for _, it := range pl.coroDescs.wide {
 		cgu.Globals = append(cgu.Globals, lir.Global{
-			Sym:     it.nodeSym,
-			TypeID:  nodeT,
-			Linkage: lir.LinkPrivate,
-			Vis:     lir.VisHidden,
-			Const:   false,
-			Align:   int32(goPtrAlign),
-			Data:    nodeData,
-			Relocs: []lir.Reloc{
-				{
-					Offset: 2 * ws,
-					Sym:    it.meta.ResumeSym,
-					Kind:   lir.RelocAbsFuncPtr,
-				},
-				{
-					Offset: 4 * ws,
-					Sym:    bitmapsSym,
-					Addend: bitmapOffs[i],
-					Kind:   lir.RelocAbsPtr,
-				},
-			},
+			Sym:         it.sym,
+			TypeID:      cgu.AddArrayType(tl.i8T, int64(len(it.data))),
+			Linkage:     lir.LinkOnceODR,
+			Vis:         lir.VisHidden,
+			Const:       true,
+			UnnamedAddr: true,
+			Align:       4,
+			Data:        it.data,
 		})
 	}
 	return nil

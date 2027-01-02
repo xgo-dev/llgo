@@ -13,6 +13,9 @@ func lookupFuncMaySuspend(pkg *goir.Package, facts *ipa.ProgramFacts, sym string
 		if df, ok := pkg.DerivedFuncFacts(sym); ok {
 			return df.MaySuspend
 		}
+		if facts != nil && facts.IsPrunedInitHelperCall(pkg.PkgPath(), sym) {
+			return false
+		}
 	}
 	if facts == nil {
 		return true

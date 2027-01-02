@@ -54,8 +54,8 @@ func rtPWaitFinish(mp unsafe.Pointer, chainWake bool)
 //go:linkname rtWakeOnePWaiter runtime.rtWakeOnePWaiter
 func rtWakeOnePWaiter()
 
-//go:linkname rtReleasePCommonMode runtime.rtReleasePCommonMode
-func rtReleasePCommonMode(mp, pp unsafe.Pointer, clearHandoffs, wakeOnWork, wakePWaiters bool) bool
+//go:linkname rtReleasePQuiet runtime.rtReleasePQuiet
+func rtReleasePQuiet(mp, pp unsafe.Pointer)
 //go:linkname rtReleasePFairYield runtime.rtReleasePFairYield
 func rtReleasePFairYield(mp, pp unsafe.Pointer) bool
 //go:linkname rtHasEligibleNetpollOwner runtime.rtHasEligibleNetpollOwner
@@ -132,7 +132,7 @@ func rtPWaitLockRelease(mu *uint32)
 
 func releaseRealP(pp unsafe.Pointer) {
 	if pp != nil {
-		rtReleasePCommonMode(nil, pp, false, false, false)
+		rtReleasePQuiet(nil, pp)
 	}
 }
 

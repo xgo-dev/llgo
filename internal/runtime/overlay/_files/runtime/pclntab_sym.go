@@ -59,12 +59,14 @@ var (
 )
 
 //go:nosplit
+//go:norace
 func rtPCLNEntryAt(base unsafe.Pointer, idx int) *pclnRawEntry {
 	return (*pclnRawEntry)(unsafe.Add(base, uintptr(idx)*unsafe.Sizeof(pclnRawEntry{})))
 }
 
 //go:nosplit
 //go:nowritebarrierrec
+//go:norace
 func rtPCLNDecodeDiskEntry(slotAddr uintptr) (pclnRawEntry, bool) {
 	de := (*pclnDiskEntry)(unsafe.Pointer(slotAddr))
 	if de.fnRel == 0 || de.payRel == 0 {
@@ -102,10 +104,12 @@ func pclnScanSymRoots() {
 
 //go:noinline
 //go:nosplit
+//go:norace
 func rtPCLNStart() uintptr { return 0 }
 
 //go:noinline
 //go:nosplit
+//go:norace
 func rtPCLNEnd() uintptr { return 0 }
 
 func rtPCLNSiftDown(base unsafe.Pointer, root, end int) {
@@ -190,6 +194,7 @@ func rtEnsurePCLNTable() *rtPCLNTable {
 }
 
 //go:nosplit
+//go:norace
 func rtPCLNBSearch(tbl *rtPCLNTable, pc uintptr) *pclnRawEntry {
 	if tbl == nil || tbl.entries == nil || tbl.count == 0 || pc == 0 {
 		return nil

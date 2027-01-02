@@ -345,7 +345,7 @@ func rtDetachGTimer(gp *g) {
 func initInlineSleepLeaf(gp *g, tm *rtTimer) unsafe.Pointer {
 	gp.setFlag(gFlagInlineLeaf)
 	chdr := (*cframeHeader)(unsafe.Pointer(&gp.inlineLeaf.cframeRaw[0]))
-	chdr.magic, chdr.class, chdr.flags, chdr.parent = cframeMagicInline, 0, 0, nil
+	chdr.magic, chdr.meta, chdr.parent = cframeMagicInline, 0, nil
 	f := (*leafSleepFrame)(unsafe.Pointer(&gp.inlineLeaf.frame.hdr))
 	f.tm = tm
 	return unsafe.Pointer(&f.hdr)

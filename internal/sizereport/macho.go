@@ -117,7 +117,7 @@ func machoSectionKind(sec *macho.Section) sectionKind {
 		ln := strings.ToLower(sec.Name)
 		if strings.Contains(ln, "unwind") || strings.Contains(ln, "eh_frame") ||
 			strings.Contains(ln, "except_tab") || strings.Contains(ln, "pclntab") ||
-			strings.Contains(ln, "llgo_pcln") ||
+			strings.Contains(ln, "llgo_pcln") || strings.Contains(ln, "llgo_ro1") ||
 			strings.Contains(ln, "typelink") || strings.Contains(ln, "itablink") {
 			return sectionROData
 		}

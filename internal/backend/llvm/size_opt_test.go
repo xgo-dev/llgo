@@ -9,6 +9,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/lir"
+	"github.com/xgo-dev/llgo/internal/objpcln"
 	"github.com/xgo-dev/llgo/target"
 )
 
@@ -269,7 +270,9 @@ func TestEmitFramePointerNonLeafSelectiveNoOutlineAndLineTableInlStrip(t *testin
 	if !strings.Contains(irLT, "example.com/osir.callHelper") {
 		t.Fatalf("lineTableOnly missing inlinedAt metadata for real callHelper:\n%s", irLT)
 	}
-	// NormalLeaf must NOT get nooutline at -Os, while WithInlCall and DirectPanic MUST keep nooutline.
+	// Under -Os lineTableOnly on Darwin ARM64 (outliner target), zero-byte .loc
+	// anchors protect stack-visible calls and inlined ranges without forcing
+	// function-level nooutline. Full -g DebugInfo mode still preserves nooutline.
 	attrByID := make(map[string]string)
 	for _, line := range strings.Split(irLT, "\n") {
 		if strings.HasPrefix(line, "attributes #") {
@@ -278,8 +281,9 @@ func TestEmitFramePointerNonLeafSelectiveNoOutlineAndLineTableInlStrip(t *testin
 			}
 		}
 	}
-	checkNoOutline := func(sym string, want bool) {
-		for _, line := range strings.Split(irLT, "\n") {
+	checkNoOutline := func(ir string, attrs map[string]string, sym string, want bool) {
+		t.Helper()
+		for _, line := range strings.Split(ir, "\n") {
 			if strings.HasPrefix(line, "define ") && strings.Contains(line, `"`+sym+`"`) {
 				idx := strings.Index(line, " #")
 				if idx < 0 {
@@ -289,18 +293,47 @@ func TestEmitFramePointerNonLeafSelectiveNoOutlineAndLineTableInlStrip(t *testin
 				if sp := strings.IndexByte(rest, ' '); sp > 0 {
 					rest = rest[:sp]
 				}
-				got := strings.Contains(attrByID[rest], "nooutline")
+				got := strings.Contains(attrs[rest], "nooutline")
 				if got != want {
-					t.Fatalf("%s nooutline = %v, want %v (attrs %s = %s)", sym, got, want, rest, attrByID[rest])
+					t.Fatalf("%s nooutline = %v, want %v (attrs %s = %s)", sym, got, want, rest, attrs[rest])
 				}
 				return
 			}
 		}
 		t.Fatalf("missing definition for %s", sym)
 	}
-	checkNoOutline("example.com/osir.NormalLeaf", false)
-	checkNoOutline("example.com/osir.WithInlCall", true)
-	checkNoOutline("example.com/osir.DirectPanic", true)
+	checkNoOutline(irLT, attrByID, "example.com/osir.NormalLeaf", false)
+	checkNoOutline(irLT, attrByID, "example.com/osir.WithInlCall", false)
+	checkNoOutline(irLT, attrByID, "example.com/osir.DirectPanic", false)
+
+	leafIR := ExtractFuncIR(irLT, "example.com/osir.NormalLeaf")
+	if strings.Contains(leafIR, "asm sideeffect") {
+		t.Fatalf("NormalLeaf must not emit .loc anchors:\n%s", leafIR)
+	}
+	inlIR := ExtractFuncIR(irLT, "example.com/osir.WithInlCall")
+	if n := strings.Count(inlIR, "asm sideeffect"); n != 1 {
+		t.Fatalf("WithInlCall (inlined call directly before ret) must emit 1 pre-call .loc anchor without blocking tail-call position, got %d:\n%s", n, inlIR)
+	}
+	panicIR := ExtractFuncIR(irLT, "example.com/osir.DirectPanic")
+	if !strings.Contains(panicIR, "asm sideeffect") {
+		t.Fatalf("DirectPanic must emit .loc anchor before gopanic:\n%s", panicIR)
+	}
+
+	irDbg, err := EmitIR(cgu, backend.Options{Target: darwinSpec, OptLevel: backend.OptOs, DebugInfo: true})
+	if err != nil {
+		t.Fatalf("EmitIR(-Os -g): %v", err)
+	}
+	dbgAttrs := make(map[string]string)
+	for _, line := range strings.Split(irDbg, "\n") {
+		if strings.HasPrefix(line, "attributes #") {
+			if eq := strings.Index(line, " = "); eq > 0 {
+				dbgAttrs[line[len("attributes "):eq]] = line[eq+3:]
+			}
+		}
+	}
+	checkNoOutline(irDbg, dbgAttrs, "example.com/osir.NormalLeaf", false)
+	checkNoOutline(irDbg, dbgAttrs, "example.com/osir.WithInlCall", true)
+	checkNoOutline(irDbg, dbgAttrs, "example.com/osir.DirectPanic", true)
 }
 
 func TestEmitOsNoOutlinePreservesStackVisibleCallsAndTraps(t *testing.T) {
@@ -482,15 +515,29 @@ func TestEmitOsNoOutlinePreservesStackVisibleCallsAndTraps(t *testing.T) {
 			t.Fatalf("opt=%v: missing definition for %s", opt, sym)
 		}
 		checkNoOutline("example.com/oscall.NormalLeaf", false)
-		checkNoOutline("example.com/oscall.DirectAlloc", true)
-		checkNoOutline("example.com/oscall.DirectUserA", true)
-		checkNoOutline("example.com/oscall.DirectUserB", true)
-		checkNoOutline("example.com/oscall.IndirectCall", true)
+		checkNoOutline("example.com/oscall.DirectAlloc", false)
+		checkNoOutline("example.com/oscall.DirectUserA", false)
+		checkNoOutline("example.com/oscall.DirectUserB", false)
+		checkNoOutline("example.com/oscall.IndirectCall", false)
 		checkNoOutline("example.com/oscall.TrapLeaf", true)
 		checkNoOutline("example.com/oscall.AsyncFaultLoad", true)
+
+		for _, sym := range []string{
+			"example.com/oscall.DirectAlloc",
+			"example.com/oscall.DirectUserA",
+			"example.com/oscall.DirectUserB",
+			"example.com/oscall.IndirectCall",
+		} {
+			body := ExtractFuncIR(irLT, sym)
+			if !strings.Contains(body, "asm sideeffect") {
+				t.Fatalf("opt=%v: %s missing .loc anchor:\n%s", opt, sym, body)
+			}
+		}
 	}
 
-	// Verify clang -Os on darwin/arm64 does not outline DirectUserA/DirectUserB into OUTLINED_FUNCTION stubs.
+	// Verify clang -Oz on darwin/arm64 outlines repeated call sequences while
+	// preserving exact DWARF .debug_line attribution (lines 31/32 and 51/52)
+	// via zero-byte .loc anchors.
 	be, err := New(Config{})
 	if err != nil {
 		t.Fatalf("llvm.New: %v", err)
@@ -499,9 +546,17 @@ func TestEmitOsNoOutlinePreservesStackVisibleCallsAndTraps(t *testing.T) {
 	if be.ClangPath() == "" {
 		return
 	}
-	out, err := be.CompileCGU(cgu, backend.Options{
+	compat := irCompat{
+		legacyNoCapture: be.useLegacyNoCapture(),
+		enumNoOutline:   be.useEnumNoOutline(),
+	}
+	irOz, err := emitModuleIRLineTables(cgu, rt, backend.Options{Target: darwinSpec, OptLevel: backend.OptOz}, compat)
+	if err != nil {
+		t.Fatalf("emitModuleIRLineTables(-Oz): %v", err)
+	}
+	obj, _, err := be.compileWithClang(irOz, rt, backend.Options{
 		Target:     darwinSpec,
-		OptLevel:   backend.OptOs,
+		OptLevel:   backend.OptOz,
 		EmitObject: true,
 		DebugInfo:  false,
 	})
@@ -509,16 +564,44 @@ func TestEmitOsNoOutlinePreservesStackVisibleCallsAndTraps(t *testing.T) {
 		if strings.Contains(err.Error(), "No available targets are compatible with triple") {
 			t.Skipf("clang lacks darwin/arm64 target: %v", err)
 		}
-		t.Fatalf("CompileCGU(-Os): %v", err)
+		t.Fatalf("compileWithClang(-Oz): %v", err)
 	}
-	mf, err := macho.NewFile(bytes.NewReader(out.Object))
+	mf, err := macho.NewFile(bytes.NewReader(obj))
 	if err != nil {
 		t.Fatalf("macho.NewFile: %v", err)
 	}
 	defer mf.Close()
+	hasOutlined := false
 	for _, sym := range mf.Symtab.Syms {
 		if strings.Contains(sym.Name, "OUTLINED_FUNCTION") {
-			t.Fatalf("darwin/arm64 -Os unexpectedly outlined stack-visible calls into %q", sym.Name)
+			hasOutlined = true
+			break
+		}
+	}
+	if !hasOutlined {
+		t.Fatalf("darwin/arm64 -Oz failed to outline repeated call sequences into OUTLINED_FUNCTION")
+	}
+	recs, err := objpcln.ExtractFromBytes(obj, objpcln.FormatMachO, 8, cgu)
+	if err != nil {
+		t.Fatalf("objpcln.ExtractFromBytes: %v", err)
+	}
+	linesByFunc := make(map[string]map[uint32]bool)
+	for _, r := range recs {
+		m := make(map[uint32]bool)
+		for _, le := range r.Lines {
+			m[le.Line] = true
+		}
+		linesByFunc[r.OrigSym] = m
+	}
+	for sym, wantLines := range map[string][]uint32{
+		"example.com/oscall.DirectUserA": {31, 32},
+		"example.com/oscall.DirectUserB": {51, 52},
+	} {
+		got := linesByFunc[sym]
+		for _, wl := range wantLines {
+			if !got[wl] {
+				t.Fatalf("%s missing exact source line %d after outlining; got lines=%v", sym, wl, got)
+			}
 		}
 	}
 }

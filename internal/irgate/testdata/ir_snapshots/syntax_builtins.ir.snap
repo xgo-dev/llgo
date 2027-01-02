@@ -130,9 +130,8 @@ bb15:
   %v85 = select i1 %v81, i64 3, i64 3
   %v86 = select i1 %v81, i64 %v80, i64 3
   %v87 = select i1 %v81, i8 8, i8 12
-  call void @"runtime.gcPop"(ptr %arg4, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
   notail call void @"runtime.panicBoundsCode"(i64 %v85, i64 %v86, i8 %v87, ptr swiftself nonnull dereferenceable(64) %arg4) cold
-  br label %bb25
+  br label %bb22
 bb16:
   %v88 = extractvalue { ptr, i64, i64 } %v55, 0
   %v89 = sub i64 3, 1
@@ -216,8 +215,6 @@ bb24:
   %v134 = or i1 %v132, %v133
   call void @"runtime.gcPop"(ptr %arg4, ptr %v4, ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
   br i1 %v134, label %bb7, label %bb5
-bb25:
-  ret i64 0
 }
 
 define hidden i64 @"main.ShowcaseTypesHostLayout"({ ptr, ptr } %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {

@@ -608,7 +608,10 @@ func (t *summaryPanicDeferTracker) recordDeferPush(
 			if !v.Arg(ai).IsMemory() {
 				at := v.Arg(ai).Type()
 				ak := at.Kind()
-				if ak == TypeFunc || ak == TypeInterface || (ak == TypeSlice && at.Elem().Kind() == TypeInterface) {
+				if ak == TypeFunc || ak == TypeInterface ||
+					(ak == TypeSlice && at.Elem().Kind() == TypeInterface) ||
+					(ak == TypePointer && (structHasIfaceField(at.Elem()) || structHasFuncField(at.Elem()))) ||
+					(ak == TypeStruct && structHasFuncField(at)) {
 					*paramCallEdges = append(*paramCallEdges, ParamCallEdge{Callee: name})
 					break
 				}

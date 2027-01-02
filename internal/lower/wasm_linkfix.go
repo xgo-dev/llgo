@@ -23,7 +23,7 @@ func isWasmLikelyFuncSym(sym string) bool {
 	if sym == "" || strings.HasPrefix(sym, "rtti.") || strings.HasPrefix(sym, "itab.") ||
 		strings.HasPrefix(sym, "__llgo.") || strings.Contains(sym, "$funcval") ||
 		strings.Contains(sym, "$static.") || strings.Contains(sym, "$str.") ||
-		strings.Contains(sym, "$gc.") || strings.HasSuffix(sym, "$gcCoroNode") ||
+		strings.Contains(sym, "$gc.") ||
 		strings.HasPrefix(sym, "wasi_snapshot_preview1.") ||
 		strings.HasPrefix(sym, gojsRawImportPrefix) || strings.HasPrefix(sym, "gojs.") {
 		return false

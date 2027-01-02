@@ -149,19 +149,31 @@ func (b *pkgBuilder) buildRawSummary() *RawSummary {
 }
 
 func (b *pkgBuilder) analyzeInitStmt(initItem *gotypes.Initializer) InitStmtSummary {
-	stmt := InitStmtSummary{Pure: true}
+	stmt := InitStmtSummary{Pure: false}
 	for _, v := range initItem.Lhs {
 		if v.Name() != "_" {
 			stmt.Defines = append(stmt.Defines, b.globalSym(v))
 		}
 	}
-	if len(initItem.Lhs) == 1 && b.staticInitVars[initItem.Lhs[0]] {
-		if len(stmt.Defines) == 1 {
-			refs := slices.Clone(b.globalInitRefs[stmt.Defines[0]])
-			slices.Sort(refs)
-			stmt.Refs = slices.Compact(refs)
+	if len(initItem.Lhs) == 1 {
+		v := initItem.Lhs[0]
+		if b.staticInitVars[v] {
+			stmt.Pure = true
+			if len(stmt.Defines) == 1 {
+				refs := slices.Clone(b.globalInitRefs[stmt.Defines[0]])
+				slices.Sort(refs)
+				stmt.Refs = slices.Compact(refs)
+			}
+			return stmt
 		}
-		return stmt
+		if v.Name() == "_" && b.isTrivialNoPanicBlankInit(initItem.Rhs) {
+			stmt.Pure = true
+			return stmt
+		}
+		if b.canOutlinePureVarInit(v, initItem.Rhs) {
+			stmt.Pure = true
+			return stmt
+		}
 	}
 
 	var refs []string
@@ -190,27 +202,20 @@ func (b *pkgBuilder) analyzeInitStmt(initItem *gotypes.Initializer) InitStmtSumm
 		case *ast.CallExpr:
 			funExpr := ast.Unparen(x.Fun)
 			if ftv, ok := b.info.Types[funExpr]; ok && ftv.IsType() {
-				return true // Pure type conversion
+				return true
 			}
 			if id, ok := funExpr.(*ast.Ident); ok {
 				if bi, ok := b.info.Uses[id].(*gotypes.Builtin); ok && bi != nil {
 					switch bi.Name() {
-					case "len", "cap", "complex", "real", "imag", "min", "max":
-						return true
 					case "make", "new", "append":
 						stmt.RuntimeInit |= UsesAlloc
-						return true
 					case "panic":
-						stmt.Pure = false
 						stmt.RuntimeInit |= UsesPanic
-						return true
 					}
 				}
 			}
-			stmt.Pure = false
 		case *ast.UnaryExpr:
 			if x.Op == token.ARROW {
-				stmt.Pure = false
 				stmt.RuntimeInit |= UsesConcurrency
 			}
 		}

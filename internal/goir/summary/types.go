@@ -51,10 +51,13 @@ type ReachUses struct {
 
 // InitStmtSummary describes one initializer in canonical source order.
 // Pure means that skipping it preserves observable effects if its outputs
-// are unused. Defines and Refs use qualified symbol identities.
+// are unused. InitFuncSym names the outlined 0-arg helper (<pkg>.init$v<idx>)
+// for a pure dynamic single-var initializer. Defines and Refs use qualified
+// symbol identities.
 type InitStmtSummary struct {
 	ReachUses
 	Pure          bool
+	InitFuncSym   string
 	Defines, Refs []string
 }
 
@@ -183,11 +186,16 @@ type ParamSig struct {
 // ParamStaticArg records a statically known function symbol (OpFuncAddr or
 // OpMakeClosure) passed as argument ParamIdx at a direct call site. When
 // IsFactoryRet is true, TargetSym names a zero-func-param closure factory whose
-// returned FactoryClosureSym is passed at ParamIdx.
+// returned FactoryClosureSym is passed at ParamIdx. When FieldIdxPlus1 > 0,
+// this argument describes function-typed field (FieldIdxPlus1-1) of a *Struct
+// or Struct argument; when IsGlobalSlot is also true, TargetSym names an
+// immutable global struct-field slot ("pkg.Var#fieldIdx").
 type ParamStaticArg struct {
-	ParamIdx     uint8
-	TargetSym    string
-	IsFactoryRet bool
+	ParamIdx      uint8
+	TargetSym     string
+	IsFactoryRet  bool
+	FieldIdxPlus1 uint16
+	IsGlobalSlot  bool
 }
 
 // ParamForward records caller parameter CallerParam forwarded directly into
@@ -325,21 +333,25 @@ const (
 	ImmutableGlobalFunc          ImmutableGlobalKind = 1 // Stored StaticSym (OpFuncAddr / OpMakeClosure) in init
 	ImmutableGlobalFactory       ImmutableGlobalKind = 2 // Stored OpCall(FactoryEdge) in init (e.g. sync.OnceFunc)
 	ImmutableGlobalIfaceConcrete ImmutableGlobalKind = 3 // Stored concrete OpMakeIface recv (in StaticSym) in init
+	ImmutableGlobalFuncSet       ImmutableGlobalKind = 4 // Static array/slice of func values in StaticSyms
 )
 
-// ImmutableGlobalBinding records a candidate immutable binding for an unexported
-// package-level global defined in RawSummary.PkgPath. IPA activates the binding
-// only when no reachable function in any package writes or escapes the global.
+// ImmutableGlobalBinding records a candidate immutable binding for a
+// package-level global (or global struct field "pkg.Var#fieldIdx") defined in
+// RawSummary.PkgPath. IPA activates the binding only when no reachable
+// function in any package unsafely writes or escapes the global.
 type ImmutableGlobalBinding struct {
 	Sym         string
 	Kind        ImmutableGlobalKind
 	IsIface     bool
 	StaticSym   string
+	StaticSyms  []string
 	FactoryEdge ParamCallEdge
 }
 
 // Clone returns a deep copy of b.
 func (b ImmutableGlobalBinding) Clone() ImmutableGlobalBinding {
+	b.StaticSyms = slices.Clone(b.StaticSyms)
 	b.FactoryEdge = b.FactoryEdge.Clone()
 	return b
 }
@@ -442,9 +454,13 @@ type FuncSummary struct {
 	FactoryClosureCalls          []FactoryCallSite     // Invocations of closures returned by direct calls or immutable package-global func vars
 	FactoryOwnerSym              string                // Enclosing closure factory symbol for a factory-owned closure body
 	FactoryOwnerParamMask        uint64                // Owner factory params invoked as callbacks inside this closure body
-	WrittenUnexportedGlobals     []string              // Unexported globals written or address-escaped by this function
-	GlobalFuncCalls              []GlobalFuncCall      // OpCallIndirect sites loaded from unexported func globals
-	GlobalIfaceCalls             []GlobalIfaceCall     // OpIfaceCall sites loaded from unexported interface globals
+	WrittenUnexportedGlobals     []string              // Package globals written or address-escaped by this function
+	GlobalFuncCalls              []GlobalFuncCall      // OpCallIndirect sites loaded from package func/slice/array globals
+	GlobalIfaceCalls             []GlobalIfaceCall     // OpIfaceCall sites loaded from package interface globals
+	FieldFuncCalls               []FieldFuncCall       // OpCallIndirect sites loaded from named struct func fields
+	FuncSlotStores               []FuncSlotStore       // Closed stores into tracked global/slice/struct func slots
+	OpenStructFuncFields         []string              // Named struct func fields ("N(\"pkg.S\")#idx") written/escaped openly
+	GlobalAddrCallEdges          []GlobalAddrCallEdge  // Non-escaping &Global passes to direct callees (for struct-field immutability)
 	MakeFuncInParamMask          uint64                // Bits 0..62: reflect.MakeFunc(realRType.In(k), ...); bit 63: general MakeFunc call
 	HasIndirectCall              bool                  // Invokes an unknown/untyped function value or raw code ptr; conservatively forces MaySafepoint & MaySuspend
 	LocalSuspend                 bool                  // Contains direct suspend site (chan/select/park/yield)
@@ -489,6 +505,7 @@ func (f FuncSummary) IsLocallyPureLeaf() bool {
 		len(f.IndirectCallSigs) == 0 && f.ParamCallMask == 0 && len(f.ParamIfaceCalls) == 0 &&
 		len(f.FactoryClosureCalls) == 0 && f.FactoryOwnerParamMask == 0 &&
 		len(f.GlobalFuncCalls) == 0 && len(f.GlobalIfaceCalls) == 0 &&
+		len(f.FieldFuncCalls) == 0 &&
 		f.RuntimeInit&UsesPanic == 0
 }
 
@@ -537,6 +554,22 @@ func (f FuncSummary) Clone() FuncSummary {
 		f.GlobalFuncCalls = calls
 	}
 	f.GlobalIfaceCalls = slices.Clone(f.GlobalIfaceCalls)
+	if len(f.FieldFuncCalls) > 0 {
+		calls := make([]FieldFuncCall, len(f.FieldFuncCalls))
+		for i, c := range f.FieldFuncCalls {
+			calls[i] = c.Clone()
+		}
+		f.FieldFuncCalls = calls
+	}
+	if len(f.FuncSlotStores) > 0 {
+		stores := make([]FuncSlotStore, len(f.FuncSlotStores))
+		for i, st := range f.FuncSlotStores {
+			stores[i] = st.Clone()
+		}
+		f.FuncSlotStores = stores
+	}
+	f.OpenStructFuncFields = slices.Clone(f.OpenStructFuncFields)
+	f.GlobalAddrCallEdges = slices.Clone(f.GlobalAddrCallEdges)
 	f.LoopExitDirectCalls = slices.Clone(f.LoopExitDirectCalls)
 	f.DeferOnlyDirectCalls = slices.Clone(f.DeferOnlyDirectCalls)
 	f.DeferOnlyIndirectSigs = slices.Clone(f.DeferOnlyIndirectSigs)
@@ -581,7 +614,8 @@ type RawSummary struct {
 	ExportedMethodSigs []MethodFuncSig          // Canonical signature metadata for exported concrete methods in this package
 	StructTypes        []string                 // Canonical keys of named field-bearing structs in this package
 	TypelinkLeafTypes  []string                 // Canonical keys of non-basic typelink leaf types (named + non-empty unnamed iface)
-	ImmutableGlobals   []ImmutableGlobalBinding // Candidate immutable unexported func/iface globals defined in this package
+	ImmutableGlobals   []ImmutableGlobalBinding // Candidate immutable package func/iface/slice/struct-field globals defined in this package
+	StructFuncFields   []StructFuncFieldMeta    // Named struct func-field visibility and static initializers in this package
 	HasTypelinks       bool                     // True when package contains at least one complete data type descriptor
 	HasCCallback       bool                     // True if package exports C->Go callbacks
 }
@@ -644,6 +678,13 @@ func (s *RawSummary) Clone() *RawSummary {
 			immGlobs[i] = b.Clone()
 		}
 	}
+	var structFuncFields []StructFuncFieldMeta
+	if len(s.StructFuncFields) > 0 {
+		structFuncFields = make([]StructFuncFieldMeta, len(s.StructFuncFields))
+		for i, sf := range s.StructFuncFields {
+			structFuncFields[i] = sf.Clone()
+		}
+	}
 	var boxedNodes []BoxedTypeNode
 	if len(s.BoxedTypeNodes) > 0 {
 		boxedNodes = make([]BoxedTypeNode, len(s.BoxedTypeNodes))
@@ -668,6 +709,7 @@ func (s *RawSummary) Clone() *RawSummary {
 		StructTypes:        slices.Clone(s.StructTypes),
 		TypelinkLeafTypes:  slices.Clone(s.TypelinkLeafTypes),
 		ImmutableGlobals:   immGlobs,
+		StructFuncFields:   structFuncFields,
 		HasTypelinks:       s.HasTypelinks,
 		HasCCallback:       s.HasCCallback,
 	}

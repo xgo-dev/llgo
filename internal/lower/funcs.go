@@ -705,7 +705,6 @@ func (fl *funcLowerer) lowerTerminator(gb goir.Block) error {
 		fl.lirFn.SetBlock(fl.curBlk, lir.BlockSwitch, []ssa.ValueID{tag}, succs, cases...)
 
 	case goir.BlockRet:
-		fl.emitReflectRetHook(gb)
 		fl.emitWasmMakeFuncReturnPatch(gb)
 		if fl.hasDefer {
 			fl.recordDeferRetSlots(gb)

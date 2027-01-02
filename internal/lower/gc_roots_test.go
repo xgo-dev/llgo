@@ -165,7 +165,7 @@ func TestRuntimeUnmanagedGlobalsExcludedFromGCRoots(t *testing.T) {
 	excluded := []string{
 		"runtime.gcNewSpanBuckets",
 		"runtime.gcNewSpanCross",
-		"runtime.gcCoroDescNodes",
+		"runtime.gcCoroWidePtr",
 		"runtime.cframeFree",
 		"runtime.gMainM",
 		"runtime.rtAllM",

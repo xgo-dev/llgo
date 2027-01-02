@@ -28,10 +28,11 @@ type analyzeState struct {
 	requestedSharedStd     map[string]bool
 	effectiveSharedStd     map[string]bool
 
-	funcBySym     map[string]funcRecord
-	defToInitStmt map[string][]initStmtKey
-	symRefsPkg    map[string][]string
-	importersOf   map[string][]string
+	funcBySym       map[string]funcRecord
+	defToInitStmt   map[string][]initStmtKey
+	pureInitHelpers map[string]bool
+	symRefsPkg      map[string][]string
+	importersOf     map[string][]string
 
 	// Monotone reachability sets and iterative worklist queues.
 	inImportGraph        map[string]bool
@@ -98,6 +99,7 @@ type analyzeState struct {
 	visConcreteLiveEdges     map[string][]deferredUnexpEdge
 	actualDirectTypeLinks    bool
 	reachableVisibleTypes    map[string]bool
+	reflectObtainableTypes   map[string]bool
 	sealedIfaceSlots         map[string]bool
 	resolvedFactoryType      map[string]string
 	validImmutableGlobals    map[string]goir.ImmutableGlobalBinding
@@ -276,6 +278,7 @@ func (a *analyzeState) indexSummaries(summaries []*goir.RawSummary) {
 			}
 			a.indexPkgSymOwners(pkgPath, r)
 			for idx, stmt := range r.InitStmts {
+				a.indexPureInitHelper(stmt)
 				for _, def := range stmt.Defines {
 					if def == "" {
 						continue
@@ -340,7 +343,7 @@ func (a *analyzeState) forEachEntryRoot(onPkg func(string), onFunc func(string))
 			// symbols seed all non-init entry functions.
 			for i := range entry.Funcs {
 				fs := &entry.Funcs[i]
-				if fs.Sym != "" && !isInitFuncSym(entry.PkgPath, fs.Sym) {
+				if fs.Sym != "" && !isInitFuncSym(entry.PkgPath, fs.Sym) && !a.pureInitHelpers[fs.Sym] {
 					onFunc(fs.Sym)
 				}
 			}
@@ -568,9 +571,9 @@ func (a *analyzeState) drainWorklists() {
 				if isShared || a.pkgSeedAll[pkgPath] {
 					a.activateAllPkgGlobalBoxed(pkgPath, s)
 				}
-				if isShared {
-					// Keep all init statements in a shared stdlib package so its
-					// PrunedInitStmts and SliceHash stay entry-independent.
+				if isShared || a.opts.PluginHostOpenWorld || a.anyMissingReach || a.pkgSeedAll[pkgPath] || (pkgPath == "runtime" && a.retainAllRuntime()) {
+					// Keep all init statements live for shared stdlib, open-world,
+					// conservative missing-reach, and retain-all packages.
 					for idx := range r.InitStmts {
 						a.markInitStmtLive(pkgPath, idx)
 					}
@@ -682,7 +685,8 @@ func (a *analyzeState) drainWorklists() {
 				a.recordFuncBoxedImpls(rec.pkgPath, s, fs)
 			}
 			for _, callee := range fs.DirectCalls {
-				if a.shouldDeferMakeMethodVal(rec.pkgPath, sym, callee) {
+				if a.shouldDeferMakeMethodVal(rec.pkgPath, sym, callee) ||
+					a.shouldDeferPureInitHelper(rec.pkgPath, sym, callee) {
 					continue
 				}
 				a.checkBlockingNativeCallee(rec.pkgPath, callee)

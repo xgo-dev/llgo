@@ -464,9 +464,13 @@ func (b *builder) lowerInitTask(skipInit bool, prunedStmts []uint32) error {
 	if skipInit || b.pkg.NumInitSyms() == 0 {
 		return nil
 	}
-	pruned := make(map[uint32]bool, len(prunedStmts))
-	for _, idx := range prunedStmts {
-		pruned[idx] = true
+	isSingleCanonicalInit := b.pkg.NumInitSyms() == 1 && b.pkg.Symbol(b.pkg.InitSym(0)) == b.pkg.PkgPath()+".init"
+	var pruned map[uint32]bool
+	if !isSingleCanonicalInit && len(prunedStmts) > 0 {
+		pruned = make(map[uint32]bool, len(prunedStmts))
+		for _, idx := range prunedStmts {
+			pruned[idx] = true
+		}
 	}
 	retained := make([]string, 0, b.pkg.NumInitSyms())
 	for i := range b.pkg.NumInitSyms() {

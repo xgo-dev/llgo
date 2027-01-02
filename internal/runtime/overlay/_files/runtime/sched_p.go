@@ -263,81 +263,6 @@ func rtAttachP(mp *mState, pp *pState) {
 	}
 }
 
-// rtReleasePCommonMode releases pp to idle, drains retired Ps (id >= GOMAXPROCS)
-// to the global runqueue, updates rtActivePMask/rtRunningPMask, optionally wakes
-// the oldest FIFO waiter in rtPWaiters, and reports whether runnable work
-// remains (calling rtWakeP directly when wakeOnWork is true).
-//
-//go:nosplit
-//go:nowritebarrierrec
-func rtReleasePCommonMode(mp *mState, pp *pState, clearHandoffs, wakeOnWork, wakePWaiters bool) bool {
-	if pp == nil {
-		return false
-	}
-	if mp != nil {
-		mp.oldP = unsafe.Pointer(pp)
-	}
-	rtAtomicStorePtr(&pp.m, nil)
-	np := rtNumProcs()
-	pid := pp.id
-	drained := false
-	if pid >= np {
-		if rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
-			rtAtomicStore32(&pp.directHandoffs, 0)
-		}
-		for {
-			stranded := pRunqGet(pp)
-			if stranded == nil {
-				break
-			}
-			globRunqPush(stranded)
-			drained = true
-		}
-	}
-	hasWork := !pRunqEmpty(pp)
-	bit := uint64(1) << uint32(pid)
-	if hasWork {
-		if clearHandoffs && rtAtomicLoadRelaxed32(&pp.directHandoffs) != 0 {
-			rtAtomicStore32(&pp.directHandoffs, 0)
-		}
-	} else {
-		rtAtomicAnd64(&rtActivePMask, ^bit)
-	}
-	rtReleaseRunningBitWithGrantRefresh(bit, pid, np)
-	if rtDSimOn {
-		dsimOnPRelease(mp, pp)
-	}
-	if wakePWaiters && pid < np {
-		rtAtomicFence()
-		if rtAtomicLoadSeq32(&rtPWaiters) > 0 {
-			rtWakeOnePWaiter()
-		}
-	}
-	needWake := drained || hasWork ||
-		rtAtomicLoadRelaxed32(&rtSched.globLen) > 0 ||
-		rtPollWaiterCount() > 0 || rtTimerCount() > 0
-	if wakeOnWork && needWake {
-		rtWakeP()
-	}
-	return needWake
-}
-
-//go:nosplit
-//go:nowritebarrierrec
-func rtReleasePCommon(mp *mState, pp *pState, clearHandoffs, wakeOnWork bool) bool {
-	return rtReleasePCommonMode(mp, pp, clearHandoffs, wakeOnWork, true)
-}
-
-//go:nosplit
-func rtReleasePIdle(mp *mState) {
-	if mp == nil {
-		return
-	}
-	if pp := rtClearMP(mp); pp != nil {
-		rtReleasePCommon(mp, pp, false, false)
-	}
-}
-
 // rtEnsurePYieldTicket posts at most one yield ticket per active P waiter.
 //
 //go:nosplit
@@ -456,7 +381,7 @@ func rtReacquirePFromSyscall(mp *mState) {
 					rtAttachP(mp, pp)
 					return
 				}
-				rtReleasePCommon(mp, pp, false, false)
+				rtReleasePToIdle(mp, pp)
 				rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 				continue
 			}
@@ -471,7 +396,7 @@ func rtReacquirePFromSyscall(mp *mState) {
 			rtAttachP(mp, got)
 			return
 		}
-		rtReleasePCommon(mp, got, false, false)
+		rtReleasePToIdle(mp, got)
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	}
 }
@@ -505,7 +430,7 @@ func rtAcquirePForForeignPin(mp *mState) *pState {
 			mp.activePanic = prevPanic
 			return got
 		}
-		rtReleasePCommon(mp, got, false, false)
+		rtReleasePToIdle(mp, got)
 		// Retry publish: mp.stwFP was already saved in this frame above.
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateIdle))
 	}
@@ -628,7 +553,7 @@ func rtLockedMParkWaitFlag(mp *mState, gp *g, done *uint32) {
 	gp.status = gWaiting
 	counted, prevMainParkG := rtLockedParkBegin(mp, gp)
 	if pp := rtClearMP(mp); pp != nil {
-		rtReleasePCommon(mp, pp, true, true)
+		rtReleasePDetach(mp, pp)
 	}
 	extWait := mp.id < 0
 	if extWait {
@@ -697,7 +622,7 @@ func rtLockedMParkPoll(mp *mState, gp *g, seq uint32, pollNet bool) {
 	gp.status = gWaiting
 	counted, prevMainParkG := rtLockedParkBegin(mp, gp)
 	if pp := rtClearMP(mp); pp != nil {
-		rtReleasePCommon(mp, pp, true, true)
+		rtReleasePDetach(mp, pp)
 	}
 	extPoll := pollNet && mp.id < 0
 	if extPoll {

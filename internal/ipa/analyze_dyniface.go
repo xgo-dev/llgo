@@ -13,6 +13,9 @@ import (
 // this closure remains sound for bounding reflect.FuncOf / MakeFunc / dynamic
 // interface method signatures on unboxed named Go types.
 func (a *analyzeState) callGraphVisibleTypes() (map[string]bool, bool) {
+	if !a.opts.PluginHostOpenWorld && !a.anyMissingReach && !a.actualDirectTypeLinks && len(a.reflectObtainableTypes) > 0 {
+		return a.reflectObtainableTypes, true
+	}
 	if a.pf.closedTypeDomain && !a.pf.caps.UsesDirectTypeLinks && len(a.pf.visibleTypes) > 0 {
 		return a.pf.visibleTypes, true
 	}

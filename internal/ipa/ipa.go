@@ -278,6 +278,8 @@ type ProgramFacts struct {
 	funcSigNoSuspend    map[string]bool // Closed-world canonical Go func signatures proven non-suspending
 	funcSigNoPanic      map[string]bool // Closed-world canonical Go func signatures proven non-panicking
 	paramIfaceSlots     map[string][]ParamIfaceSlotFact
+	paramFuncFields     map[string][]ParamFuncFieldFact
+	globalFuncTargets   map[string][]string
 	slotSuspRecvs       map[string][]string
 	slotSafeRecvs       map[string][]string
 	factoryClosures     map[string]string

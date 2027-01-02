@@ -87,11 +87,26 @@ func TestReflectMakeFuncTrampolinesAllTargets(t *testing.T) {
 			spec: &target.Spec{GOOS: "linux", GOARCH: "386", Triple: "i686-unknown-linux-gnu"},
 			file: "asm_386.s",
 			wantSub: []string{
+				`define hidden { i32, i32, i32 } @"reflect.makeFuncStub.__llgo_body"(ptr %stk, ptr %popSRetOut)`,
+				`define hidden { i32, i32, i32 } @"reflect.methodValueCall.__llgo_body"(ptr %stk, ptr %popSRetOut)`,
+				`module asm "  retl $4"`,
+				`module asm "reflect.makeFuncStub:"`,
+				`module asm "reflect.methodValueCall:"`,
+				`@"runtime.rtReflectMakeFuncCall"`,
+			},
+			clangArgs: []string{"-target", "i686-unknown-linux-gnu", "-fPIC"},
+		},
+		{
+			name: "windows_386",
+			spec: &target.Spec{GOOS: "windows", GOARCH: "386", Triple: "i686-pc-windows-msvc"},
+			file: "asm_386.s",
+			wantSub: []string{
 				`define { i32, i32, i32 } @"reflect.makeFuncStub"()`,
+				`define { i32, i32, i32 } @"reflect.methodValueCall"()`,
 				`getelementptr i8, ptr %ra, i32 4`,
 				`@"runtime.rtReflectMakeFuncCall"`,
 			},
-			clangArgs: []string{"-target", "i686-unknown-linux-gnu"},
+			clangArgs: []string{"-target", "i686-pc-windows-msvc"},
 		},
 		{
 			name: "linux_arm",
@@ -142,6 +157,9 @@ func TestReflectMakeFuncTrampolinesAllTargets(t *testing.T) {
 				if !strings.Contains(ir, sub) {
 					t.Errorf("IR for %s missing %q:\n%s", tc.name, sub, ir)
 				}
+			}
+			if tc.name == "windows_386" && strings.Contains(ir, "retl $4") {
+				t.Errorf("windows_386 must not emit SysV callee-pop retl $4:\n%s", ir)
 			}
 			if strings.Contains(ir, "nounwind") {
 				t.Errorf("IR for %s must not mark trampolines nounwind:\n%s", tc.name, ir)

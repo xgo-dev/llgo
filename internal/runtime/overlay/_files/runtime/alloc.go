@@ -23,6 +23,8 @@ const (
 	cframeMinPayload   uintptr = 32
 	cframeMaxPayload   uintptr = 4096
 	cframeNumClasses           = 8 // 32, 64, 128, 256, 512, 1024, 2048, 4096 B
+	cframeClassMask    uint32  = 0x0F
+	cframeClassLarge   uint32  = 0x0F
 	cframeCacheCap             = 64
 	cframeCacheBatch           = 32
 )
@@ -33,9 +35,7 @@ const (
 // for O(1) activeFrame cursor unwinds with zero change to CoroFrameHeader ABI.
 type cframeHeader struct {
 	magic  uint32
-	class  uint8
-	flags  uint8
-	_      uint16
+	meta   uint32 // bits 0..3: class (0..7 pool, 0xF large); bit 4: hasDesc; bit 5: isExt; bits 6..31: 26-bit inline spill mask or wide desc idx
 	parent unsafe.Pointer
 }
 
@@ -340,13 +340,13 @@ func coroAllocFrameSlow(mp *mState, cls int) unsafe.Pointer {
 		}
 		cframeLock.unlock()
 		hdr := (*cframeHeader)(unsafe.Add(head, -int(cframeHdrSize)))
-		hdr.magic, hdr.flags, hdr.parent = cframeMagicPool, 0, nil
+		hdr.magic, hdr.meta, hdr.parent = cframeMagicPool, uint32(cls), nil
 		return head
 	}
 	payload := cframeClassPayload(cls)
 	blk := cframeCarveSlab(cframeHdrSize + payload)
 	hdr := (*cframeHeader)(blk)
-	hdr.magic, hdr.class, hdr.flags, hdr.parent = cframeMagicPool, uint8(cls), 0, nil
+	hdr.magic, hdr.meta, hdr.parent = cframeMagicPool, uint32(cls), nil
 	cframeInUseCount++
 	cframeAllocCnt++
 	cframeLock.unlock()
@@ -376,7 +376,7 @@ func coroAllocFrameLarge(size uintptr) unsafe.Pointer {
 	}
 	cframeLargeHead = node
 	hdr := (*cframeHeader)(unsafe.Add(raw, cframeLargeHdrSize-cframeHdrSize))
-	hdr.magic, hdr.class, hdr.flags, hdr.parent = cframeMagicLarge, 0xFF, 0, nil
+	hdr.magic, hdr.meta, hdr.parent = cframeMagicLarge, cframeClassLarge, nil
 	start := uintptr(raw)
 	cframeTrackRange(start, start+total)
 	cframeInUseCount++
@@ -403,11 +403,11 @@ func cframeZeroPayloadSlow(frame unsafe.Pointer, cls int) {
 //go:nosplit
 //go:nowritebarrierrec
 func coroFreePoolFrameSlow(mp *mState, frame unsafe.Pointer, hdr *cframeHeader) {
-	cls := int(hdr.class)
+	cls := int(hdr.meta & cframeClassMask)
 	if cls >= cframeNumClasses {
 		return
 	}
-	hdr.magic, hdr.flags, hdr.parent = cframeMagicFree, 0, nil
+	hdr.magic, hdr.meta, hdr.parent = cframeMagicFree, uint32(cls), nil
 	if cls == 0 {
 		p := (*[4]uint64)(frame)
 		p[0], p[1], p[2], p[3] = 0, 0, 0, 0
@@ -443,8 +443,8 @@ func coroFreeFrame(frame unsafe.Pointer) {
 			return
 		}
 		mp := gTLS.m
-		if mp != nil && hdr.class == 0 && rtAtomicLoadRelaxed32(&mp.cframeCacheCnt[0]) < cframeCacheCap-1 {
-			hdr.magic, hdr.flags, hdr.parent = cframeMagicFree, 0, nil
+		if mp != nil && (hdr.meta&cframeClassMask) == 0 && rtAtomicLoadRelaxed32(&mp.cframeCacheCnt[0]) < cframeCacheCap-1 {
+			hdr.magic, hdr.meta, hdr.parent = cframeMagicFree, 0, nil
 			p := (*[4]uint64)(frame)
 			p[0], p[1], p[2], p[3] = 0, 0, 0, 0
 			*(*unsafe.Pointer)(frame) = mp.cframeCache[0]
@@ -489,7 +489,7 @@ func coroFreeFrameSlow(frame unsafe.Pointer) {
 				cframeLock.unlock()
 				return
 			}
-			hdr.magic, hdr.flags, hdr.parent = 0, 0, nil
+			hdr.magic, hdr.meta, hdr.parent = 0, 0, nil
 			total := n.total
 			if n.prev != nil {
 				n.prev.next = n.next
@@ -644,8 +644,8 @@ func cframeLookupSizeLocked(frame unsafe.Pointer) uintptr {
 	}
 	if cframeInSlabFast(addr) {
 		hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
-		if hdr.magic == cframeMagicPool && hdr.class < cframeNumClasses {
-			return cframeClassPayload(int(hdr.class))
+		if cls := hdr.meta & cframeClassMask; hdr.magic == cframeMagicPool && cls < cframeNumClasses {
+			return cframeClassPayload(int(cls))
 		}
 		return 0
 	}
@@ -654,8 +654,8 @@ func cframeLookupSizeLocked(frame unsafe.Pointer) uintptr {
 		if addr >= uintptr(s.base)+cframeSlabHdrSize+cframeHdrSize && addr < s.limit {
 			rtAtomicStorePtr(&cframeSlabCache[slot], unsafe.Pointer(s))
 			hdr := (*cframeHeader)(unsafe.Add(frame, -int(cframeHdrSize)))
-			if hdr.magic == cframeMagicPool && hdr.class < cframeNumClasses {
-				return cframeClassPayload(int(hdr.class))
+			if cls := hdr.meta & cframeClassMask; hdr.magic == cframeMagicPool && cls < cframeNumClasses {
+				return cframeClassPayload(int(cls))
 			}
 			return 0
 		}

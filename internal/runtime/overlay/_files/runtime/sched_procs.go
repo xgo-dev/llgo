@@ -470,7 +470,7 @@ func rtSyncProcUnpinSlow(mp *mState) {
 		mp.poolPinDepth = 0
 		mp.poolPinP = 0
 		if pp := rtClearMP(mp); pp != nil {
-			rtReleasePCommon(mp, pp, true, true)
+			rtReleasePDetach(mp, pp)
 		}
 	}
 }

@@ -181,18 +181,6 @@ func (s *RawSummary) Digest() [32]byte {
 			writeBool(it.ViaFactoryRet)
 		}
 	}
-	cmpStaticArg := func(x, y ParamStaticArg) int {
-		if c := cmp.Or(cmp.Compare(x.ParamIdx, y.ParamIdx), cmp.Compare(x.TargetSym, y.TargetSym)); c != 0 {
-			return c
-		}
-		if x.IsFactoryRet == y.IsFactoryRet {
-			return 0
-		}
-		if !x.IsFactoryRet {
-			return -1
-		}
-		return 1
-	}
 	cmpBoolVal := func(a, b bool) int {
 		if a == b {
 			return 0
@@ -201,6 +189,15 @@ func (s *RawSummary) Digest() [32]byte {
 			return -1
 		}
 		return 1
+	}
+	cmpStaticArg := func(x, y ParamStaticArg) int {
+		return cmp.Or(
+			cmp.Compare(x.ParamIdx, y.ParamIdx),
+			cmp.Compare(x.FieldIdxPlus1, y.FieldIdxPlus1),
+			cmpBoolVal(x.IsFactoryRet, y.IsFactoryRet),
+			cmpBoolVal(x.IsGlobalSlot, y.IsGlobalSlot),
+			cmp.Compare(x.TargetSym, y.TargetSym),
+		)
 	}
 	writeParamIfaceCalls := func(raw []ParamIfaceCall) {
 		if len(raw) == 0 {
@@ -288,6 +285,8 @@ func (s *RawSummary) Digest() [32]byte {
 			writeU8(sa.ParamIdx)
 			writeStr(sa.TargetSym)
 			writeBool(sa.IsFactoryRet)
+			writeU64(uint64(sa.FieldIdxPlus1))
+			writeBool(sa.IsGlobalSlot)
 		}
 		writeU64(uint64(len(e.ForwardParams)))
 		for _, fp := range e.ForwardParams {
@@ -392,7 +391,17 @@ func (s *RawSummary) Digest() [32]byte {
 			writeU64(uint64(v))
 		}
 	}
-	h.Write([]byte("llgo-goir-raw-summary-v23\x00"))
+	dw := digestWriter{
+		writeU8:     writeU8,
+		writeBool:   writeBool,
+		writeU64:    writeU64,
+		writeStr:    writeStr,
+		writeStrSet: writeStrSet,
+		normEdge:    normParamCallEdge,
+		cmpEdge:     cmpParamCallEdge,
+		writeEdge:   writeOneParamCallEdge,
+	}
+	h.Write([]byte("llgo-goir-raw-summary-v25\x00"))
 	writeStr(s.PkgPath)
 	writeBool(s.HasCCallback)
 	writeBool(s.HasFuncBoxedImpls)
@@ -440,6 +449,7 @@ func (s *RawSummary) Digest() [32]byte {
 			st := &r.InitStmts[i]
 			writeReachUses(st.ReachUses)
 			writeBool(st.Pure)
+			writeStr(st.InitFuncSym)
 			writeStrSet(st.Defines)
 			writeStrSet(st.Refs)
 		}
@@ -492,6 +502,10 @@ func (s *RawSummary) Digest() [32]byte {
 			writeStr(gi.GlobalSym)
 			writeStr(gi.SlotKey)
 		}
+		dw.writeFieldFuncCalls(f.FieldFuncCalls)
+		dw.writeFuncSlotStores(f.FuncSlotStores)
+		writeStrSet(f.OpenStructFuncFields)
+		dw.writeGlobalAddrCallEdges(f.GlobalAddrCallEdges)
 		writeU64(f.MakeFuncInParamMask)
 		writeBool(f.HasIndirectCall)
 		writeBool(f.LocalSuspend)
@@ -668,8 +682,10 @@ func (s *RawSummary) Digest() [32]byte {
 		writeU8(uint8(ig.Kind))
 		writeBool(ig.IsIface)
 		writeStr(ig.StaticSym)
+		writeStrSet(ig.StaticSyms)
 		writeOneParamCallEdge(ig.FactoryEdge)
 	}
+	dw.writeStructFuncFields(s.StructFuncFields)
 	writeBool(s.HasTypelinks)
 
 	var out [32]byte

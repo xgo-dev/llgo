@@ -243,7 +243,7 @@ func (e *emitter) emitCABIMemsetZero(fs *funcState, dstPtr string, size, align i
 			e.out.WriteString(e.rt.addrIntType)
 			e.out.WriteByte(' ')
 			e.out.WriteString(strconv.FormatInt(size, 10))
-			e.out.WriteString(", i1 false)\n")
+			e.out.WriteString(", i1 true)\n")
 			return
 		}
 		sym := e.registerNoRaceMemHelper("memset", e.rt.addrIntType, e.rt.addrIntType, false)
@@ -292,7 +292,7 @@ func (e *emitter) emitCABIMemcpy(fs *funcState, dstPtr, srcPtr string, size, dst
 			e.out.WriteString(e.rt.addrIntType)
 			e.out.WriteByte(' ')
 			e.out.WriteString(strconv.FormatInt(size, 10))
-			e.out.WriteString(", i1 false)\n")
+			e.out.WriteString(", i1 true)\n")
 			return
 		}
 		sym := e.registerNoRaceMemHelper("memcpy", e.rt.addrIntType, e.rt.addrIntType, false)

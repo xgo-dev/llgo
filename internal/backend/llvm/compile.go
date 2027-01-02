@@ -105,9 +105,11 @@ func (b *Backend) buildClangBaseArgs(rt resolvedTarget, opts backend.Options) ([
 	if abi := strings.TrimSpace(rt.targetABI); abi != "" {
 		args = append(args, "-mabi="+abi)
 	}
-	if opts.OptLevel == backend.OptOs && !rt.isWasm && !rt.isEmbedded &&
-		(rt.isMachO || rt.isELF) && (strings.HasPrefix(rt.triple, "aarch64") || strings.HasPrefix(rt.triple, "arm64")) {
+	if (opts.OptLevel == backend.OptOs || opts.OptLevel == backend.OptOz) && supportsMachineOutlinerTarget(rt) {
 		args = append(args, "-mllvm", "-enable-machine-outliner=always")
+		if opts.OptLevel == backend.OptOz {
+			args = append(args, "-mllvm", "-machine-outliner-reruns=1")
+		}
 	}
 	if opts.DisableShrinkWrap {
 		args = append(args, "-mllvm", "-enable-shrink-wrap=false")

@@ -9,7 +9,7 @@ import (
 
 // Lock-free write-once signature cache for runtime.reflectcall keyed by the
 // canonical reflect.funcLayout frametype pointer (*_type). Eliminates repeated
-// string parsing and typelink binary search on hot reflect.Value.Call paths.
+// mutex and map lookups on hot reflect.Value.Call paths.
 
 const rtReflectSigCacheSize = 256 // power of two
 
@@ -27,8 +27,8 @@ var (
 
 // rtReadReflectSigStats reports diagnostic counters for runtime.reflectcall
 // signature resolution:
-//   - stringFallbacks: times rtParseReflectSig missed the {ftyp, isMethod}
-//     registry and fell back to string parsing.
+//   - stringFallbacks: times rtReflectSigLookupSlow missed the {ftyp, isMethod}
+//     layout registry (returning an empty rtReflectSigInfo{}).
 //   - slowLayoutHits: times rtReflectSigLookupSlow resolved {ftyp, isMethod}
 //     from rtReflectLayoutMap after missing the 256-entry fast cache.
 //   - fastCacheEntries: occupied slots in the 256-entry fast cache.
@@ -120,15 +120,14 @@ func rtReflectSigCacheStore(key unsafe.Pointer, ent rtReflectLayoutEntry) {
 
 //go:noinline
 func rtReflectSigLookupSlow(key unsafe.Pointer, stackArgsType *_type) rtReflectSigInfo {
-	rtSetOptionalHook(&gcHookScanReflectRoots, rtFuncVal0Ptr(gcScanReflectSigCacheImpl))
-	var info rtReflectSigInfo
-	if ent, ok := rtLookupReflectFuncLayout(stackArgsType); ok {
-		rtAtomicXadd64(&rtReflectSigSlowLayoutHits, 1)
-		info = rtReflectSigInfoFromLayout(ent)
-	} else {
-		info = rtParseReflectSig(stackArgsType)
-		info.directRegOnly = rtReflectComputeDirectRegOnly(&info)
+	ent, ok := rtLookupReflectFuncLayout(stackArgsType)
+	if !ok {
+		rtAtomicXadd64(&rtReflectSigStringFallbacks, 1)
+		return rtReflectSigInfo{}
 	}
+	rtSetOptionalHook(&gcHookScanReflectRoots, rtFuncVal0Ptr(gcScanReflectSigCacheImpl))
+	rtAtomicXadd64(&rtReflectSigSlowLayoutHits, 1)
+	info := rtReflectSigInfoFromLayout(ent)
 	h := ((uintptr(key) >> 4) * 2654435761) & (rtReflectSigCacheSize - 1)
 	rtReflectSigCacheLock.lock()
 	for probe := uintptr(0); probe < 8; probe++ {
@@ -160,12 +159,6 @@ func gcScanReflectSigCacheImpl() {
 			gcShade(k)
 			if e.info.ftyp != nil {
 				gcShade(unsafe.Pointer(e.info.ftyp))
-			}
-			if e.info.paramsStr != "" {
-				gcShade(unsafe.Pointer(unsafe.StringData(e.info.paramsStr)))
-			}
-			if e.info.retStr != "" {
-				gcShade(unsafe.Pointer(unsafe.StringData(e.info.retStr)))
 			}
 		}
 	}

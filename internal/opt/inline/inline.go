@@ -354,7 +354,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 
 	bodyHasher := goir.NewBodyHasher()
 	resolveCallee := func(sym string) (callee goir.Func, cost int32, prof calleeProfile, crossPkg, suppressLoopPreempt, runtimeHelper, hasDefer, ok bool) {
-		if rtcontract.IsLoweredBuiltin(sym, opts.Target) {
+		if rtcontract.IsLoweredBuiltin(sym, opts.Target) || isPureInitHelperSym(pkg.PkgPath(), sym) {
 			return goir.Func{}, -1, calleeProfile{}, false, false, false, false, false
 		}
 		if local := pkg.Func(sym); local.Valid() {

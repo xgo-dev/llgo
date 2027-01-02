@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 22
+const rawSummaryCodecVersion uint32 = 24
 
 func packReachUses(u ReachUses, extraBit bool) uint64 {
 	return bincodec.PackBits(
@@ -68,6 +68,7 @@ func Encode(s *RawSummary) ([]byte, error) {
 		len(s.ExportedMethodSigs) > 0,
 		len(s.BoxedTypeNodes) > 0,
 		len(s.EmbeddedFields) > 0,
+		len(s.StructFuncFields) > 0,
 	))
 
 	if s.Reach != nil {
@@ -108,6 +109,9 @@ func Encode(s *RawSummary) ([]byte, error) {
 	if len(s.EmbeddedFields) > 0 {
 		w.WriteInternedStringSliceMap(s.EmbeddedFields)
 	}
+	if len(s.StructFuncFields) > 0 {
+		w.structFuncFields(s.StructFuncFields)
+	}
 	return w.FinishEnvelope(rawSummaryCodecMagic[:], rawSummaryCodecVersion)
 }
 
@@ -125,7 +129,7 @@ func Decode(data []byte) (*RawSummary, error) {
 	}
 
 	topFlags := r.ReadUvarint()
-	if r.Err() == nil && topFlags&^uint64(0x1ff) != 0 {
+	if r.Err() == nil && topFlags&^uint64(0x3ff) != 0 {
 		r.Failf("invalid top summary flags 0x%x", topFlags)
 	}
 	s.HasFuncBoxedImpls = topFlags&(1<<1) != 0
@@ -136,6 +140,7 @@ func Decode(data []byte) (*RawSummary, error) {
 	hasExportedMethodSigs := topFlags&(1<<6) != 0
 	hasBoxedTypeNodes := topFlags&(1<<7) != 0
 	hasEmbeddedFields := topFlags&(1<<8) != 0
+	hasStructFuncFields := topFlags&(1<<9) != 0
 
 	if r.Err() == nil && topFlags&(1<<0) != 0 {
 		s.Reach = r.reachSummary()
@@ -187,6 +192,9 @@ func Decode(data []byte) (*RawSummary, error) {
 	if hasEmbeddedFields {
 		s.EmbeddedFields = r.ReadInternedStringSliceMap()
 	}
+	if hasStructFuncFields {
+		s.StructFuncFields = r.structFuncFields()
+	}
 	if err := r.ExpectEOF(); err != nil {
 		return nil, err
 	}
@@ -213,11 +221,12 @@ func (w *sumWriter) paramCallEdge(e *ParamCallEdge) {
 	w.WriteInternedString(e.Callee)
 	w.WriteCount(len(e.StaticArgs))
 	for _, sa := range e.StaticArgs {
-		pb := sa.ParamIdx
-		if sa.IsFactoryRet {
-			pb |= 0x80
+		f := bincodec.PackBits8(sa.IsFactoryRet, sa.FieldIdxPlus1 != 0, sa.IsGlobalSlot)
+		w.WriteUint8(f)
+		w.WriteUint8(sa.ParamIdx)
+		if sa.FieldIdxPlus1 != 0 {
+			w.WriteUvarint(uint64(sa.FieldIdxPlus1))
 		}
-		w.WriteUint8(pb)
 		w.WriteInternedString(sa.TargetSym)
 	}
 	w.WriteCount(len(e.ForwardParams))
@@ -282,6 +291,7 @@ func (w *sumWriter) reachSummary(r *ReachSummary) {
 		st := &r.InitStmts[i]
 		w.WriteUvarint(packReachUses(st.ReachUses, st.Pure))
 		w.WriteUint8(uint8(st.RuntimeInit))
+		w.WriteInternedString(st.InitFuncSym)
 		w.WriteInternedStrings(st.Defines)
 		w.WriteInternedStrings(st.Refs)
 	}
@@ -299,51 +309,6 @@ func (w *sumWriter) optU64Slice(vs []uint64) {
 	}
 }
 
-func (w *sumWriter) localEscape(le *LocalEscape) {
-	mask := bincodec.PackBits(
-		le.NoEscapeParamMask != 0,
-		le.ReadOnlyParamMask != 0,
-		le.RetAliasParamMask != 0,
-		len(le.RetSlotParamMasks) > 0,
-		le.EnvFieldNoEscapeMask != 0,
-		le.BaseNoEscapeMask != 0,
-		le.BaseReadOnlyMask != 0,
-		le.BaseRetAliasMask != 0,
-		len(le.BaseRetSlotMasks) > 0,
-		len(le.CallEdges) > 0,
-		le.ContentEscapeParamMask != 0,
-		le.BaseContentEscapeMask != 0,
-	)
-	w.WriteUvarint(mask)
-	w.optUvar(le.NoEscapeParamMask)
-	w.optUvar(le.ReadOnlyParamMask)
-	w.optUvar(le.RetAliasParamMask)
-	w.optU64Slice(le.RetSlotParamMasks)
-	w.optUvar(le.EnvFieldNoEscapeMask)
-	w.optUvar(le.BaseNoEscapeMask)
-	w.optUvar(le.BaseReadOnlyMask)
-	w.optUvar(le.BaseRetAliasMask)
-	w.optU64Slice(le.BaseRetSlotMasks)
-	if mask&(1<<9) != 0 {
-		w.WriteCount(len(le.CallEdges))
-		for i := range le.CallEdges {
-			ce := &le.CallEdges[i]
-			w.WriteInternedString(ce.Callee)
-			w.WriteUvarintSlice(ce.ArgParamMasks)
-			w.WriteUint8(bincodec.PackBits8(ce.RetEscapes, ce.RetMutated, ce.RetSlotMask != 0, len(ce.ArgDerefParamMasks) > 0, len(ce.ArgElemParamMasks) > 0))
-			w.optUvar(ce.RetSlotMask)
-			if len(ce.ArgDerefParamMasks) > 0 {
-				w.WriteUvarintSlice(ce.ArgDerefParamMasks)
-			}
-			if len(ce.ArgElemParamMasks) > 0 {
-				w.WriteUvarintSlice(ce.ArgElemParamMasks)
-			}
-		}
-	}
-	w.optUvar(le.ContentEscapeParamMask)
-	w.optUvar(le.BaseContentEscapeMask)
-}
-
 func (w *sumWriter) funcSummary(fs *FuncSummary) {
 	hasBodyHash := fs.InlineBodyHash != ([32]byte{})
 	hasParamInfo := fs.ParamCallMask != 0 || len(fs.ParamCallSigs) > 0 ||
@@ -353,6 +318,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		fs.FactoryOwnerSym != "" || fs.FactoryOwnerParamMask != 0
 	hasLoopExitInfo := len(fs.LoopExitDirectCalls) > 0 || fs.LoopExitParamMask != 0
 	hasGlobalInfo := len(fs.WrittenUnexportedGlobals) > 0 || len(fs.GlobalFuncCalls) > 0 || len(fs.GlobalIfaceCalls) > 0
+	hasFieldSlotInfo := len(fs.FieldFuncCalls) > 0 || len(fs.FuncSlotStores) > 0 || len(fs.OpenStructFuncFields) > 0 || len(fs.GlobalAddrCallEdges) > 0
 	hasDeferOnlyInfo := len(fs.DeferOnlyDirectCalls) > 0 || len(fs.DeferOnlyIndirectSigs) > 0 ||
 		fs.DeferOnlyParamMask != 0 || fs.DeferOnlyHasIndirectCall
 	w.WriteUvarint(packReachUses(fs.ReachUses, hasBodyHash))
@@ -389,6 +355,7 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		hasDeferOnlyInfo,
 		fs.LocalNilPanicParamMask != 0,
 		len(fs.NonNilDirectCalls) > 0,
+		hasFieldSlotInfo,
 	))
 	if fs.ParamCount > 0 {
 		w.WriteUint8(fs.ParamCount)
@@ -439,6 +406,12 @@ func (w *sumWriter) funcSummary(fs *FuncSummary) {
 		w.globalFuncCalls(fs.GlobalFuncCalls)
 		w.globalIfaceCalls(fs.GlobalIfaceCalls)
 	}
+	if hasFieldSlotInfo {
+		w.fieldFuncCalls(fs.FieldFuncCalls)
+		w.funcSlotStores(fs.FuncSlotStores)
+		w.WriteInternedStrings(fs.OpenStructFuncFields)
+		w.globalAddrCallEdges(fs.GlobalAddrCallEdges)
+	}
 	if hasDeferOnlyInfo {
 		w.deferOnlyInfo(fs)
 	}
@@ -458,15 +431,24 @@ type sumReader struct {
 
 func (r *sumReader) paramCallEdge() ParamCallEdge {
 	e := ParamCallEdge{Callee: r.ReadInternedString()}
-	if nSA := r.ReadCountMin(2); r.Err() == nil && nSA > 0 {
+	if nSA := r.ReadCountMin(3); r.Err() == nil && nSA > 0 {
 		e.StaticArgs = make([]ParamStaticArg, nSA)
 		for j := range nSA {
-			pb := r.ReadUint8()
-			e.StaticArgs[j] = ParamStaticArg{
-				ParamIdx:     pb & 0x7f,
-				TargetSym:    r.ReadInternedString(),
-				IsFactoryRet: pb&0x80 != 0,
+			f := r.ReadUint8()
+			if r.Err() == nil && f & ^uint8(0x07) != 0 {
+				r.Failf("invalid static arg flags 0x%x", f)
+				return ParamCallEdge{}
 			}
+			sa := ParamStaticArg{
+				ParamIdx:     r.ReadUint8(),
+				IsFactoryRet: f&(1<<0) != 0,
+				IsGlobalSlot: f&(1<<2) != 0,
+			}
+			if f&(1<<1) != 0 {
+				sa.FieldIdxPlus1 = r.readU16()
+			}
+			sa.TargetSym = r.ReadInternedString()
+			e.StaticArgs[j] = sa
 			if r.Err() != nil {
 				return ParamCallEdge{}
 			}
@@ -557,15 +539,16 @@ func (r *sumReader) reachSummary() *ReachSummary {
 		}
 	}
 	out.GlobalBoxedTypes = r.ReadInternedStringSliceMap()
-	if nStmts := r.ReadCountMin(4); r.Err() == nil && nStmts > 0 {
+	if nStmts := r.ReadCountMin(5); r.Err() == nil && nStmts > 0 {
 		out.InitStmts = make([]InitStmtSummary, nStmts)
 		for i := range nStmts {
 			sru, pure := r.readReachUses()
 			out.InitStmts[i] = InitStmtSummary{
-				ReachUses: sru,
-				Pure:      pure,
-				Defines:   r.ReadInternedStrings(),
-				Refs:      r.ReadInternedStrings(),
+				ReachUses:   sru,
+				Pure:        pure,
+				InitFuncSym: r.ReadInternedString(),
+				Defines:     r.ReadInternedStrings(),
+				Refs:        r.ReadInternedStrings(),
 			}
 			if r.Err() != nil {
 				return nil
@@ -589,61 +572,10 @@ func (r *sumReader) optU64Slice(mask uint64, bit uint) []uint64 {
 	return nil
 }
 
-func (r *sumReader) localEscape() LocalEscape {
-	var le LocalEscape
-	mask := r.ReadUvarint()
-	if r.Err() != nil {
-		return le
-	}
-	if mask & ^uint64(0xfff) != 0 {
-		r.Failf("invalid escape mask 0x%x", mask)
-		return le
-	}
-	le.NoEscapeParamMask = r.optUvar(mask, 0)
-	le.ReadOnlyParamMask = r.optUvar(mask, 1)
-	le.RetAliasParamMask = r.optUvar(mask, 2)
-	le.RetSlotParamMasks = r.optU64Slice(mask, 3)
-	le.EnvFieldNoEscapeMask = r.optUvar(mask, 4)
-	le.BaseNoEscapeMask = r.optUvar(mask, 5)
-	le.BaseReadOnlyMask = r.optUvar(mask, 6)
-	le.BaseRetAliasMask = r.optUvar(mask, 7)
-	le.BaseRetSlotMasks = r.optU64Slice(mask, 8)
-	if mask&(1<<9) != 0 {
-		if nEdges := r.ReadCountMin(3); r.Err() == nil && nEdges > 0 {
-			le.CallEdges = make([]EscapeCallEdge, nEdges)
-			for i := range nEdges {
-				ce := &le.CallEdges[i]
-				ce.Callee = r.ReadInternedString()
-				ce.ArgParamMasks = r.ReadUvarintSlice()
-				cf := r.ReadUint8()
-				if r.Err() == nil && cf & ^uint8(0x1f) != 0 {
-					r.Failf("invalid call edge flags 0x%x", cf)
-					return le
-				}
-				ce.RetEscapes = cf&(1<<0) != 0
-				ce.RetMutated = cf&(1<<1) != 0
-				ce.RetSlotMask = r.optUvar(uint64(cf), 2)
-				if cf&(1<<3) != 0 {
-					ce.ArgDerefParamMasks = r.ReadUvarintSlice()
-				}
-				if cf&(1<<4) != 0 {
-					ce.ArgElemParamMasks = r.ReadUvarintSlice()
-				}
-				if r.Err() != nil {
-					return le
-				}
-			}
-		}
-	}
-	le.ContentEscapeParamMask = r.optUvar(mask, 10)
-	le.BaseContentEscapeMask = r.optUvar(mask, 11)
-	return le
-}
-
 func (r *sumReader) funcSummary(fs *FuncSummary) {
 	ru, hasBodyHash := r.readReachUses()
 	flags := r.ReadUvarint()
-	if r.Err() == nil && flags & ^uint64(0x7fffffff) != 0 {
+	if r.Err() == nil && flags & ^uint64(0xffffffff) != 0 {
 		r.Failf("invalid func summary flags 0x%x", flags)
 		return
 	}
@@ -685,6 +617,7 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 		fs.LocalNilPanicParamMask = r.ReadUvarint()
 	}
 	hasNonNilCalls := flags&(1<<30) != 0
+	hasFieldSlotInfo := flags&(1<<31) != 0
 
 	fs.Sym = r.ReadInternedString()
 	fs.MethodSlotKey = r.ReadInternedString()
@@ -724,6 +657,12 @@ func (r *sumReader) funcSummary(fs *FuncSummary) {
 		fs.WrittenUnexportedGlobals = r.ReadInternedStrings()
 		fs.GlobalFuncCalls = r.globalFuncCalls()
 		fs.GlobalIfaceCalls = r.globalIfaceCalls()
+	}
+	if hasFieldSlotInfo {
+		fs.FieldFuncCalls = r.fieldFuncCalls()
+		fs.FuncSlotStores = r.funcSlotStores()
+		fs.OpenStructFuncFields = r.ReadInternedStrings()
+		fs.GlobalAddrCallEdges = r.globalAddrCallEdges()
 	}
 	if hasDeferOnlyInfo {
 		r.deferOnlyInfo(fs)

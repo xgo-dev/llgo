@@ -225,8 +225,8 @@ func TestLLVMTSanAttrNoRaceAvoidsLibcMemIntrinsics(t *testing.T) {
 
 	noRaceBody := extractBody("example.com/pkg.noRaceMem")
 	for _, want := range []string{
-		`call void @"llvm.memset.inline.p0.i64"(ptr align 8 %p0, i8 0, i64 256, i1 false)`,
-		`call void @"llvm.memcpy.inline.p0.p0.i64"(ptr align 8 %p0, ptr align 8 %p1, i64 256, i1 false)`,
+		`call void @"llvm.memset.inline.p0.i64"(ptr align 8 %p0, i8 0, i64 256, i1 true)`,
+		`call void @"llvm.memcpy.inline.p0.p0.i64"(ptr align 8 %p0, ptr align 8 %p1, i64 256, i1 true)`,
 		`call void @__llgo_norace_memset_i64(ptr %p0, i8 0, i64 %p2)`,
 		`call void @__llgo_norace_memcpy_i64(ptr %p0, ptr %p1, i64 %p2)`,
 		`call void @__llgo_norace_memmove_i64(ptr %p0, ptr %p1, i64 %p2)`,
@@ -245,13 +245,15 @@ func TestLLVMTSanAttrNoRaceAvoidsLibcMemIntrinsics(t *testing.T) {
 		}
 	}
 
-	// Verify inline intrinsic declarations mark both length and volatile as immarg.
+	// Verify inline intrinsic declarations mark both length and volatile as immarg,
+	// and verify out-of-line __llgo_norace_* helpers are noinline + disable_sanitizer_instrumentation.
 	for _, wantDecl := range []string{
 		`declare void @"llvm.memset.inline.p0.i64"(ptr, i8, i64 immarg, i1 immarg)`,
 		`declare void @"llvm.memcpy.inline.p0.p0.i64"(ptr, ptr, i64 immarg, i1 immarg)`,
 		`define internal void @__llgo_norace_memset_i64(ptr %dst, i8 %val, i64 %n)`,
 		`define internal void @__llgo_norace_memcpy_i64(ptr %dst, ptr %src, i64 %n)`,
 		`define internal void @__llgo_norace_memmove_i64(ptr %dst, ptr %src, i64 %n)`,
+		`noinline nounwind uwtable(sync) disable_sanitizer_instrumentation "no-builtin-memset"`,
 	} {
 		if !strings.Contains(ir, wantDecl) {
 			t.Fatalf("IR missing expected declaration/helper %q:\n%s", wantDecl, ir)
@@ -342,10 +344,10 @@ func TestLLVMTSanAttrNoRaceCABIMemInlineLimit(t *testing.T) {
 
 	for _, want := range []string{
 		`call void @"llvm.memcpy.inline.p0.p0.i64"(ptr align 8 %cabi.call.`,
-		`i64 64, i1 false)`,
+		`i64 64, i1 true)`,
 		`call void @__llgo_norace_memcpy_i64(ptr %cabi.call.`,
 		`, i64 4160)`,
-		`call void @"llvm.memset.inline.p0.i64"(ptr align 8 %cabi.ret, i8 0, i64 16, i1 false)`,
+		`call void @"llvm.memset.inline.p0.i64"(ptr align 8 %cabi.ret, i8 0, i64 16, i1 true)`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("noRaceCABI body missing %q:\n%s", want, body)
@@ -379,7 +381,7 @@ func TestLLVMTSanAttrNoRaceCABIMemInlineLimit(t *testing.T) {
 	em.emitNoRaceMemHelpers()
 	gotMemset := em.out.String()
 	for _, want := range []string{
-		`call void @"llvm.memset.inline.p0.i64"(ptr align 8 %small_dst, i8 0, i64 32, i1 false)`,
+		`call void @"llvm.memset.inline.p0.i64"(ptr align 8 %small_dst, i8 0, i64 32, i1 true)`,
 		`call void @__llgo_norace_memset_i64(ptr %large_dst, i8 0, i64 4160)`,
 		`define internal void @__llgo_norace_memset_i64(ptr %dst, i8 %val, i64 %n)`,
 	} {

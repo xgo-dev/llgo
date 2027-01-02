@@ -59,51 +59,6 @@ func (fl *funcLowerer) emitReflectEntryHook(bi int, gb goir.Block) {
 	fl.curBlk = bCont
 }
 
-// emitReflectRetHook records the exact (frametype -> {ftyp, isMethod}) mapping
-// at every return of unmodified GOROOT reflect.funcLayout so runtime.reflectcall
-// resolves the callee's exact descriptor identity and receiver presence rather
-// than matching display names across packages.
-func (fl *funcLowerer) emitReflectRetHook(gb goir.Block) {
-	if fl.pl.pkg.PkgPath() != "reflect" || fl.goFn.Sym() != "reflect.funcLayout" {
-		return
-	}
-	if fl.pl.opts.Target != nil && (fl.pl.opts.Target.IsFreestanding() || fl.pl.opts.Target.IsWasm()) {
-		return
-	}
-	if gb.NumControls() < 1 {
-		return
-	}
-	// Never fire on coroutine suspend exits (OpCoroSuspend + OpUndef return):
-	// the function is suspending, not returning a frametype, and passing an
-	// undef/coroFrame register to rtRecordReflectFuncLayout dereferences garbage.
-	for vi := range gb.NumValues() {
-		if gb.Value(vi).Op() == goir.OpCoroSuspend {
-			return
-		}
-	}
-	if ctrl := gb.Control(0); ctrl == ssa.NoValue || fl.goFn.Value(ctrl).Op() == goir.OpUndef {
-		return
-	}
-	ftParam, rcvrParam, ok := fl.findTwoGoParamLIRs(fl.goFn.BlockAt(0))
-	if !ok {
-		return
-	}
-	frameType := fl.getVal(gb.Control(0))
-	if frameType == ssa.NoValue {
-		return
-	}
-	cid := fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.voidT, 0, "runtime.rtRecordReflectFuncLayout", frameType, ftParam, rcvrParam)
-	keepAlives := make([]ssa.ValueID, 0, gb.NumControls()+2)
-	keepAlives = append(keepAlives, ftParam, rcvrParam)
-	for i := range gb.NumControls() {
-		if rv := fl.getVal(gb.Control(i)); rv != ssa.NoValue {
-			keepAlives = append(keepAlives, rv)
-		}
-	}
-	fl.markSafepoint(cid, keepAlives)
-	fl.wrapDeferInvokeIfNeeded(cid)
-}
-
 func (fl *funcLowerer) findGoParamLIR(gb0 goir.Block, idx int) (ssa.ValueID, bool) {
 	for vi := range gb0.NumValues() {
 		v := gb0.Value(vi)

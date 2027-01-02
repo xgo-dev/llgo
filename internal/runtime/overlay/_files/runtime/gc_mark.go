@@ -497,27 +497,33 @@ func gcScanCoroFrameChain(root unsafe.Pointer) {
 	cur := root
 	for steps := 0; cur != nil && steps < 65536; steps++ {
 		hdr := (*coroFrameHeader)(cur)
-		desc := gcLookupCoroFrameDesc(hdr.resume)
+		chdr := cframeLookupHeaderSTW(cur)
 		var nextChild unsafe.Pointer
-		if desc != nil {
+		if chdr != nil && (chdr.meta&cframeMetaHasDesc) != 0 {
 			if (hdr.flags & cframeFlagCFrame) == 0 {
 				gcMarkOnly(cur)
 			}
 			rtAtomicXadd64(&gcCoroPreciseScans, 1)
-			nWords := desc.ptrData >> uint(gcCoroPtrShift)
-			if desc.bitmapLen > 0 {
-				maxWords := desc.bitmapLen << 3
-				if nWords > maxWords {
-					nWords = maxWords
+			meta := chdr.meta
+			if (meta & cframeMetaIsExt) == 0 {
+				nextChild = hdr.child
+				if rangeLen != 0 || soLen != 0 {
+					for bits := uint64(meta >> cframeMetaDescShift); bits != 0; {
+						bit := uintptr(gcTrailingZeros64(bits))
+						bits &^= uint64(1) << bit
+						p := *(*unsafe.Pointer)(unsafe.Add(cur, (coroFrameHdrWords+bit)*ptrSz))
+						if p != nil && (uint64(uintptr(p))-minAddr < rangeLen || uintptr(p)-soMin < soLen) {
+							gcShade(p)
+						}
+					}
 				}
-			}
-			if desc.ptrBitmap != nil {
-				if nWords > 0 && (*desc.ptrBitmap&1) != 0 {
+			} else if nWords, bmp := gcCoroWideDescInfo(uintptr(meta >> cframeMetaDescShift)); bmp != nil {
+				if nWords > 0 && (*(*byte)(bmp)&1) != 0 {
 					nextChild = hdr.child
 				}
 				if rangeLen != 0 || soLen != 0 {
 					for w := uintptr(1); w < nWords; {
-						b := *(*byte)(unsafe.Add(unsafe.Pointer(desc.ptrBitmap), w>>3))
+						b := *(*byte)(unsafe.Add(bmp, w>>3))
 						if b == 0 {
 							w += 8 - (w & 7)
 							continue
@@ -530,6 +536,11 @@ func gcScanCoroFrameChain(root unsafe.Pointer) {
 						}
 						w++
 					}
+				}
+			} else {
+				nextChild = hdr.child
+				if frameSz := gcFrameAllocSize(cur); frameSz > hdrSz {
+					gcShadeRangeWords(unsafe.Add(cur, hdrSz), frameSz-hdrSz)
 				}
 			}
 		} else {
@@ -640,7 +651,6 @@ func gcScanRuntimeAuxRoots(itabOverflow unsafe.Pointer, allP *[rtMaxP]pState, po
 
 //go:nosplit
 func gcScanAllRoots() {
-	gcCoroDescEnsureHash()
 	gcCollectAllStackObjs()
 
 	gcScanMRoots((*mState)(rtAtomicLoadPtr(&rtAllM)))

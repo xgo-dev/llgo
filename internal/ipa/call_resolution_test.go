@@ -148,6 +148,7 @@ var (
 	deadIface         Doer
 	purePtrIface      Doer = (*PureImpl)(nil)
 	mutHook           = pureInc
+	openHook          = pureInc
 	globalPureStep    = makeCapturedStep(pureInc)
 	globalPanicStep   = makeCapturedStep(panicInc)
 	globalRecoverStep = makeCapturedStep(recoverInc)
@@ -155,6 +156,9 @@ var (
 
 //go:noinline
 func InstallMutHook() { mutHook = panicInc }
+
+//go:noinline
+func InstallOpenHook(v any) { openHook = v.(func(int) int) }
 
 //go:noinline
 func CallPureCB(x int) int { return applyChecked(pureInc, x) }
@@ -269,6 +273,14 @@ func CallMutGlobalFunc(x int) int {
 }
 
 //go:noinline
+func CallOpenGlobalFunc(x int) int {
+	if fn := openHook; fn != nil {
+		return fn(x)
+	}
+	return x
+}
+
+//go:noinline
 func CallPureOnlySlot(p PureOnly, x int) int {
 	if p != nil {
 		return p.Step(x)
@@ -287,6 +299,7 @@ func main() {
 	go bg(ch)
 	x := <-ch
 	lib.InstallMutHook()
+	lib.InstallOpenHook(func(v int) int { return v + 1 })
 	_ = lib.CallPureCB(x)
 	_ = lib.CallUncheckedPureCB(x)
 	_ = lib.CallAllocCB(x)
@@ -306,6 +319,7 @@ func main() {
 	_ = lib.CallImmNilFunc(x)
 	_ = lib.CallImmNilIface(x)
 	_ = lib.CallMutGlobalFunc(x)
+	_ = lib.CallOpenGlobalFunc(x)
 	var po lib.PureOnly = &lib.PureImpl{}
 	_ = lib.CallPureOnlySlot(po, x)
 }
@@ -341,7 +355,8 @@ func main() {
 		{"example.com/lib.CallImmGlobalFunc", wantFacts{}},
 		{"example.com/lib.CallImmNilFunc", wantFacts{}},
 		{"example.com/lib.CallImmNilIface", wantFacts{}},
-		{"example.com/lib.CallMutGlobalFunc", wantFacts{sp: true, pan: true, rec: true, alloc: true}},
+		{"example.com/lib.CallMutGlobalFunc", wantFacts{sp: true, pan: true}},
+		{"example.com/lib.CallOpenGlobalFunc", wantFacts{sp: true, pan: true, rec: true, alloc: true}},
 		{"example.com/lib.CallPureOnlySlot", wantFacts{}},
 	}
 	for _, tc := range cases {

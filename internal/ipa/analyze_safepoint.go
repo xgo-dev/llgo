@@ -459,6 +459,9 @@ func (s *safepointSolver) initSeeds() {
 				continue
 			}
 			if _, ok := cr.funcID[c]; !ok {
+				if a.isPrunedPureInitCall(rec.pkgPath, fs.Sym, c) {
+					continue
+				}
 				if a.shouldDeferMakeMethodVal(rec.pkgPath, fs.Sym, c) {
 					s.addBase(uid, spBitPanic, "pruned reflect trap", c, "")
 				} else if isArchSIMDIntrinsic(c) {
@@ -497,21 +500,9 @@ func (s *safepointSolver) initSeeds() {
 			}
 		}
 		for _, gc := range fs.GlobalFuncCalls {
-			rg := cr.resolveGlobalFuncCall(uid, gc)
-			switch rg.kind {
-			case globalFuncNil:
-			case globalFuncDirect:
-				if _, okC := cr.funcID[rg.targetSym]; !okC && !isPureStdIntrinsic(rg.targetSym) && !isArchSIMDIntrinsic(rg.targetSym) {
-					s.addBase(uid, spBitAll, "unresolved call", rg.targetSym, "")
-				}
-			case globalFuncFactory:
-				if fres := cr.resolveFactoryCallSite(uid, rg.factorySite); !fres.resolved {
-					s.seedIndirectSig(uid, fres.sigKey, false)
-				}
-			case globalFuncSig:
-				s.seedIndirectSig(uid, rg.sigKey, false)
-			}
+			s.seedResolvedFuncCall(uid, cr.resolveGlobalFuncCall(uid, gc))
 		}
+		s.seedFieldFuncCalls(uid)
 		tb := s.baseBits[uid]
 		if s.bareMeta.nilParamPanic[uid] != 0 {
 			tb |= spBitPanic
@@ -661,23 +652,12 @@ func (s *safepointSolver) stepFunc(uid int, rec funcRecord) bool {
 		}
 	}
 	for _, gc := range fs.GlobalFuncCalls {
-		rg := cr.resolveGlobalFuncCall(uid, gc)
-		switch rg.kind {
-		case globalFuncDirect:
-			stepDirectEdge(rg.targetSym, rg.callArgs, false, false)
-		case globalFuncFactory:
-			if s.stepFactoryCallSite(uid, rg.factorySite) {
-				changed = true
-			}
-		case globalFuncSig:
-			if s.baseBits[uid] != spBitAll {
-				if gi, kind, _ := cr.resolveIndirectSig(uid, rg.sigKey); kind == indirectSigClosed {
-					if s.addBase(uid, s.sigBits[gi], "indirect call", rg.sigKey, "sig:"+rg.sigKey) {
-						changed = true
-					}
-				}
-			}
+		if s.stepResolvedFuncCall(uid, cr.resolveGlobalFuncCall(uid, gc), stepDirectEdge) {
+			changed = true
 		}
+	}
+	if s.stepFieldFuncCalls(uid, stepDirectEdge) {
+		changed = true
 	}
 
 	if cr.paramMeta.dynCalled[uid] && s.stepDynCalled(uid, fs) {

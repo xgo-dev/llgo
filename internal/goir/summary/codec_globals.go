@@ -136,7 +136,7 @@ func (w *sumWriter) immutableGlobals(gs []ImmutableGlobalBinding) {
 	for i := range gs {
 		g := &gs[i]
 		w.WriteInternedString(g.Sym)
-		tag := uint8(g.Kind) & 0x03
+		tag := uint8(g.Kind) & 0x07
 		if g.IsIface {
 			tag |= 0x80
 		}
@@ -146,6 +146,8 @@ func (w *sumWriter) immutableGlobals(gs []ImmutableGlobalBinding) {
 			w.WriteInternedString(g.StaticSym)
 		case ImmutableGlobalFactory:
 			w.paramCallEdge(&g.FactoryEdge)
+		case ImmutableGlobalFuncSet:
+			w.WriteInternedStrings(g.StaticSyms)
 		}
 	}
 }
@@ -159,12 +161,12 @@ func (r *sumReader) immutableGlobals() []ImmutableGlobalBinding {
 	for i := range n {
 		sym := r.ReadInternedString()
 		tag := r.ReadUint8()
-		if r.Err() == nil && tag & ^uint8(0x83) != 0 {
+		if r.Err() == nil && tag & ^uint8(0x87) != 0 {
 			r.Failf("invalid immutable global tag 0x%x", tag)
 			return nil
 		}
-		kind := ImmutableGlobalKind(tag & 0x03)
-		if r.Err() == nil && kind > ImmutableGlobalIfaceConcrete {
+		kind := ImmutableGlobalKind(tag & 0x07)
+		if r.Err() == nil && kind > ImmutableGlobalFuncSet {
 			r.Failf("invalid immutable global kind %d", kind)
 			return nil
 		}
@@ -178,6 +180,8 @@ func (r *sumReader) immutableGlobals() []ImmutableGlobalBinding {
 			b.StaticSym = r.ReadInternedString()
 		case ImmutableGlobalFactory:
 			b.FactoryEdge = r.paramCallEdge()
+		case ImmutableGlobalFuncSet:
+			b.StaticSyms = r.ReadInternedStrings()
 		}
 		if r.Err() != nil {
 			return nil

@@ -57,8 +57,11 @@ func rtPWaitFinish(mp unsafe.Pointer, chainWake bool)
 //go:linkname rtWakeOnePWaiter runtime.rtWakeOnePWaiter
 func rtWakeOnePWaiter()
 
-//go:linkname rtReleasePCommonMode runtime.rtReleasePCommonMode
-func rtReleasePCommonMode(mp, pp unsafe.Pointer, clearHandoffs, wakeOnWork, wakePWaiters bool) bool
+//go:linkname rtReleasePQuiet runtime.rtReleasePQuiet
+func rtReleasePQuiet(mp, pp unsafe.Pointer)
+
+//go:linkname rtReleasePToIdle runtime.rtReleasePToIdle
+func rtReleasePToIdle(mp, pp unsafe.Pointer)
 
 //go:linkname rtPWaitersSeq runtime.rtPWaitersSeq
 var rtPWaitersSeq uint32
@@ -140,7 +143,7 @@ func rtPWaitLockRelease(mu *uint32)
 
 func releaseRealP(pp unsafe.Pointer) {
 	if pp != nil {
-		rtReleasePCommonMode(nil, pp, false, false, false)
+		rtReleasePQuiet(nil, pp)
 	}
 }
 
@@ -346,20 +349,20 @@ func main() {
 		}
 		// Release ppTemp WITHOUT waking mA yet -> verify rtAcquireIdlePUncontended
 		// refuses the idle P linearly under rtPWaitLock while mA is granted!
-		rtReleasePCommonMode(nil, ppTemp, false, false, false)
+		rtReleasePQuiet(nil, ppTemp)
 		if ppX := rtAcquireIdlePUncontended(nil); ppX != nil {
 			releaseRealP(ppX)
 			panic("rtAcquireIdlePUncontended stole idle P from kernel-blocked grantee A")
 		}
-		// Re-occupy ppTemp, then release WITH wakePWaiters=true and verify mA
-		// wakes promptly (< 500ms vs 5s timeout) and claims the released P!
+		// Re-occupy ppTemp, then release via rtReleasePToIdle (which wakes FIFO
+		// waiters) and verify mA wakes promptly (< 500ms vs 5s timeout) and claims P!
 		ppTemp = rtAcquireIdleP(ppTemp)
 		if ppTemp == nil {
 			panic("expected to re-occupy ppTemp before waking grantee A")
 		}
 		rtAtomicXadd32(&rtPWaiters, 1)
 		t0 := osNanotime()
-		rtReleasePCommonMode(nil, ppTemp, false, false, true)
+		rtReleasePToIdle(nil, ppTemp)
 		waitGe32(&doneA, 1)
 		rtAtomicXadd32(&rtPWaiters, -1)
 		elapsedNs := osNanotime() - t0

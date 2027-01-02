@@ -161,7 +161,14 @@ func isNonStackRuntimeGlueSym(sym string) bool {
 		"runtime.gcWriteBarrier", "runtime.gcWriteBarrierRange",
 		"runtime.dstackPush", "runtime.dstackPushOff", "runtime.dstackPop",
 		"runtime.coroAllocFrame", "runtime.coroAllocFrameDesc", "runtime.coroFreeFrame", "runtime.coroSuspend",
-		"runtime.ehEnterWrap", "runtime.ehLeaveWrap", "runtime.keepAlive":
+		"runtime.ehEnterWrap", "runtime.ehLeaveWrap", "runtime.keepAlive",
+		"__llgo.pm.gcPop", "__llgo.pm.gcPush", "__llgo.pm.gcPush1", "__llgo.pm.gcPush2",
+		"__llgo.pm.gcPush3", "__llgo.pm.gcPush4", "__llgo.pm.gcPushN",
+		"__llgo.pm.gcWriteBarrier", "__llgo.pm.gcWriteBarrierCheck",
+		"__llgo.pm.gcWriteBarrierRange", "__llgo.pm.gcWriteBarrierRangeCheck",
+		"__llgo.pm.gcShadeCheck", "__llgo.pm.gcDelCheck",
+		"__llgo.pm.coroAllocFrame", "__llgo.pm.coroFreeFrame", "__llgo.pm.coroAllocFrameDesc",
+		"__llgo.coro.ensureFrame":
 		return true
 	}
 	return false
@@ -205,6 +212,16 @@ func (e *emitter) debugLocForValue(fs *funcState, v *lir.Value) int {
 	}
 	if e.lineTableOnly {
 		if !e.valueNeedsLineTableInlChain(fs, v) {
+			// LLVM's Verifier strips all debug info from the module if a
+			// function with a DISubprogram contains a debug-location-free call
+			// to an inlinable defined callee that itself carries a DISubprogram.
+			if v.Op == lir.OpCall {
+				if callee := e.definedFuncs[v.AuxSym]; callee != nil &&
+					!callee.Spec.HasAttr(lir.AttrNoInline) &&
+					e.funcDebugSubprogram(callee) != nil {
+					return fs.dbg.line0LocID
+				}
+			}
 			return -1
 		}
 	}
@@ -240,6 +257,19 @@ var (
 	dbgPrefixAlloca   = []byte("alloca ")
 	dbgPrefixPhi      = []byte("phi ")
 )
+
+// emitOutlineLocAnchor emits a zero-byte sideeffecting inline-asm marker
+// carrying !dbg !<locID> and a unique comment keyed by locID. LLVM's
+// MachineOutliner treats inline asm as an outlining barrier and preserves the
+// exact DWARF .loc and DW_TAG_inlined_subroutine range for outlined calls while
+// memory(inaccessiblemem: readwrite) keeps program memory analysis unimpeded.
+func (e *emitter) emitOutlineLocAnchor(locID int) {
+	e.out.WriteString(`  call void asm sideeffect "/*`)
+	e.out.WriteInt(int64(locID))
+	e.out.WriteString(`*/", ""() nounwind memory(inaccessiblemem: readwrite), !dbg !`)
+	e.out.WriteInt(int64(locID))
+	e.out.WriteByte('\n')
+}
 
 // emitWithDbgLoc runs fn while capturing its emitted LLVM IR into e.dbgBuf,
 // then appends `, !dbg !<locID>` to every emitted instruction line (respecting

@@ -17,7 +17,10 @@ const darwinNonGlobalStripList = "" +
 	"_$ls$*\n" +
 	"_$lp$*\n" +
 	"_$le$*\n" +
+	"_$lc$*\n" +
+	"_$lcp$*\n" +
 	"_rtti.type.*\n" +
+	"_rtti.corodesc.*\n" +
 	"_rtti.name.*\n" +
 	"_rtti.mname.*\n" +
 	"_rtti.eqval.*\n" +
@@ -38,8 +41,6 @@ const darwinNonGlobalStripList = "" +
 	"*.$gcRoots\n" +
 	"*.$gcRootNode\n" +
 	"*.$gcMask.*\n" +
-	"*.$gcCoroBitmaps\n" +
-	"*.$*gcCoroNode\n" +
 	"*.$itabCache.*\n" +
 	"*.$typelinks\n" +
 	"*.$typelinkNode\n" +

@@ -396,6 +396,9 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 				}
 			}
 			for _, callee := range fs.DirectCalls {
+				if a.isPrunedPureInitCall(rec.pkgPath, sym, callee) {
+					continue
+				}
 				if housekeeping && (callee == "runtime.SetFinalizer" ||
 					callee == "runtime.gcAddCleanup" ||
 					strings.HasPrefix(callee, "runtime.AddCleanup[")) {
@@ -498,6 +501,11 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 		for _, gc := range rec.fs.GlobalFuncCalls {
 			if gc.SigKey != "" {
 				sigSet[gc.SigKey] = struct{}{}
+			}
+		}
+		for _, ffc := range rec.fs.FieldFuncCalls {
+			if ffc.SigKey != "" {
+				sigSet[ffc.SigKey] = struct{}{}
 			}
 		}
 	}

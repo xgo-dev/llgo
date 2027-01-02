@@ -33,8 +33,10 @@ type rtMakeFuncRawArgs struct {
 //	64-bit: ints@0 (64B), floats@64 (64B) = 128B
 //	32-bit: ints@0 (32B), floats@32 (64B) = 96B
 //
-// On 386, ints[7] (offset 28) carries the x87 float-return count (0..2)
-// read by emitReflectMakeFunc386 to push floats[0..n-1] onto st(0)/st(1).
+// On 386, ints[6] (offset 24) carries the SysV hidden-sret callee-pop flag
+// (1 when emitReflectMakeFunc386 must return via retl $4) and ints[7]
+// (offset 28) carries the x87 float-return count (0..2) read by
+// emitReflectMakeFunc386 to push floats[0..n-1] onto st(0)/st(1).
 type rtMakeFuncRawRets struct {
 	ints   [8]uintptr
 	floats [8]uint64
@@ -135,6 +137,14 @@ func rtReflectMakeFuncCall(rawArgs *rtMakeFuncRawArgs, rawRets *rtMakeFuncRawRet
 		return
 	}
 
+	plan := rtPlanCCGoReturn(ftyp)
+	// Record SysV 386 callee-pop sret flag before any allocation, callback,
+	// coroutine suspension, or Return-Flag EH unwind so the asm trampoline
+	// always matches the caller's stack cleanup (retl $4 vs retl).
+	if GOARCH == "386" && GOOS != "windows" && plan.usesSRet {
+		*rtRawIntAt(&rawRets.ints, 6) = 1
+	}
+
 	retOffset, totalFrameBytes := rtMakeFuncGoFrameLayout(ftyp)
 	state := (*rtMakeFuncState)(rtAllocZeroed(unsafe.Sizeof(rtMakeFuncState{})))
 	if state == nil {
@@ -153,7 +163,6 @@ func rtReflectMakeFuncCall(rawArgs *rtMakeFuncRawArgs, rawRets *rtMakeFuncRawRet
 		state.framePtr = state.dynFrame
 	}
 
-	plan := rtPlanCCGoReturn(ftyp)
 	state.usesSRet = plan.usesSRet
 
 	// Unpack caller's hardware/stack arguments into state.regs + state.framePtr.

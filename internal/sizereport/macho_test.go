@@ -24,6 +24,7 @@ func TestMachOSectionKind(t *testing.T) {
 		{"__auth_stubs", "__TEXT", machoAttrPureInstructions | machoAttrSomeInstructions | 0x8, sectionText},
 		{"__cstring", "__TEXT", machoSecCStringLiterals, sectionROData},
 		{"__unwind_info", "__TEXT", 0, sectionROData},
+		{"__llgo_ro1", "__TEXT", 0, sectionROData},
 		{"__const", "__TEXT", 0, sectionROData},
 		{"__data", "__DATA", 0, sectionData},
 		{"__bss", "__DATA", machoSecZerofill, sectionBSS},
@@ -35,6 +36,32 @@ func TestMachOSectionKind(t *testing.T) {
 		sec := &macho.Section{SectionHeader: macho.SectionHeader{Name: tc.name, Seg: tc.seg, Flags: tc.flags}}
 		if got := machoSectionKind(sec); got != tc.want {
 			t.Fatalf("machoSectionKind(%s,%s,%#x) = %v, want %v", tc.seg, tc.name, tc.flags, got, tc.want)
+		}
+	}
+}
+
+func TestLLGORO1AndConstDedupSymbolAttribution(t *testing.T) {
+	if got := classifySection("__llgo_ro1", "__TEXT"); got != sectionROData {
+		t.Fatalf("classifySection(__llgo_ro1, __TEXT) = %v, want %v", got, sectionROData)
+	}
+	if got := classifySectionCategory("__llgo_ro1", "__TEXT", sectionROData, false); got != CatROData {
+		t.Fatalf("classifySectionCategory(__llgo_ro1, __TEXT) = %q, want %q", got, CatROData)
+	}
+	res := NewSymbolResolver([]Package{{Path: "example.com/app", Module: "example.com/app"}})
+	for _, sym := range []string{
+		"_$lc$1.0123456789abcdef01234567",
+		"$lc$8.fedcba9876543210fedcba98",
+		"_$lcp$1.0123456789abcdef01234567",
+		"$lcp$1.fedcba9876543210fedcba98",
+	} {
+		if got := moduleNameFromSymbol(sym); got != "(rodata)" {
+			t.Fatalf("moduleNameFromSymbol(%q) = %q, want (rodata)", sym, got)
+		}
+		if got := res.ResolvePackage(sym); got != "(rodata)" {
+			t.Fatalf("ResolvePackage(%q) = %q, want (rodata)", sym, got)
+		}
+		if got := res.ResolveModule(sym); got != "(rodata)" {
+			t.Fatalf("ResolveModule(%q) = %q, want (rodata)", sym, got)
 		}
 	}
 }

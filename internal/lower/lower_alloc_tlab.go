@@ -13,12 +13,13 @@ func (fl *funcLowerer) isEntryDomBlock(bid ssa.BlockID) bool {
 	return bid == 0 || fl.entryDomBlks[bid]
 }
 
-func skipInlineTLABForFunc(fn *lir.Func) bool {
+func skipInlineTLABForFunc(pkgPath string, fn *lir.Func) bool {
 	if fn.Spec.Attr&(lir.AttrCold|lir.AttrMinSize|lir.AttrOptSize) != 0 {
 		return true
 	}
 	sym := fn.Spec.Sym
 	return strings.HasSuffix(sym, ".init") || strings.Contains(sym, ".init#") ||
+		strings.Contains(sym, ".init$p") || isLowerPureVarInitSym(pkgPath, sym) ||
 		strings.HasSuffix(sym, "$resumeUnwind")
 }
 
@@ -43,7 +44,7 @@ func (fl *funcLowerer) canInlineTLABBump(allocT goir.Type) bool {
 	if fl.tl.wordSize != 8 || fl.tl.addrSize != 8 {
 		return false
 	}
-	if fl.inColdBlock || fl.goFn.IsNoSplit() || skipInlineTLABForFunc(fl.lirFn) {
+	if fl.inColdBlock || fl.goFn.IsNoSplit() || skipInlineTLABForFunc(fl.pl.pkg.PkgPath(), fl.lirFn) {
 		return false
 	}
 	sz := allocT.Size()

@@ -399,7 +399,9 @@ func propagateAllocTaint(
 
 				case goir.OpCall, goir.OpIfaceCall, goir.OpCallIndirect:
 					if v.Op() == goir.OpCall {
-						if v.SymName() == "internal/abi.NoEscape" || facts.IsPrunedReflectCall(pkg.PkgPath(), v.SymName()) {
+						if v.SymName() == "internal/abi.NoEscape" ||
+							facts.IsPrunedReflectCall(pkg.PkgPath(), v.SymName()) ||
+							facts.IsPrunedInitHelperCall(pkg.PkgPath(), v.SymName()) {
 							continue
 						}
 						if isNoEscapeCall(pkg.Func(v.SymName()), v) {

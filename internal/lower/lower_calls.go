@@ -186,6 +186,9 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 
 func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	sym := v.SymName()
+	if fl.pl.facts.IsPrunedInitHelperCall(fl.pl.pkg.PkgPath(), sym) {
+		return nil
+	}
 	if sym == "internal/abi.NoEscape" && v.NumArgs() == 1 {
 		fl.bindSingleOrTuple(v, fl.getVal(v.ArgID(0)))
 		return nil
@@ -266,13 +269,11 @@ func (fl *funcLowerer) lowerCall(v goir.Value) error {
 		szVal := fl.getVal(v.ArgID(1))
 		var callID ssa.ValueID
 		if fl.pl.opts.GCCaps.NeedsShadowRoots {
-			var nodePtr ssa.ValueID
-			if nodeSym := fl.pl.coroDescNodeFor(fl.goFn.Sym()); nodeSym != "" {
-				nodePtr = fl.lirFn.AddValue(fl.curBlk, lir.OpSymAddr, fl.tl.ptrT, 0, nodeSym)
-			} else {
-				nodePtr = fl.lirFn.AddValue(fl.curBlk, lir.OpConstNull, fl.tl.ptrT, 0, "")
+			descVal, ok := fl.emitCoroDescArg()
+			if !ok {
+				descVal = fl.lirFn.AddValue(fl.curBlk, lir.OpConstInt, fl.tl.wordT, 0, "")
 			}
-			callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "__llgo.coro.ensureFrame", inFrame, szVal, nodePtr)
+			callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "__llgo.coro.ensureFrame", inFrame, szVal, descVal)
 		} else {
 			callID = fl.lirFn.AddValue(fl.curBlk, lir.OpCall, fl.tl.ptrT, 0, "__llgo.coro.ensureFrame", inFrame, szVal)
 		}
@@ -337,7 +338,7 @@ func (pl *pkgLowerer) emitCoroEnsureFrameHelper() {
 	pl.seenFuncs["__llgo.coro.ensureFrame"] = true
 	params := []lir.ParamSpec{{TypeID: pl.tl.ptrT}, {TypeID: pl.tl.wordT}}
 	if pl.opts.GCCaps.NeedsShadowRoots {
-		params = append(params, lir.ParamSpec{TypeID: pl.tl.ptrT})
+		params = append(params, lir.ParamSpec{TypeID: pl.tl.wordT})
 	}
 	attr := lir.AttrNoInline | lir.AttrNoUnwind | lir.AttrCold
 	if pl.opts.OptimizeSize || pl.opts.MinSize {
@@ -359,9 +360,9 @@ func (pl *pkgLowerer) emitCoroEnsureFrameHelper() {
 	bRet := fn.AddBlock()
 	inFrame := fn.AddValue(b0, lir.OpParam, pl.tl.ptrT, 0, "inFrame")
 	sz := fn.AddValue(b0, lir.OpParam, pl.tl.wordT, 1, "sz")
-	var descNode ssa.ValueID
+	var descArg ssa.ValueID
 	if pl.opts.GCCaps.NeedsShadowRoots {
-		descNode = fn.AddValue(b0, lir.OpParam, pl.tl.ptrT, 2, "descNode")
+		descArg = fn.AddValue(b0, lir.OpParam, pl.tl.wordT, 2, "desc")
 	}
 	nullP := fn.AddValue(b0, lir.OpConstNull, pl.tl.ptrT, 0, "")
 	nonNil := fn.AddValue(b0, lir.OpICmp, pl.tl.i1T, lir.ICmpNE, "", inFrame, nullP)
@@ -369,7 +370,7 @@ func (pl *pkgLowerer) emitCoroEnsureFrameHelper() {
 
 	var allocCall ssa.ValueID
 	if pl.opts.GCCaps.NeedsShadowRoots {
-		allocCall = fn.AddValue(bAlloc, lir.OpCall, pl.tl.ptrT, 0, "runtime.coroAllocFrameDesc", sz, descNode)
+		allocCall = fn.AddValue(bAlloc, lir.OpCall, pl.tl.ptrT, 0, "runtime.coroAllocFrameDesc", sz, descArg)
 	} else {
 		allocCall = fn.AddValue(bAlloc, lir.OpCall, pl.tl.ptrT, 0, "runtime.coroAllocFrame", sz)
 	}

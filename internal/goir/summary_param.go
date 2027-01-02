@@ -344,14 +344,57 @@ func appendCallParamArgs(p *Package, f Func, v Value, startArg int, edge *ParamC
 			}
 			continue
 		}
-		if ak == TypePointer && structHasIfaceField(arg.Type().Elem()) {
-			if fArgs, fFwds := ResolveLocalStructFieldIfaceArgs(p, f, v, arg, pOut, ifaceMethodSets); len(fArgs) > 0 || len(fFwds) > 0 {
+		if ak == TypePointer {
+			et := arg.Type().Elem()
+			hasIface := structHasIfaceField(et)
+			hasFunc := structHasFuncField(et)
+			if hasIface || hasFunc {
 				hasTrackedArg = true
-				edge.IfaceArgs = append(edge.IfaceArgs, fArgs...)
-				edge.ForwardParams = append(edge.ForwardParams, fFwds...)
+				forwardedParam := false
+				if hasIface {
+					if fArgs, fFwds := ResolveLocalStructFieldIfaceArgs(p, f, v, arg, pOut, ifaceMethodSets); len(fArgs) > 0 || len(fFwds) > 0 {
+						edge.IfaceArgs = append(edge.IfaceArgs, fArgs...)
+						edge.ForwardParams = append(edge.ForwardParams, fFwds...)
+					} else if arg.Op() == OpParam {
+						if idx := int(arg.AuxInt()); idx >= 0 && idx < 64 {
+							edge.ForwardParams = append(edge.ForwardParams, ParamForward{
+								CallerParam: uint8(idx),
+								CalleeParam: pOut,
+							})
+							forwardedParam = true
+						}
+					}
+				}
+				if hasFunc {
+					if ga := unwrapSimpleCopy(arg); ga.Valid() && ga.Op() == OpGlobalAddr && isTrackableGlobalSym(ga.SymName()) {
+						edge.StaticArgs = append(edge.StaticArgs, globalStructFuncArgs(ga.SymName(), et, pOut)...)
+					} else if sArgs, sFwds := ResolveLocalStructFieldFuncArgs(f, v, arg, pOut); len(sArgs) > 0 || len(sFwds) > 0 {
+						edge.StaticArgs = append(edge.StaticArgs, sArgs...)
+						edge.ForwardParams = append(edge.ForwardParams, sFwds...)
+					} else if !forwardedParam && arg.Op() == OpParam {
+						if idx := int(arg.AuxInt()); idx >= 0 && idx < 64 {
+							edge.ForwardParams = append(edge.ForwardParams, ParamForward{
+								CallerParam: uint8(idx),
+								CalleeParam: pOut,
+							})
+						}
+					}
+				}
+			}
+			continue
+		}
+		if ak == TypeStruct && structHasFuncField(arg.Type()) {
+			hasTrackedArg = true
+			if arg.Op() == OpLoad && arg.NumArgs() >= 1 {
+				ptr := unwrapSimpleCopy(arg.Arg(0))
+				if ptr.Valid() && ptr.Op() == OpGlobalAddr && isTrackableGlobalSym(ptr.SymName()) {
+					edge.StaticArgs = append(edge.StaticArgs, globalStructFuncArgs(ptr.SymName(), arg.Type(), pOut)...)
+				} else if sArgs, sFwds := ResolveLocalStructFieldFuncArgs(f, v, ptr, pOut); len(sArgs) > 0 || len(sFwds) > 0 {
+					edge.StaticArgs = append(edge.StaticArgs, sArgs...)
+					edge.ForwardParams = append(edge.ForwardParams, sFwds...)
+				}
 			} else if arg.Op() == OpParam {
 				if idx := int(arg.AuxInt()); idx >= 0 && idx < 64 {
-					hasTrackedArg = true
 					edge.ForwardParams = append(edge.ForwardParams, ParamForward{
 						CallerParam: uint8(idx),
 						CalleeParam: pOut,
@@ -408,7 +451,10 @@ func isUnexportedPkgGlobal(pkgPath, sym string) bool {
 }
 
 func isPkgInitSym(pkgPath, sym string) bool {
-	return sym == pkgPath+".init" || strings.HasPrefix(sym, pkgPath+".init#") || strings.HasPrefix(sym, pkgPath+".init$p")
+	return sym == pkgPath+".init" ||
+		strings.HasPrefix(sym, pkgPath+".init#") ||
+		strings.HasPrefix(sym, pkgPath+".init$p") ||
+		isPureInitHelperSym(pkgPath, sym)
 }
 
 // refinePkgParamAndFactories runs package-level structural closure-factory and
@@ -431,6 +477,7 @@ func refinePkgParamAndFactories(p *Package, raw *RawSummary) {
 	resolvedIndirect := make(map[string]map[ssa.ValueID]bool)
 	analyzePkgClosureFactories(p, raw, fnBySym, fsIdx, resolvedIndirect)
 	analyzePkgUnexportedGlobals(p, raw, fnBySym, fsIdx, resolvedIndirect)
+	analyzePkgStructFieldFuncs(p, raw, fnBySym, fsIdx, resolvedIndirect)
 
 	// Recompute IndirectCallSigs for any function whose indirect calls were
 	// resolved by closure-factory capture or immutable package-global analysis.

@@ -407,7 +407,7 @@ func rtWakePForHandoff(mp *mState) bool {
 //go:nowritebarrier
 func rtReleasePFairYield(mp *mState, pp *pState) bool {
 	if pp.id >= rtNumProcs() {
-		if rtReleasePCommonMode(mp, pp, true, false, false) {
+		if rtReleasePDeferWake(mp, pp) {
 			rtWakeP()
 		}
 		return false
@@ -432,7 +432,7 @@ func rtReleasePFairYield(mp *mState, pp *pState) bool {
 		chooseWorker = hasWorkerWork
 	}
 	if chooseWorker && rtPWaitBeginWorkerHandoff(mp) {
-		rtReleasePCommonMode(mp, pp, true, false, false)
+		rtReleasePDeferWake(mp, pp)
 		rtAtomicFence()
 		if rtWakePForHandoff(mp) || !rtHasIdleP() || rtAtomicLoadSeq32(&mp.workHandAck) != 0 {
 			return true
@@ -443,7 +443,7 @@ func rtReleasePFairYield(mp *mState, pp *pState) bool {
 		}
 		return false
 	}
-	needWake := rtReleasePCommonMode(mp, pp, true, false, false)
+	needWake := rtReleasePDeferWake(mp, pp)
 	rtAtomicFence()
 	if rtAtomicLoadSeq32(&rtPWaiters) > 0 {
 		rtWakeOnePWaiter()

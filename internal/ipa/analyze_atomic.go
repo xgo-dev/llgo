@@ -172,8 +172,28 @@ func (a *analyzeState) buildParamCallMeta(
 		}
 		for _, gc := range fs.GlobalFuncCalls {
 			markStaticArgs(gc.CallArgs.StaticArgs)
-			if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && b.Kind == goir.ImmutableGlobalFactory {
-				markStaticArgs(b.FactoryEdge.StaticArgs)
+			if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface {
+				switch b.Kind {
+				case goir.ImmutableGlobalFunc:
+					markDyn(b.StaticSym)
+				case goir.ImmutableGlobalFuncSet:
+					for _, sym := range b.StaticSyms {
+						markDyn(sym)
+					}
+				case goir.ImmutableGlobalFactory:
+					markStaticArgs(b.FactoryEdge.StaticArgs)
+				}
+			}
+		}
+		for _, ffc := range fs.FieldFuncCalls {
+			markStaticArgs(ffc.CallArgs.StaticArgs)
+		}
+		for _, st := range fs.FuncSlotStores {
+			switch st.Kind {
+			case goir.FuncStoreStatic:
+				markDyn(st.TargetSym)
+			case goir.FuncStoreFactory:
+				markStaticArgs(st.FactoryEdge.StaticArgs)
 			}
 		}
 		if isPureStdIntrinsic(fs.Sym) || (fs.IsDecl && isArchSIMDIntrinsic(fs.Sym)) {
@@ -225,6 +245,28 @@ func (a *analyzeState) buildParamCallMeta(
 	for _, pkgPath := range a.sortedPkgPaths {
 		if !a.pkgReachable[pkgPath] {
 			continue
+		}
+		if pkg := a.pkgByPath[pkgPath]; pkg != nil {
+			for _, ig := range pkg.ImmutableGlobals {
+				if ig.IsIface {
+					continue
+				}
+				switch ig.Kind {
+				case goir.ImmutableGlobalFunc:
+					markDyn(ig.StaticSym)
+				case goir.ImmutableGlobalFuncSet:
+					for _, sym := range ig.StaticSyms {
+						markDyn(sym)
+					}
+				case goir.ImmutableGlobalFactory:
+					markStaticArgs(ig.FactoryEdge.StaticArgs)
+				}
+			}
+			for _, sff := range pkg.StructFuncFields {
+				for _, sym := range sff.InitSyms {
+					markDyn(sym)
+				}
+			}
 		}
 		if pkg := a.pkgByPath[pkgPath]; pkg != nil && pkg.Reach != nil {
 			for _, sym := range pkg.Reach.AsmRefs {
