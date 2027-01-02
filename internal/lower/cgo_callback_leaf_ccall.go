@@ -502,6 +502,7 @@ func (pl *pkgLowerer) emitZeroGuardCCallTrampoline(
 				}
 				nid := dst.AddValue(bid, lir.OpParam, v.TypeID, v.AuxInt, name)
 				dst.SetValueFlags(nid, v.Flags)
+				copyLIRValDebug(dst, nid, v)
 				valMap[v.ID] = nid
 				continue
 			}
@@ -557,6 +558,7 @@ func (pl *pkgLowerer) emitZeroGuardCCallTrampoline(
 					dst.SetCallSig(nid, cs)
 				}
 			}
+			copyLIRValDebug(dst, nid, v)
 			valMap[v.ID] = nid
 		}
 	}
@@ -580,6 +582,16 @@ func (pl *pkgLowerer) emitZeroGuardCCallTrampoline(
 			caseBuf = append(caseBuf, ob.SwitchCase(ci))
 		}
 		dst.SetBlock(bid, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
+		db := dst.Block(bid)
+		if loc := ob.TermLoc(); loc.IsValid() {
+			db.SetTermLoc(loc)
+		}
+		if site := ob.TermInlSite(); site != 0 {
+			db.SetTermInlSite(site)
+		}
+		if sc := ob.TermScope(); sc != 0 {
+			db.SetTermScope(sc)
+		}
 	}
 
 	for _, d := range deferred {
@@ -613,13 +625,34 @@ func (pl *pkgLowerer) emitZeroGuardCCallTrampoline(
 		dst.SetValueArgs(d.dstID, argBuf...)
 	}
 
-	if pl.opts.DebugInfo && !pl.opts.LineTablesOnly {
+	if tmpLIR.DebugMeta != nil {
+		blkMap := make([]ssa.BlockID, nBlocks)
+		for bi := range nBlocks {
+			blkMap[bi] = ssa.BlockID(bi)
+		}
+		dm := remapRetFlagDebugMeta(tmpLIR.DebugMeta, valMap, blkMap)
+		dm.Name = wrapSym
+		dm.IsGlue = true
+		dst.DebugMeta = dm
+	} else if pl.opts.DebugInfo && !pl.opts.LineTablesOnly {
 		dst.DebugMeta = &lir.FuncDebugMeta{
 			Name:   wrapSym,
 			IsGlue: true,
 		}
 	}
 	return true, nil
+}
+
+func copyLIRValDebug(dst *lir.Func, nid ssa.ValueID, src *lir.Value) {
+	if src.Loc.IsValid() {
+		dst.SetValueLoc(nid, src.Loc)
+	}
+	if src.InlSite != 0 {
+		dst.SetValueInlSite(nid, src.InlSite)
+	}
+	if src.Scope != 0 {
+		dst.SetValueScope(nid, src.Scope)
+	}
 }
 
 func isDirectTailRetCall(b *lir.Block, callID ssa.ValueID) bool {

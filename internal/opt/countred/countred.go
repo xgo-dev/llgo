@@ -148,8 +148,10 @@ func selectCountRedLoops(
 		}
 	}
 	reachable := make([]bool, fn.NumBlocks())
-	for _, b := range rpo {
+	rpoPos := make([]int, fn.NumBlocks())
+	for idx, b := range rpo {
 		reachable[b] = true
+		rpoPos[b] = idx
 	}
 
 	var usedOutsideDef []bool
@@ -161,7 +163,7 @@ func selectCountRedLoops(
 		if irred[L.Header] || hasChild[L] {
 			continue
 		}
-		pl := analyzeCountRedLoop(pkg, fn, dt, L, reachable, &usedOutsideDef, &allUses, &blkCtrlUses)
+		pl := analyzeCountRedLoop(pkg, fn, dt, L, reachable, rpoPos, irred, &usedOutsideDef, &allUses, &blkCtrlUses)
 		if pl == nil {
 			continue
 		}
@@ -171,6 +173,61 @@ func selectCountRedLoops(
 		plans[L.Header] = pl
 	}
 	return plans
+}
+
+func isScalarOrPtrType(t goir.Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	switch t.Kind() {
+	case goir.TypeBool,
+		goir.TypeInt, goir.TypeInt8, goir.TypeInt16, goir.TypeInt32, goir.TypeInt64,
+		goir.TypeUint, goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64, goir.TypeUintptr,
+		goir.TypeFloat32, goir.TypeFloat64,
+		goir.TypePointer, goir.TypeUnsafePtr:
+		return true
+	}
+	return false
+}
+
+func isUnsignedIntType(t goir.Type) bool {
+	if !t.Valid() {
+		return false
+	}
+	switch t.Kind() {
+	case goir.TypeUint, goir.TypeUint8, goir.TypeUint16, goir.TypeUint32, goir.TypeUint64, goir.TypeUintptr:
+		return true
+	}
+	return false
+}
+
+// isNonTrappingPureOp reports whether v is a pure, non-memory GoIR operation
+// guaranteed never to panic, fault, or trap on any operand values.
+func isNonTrappingPureOp(v goir.Value) bool {
+	if v.IsMemory() || goir.IsLocalSafepointValue(v) {
+		return false
+	}
+	switch v.Op() {
+	case goir.OpConstInt, goir.OpConstFloat, goir.OpConstString,
+		goir.OpConstNil, goir.OpConstZero, goir.OpGlobalAddr, goir.OpFuncAddr, goir.OpUndef,
+		goir.OpFieldAddr, goir.OpIndexAddr, goir.OpPtrAdd,
+		goir.OpAdd, goir.OpSub, goir.OpMul, goir.OpNeg,
+		goir.OpAnd, goir.OpOr, goir.OpXor, goir.OpAndNot, goir.OpNot,
+		goir.OpCmpEQ, goir.OpCmpNE, goir.OpCmpLT, goir.OpCmpLE, goir.OpCmpGT, goir.OpCmpGE,
+		goir.OpSliceMake, goir.OpSliceLen, goir.OpSliceCap, goir.OpSlicePtr,
+		goir.OpStringLen, goir.OpStringPtr, goir.OpIfaceData, goir.OpIfaceType,
+		goir.OpMakeTuple, goir.OpSelectN:
+		return true
+	case goir.OpShl, goir.OpShr:
+		if v.NumArgs() != 2 {
+			return false
+		}
+		amt := v.Arg(1)
+		return isUnsignedIntType(amt.Type()) || (amt.Op() == goir.OpConstInt && amt.AuxInt() >= 0)
+	case goir.OpConvert:
+		return v.NumArgs() == 1 && isScalarOrPtrType(v.Type()) && isScalarOrPtrType(v.Arg(0).Type())
+	}
+	return false
 }
 
 func isNarrowMemType(t goir.Type) bool {
@@ -188,18 +245,11 @@ func isNarrowMemType(t goir.Type) bool {
 }
 
 func isCountRedSafeOp(v goir.Value) bool {
-	if goir.IsLocalSafepointValue(v) {
-		return false
-	}
 	switch v.Op() {
-	case goir.OpCall, goir.OpForeignCall, goir.OpIfaceCall, goir.OpCallIndirect,
-		goir.OpAtomic, goir.OpIntrinsic, goir.OpLLVMIntrinsic,
-		goir.OpMapLookup, goir.OpMemCopy, goir.OpMemZero, goir.OpSliceCopy,
-		goir.OpBoundsCheck, goir.OpSliceBoundsCheck, goir.OpNilCheck,
-		goir.OpPreemptCheck, goir.OpDiv, goir.OpRem:
-		return false
+	case goir.OpPhi, goir.OpLoad, goir.OpStore:
+		return true
 	}
-	return true
+	return isNonTrappingPureOp(v)
 }
 
 func analyzeCountRedLoop(
@@ -208,6 +258,8 @@ func analyzeCountRedLoop(
 	dt *ssa.DomTree,
 	L *ssa.Loop,
 	reachable []bool,
+	rpoPos []int,
+	irred map[ssa.BlockID]bool,
 	usedOutsideDef *[]bool,
 	allUses *[][]ssa.ValueID,
 	blkCtrlUses *[][]ssa.BlockID,
@@ -231,15 +283,28 @@ func analyzeCountRedLoop(
 		inLoop[b] = true
 	}
 	for _, bid := range L.Blocks {
-		if !dt.Dominates(h, bid) {
+		if !dt.Dominates(h, bid) || irred[bid] {
 			return nil
 		}
-		if bid == h {
-			continue
-		}
 		b := fn.Block(bid)
-		for pi := range b.NumPreds() {
-			if p := b.Pred(pi); reachable[p] && !inLoop[p] {
+		if bid != h {
+			for pi := range b.NumPreds() {
+				if p := b.Pred(pi); reachable[p] && !inLoop[p] {
+					return nil
+				}
+			}
+		}
+		// Require the loop subgraph minus latch->header to be strictly acyclic
+		// in RPO order, rejecting irreducible multi-entry cycles inside the body.
+		for si := range b.NumSuccs() {
+			s := b.Succ(si)
+			if !inLoop[s] {
+				continue
+			}
+			if bid == latch && s == h {
+				continue
+			}
+			if rpoPos[s] <= rpoPos[bid] {
 				return nil
 			}
 		}
@@ -255,7 +320,8 @@ func analyzeCountRedLoop(
 		bodySucc, exitSucc = exitSucc, bodySucc
 	}
 
-	// Verify header non-Phi ops are pure and non-invariant ops stay inside H.
+	// Verify header non-Phi ops are strictly non-trapping pure ops and
+	// non-invariant ops stay inside H (H_outer only runs once per chunk).
 	hInv := make(map[ssa.ValueID]bool)
 	hVariant := make(map[ssa.ValueID]bool)
 	for vi := range hBlk.NumValues() {
@@ -263,7 +329,7 @@ func analyzeCountRedLoop(
 		if v.Op() == goir.OpPhi {
 			continue
 		}
-		if !v.IsPure() || v.IsMemory() {
+		if !isNonTrappingPureOp(v) {
 			return nil
 		}
 		inv := true

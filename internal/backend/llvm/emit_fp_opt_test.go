@@ -124,6 +124,20 @@ func TestO3NestedHeavyFPLoopNoUnroll(t *testing.T) {
 		t.Fatalf("stack-alloca loop must remain unrollable for SROA:\n%s", irStackO3)
 	}
 
+	// Loop-carried pointer phi initialized from OpStackAlloc with cyclic GEP
+	// back-edge must still detect stack origin and remain unrollable.
+	phiStackCGU := buildNestedHeavyFPLoopStackPhiCGU(spec)
+	if err := phiStackCGU.Verify(); err != nil {
+		t.Fatalf("phiStackCGU.Verify: %v", err)
+	}
+	irPhiStackO3, err := emitModuleIR(phiStackCGU, rt, backend.Options{Target: spec, OptLevel: backend.OptO3}, irCompat{}, nil)
+	if err != nil {
+		t.Fatalf("emitModuleIR phiStack O3: %v", err)
+	}
+	if strings.Contains(irPhiStackO3, `llvm.loop.unroll.disable`) {
+		t.Fatalf("stack-alloca pointer-phi loop must remain unrollable for SROA:\n%s", irPhiStackO3)
+	}
+
 	// Compile through clang (with and without DebugInfo) to confirm valid metadata.
 	b, err := New(Config{TempDir: t.TempDir()})
 	if err != nil {
@@ -139,6 +153,149 @@ func TestO3NestedHeavyFPLoopNoUnroll(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("CompileCGU(O3, debug=%v): %v", dbg, err)
 			}
+		}
+	}
+}
+
+func buildNestedHeavyFPLoopStackPhiCGU(spec *target.Spec) *lir.CGU {
+	addrSize := spec.PtrSize()
+	cgu := lir.NewCGU("nestedfp.stackphi", addrSize)
+	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	f64T := cgu.AddType(lir.PhysF64, 8, 8)
+	ptrT := cgu.AddType(lir.PhysPtr, addrSize, addrSize)
+	arrT := cgu.AddArrayType(f64T, 8)
+
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym: "nestedfp.StackPhi",
+		Sig: lir.FuncSig{
+			CallConv: lir.CCGo,
+			Params:   []lir.ParamSpec{{TypeID: f64T}},
+			Results:  []lir.TypeID{f64T},
+		},
+		Linkage: lir.LinkExternal,
+	})
+	b0 := fn.AddBlock()
+	bOutHdr := fn.AddBlock()
+	bInHdr := fn.AddBlock()
+	bInBody := fn.AddBlock()
+	bOutLatch := fn.AddBlock()
+	bExit := fn.AddBlock()
+
+	dt := fn.AddValue(b0, lir.OpParam, f64T, 0, "dt")
+	local := fn.AddValue(b0, lir.OpStackAlloc, ptrT, int64(arrT), "local")
+	c0 := fn.AddValue(b0, lir.OpConstInt, i64T, 0, "")
+	c1 := fn.AddValue(b0, lir.OpConstInt, i64T, 1, "")
+	c5 := fn.AddValue(b0, lir.OpConstInt, i64T, 5, "")
+	fn.SetBlock(b0, lir.BlockPlain, nil, []ssa.BlockID{bOutHdr})
+
+	iv := fn.AddValue(bOutHdr, lir.OpPhi, i64T, 0, "i")
+	outPtr := fn.AddValue(bOutHdr, lir.OpPhi, ptrT, 0, "pout")
+	outCond := fn.AddValue(bOutHdr, lir.OpICmp, i1T, lir.ICmpSLT, "", iv, c5)
+	fn.SetBlock(bOutHdr, lir.BlockIf, []ssa.ValueID{outCond}, []ssa.BlockID{bInHdr, bExit})
+
+	jv := fn.AddValue(bInHdr, lir.OpPhi, i64T, 0, "j")
+	inPtr := fn.AddValue(bInHdr, lir.OpPhi, ptrT, 0, "pin")
+	inCond := fn.AddValue(bInHdr, lir.OpICmp, i1T, lir.ICmpSLT, "", jv, c5)
+	fn.SetBlock(bInHdr, lir.BlockIf, []ssa.ValueID{inCond}, []ssa.BlockID{bInBody, bOutLatch})
+
+	xi := fn.AddValue(bInBody, lir.OpLoad, f64T, 8, "", outPtr)
+	xj := fn.AddValue(bInBody, lir.OpLoad, f64T, 8, "", inPtr)
+	dx := fn.AddValue(bInBody, lir.OpFSub, f64T, 0, "", xi, xj)
+	d2 := fn.AddValue(bInBody, lir.OpFMul, f64T, 0, "", dx, dx)
+	s := fn.AddValue(bInBody, lir.OpFAdd, f64T, 0, "", d2, dt)
+	inv := fn.AddValue(bInBody, lir.OpFDiv, f64T, 0, "", dt, s)
+	u1 := fn.AddValue(bInBody, lir.OpFMul, f64T, 0, "", dx, inv)
+	u2 := fn.AddValue(bInBody, lir.OpFSub, f64T, 0, "", xi, u1)
+	_ = fn.AddValue(bInBody, lir.OpStore, voidT, 8, "", inPtr, u2)
+	jvNext := fn.AddValue(bInBody, lir.OpIAdd, i64T, 0, "", jv, c1)
+	inPtrNext := fn.AddValue(bInBody, lir.OpGEP, ptrT, 8, "", inPtr, c1)
+	fn.SetBlock(bInBody, lir.BlockPlain, nil, []ssa.BlockID{bInHdr})
+	fn.SetValueArgs(jv, c0, jvNext)
+	fn.SetValueArgs(inPtr, outPtr, inPtrNext)
+
+	ivNext := fn.AddValue(bOutLatch, lir.OpIAdd, i64T, 0, "", iv, c1)
+	outPtrNext := fn.AddValue(bOutLatch, lir.OpGEP, ptrT, 8, "", outPtr, c1)
+	fn.SetBlock(bOutLatch, lir.BlockPlain, nil, []ssa.BlockID{bOutHdr})
+	fn.SetValueArgs(iv, c0, ivNext)
+	fn.SetValueArgs(outPtr, local, outPtrNext)
+
+	res := fn.AddValue(bExit, lir.OpLoad, f64T, 8, "", local)
+	fn.SetBlock(bExit, lir.BlockRet, []ssa.ValueID{res}, nil)
+
+	cgu.Freeze()
+	return cgu
+}
+
+func TestLoopFPReductionFMADeterminism(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cgu := lir.NewCGU("fpopt.det", spec.PtrSize())
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	f64T := cgu.AddType(lir.PhysF64, 8, 8)
+
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym: "fpopt.SharedPhis",
+		Sig: lir.FuncSig{
+			CallConv: lir.CCGo,
+			Params:   []lir.ParamSpec{{TypeID: i64T}, {TypeID: f64T}, {TypeID: f64T}},
+			Results:  []lir.TypeID{f64T},
+		},
+		Linkage: lir.LinkExternal,
+	})
+	b0 := fn.AddBlock()
+	bHdr := fn.AddBlock()
+	bBody := fn.AddBlock()
+	bExit := fn.AddBlock()
+
+	n := fn.AddValue(b0, lir.OpParam, i64T, 0, "n")
+	a := fn.AddValue(b0, lir.OpParam, f64T, 1, "a")
+	bv := fn.AddValue(b0, lir.OpParam, f64T, 2, "b")
+	c0 := fn.AddValue(b0, lir.OpConstInt, i64T, 0, "")
+	c1 := fn.AddValue(b0, lir.OpConstInt, i64T, 1, "")
+	f0 := fn.AddValue(b0, lir.OpConstFloat, f64T, 0, "")
+	fn.SetBlock(b0, lir.BlockPlain, nil, []ssa.BlockID{bHdr})
+
+	iv := fn.AddValue(bHdr, lir.OpPhi, i64T, 0, "i")
+	acc1 := fn.AddValue(bHdr, lir.OpPhi, f64T, 0, "acc1")
+	acc2 := fn.AddValue(bHdr, lir.OpPhi, f64T, 0, "acc2")
+	cond := fn.AddValue(bHdr, lir.OpICmp, i1T, lir.ICmpSLT, "", iv, n)
+	fn.SetBlock(bHdr, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bBody, bExit})
+
+	// Shared update node feeding both acc1 and acc2 back-edges.
+	shared := fn.AddValue(bBody, lir.OpLLVMIntrinsic, f64T, 0, "llvm.fmuladd.f64", a, bv, acc1)
+	acc2Next := fn.AddValue(bBody, lir.OpLLVMIntrinsic, f64T, 0, "llvm.fmuladd.f64", a, bv, shared)
+	ivNext := fn.AddValue(bBody, lir.OpIAdd, i64T, 0, "", iv, c1)
+	fn.SetBlock(bBody, lir.BlockPlain, nil, []ssa.BlockID{bHdr})
+	fn.SetValueArgs(iv, c0, ivNext)
+	fn.SetValueArgs(acc1, f0, shared)
+	fn.SetValueArgs(acc2, f0, acc2Next)
+	retVal := fn.AddValue(bExit, lir.OpFAdd, f64T, 0, "", acc1, acc2)
+	fn.SetBlock(bExit, lir.BlockRet, []ssa.ValueID{retVal}, nil)
+	cgu.Freeze()
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+
+	rt, err := resolveTarget(spec, cgu.AddrSize)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantIR, err := emitModuleIR(cgu, rt, backend.Options{Target: spec, OptLevel: backend.OptO2}, irCompat{}, nil)
+	if err != nil {
+		t.Fatalf("emitModuleIR: %v", err)
+	}
+	for i := range 20 {
+		gotIR, err := emitModuleIR(cgu, rt, backend.Options{Target: spec, OptLevel: backend.OptO2}, irCompat{}, nil)
+		if err != nil {
+			t.Fatalf("emitModuleIR iter %d: %v", i, err)
+		}
+		if gotIR != wantIR {
+			t.Fatalf("non-deterministic IR emission on iter %d", i)
 		}
 	}
 }
@@ -411,6 +568,9 @@ func TestExpF32FoldAndUnnamedSSA(t *testing.T) {
 			}
 			if !strings.Contains(ir, `define private float @"__llgo.exp.f32"`) {
 				t.Errorf("missing private __llgo.exp.f32 helper definition")
+			}
+			if !strings.Contains(ir, `%qnan = fadd float %x, %x`) {
+				t.Errorf("__llgo.exp.f32 missing signaling-NaN quieting fadd")
 			}
 		})
 	}

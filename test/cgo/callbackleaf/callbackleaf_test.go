@@ -184,15 +184,26 @@ func TestExpF32ExactBitParity(t *testing.T) {
 	for _, x := range specials {
 		got := expF32Folded(x)
 		want := expF32Reference(x)
-		if math.IsNaN(float64(x)) {
-			if !math.IsNaN(float64(got)) {
-				t.Fatalf("expF32Folded(NaN) = %v, want NaN", got)
-			}
-			continue
-		}
 		if math.Float32bits(got) != math.Float32bits(want) {
-			t.Fatalf("expF32Folded(%g): got bits %#08x (%g), want %#08x (%g)",
-				x, math.Float32bits(got), got, math.Float32bits(want), want)
+			t.Fatalf("expF32Folded(%g / %#08x): got bits %#08x (%g), want %#08x (%g)",
+				x, math.Float32bits(x), math.Float32bits(got), got, math.Float32bits(want), want)
+		}
+	}
+	// Verify exact bit-level quieting parity for signaling NaNs and payload qNaNs.
+	nanBits := []uint32{
+		0x7f800001, // positive signaling NaN -> quiet 0x7fc00001
+		0xff800001, // negative signaling NaN -> quiet 0xffc00001
+		0x7fbfffff, // signaling NaN max payload -> quiet 0x7fffffff
+		0x7fc00001, // positive quiet NaN
+		0xffc00001, // negative quiet NaN
+		0x7fffffff, // max quiet NaN
+	}
+	for _, bits := range nanBits {
+		x := math.Float32frombits(bits)
+		got := math.Float32bits(expF32Folded(x))
+		want := math.Float32bits(expF32Reference(x))
+		if got != want {
+			t.Fatalf("expF32Folded(NaN %#08x): got bits %#08x, want %#08x", bits, got, want)
 		}
 	}
 	// Sweep dense grid across active range [-105, 90].
@@ -205,6 +216,19 @@ func TestExpF32ExactBitParity(t *testing.T) {
 				x, math.Float32bits(got), math.Float32bits(want))
 		}
 	}
+}
+
+//go:noinline
+func asciiUpperCountHeaderDiv(buf []byte) int {
+	changed := 0
+	for i := 0; 1/(i-1) != 999999999 && i < len(buf); i++ {
+		c := buf[i]
+		if c >= 'a' && c <= 'z' {
+			buf[i] = c - 32
+			changed++
+		}
+	}
+	return changed
 }
 
 //go:noinline
@@ -221,6 +245,17 @@ func asciiUpperCount(buf []byte) int {
 }
 
 func TestCountRedStripMineBoundaries(t *testing.T) {
+	// Verify trapping operations in a loop header still panic at the exact iteration.
+	var divRec any
+	func() {
+		defer func() { divRec = recover() }()
+		buf := []byte("abcd")
+		_ = asciiUpperCountHeaderDiv(buf)
+	}()
+	if divRec == nil {
+		t.Fatal("expected divide-by-zero panic in loop header at i == 1")
+	}
+
 	// Test lengths spanning 0, <224, ==224, 225, 448, 449, and >1000 to verify
 	// chunked uint8 accumulation never overflows or loses boundary elements.
 	for _, n := range []int{0, 1, 15, 16, 31, 32, 223, 224, 225, 255, 256, 447, 448, 449, 1025} {

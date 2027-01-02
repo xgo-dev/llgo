@@ -171,4 +171,132 @@ func TestCountRedStripMineAndDisqualification(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("header_trapping_div_preserved", func(t *testing.T) {
+		p := goir.NewPackage("example.com/cntdiv", 8, 8)
+		i64T := p.AddBasicType(goir.TypeInt64)
+		u8T := p.AddBasicType(goir.TypeUint8)
+		boolT := p.AddBasicType(goir.TypeBool)
+		ptrU8T := p.AddPointerType(u8T)
+		memT := p.MemType()
+		sig := p.AddFuncType([]goir.TypeID{ptrU8T, i64T}, []goir.TypeID{i64T}, 0, false)
+
+		fb := p.NewFuncBuilder("example.com/cntdiv.Scan", sig)
+		b0 := fb.AddBlock()
+		bHdr := fb.AddBlock()
+		bBody := fb.AddBlock()
+		bExit := fb.AddBlock()
+
+		initMem := fb.InitMem()
+		base := fb.Param(0)
+		n := fb.Param(1)
+		c0 := fb.AddConstInt(b0, i64T, 0)
+		c1 := fb.AddConstInt(b0, i64T, 1)
+		cA := fb.AddConstInt(b0, u8T, 'a')
+		fb.SetBlock(b0, goir.Plain(bHdr))
+
+		iv := fb.AddPhi(bHdr, i64T, c0)
+		cnt := fb.AddPhi(bHdr, i64T, c0)
+		memHdr := fb.AddPhi(bHdr, memT, initMem)
+		// Trapping `_ = 1 / (iv - 1)` executed in header before loop bound check.
+		denom := fb.Block(bHdr).AddOp(goir.OpSub, i64T, ssa.NoValue, 0, 0, 0, iv, c1)
+		_ = fb.Block(bHdr).AddOp(goir.OpDiv, i64T, ssa.NoValue, 0, 0, 0, c1, denom.ID())
+		hdrCond := fb.Block(bHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, iv, n)
+		fb.SetBlock(bHdr, goir.If(hdrCond.ID(), bBody, bExit))
+
+		ep := fb.Block(bBody).AddOp(goir.OpIndexAddr, ptrU8T, ssa.NoValue, 0, 0, 0, base, iv)
+		val := fb.Block(bBody).AddOp(goir.OpLoad, u8T, memHdr, 0, 0, 0, ep.ID())
+		isMatch := fb.Block(bBody).AddOp(goir.OpCmpGE, boolT, ssa.NoValue, 0, 0, 0, val.ID(), cA)
+		delta := fb.Block(bBody).AddOp(goir.OpConvert, i64T, ssa.NoValue, 0, 0, 0, isMatch.ID())
+		cntNext := fb.Block(bBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, cnt, delta.ID())
+		ivNext := fb.Block(bBody).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, iv, c1)
+		fb.SetBlock(bBody, goir.Plain(bHdr).WithEdgePhis(0,
+			goir.PhiIncoming{Phi: iv, Value: ivNext.ID()},
+			goir.PhiIncoming{Phi: cnt, Value: cntNext.ID()},
+			goir.PhiIncoming{Phi: memHdr, Value: memHdr},
+		))
+		fb.SetBlock(bExit, goir.Ret(cnt))
+		p.AddFunc(fb)
+
+		if err := p.Verify(); err != nil {
+			t.Fatalf("input Verify: %v", err)
+		}
+		if err := countred.Run(p, countred.Options{}); err != nil {
+			t.Fatalf("countred.Run: %v", err)
+		}
+		if err := p.Verify(); err != nil {
+			t.Fatalf("output Verify: %v", err)
+		}
+		fn := p.Func("example.com/cntdiv.Scan")
+		if got := countU8Phis(fn); got != 0 {
+			t.Fatalf("trapping header OpDiv must block strip-mining, got %d uint8 phis", got)
+		}
+	})
+
+	t.Run("body_irreducible_cycle_rejected", func(t *testing.T) {
+		p := goir.NewPackage("example.com/cntirred", 8, 8)
+		i64T := p.AddBasicType(goir.TypeInt64)
+		u8T := p.AddBasicType(goir.TypeUint8)
+		boolT := p.AddBasicType(goir.TypeBool)
+		ptrU8T := p.AddPointerType(u8T)
+		memT := p.MemType()
+		sig := p.AddFuncType([]goir.TypeID{ptrU8T, i64T}, []goir.TypeID{i64T}, 0, false)
+
+		fb := p.NewFuncBuilder("example.com/cntirred.Scan", sig)
+		b0 := fb.AddBlock()
+		bHdr := fb.AddBlock()
+		bBody := fb.AddBlock()
+		bC1 := fb.AddBlock()
+		bC2 := fb.AddBlock()
+		bLatch := fb.AddBlock()
+		bExit := fb.AddBlock()
+
+		initMem := fb.InitMem()
+		base := fb.Param(0)
+		n := fb.Param(1)
+		c0 := fb.AddConstInt(b0, i64T, 0)
+		c1 := fb.AddConstInt(b0, i64T, 1)
+		cA := fb.AddConstInt(b0, u8T, 'a')
+		cZ := fb.AddConstInt(b0, u8T, 'z')
+		fb.SetBlock(b0, goir.Plain(bHdr))
+
+		iv := fb.AddPhi(bHdr, i64T, c0)
+		cnt := fb.AddPhi(bHdr, i64T, c0)
+		memHdr := fb.AddPhi(bHdr, memT, initMem)
+		hdrCond := fb.Block(bHdr).AddOp(goir.OpCmpLT, boolT, ssa.NoValue, 0, 0, 0, iv, n)
+		fb.SetBlock(bHdr, goir.If(hdrCond.ID(), bBody, bExit))
+
+		ep := fb.Block(bBody).AddOp(goir.OpIndexAddr, ptrU8T, ssa.NoValue, 0, 0, 0, base, iv)
+		val := fb.Block(bBody).AddOp(goir.OpLoad, u8T, memHdr, 0, 0, 0, ep.ID())
+		condA := fb.Block(bBody).AddOp(goir.OpCmpGE, boolT, ssa.NoValue, 0, 0, 0, val.ID(), cA)
+		condZ := fb.Block(bBody).AddOp(goir.OpCmpLE, boolT, ssa.NoValue, 0, 0, 0, val.ID(), cZ)
+		// Dual entry into irreducible cycle bC1 <-> bC2 inside the counted loop.
+		fb.SetBlock(bBody, goir.If(condA.ID(), bC1, bC2))
+		fb.SetBlock(bC1, goir.If(condZ.ID(), bC2, bLatch))
+		fb.SetBlock(bC2, goir.If(condA.ID(), bC1, bLatch))
+
+		delta := fb.Block(bLatch).AddOp(goir.OpConvert, i64T, ssa.NoValue, 0, 0, 0, condA.ID())
+		cntNext := fb.Block(bLatch).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, cnt, delta.ID())
+		ivNext := fb.Block(bLatch).AddOp(goir.OpAdd, i64T, ssa.NoValue, 0, 0, 0, iv, c1)
+		fb.SetBlock(bLatch, goir.Plain(bHdr).WithEdgePhis(0,
+			goir.PhiIncoming{Phi: iv, Value: ivNext.ID()},
+			goir.PhiIncoming{Phi: cnt, Value: cntNext.ID()},
+			goir.PhiIncoming{Phi: memHdr, Value: memHdr},
+		))
+		fb.SetBlock(bExit, goir.Ret(cnt))
+		p.AddFunc(fb)
+
+		if err := p.Verify(); err != nil {
+			t.Fatalf("input Verify: %v", err)
+		}
+		if err := countred.Run(p, countred.Options{}); err != nil {
+			t.Fatalf("countred.Run: %v", err)
+		}
+		if err := p.Verify(); err != nil {
+			t.Fatalf("output Verify: %v", err)
+		}
+		if got := countU8Phis(p.Func("example.com/cntirred.Scan")); got != 0 {
+			t.Fatalf("irreducible body cycle must block strip-mining, got %d uint8 phis", got)
+		}
+	})
 }

@@ -70,33 +70,43 @@ func isHeavyFPArithOp(fn *lir.Func, vid lir.ValueID) (isArith bool, isExpensive 
 }
 
 func ptrDerivesFromStackAlloc(fn *lir.Func, root lir.ValueID) bool {
-	var stack [16]lir.ValueID
-	sp := 0
-	stack[sp] = root
-	sp++
-	steps := 0
-	for sp > 0 && steps < 24 {
-		sp--
-		cur := stack[sp]
-		steps++
+	var queue [32]lir.ValueID
+	var visited [32]lir.ValueID
+	qHead, qTail := 0, 0
+	nVis := 0
+	enqueue := func(id lir.ValueID) {
+		for i := range nVis {
+			if visited[i] == id {
+				return
+			}
+		}
+		if nVis < len(visited) {
+			visited[nVis] = id
+			nVis++
+		}
+		if qTail < len(queue) {
+			queue[qTail] = id
+			qTail++
+		}
+	}
+	enqueue(root)
+	for qHead < qTail {
+		cur := queue[qHead]
+		qHead++
 		op := fn.ValOp(cur)
 		switch op {
 		case lir.OpStackAlloc:
 			return true
 		case lir.OpFieldPtr, lir.OpGEP, lir.OpBitCast, lir.OpIntToPtr:
-			if fn.NumValueArgs(cur) > 0 && sp < len(stack) {
-				stack[sp] = fn.ValueArg(cur, 0)
-				sp++
+			if fn.NumValueArgs(cur) > 0 {
+				enqueue(fn.ValueArg(cur, 0))
 			}
 		case lir.OpPhi, lir.OpSelect:
 			for ai := range fn.NumValueArgs(cur) {
 				if op == lir.OpSelect && ai == 0 {
 					continue
 				}
-				if sp < len(stack) {
-					stack[sp] = fn.ValueArg(cur, ai)
-					sp++
-				}
+				enqueue(fn.ValueArg(cur, ai))
 			}
 		}
 	}
@@ -316,12 +326,13 @@ func (e *emitter) prepareLoopFPReductionFMA(fs *funcState) {
 		}
 	}
 
-	// Record all loop-header scalar FP phis and their back-edge incoming values.
+	// Record all loop-header scalar FP phis in deterministic block/value order.
 	type loopPhiInfo struct {
+		phiID  lir.ValueID
 		hdrBlk lir.BlockID
 		backs  []lir.ValueID
 	}
-	var loopPhis map[lir.ValueID]loopPhiInfo
+	var loopPhis []loopPhiInfo
 	for bi := range fn.NumBlocks() {
 		bid := lir.BlockID(bi)
 		nPreds := fn.BlockNumPreds(bid)
@@ -354,10 +365,7 @@ func (e *emitter) prepareLoopFPReductionFMA(fs *funcState) {
 				}
 			}
 			if len(backs) > 0 {
-				if loopPhis == nil {
-					loopPhis = make(map[lir.ValueID]loopPhiInfo, 4)
-				}
-				loopPhis[vid] = loopPhiInfo{hdrBlk: bid, backs: backs}
+				loopPhis = append(loopPhis, loopPhiInfo{phiID: vid, hdrBlk: bid, backs: backs})
 			}
 		}
 	}
@@ -365,19 +373,27 @@ func (e *emitter) prepareLoopFPReductionFMA(fs *funcState) {
 		return
 	}
 
-	// Map every value along a short FP accumulation chain back to its loop phi.
-	// Only match values in blocks dominated by hdrBlk whose update reaches a
-	// back-edge input of the same phi without traversing non-additive ops.
-	valToPhi := make(map[lir.ValueID]lir.ValueID, len(loopPhis)*2)
-	for phiID, info := range loopPhis {
-		valToPhi[phiID] = phiID
+	// Map every value along a short FP accumulation chain back to its unique
+	// owning loop phi using flat slice indexing (0 = unassigned, idx+1 = owned
+	// by loopPhis[idx], -1 = shared across distinct phis).
+	valOwner := make([]int32, nVals)
+	for idx, info := range loopPhis {
+		valOwner[int(info.phiID)] = int32(idx + 1)
+	}
+	for idx, info := range loopPhis {
+		owner := int32(idx + 1)
 		for _, backID := range info.backs {
 			cur := backID
-			for depth := 0; depth < 8 && cur != phiID; depth++ {
+			for depth := 0; depth < 8 && cur != info.phiID; depth++ {
 				if !dt.Dominates(info.hdrBlk, valBlock[int(cur)]) {
 					break
 				}
-				valToPhi[cur] = phiID
+				prev := valOwner[int(cur)]
+				if prev != 0 && prev != owner {
+					valOwner[int(cur)] = -1
+					break
+				}
+				valOwner[int(cur)] = owner
 				op := fn.ValOp(cur)
 				if op == lir.OpLLVMIntrinsic && isFMulAddIntrinsic(fn.ValAuxSym(cur)) && fn.NumValueArgs(cur) == 3 {
 					cur = fn.ValueArg(cur, 2)
@@ -385,11 +401,11 @@ func (e *emitter) prepareLoopFPReductionFMA(fs *funcState) {
 				}
 				if (op == lir.OpFAdd || op == lir.OpFSub) && fn.NumValueArgs(cur) == 2 {
 					a0, a1 := fn.ValueArg(cur, 0), fn.ValueArg(cur, 1)
-					if a0 == phiID || valToPhi[a0] == phiID {
+					if a0 == info.phiID || valOwner[int(a0)] == owner {
 						cur = a0
 						continue
 					}
-					if op == lir.OpFAdd && (a1 == phiID || valToPhi[a1] == phiID) {
+					if op == lir.OpFAdd && (a1 == info.phiID || valOwner[int(a1)] == owner) {
 						cur = a1
 						continue
 					}
@@ -404,51 +420,62 @@ func (e *emitter) prepareLoopFPReductionFMA(fs *funcState) {
 			return true
 		}
 		var stack [16]lir.ValueID
-		sp := 0
-		stack[sp] = root
-		sp++
-		steps := 0
-		for sp > 0 && steps < 24 {
+		var seen [24]lir.ValueID
+		sp, nSeen := 0, 0
+		push := func(id lir.ValueID) {
+			for i := range nSeen {
+				if seen[i] == id {
+					return
+				}
+			}
+			if nSeen < len(seen) {
+				seen[nSeen] = id
+				nSeen++
+			}
+			if sp < len(stack) {
+				stack[sp] = id
+				sp++
+			}
+		}
+		push(root)
+		for sp > 0 {
 			sp--
 			cur := stack[sp]
-			steps++
 			if cur == targetPhi {
 				return true
 			}
-			if !dt.Dominates(hdrBlk, valBlock[int(cur)]) {
+			if !dt.Dominates(hdrBlk, valBlock[int(cur)]) || fn.ValOp(cur) == lir.OpPhi {
 				continue
 			}
-			if fn.ValOp(cur) == lir.OpPhi {
-				continue
-			}
-			nA := fn.NumValueArgs(cur)
-			for ai := range nA {
+			for ai := range fn.NumValueArgs(cur) {
 				arg := fn.ValueArg(cur, ai)
 				if arg == targetPhi {
 					return true
 				}
-				if sp < len(stack) {
-					stack[sp] = arg
-					sp++
-				}
+				push(arg)
 			}
 		}
 		return false
 	}
 
-	for vid, phiID := range valToPhi {
-		if vid == phiID {
+	for vi := range nVals {
+		owner := valOwner[vi]
+		if owner <= 0 {
 			continue
 		}
-		info := loopPhis[phiID]
+		vid := lir.ValueID(vi)
+		info := loopPhis[int(owner-1)]
+		if vid == info.phiID {
+			continue
+		}
 		op := fn.ValOp(vid)
 		switch {
 		case op == lir.OpLLVMIntrinsic && isFMulAddIntrinsic(fn.ValAuxSym(vid)) && fn.NumValueArgs(vid) == 3:
 			a, b, acc := fn.ValueArg(vid, 0), fn.ValueArg(vid, 1), fn.ValueArg(vid, 2)
-			if valToPhi[acc] != phiID {
+			if valOwner[int(acc)] != owner {
 				continue
 			}
-			if dependsOnPhi(a, phiID, info.hdrBlk) || dependsOnPhi(b, phiID, info.hdrBlk) {
+			if dependsOnPhi(a, info.phiID, info.hdrBlk) || dependsOnPhi(b, info.phiID, info.hdrBlk) {
 				continue
 			}
 			if fs.splitFMulAdd == nil {
@@ -458,14 +485,14 @@ func (e *emitter) prepareLoopFPReductionFMA(fs *funcState) {
 		case (op == lir.OpFAdd || op == lir.OpFSub) && fn.ValFlags(vid)&FlagContract != 0 && fn.NumValueArgs(vid) == 2:
 			a0, a1 := fn.ValueArg(vid, 0), fn.ValueArg(vid, 1)
 			var other lir.ValueID
-			if valToPhi[a0] == phiID {
+			if valOwner[int(a0)] == owner {
 				other = a1
-			} else if op == lir.OpFAdd && valToPhi[a1] == phiID {
+			} else if op == lir.OpFAdd && valOwner[int(a1)] == owner {
 				other = a0
 			} else {
 				continue
 			}
-			if dependsOnPhi(other, phiID, info.hdrBlk) {
+			if dependsOnPhi(other, info.phiID, info.hdrBlk) {
 				continue
 			}
 			if fs.noContractVals == nil {
@@ -665,8 +692,9 @@ entry:
   %su = add i64 %pu, %kshift
   %sd = bitcast i64 %su to double
   %rf = fptrunc double %sd to float
+  %qnan = fadd float %x, %x
   %isnan = fcmp uno float %x, %x
-  %out = select i1 %isnan, float %x, float %rf
+  %out = select i1 %isnan, float %qnan, float %rf
   ret float %out
 }
 `)

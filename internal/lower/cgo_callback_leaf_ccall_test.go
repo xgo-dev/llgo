@@ -255,4 +255,57 @@ func main() {
 	if arg, ok := firstCGOCallbackEnterArg(t, openCGU.Func("main.leafTailCCallCb$ctram.cdecl")); !ok || arg != 1 {
 		t.Errorf("open-world host must retain cgocallbackEnter(1), got (%d, %v)", arg, ok)
 	}
+
+	// 6. DebugInfo builds preserve source locations on cloned instructions and terminators.
+	dbgCGU, err := lower.Run(pkg, facts, lower.Options{
+		Target:             spec,
+		GCCaps:             gc.ProfilePrecise.Caps(),
+		InlineRuntimeHooks: true,
+		DebugInfo:          true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run(DebugInfo): %v", err)
+	}
+	if err := dbgCGU.Verify(); err != nil {
+		t.Fatalf("dbgCGU.Verify: %v", err)
+	}
+	dbgTramp := dbgCGU.Func("main.leafTailCCallCb$ctram.cdecl")
+	if dbgTramp == nil {
+		t.Fatal("missing main.leafTailCCallCb$ctram.cdecl with DebugInfo")
+	}
+	foundCallLoc := false
+	foundTermLoc := false
+	for bi := range dbgTramp.NumBlocks() {
+		b := dbgTramp.BlockAt(bi)
+		if b.TermLoc().IsValid() {
+			foundTermLoc = true
+		}
+		for vi := range b.NumValues() {
+			v := b.Value(vi)
+			if v.Op == lir.OpCall && v.AuxSym == "bench_cffi_leaf_step" && v.Loc.IsValid() {
+				foundCallLoc = true
+			}
+		}
+	}
+	if !foundCallLoc {
+		t.Errorf("cloned direct C call in %s lost source location under DebugInfo", dbgTramp.Spec.Sym)
+	}
+	if !foundTermLoc {
+		t.Errorf("cloned block terminator in %s lost source location under DebugInfo", dbgTramp.Spec.Sym)
+	}
+	foundSubprog := false
+	if dbgCGU.Debug != nil {
+		for _, sp := range dbgCGU.Debug.Subprograms {
+			if sp.Sym == dbgTramp.Spec.Sym {
+				foundSubprog = true
+				if !sp.IsArtificial || !sp.Loc.IsValid() {
+					t.Errorf("%s DWARF subprogram = %+v, want IsArtificial=true and valid Loc", dbgTramp.Spec.Sym, sp)
+				}
+				break
+			}
+		}
+	}
+	if !foundSubprog {
+		t.Errorf("missing DWARF subprogram entry for %s", dbgTramp.Spec.Sym)
+	}
 }

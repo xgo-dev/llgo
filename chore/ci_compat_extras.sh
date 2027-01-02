@@ -126,13 +126,14 @@ SEC=$(( $(date +%s) - T0 ))
 SUMMARY_ROWS+=("| test/cmd/llgo (-tags llgo) | full suite | ${SEC}s |")
 echo "==> [compat-extras] test/cmd/llgo passed (${SEC}s)"
 
-# 2. test/cgo/c11 + non-lib/c root test/cgo suites (Unix only)
+# 2. test/cgo/c11 + test/cgo/callbackleaf + non-lib/c root test/cgo suites (Unix only)
 if [[ "$MODE" == "unix" ]]; then
   T0="$(date +%s)"
-  echo "==> [compat-extras] 2. test/cgo/c11 + test/cgo root (narrow, allocation, variadic, cgo core)"
+  echo "==> [compat-extras] 2. test/cgo/c11 + test/cgo/callbackleaf + test/cgo root (narrow, allocation, variadic, cgo core)"
   (
     cd "$REPO_ROOT/test"
     "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" ./cgo/c11
+    "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" ./cgo/callbackleaf
     cd "$REPO_ROOT/test/cgo"
     "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" narrow.go narrow_test.go
     "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" allocation.go allocation_test.go
@@ -140,7 +141,7 @@ if [[ "$MODE" == "unix" ]]; then
     "$LLGO_ABS" test -count=1 -cache-dir="$CACHE_NATIVE" -run '^(TestCgoBasicCall|TestC2funcStructs|TestC2funcErrno|TestCgoMallocWrapperSymbols)$' cgo.go cgo_test.go
   )
   SEC=$(( $(date +%s) - T0 ))
-  SUMMARY_ROWS+=("| test/cgo (c11 + narrow/alloc/variadic/core) | 5 suites | ${SEC}s |")
+  SUMMARY_ROWS+=("| test/cgo (c11 + callbackleaf + narrow/alloc/variadic/core) | 6 suites | ${SEC}s |")
   echo "==> [compat-extras] test/cgo passed (${SEC}s)"
 fi
 
