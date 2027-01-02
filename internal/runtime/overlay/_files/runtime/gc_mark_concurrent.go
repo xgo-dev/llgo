@@ -638,12 +638,7 @@ func gcFinishConcurrentMarkSTW(self *mState) {
 	if rtAtomicXchg32(&gcMarkOverflowFlag, 0) != 0 {
 		gcMarkOverflow = true
 	}
-	gcDrainMarkStack()
-	weakSweepClear()
-	gcProcessFinalizers()
-	gcSynctestSweep()
-	gcStackObjReset()
-	gcMProfSweep()
+	gcFinishMarkAndSweepHooks()
 	sweepStart := osNanotime()
 	rtAtomicStoreSeq32(&gcPhase, gcPhaseSweep)
 	gcStartSweepSTW()
