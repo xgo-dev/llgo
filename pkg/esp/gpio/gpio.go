@@ -112,12 +112,19 @@ func (p Pin) Toggle() error {
 }
 
 // Hold latches the pad's current configuration - output level, direction,
-// pull resistors and function - so it survives a deep sleep, matching
-// gpio_hold_en. While the pad is held, SetLevel has no effect until Unhold is
-// called (IDF's documented behavior). The chip's hold registers are the ones
-// gpio_hold_en drives: RTC_CNTL_PAD_HOLD_REG for the RTC pads and
-// RTC_CNTL_DIG_PAD_HOLD_REG for the digital pads on the C3/S3, and the
-// LP_SYS pad-hold / HP GPIO hold-control registers on the S31.
+// pull resistors and function - matching gpio_hold_en. While the pad is held,
+// SetLevel has no effect until Unhold is called (IDF's documented behavior).
+// The chip's hold registers are the ones gpio_hold_en drives:
+// RTC_CNTL_PAD_HOLD_REG for the RTC pads and RTC_CNTL_DIG_PAD_HOLD_REG for the
+// digital pads on the C3/S3, and the LP_SYS pad-hold / HP GPIO hold-control
+// registers on the S31.
+//
+// Deep-sleep caveat (matching IDF): on the C3 and S3 a per-pad hold keeps the
+// pad through light sleep and power-down sleep, but digital pads are not held
+// through deep sleep unless the global RTC_CNTL_DIG_ISO.DG_PAD_AUTOHOLD_EN is
+// also enabled (gpio_deep_sleep_hold_en, which this package does not expose).
+// RTC pads on those chips and every valid pad on the S31 support per-pad
+// deep-sleep hold.
 //
 // Errors: ESP_ERR_INVALID_ARG (0x102) for a pin this chip does not have
 // (including the S3's 22..25 and the S31's 29 and 41 holes).
