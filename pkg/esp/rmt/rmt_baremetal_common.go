@@ -127,7 +127,7 @@ func send_(ch int32, words []uint32) int32 {
 		return errTooManySymbols
 	}
 	bmInitGroup()
-	mem := rmtMemBase + uintptr(hwCh)*MaxSymbols*4
+	mem := rmtMemBase + uintptr(ch)*MaxSymbols*4
 	for i, w := range words {
 		mmio.Write32(mem+uintptr(i)*4, w)
 	}

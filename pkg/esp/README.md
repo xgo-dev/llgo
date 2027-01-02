@@ -21,6 +21,11 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `es8311` | C3, S3, S31 | ES8311 I2C audio codec: init, sample-rate/MCLK dividers, DAC volume, mic gain and mute; transport interface for host tests (board demo: `_demo/esp-audio-s31`) |
 | `adc` | C3, S3, S31 | ADC oneshot/read support |
 | `temp` | C3, S3, S31 | Internal temperature sensor |
+| `axp2101` | all (transport; host tests) | AXP2101 PMIC (I2C 0x35) read-only status, battery voltage/percent and charging state; xatom board support |
+| `qmi8658` | all (transport; host tests) | QMI8658 6-axis IMU (I2C 0x6B) init and raw accel/gyro sample reads; xatom board support |
+| `ml307` | all (transport; host tests) | ML307Y 4G AT transport with DTR/power control, AT/ATI/GMR/CEREG queries and OneMO MIPOPEN/MIPSEND/MIPCLOSE TCP URC parsing; xatom board support |
+| `radar` | all (parser; host tests) | CEM5861G-M11 24 GHz radar frame parser (checksum, 0x8100 target fields) and UART2 stream reader; xatom board support |
+| `xatom` | all (pin map; host tests) | xatom ESP32-S3 board pin constants and GPIO/I2C bring-up helpers (power hold GPIO39, PA GPIO41, key GPIO5, I2C3/2, audio/4G/radar pins) |
 | `touch` | S3, S31 | Capacitive touch sensor; C3 returns `ErrUnsupported` |
 | `ledc` | C3, S3, S31 | LEDC PWM driver |
 | `rmt` | C3, S3, S31 | RMT transmit/receive driver |
