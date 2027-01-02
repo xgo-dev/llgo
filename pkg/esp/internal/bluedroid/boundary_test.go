@@ -45,28 +45,28 @@ var bluedroidBlobArchives = []string{
 // commonExternalSymbols are the newlib, ROM, IDF and linker symbols both the BT
 // and WiFi links consume without defining them.
 var commonExternalSymbols = map[string]bool{
-	"__getreent":                true,
-	"__osal_arena_end":          true, // linker-defined SRAM arena window
-	"__osal_arena_start":        true, // linker-defined SRAM arena window
+	"__getreent":                             true,
+	"__osal_arena_end":                       true, // linker-defined SRAM arena window
+	"__osal_arena_start":                     true, // linker-defined SRAM arena window
 	"__real_esp_vhci_host_register_callback": true,
 	"__real_esp_vhci_host_send_packet":       true,
 	"__real_phy_change_channel":              true,
-	"__sinit":                   true,
-	"_fstat_r":                  true,
-	"_impure_ptr":               true,
-	"_sbrk_r":                   true,
-	"calloc":                    true,
-	"esp_log_set_default_level": true,
-	"llgo_early_write":          true, // runtime early console writer
-	"esp_log_set_vprintf":       true,
-	"free":                      true,
-	"malloc":                    true,
-	"memcpy":                    true,
-	"memmove":                   true,
-	"memset":                    true,
-	"printf":                    true,
-	"realloc":                   true,
-	"strlen":                    true,
+	"__sinit":                                true,
+	"_fstat_r":                               true,
+	"_impure_ptr":                            true,
+	"_sbrk_r":                                true,
+	"calloc":                                 true,
+	"esp_log_set_default_level":              true,
+	"llgo_early_write":                       true, // runtime early console writer
+	"esp_log_set_vprintf":                    true,
+	"free":                                   true,
+	"malloc":                                 true,
+	"memcpy":                                 true,
+	"memmove":                                true,
+	"memset":                                 true,
+	"printf":                                 true,
+	"realloc":                                true,
+	"strlen":                                 true,
 }
 
 // deadBTOnlyDebugRefs are WiFi-side symbols that bluedroid's diagnostic paths

@@ -347,12 +347,12 @@ BaseType_t xQueueGenericSendFromISR(QueueHandle_t q, const void *item,
 
 BaseType_t xQueueSendToBackFromISR(QueueHandle_t q, const void *item,
                                    BaseType_t *woken) {
-    return xQueueGenericSendFromISR(q, item, woken, 0);
+    return xQueueGenericSendFromISR(q, item, woken, queueSEND_TO_BACK);
 }
 
 BaseType_t xQueueSendToFrontFromISR(QueueHandle_t q, const void *item,
                                     BaseType_t *woken) {
-    return xQueueGenericSendFromISR(q, item, woken, 1);
+    return xQueueGenericSendFromISR(q, item, woken, queueSEND_TO_FRONT);
 }
 
 /* Semaphore ISR forms: the v611 btdm_osal_freertos.o releases and takes
