@@ -17,6 +17,7 @@ const darwinNonGlobalStripList = "" +
 	"_$ls$*\n" +
 	"_$lp$*\n" +
 	"_$le$*\n" +
+	"_$lc$*\n" +
 	"_rtti.type.*\n" +
 	"_rtti.name.*\n" +
 	"_rtti.mname.*\n" +

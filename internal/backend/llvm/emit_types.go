@@ -256,15 +256,155 @@ func isDarwinArm64Target(spec *target.Spec, rt resolvedTarget) bool {
 		strings.HasPrefix(strings.ToLower(rt.triple), "aarch64")
 }
 
+func supportsMachineOutlinerTarget(rt resolvedTarget) bool {
+	if rt.isWasm || rt.isEmbedded || (!rt.isMachO && !rt.isELF) {
+		return false
+	}
+	t := strings.ToLower(rt.triple)
+	return strings.HasPrefix(t, "aarch64") || strings.HasPrefix(t, "arm64") ||
+		strings.HasPrefix(t, "x86_64") || strings.HasPrefix(t, "amd64")
+}
+
+func isWrapperSkipSymForOutline(sym string) bool {
+	return strings.HasSuffix(sym, "$sb$resume") ||
+		strings.HasSuffix(sym, "$deferUnwind") ||
+		strings.HasSuffix(sym, "$resumeUnwind") ||
+		strings.HasSuffix(sym, "$deferUnwind$resume") ||
+		strings.HasSuffix(sym, ".$deferChain") ||
+		strings.HasSuffix(sym, ".$deferChain$resume")
+}
+
+// funcHasPotentiallyFaultingMemOp reports whether fn contains a memory,
+// inline-asm, or integer division operation that can fault at an arbitrary PC
+// under runtime/debug.SetPanicOnFault. Memory accesses proven to target only
+// stack allocas, static globals, or the goroutine TLS swiftself pointer at
+// constant offsets never fault on user pointers.
+func funcHasPotentiallyFaultingMemOp(fn *lir.Func) bool {
+	nVals := fn.NumValues()
+	safePtr := make([]bool, nVals)
+	for bi := range fn.NumBlocks() {
+		bid := lir.BlockID(bi)
+		for vi := range fn.BlockNumValues(bid) {
+			vid := fn.BlockValueID(bid, vi)
+			idx := int(vid)
+			switch fn.ValOp(vid) {
+			case lir.OpStackAlloc:
+				safePtr[idx] = true
+			case lir.OpSymAddr:
+				if fn.ValAuxSym(vid) != "" {
+					safePtr[idx] = true
+				}
+			case lir.OpParam:
+				pIdx := int(fn.ValAuxInt(vid))
+				if pIdx >= 0 && pIdx < len(fn.Spec.Sig.Params) && fn.Spec.Sig.Params[pIdx].IsSwiftSelf() {
+					safePtr[idx] = true
+				}
+			case lir.OpBitCast:
+				if fn.NumValueArgs(vid) == 1 && safePtr[int(fn.ValueArg(vid, 0))] {
+					safePtr[idx] = true
+				}
+			case lir.OpFieldPtr:
+				if fn.NumValueArgs(vid) == 1 && safePtr[int(fn.ValueArg(vid, 0))] && fn.ValAuxInt(vid) >= 0 {
+					safePtr[idx] = true
+				}
+			case lir.OpGEP:
+				nArgs := fn.NumValueArgs(vid)
+				if nArgs >= 1 && safePtr[int(fn.ValueArg(vid, 0))] {
+					allConst := true
+					for ai := 1; ai < nArgs; ai++ {
+						arg := fn.ValueArg(vid, ai)
+						if fn.ValOp(arg) != lir.OpConstInt || fn.ValAuxInt(arg) < 0 {
+							allConst = false
+							break
+						}
+					}
+					if allConst {
+						safePtr[idx] = true
+					}
+				}
+			}
+		}
+	}
+	isSafeArg := func(vid lir.ValueID, argIdx int) bool {
+		return argIdx < fn.NumValueArgs(vid) && safePtr[int(fn.ValueArg(vid, argIdx))]
+	}
+	for bi := range fn.NumBlocks() {
+		bid := lir.BlockID(bi)
+		for vi := range fn.BlockNumValues(bid) {
+			vid := fn.BlockValueID(bid, vi)
+			switch fn.ValOp(vid) {
+			case lir.OpLoad, lir.OpAtomicLoad, lir.OpStore, lir.OpAtomicStore,
+				lir.OpAtomicRMW, lir.OpAtomicCmpXchg, lir.OpMemset:
+				if !isSafeArg(vid, 0) {
+					return true
+				}
+			case lir.OpMemcpy, lir.OpMemmove:
+				if !isSafeArg(vid, 0) || !isSafeArg(vid, 1) {
+					return true
+				}
+			case lir.OpInlineAsm, lir.OpSDiv, lir.OpUDiv, lir.OpSRem, lir.OpURem:
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// funcNeedsHardNoOutline reports whether fn must retain function-level
+// nooutline even when zero-byte .loc anchors are active under -Os/-Oz
+// lineTableOnly mode (implicit-nil-check or SetPanicOnFault frames with
+// potentially-faulting ops, explicit trap intrinsics, or inlined invokes).
+func funcNeedsHardNoOutline(fn *lir.Func, asyncUnwind, disableShrinkWrap bool) bool {
+	if fn == nil {
+		return false
+	}
+	if fn.Spec.HasAttr(lir.AttrUWTableAsync) {
+		return true
+	}
+	checkFaultMem := asyncUnwind || (disableShrinkWrap && fn.Spec.HasAttr(lir.AttrUWTableSync))
+	if checkFaultMem && funcHasPotentiallyFaultingMemOp(fn) {
+		return true
+	}
+	var valBuf lir.Value
+	for bi := range fn.NumBlocks() {
+		bid := lir.BlockID(bi)
+		if fn.BlockKind(bid) == lir.BlockInvoke && fn.BlockNumControls(bid) > 0 {
+			fn.FillValue(fn.BlockControl(bid, 0), &valBuf)
+			if valBuf.InlSite > 0 {
+				return true
+			}
+		}
+		for vi := range fn.BlockNumValues(bid) {
+			vid := fn.BlockValueID(bid, vi)
+			if fn.ValOp(vid) == lir.OpLLVMIntrinsic {
+				switch fn.ValAuxSym(vid) {
+				case "llvm.trap", "llvm.ubsantrap", "llvm.debugtrap":
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (e *emitter) funcUsesOutlineLocAnchors(fn *lir.Func, hasFuncDbg bool) bool {
+	if !hasFuncDbg || !e.lineTableOnly || fn == nil {
+		return false
+	}
+	if e.opts.OptLevel != backend.OptOs && e.opts.OptLevel != backend.OptOz {
+		return false
+	}
+	if !supportsMachineOutlinerTarget(e.rt) || isWrapperSkipSymForOutline(fn.Spec.Sym) {
+		return false
+	}
+	return !funcNeedsHardNoOutline(fn, e.opts.AsyncUnwind, e.opts.DisableShrinkWrap)
+}
+
 func funcNeedsLineTableNoOutline(fn *lir.Func, asyncUnwind, disableShrinkWrap bool) bool {
 	if fn == nil {
 		return false
 	}
-	// Single-body $sb$resume trampolines carry FlagSkip in __llgo_pcln (never
-	// surfaced in runtime.Caller/Callers, pprof, MemProfile, or panic traces)
-	// and each calls a unique owner symbol, so MachineOutliner safely outlines
-	// their repeated prologues, epilogues, and ehPending checks.
-	if strings.HasSuffix(fn.Spec.Sym, "$sb$resume") {
+	if isWrapperSkipSymForOutline(fn.Spec.Sym) {
 		return false
 	}
 	async := asyncUnwind || fn.Spec.HasAttr(lir.AttrUWTableAsync) || (disableShrinkWrap && fn.Spec.HasAttr(lir.AttrUWTableSync))
@@ -361,7 +501,10 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 	}
 	if spec.HasAttr(lir.AttrPreserveFP) {
 		attrs = append(attrs, `"frame-pointer"="all"`)
-	} else if spec.HasAttr(lir.AttrPreserveFPNonLeaf) {
+	} else if spec.HasAttr(lir.AttrPreserveFPNonLeaf) || (isDef && isDarwinArm64Target(e.opts.Target, e.rt)) {
+		// Darwin ARM64 compact unwind requires x29 frame setup on every
+		// non-leaf function that saves x29/x30; omitting it forces a 60-byte
+		// DWARF __eh_frame FDE fallback while saving 0 instructions on leaves.
 		attrs = append(attrs, `"frame-pointer"="non-leaf"`)
 	}
 	if spec.HasAttr(lir.AttrStackRealign) {
@@ -371,14 +514,21 @@ func (e *emitter) internFuncAttrGroup(spec *lir.FuncSpec, isDef bool, fn *lir.Fu
 		attrs = append(attrs, `"disable-tail-calls"="true"`)
 	}
 	if isDef && hasFuncDbg {
-		// Prevent LLVM's MachineOutliner from breaking -O0/-O1/-O2/-O3 debug or
-		// inlined frames; under -Os/-Oz allow MachineOutliner on functions
-		// without a DWARF subprogram (e.g. synthesized RTTI eq/hash/thunk glue)
-		// and on pure leaf functions without stack-visible calls or traps.
+		// Prevent LLVM's MachineOutliner from breaking -O0/-O1/-O2/-O3 or full
+		// -g debug frames; under -Os/-Oz lineTableOnly on outliner targets,
+		// zero-byte .loc anchors protect stack-visible calls and inlined ranges
+		// so only async-faulting frames and inlined invokes require nooutline.
 		// Upstream LLVM 23 promoted nooutline to an unquoted enum attribute;
 		// LLVM <= 22 and Apple Clang require the quoted string attribute.
-		needNoOutline := (e.opts.OptLevel != backend.OptOs && e.opts.OptLevel != backend.OptOz) ||
-			funcNeedsLineTableNoOutline(fn, e.opts.AsyncUnwind, e.opts.DisableShrinkWrap)
+		var needNoOutline bool
+		if e.opts.OptLevel != backend.OptOs && e.opts.OptLevel != backend.OptOz {
+			needNoOutline = true
+		} else if e.lineTableOnly && supportsMachineOutlinerTarget(e.rt) {
+			needNoOutline = !isWrapperSkipSymForOutline(fn.Spec.Sym) &&
+				funcNeedsHardNoOutline(fn, e.opts.AsyncUnwind, e.opts.DisableShrinkWrap)
+		} else {
+			needNoOutline = funcNeedsLineTableNoOutline(fn, e.opts.AsyncUnwind, e.opts.DisableShrinkWrap)
+		}
 		if needNoOutline {
 			if e.compat.enumNoOutline {
 				attrs = append(attrs, "nooutline")

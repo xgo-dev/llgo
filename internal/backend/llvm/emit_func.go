@@ -79,6 +79,7 @@ func (e *emitter) emitFunc(fn *lir.Func) error {
 	if err != nil {
 		return err
 	}
+	fs.outlineLocAnchors = e.funcUsesOutlineLocAnchors(fn, fs.dbg != nil)
 	defSpec := fn.Spec
 	if fs.hasEH {
 		// Functions using invoke/landingpad must not simultaneously carry nounwind.
@@ -385,6 +386,7 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 
 	// 3. Emit remaining instructions in block order.
 	terminated := false
+	lastAnchorLoc := -1
 	for vi := 0; vi < nBVals; vi++ {
 		vid := fn.BlockValueID(bid, vi)
 		op := fn.ValOp(vid)
@@ -406,6 +408,12 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 				restore = e.reloadHomedParamArgs(fs, argIDs, locID)
 			}
 		}
+		anchorCall := fs.outlineLocAnchors && locID >= 0 && curVal.Op != lir.OpInlineAsm &&
+			valueNeedsLineTableDebugLoc(&curVal, false)
+		if anchorCall && (curVal.InlSite > 0 || locID != lastAnchorLoc) {
+			e.emitOutlineLocAnchor(locID)
+			lastAnchorLoc = locID
+		}
 		var term bool
 		err := e.emitWithDbgLoc(locID, func() error {
 			if curVal.Op == lir.OpSymAddr {
@@ -415,6 +423,9 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 			term, ierr = e.emitInst(fs, &curVal)
 			return ierr
 		})
+		if err == nil && anchorCall && curVal.InlSite > 0 && !term && curVal.Flags&FlagMustTail == 0 {
+			e.emitOutlineLocAnchor(locID)
+		}
 		if restore != nil {
 			restore()
 		}
@@ -456,6 +467,9 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 				}
 			}
 			restore = e.reloadHomedParamArgs(fs, argIDs, termLoc)
+		}
+		if fs.outlineLocAnchors && termLoc >= 0 && termLoc != lastAnchorLoc {
+			e.emitOutlineLocAnchor(termLoc)
 		}
 		err := e.emitWithDbgLoc(termLoc, func() error {
 			return e.emitTerminator(fs, bid)

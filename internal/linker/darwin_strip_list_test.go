@@ -92,11 +92,77 @@ func TestPlanDarwinNonGlobalStripList(t *testing.T) {
 		t.Fatal("ConfigDigest failed to distinguish modified nonGlobalStripListBody")
 	}
 
-	// 6. Verify required preserved symbols are NOT stripped by the default pattern list.
+	// 6. Verify required preserved symbols are NOT stripped by the default pattern list,
+	//    while deduplicated constant symbols (_$lc$*) ARE stripped on unstripped Darwin links.
 	for _, forbidden := range []string{"_rtti.gcdata.*", "_runtime.rtLocalSymProbeAnchor", "_rtti.thunk.*", "_rtti.eq.*"} {
 		if strings.Contains(darwinNonGlobalStripList, forbidden) {
 			t.Fatalf("darwinNonGlobalStripList must not strip %q", forbidden)
 		}
+	}
+	if !strings.Contains(darwinNonGlobalStripList, "_$lc$*\n") {
+		t.Fatalf("darwinNonGlobalStripList missing _$lc$* pattern")
+	}
+}
+
+func TestPlanDarwinLLDUsesSafeICF(t *testing.T) {
+	darwinSpec := &target.Spec{GOOS: "darwin", GOARCH: "arm64"}
+	in := []Input{{Path: "main.o"}}
+
+	// 1. Direct ld64.lld enables --icf=safe by default.
+	lldPlan, err := PlanLink(Config{
+		Target: darwinSpec,
+		Tools:  &toolchain.NativeToolchain{SDKPath: "/SDKs/MacOSX.sdk", Linker: "/opt/homebrew/bin/ld64.lld"},
+		Output: "/tmp/app",
+		Inputs: in,
+	})
+	if err != nil {
+		t.Fatalf("PlanLink ld64.lld: %v", err)
+	}
+	if !slices.Contains(lldPlan.Args, "--icf=safe") {
+		t.Fatalf("ld64.lld plan missing --icf=safe: %v", lldPlan.Args)
+	}
+
+	// 2. FastLink omits --icf=safe on ld64.lld.
+	fastPlan, err := PlanLink(Config{
+		Target:   darwinSpec,
+		Tools:    &toolchain.NativeToolchain{SDKPath: "/SDKs/MacOSX.sdk", Linker: "/opt/homebrew/bin/ld64.lld"},
+		Output:   "/tmp/app",
+		Inputs:   in,
+		FastLink: true,
+	})
+	if err != nil {
+		t.Fatalf("PlanLink ld64.lld fast: %v", err)
+	}
+	if slices.Contains(fastPlan.Args, "--icf=safe") {
+		t.Fatalf("ld64.lld FastLink plan unexpectedly included --icf=safe: %v", fastPlan.Args)
+	}
+
+	// 3. Direct Apple ld64 and clang-driver links must NOT pass --icf=safe.
+	ld64Plan, err := PlanLink(Config{
+		Target: darwinSpec,
+		Tools:  &toolchain.NativeToolchain{SDKPath: "/SDKs/MacOSX.sdk", Linker: "/usr/bin/ld"},
+		Output: "/tmp/app",
+		Inputs: in,
+	})
+	if err != nil {
+		t.Fatalf("PlanLink ld64: %v", err)
+	}
+	if slices.Contains(ld64Plan.Args, "--icf=safe") {
+		t.Fatalf("Apple ld64 plan must not include --icf=safe: %v", ld64Plan.Args)
+	}
+
+	clangPlan, err := PlanLink(Config{
+		Target: darwinSpec,
+		Tools:  &toolchain.NativeToolchain{SDKPath: "/SDKs/MacOSX.sdk", Linker: "/opt/homebrew/bin/ld64.lld"},
+		Output: "/tmp/app",
+		Inputs: in,
+		Race:   true,
+	})
+	if err != nil {
+		t.Fatalf("PlanLink clang race: %v", err)
+	}
+	if slices.Contains(clangPlan.Args, "-Wl,--icf=safe") || slices.Contains(clangPlan.Args, "--icf=safe") {
+		t.Fatalf("clang driver darwin plan must not pass --icf=safe: %v", clangPlan.Args)
 	}
 }
 

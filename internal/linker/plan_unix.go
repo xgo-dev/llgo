@@ -79,6 +79,9 @@ func planDarwin(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Plan 
 			args = append(args, "-dylib", "-install_name", "@rpath/"+filepath.Base(cfg.Output))
 		}
 		args = append(args, "-dead_strip")
+		if isDarwinLLDLinker(tool) && !cfg.FastLink {
+			args = append(args, "--icf=safe")
+		}
 		args = appendStripFlags(args, cfg, "-S", "-x", "-x", true)
 		args, stripArgPos, stripArgPrefix = appendDarwinNonGlobalStripArgs(args, cfg, true)
 		if cfg.MapFile != "" {
