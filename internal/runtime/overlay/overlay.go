@@ -356,10 +356,14 @@ const (
 }
 
 // BuildOverlayMap constructs a virtual file overlay map suitable for
-// packages.Config.Overlay covering all three overlaid stdlib packages
-// ("runtime", "plugin", "runtime/cgo") under cfg.GOROOT/src/.
+// packages.Config.Overlay covering the three overlaid stdlib packages
+// ("runtime", "plugin", "runtime/cgo") under cfg.GOROOT/src/, plus minimal
+// GOOS="none" bare-metal stdlib overlays ("internal/goos", "internal/goarch",
+// "internal/cpu", "internal/runtime/atomic", "sync/atomic",
+// "internal/runtime/maps", "syscall", "time", "os") when targeting embedded
+// bare-metal boards.
 //
-// Existing non-reused GOROOT .go/.s files in those three directories are marked
+// Existing non-reused GOROOT .go/.s files in overlaid directories are marked
 // deleted (nil bytes), unmodified reused pure-Go GOROOT files are preserved,
 // and selected overlay files are materialized with their //go:build gate
 // stripped so downstream loaders need no custom build tags.
@@ -369,6 +373,10 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 	}
 	if cfg.Target == nil {
 		return nil, fmt.Errorf("overlay: BuildOverlayMap requires Config.Target")
+	}
+	goMinor, _, err := resolveGoVersion(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	ov := make(map[string][]byte, 256)
@@ -408,7 +416,7 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 		}
 	}
 	if cfg.Target.IsBareMetal() {
-		addBareMetalGOOSOverlay(ov, cfg.GOROOT)
+		addBareMetalStdlibOverlays(ov, cfg.GOROOT, cfg.Target, goMinor)
 	}
 	return ov, nil
 }
