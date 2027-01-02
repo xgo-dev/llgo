@@ -4,13 +4,12 @@
  * esp-emu's esp32c3 core implements no base clock CSR at all (measured:
  * csrr cycle traps as an illegal instruction on both the SRAM and XIP
  * boot paths; the vendor C3 firmware never reads it - it times everything
- * from this SYSTIMER, which the emulator does model). The SYSTIMER ticks
- * from the 40 MHz XTAL on real silicon (the runtime clock constant for
- * the C3 family, cross-checked on a real board) and at 16 MHz under the
- * emulator; the flash boot path therefore stretches emulated durations
- * ~2.5x, which the fixtures tolerate. A strong definition is kept here
- * (it predates the runtime's own SYSTIMER source for the family); the
- * address and read protocol match the weak one in
+ * from this SYSTIMER, which the emulator does model). The C3 SYSTIMER
+ * takes the 40 MHz XTAL through a fixed fractional divider of 2.5, so its
+ * resolution is 16 MHz on real silicon and under the emulator
+ * (components/esp_hw_support/port/esp32c3/systimer.c). A strong
+ * definition is kept here (it predates the runtime's own SYSTIMER source
+ * for the family); the address and read protocol match the weak one in
  * runtime/internal/runtime/_wrap/clock_riscv32_systimer_c3.c.
  *
  * Read protocol per the pinned IDF systimer_ll.h / systimer_hal.c:
@@ -19,7 +18,7 @@
  * (bit 29 - asserts within a few emu ticks, measured), then read
  * UNIT0_VALUE_LO. The bounded spin falls back to the last returned value
  * so the clock can never regress even if the handshake stalls. Only the
- * low 32 bits are used - the wrap window is 107 s at 40 MHz, and the
+ * low 32 bits are used - the wrap window is 268 s at 16 MHz, and the
  * runtime's forward-distance extension owns the carry. Integer-only
  * register pokes: safe from trap context.
  */
@@ -36,10 +35,8 @@ unsigned int llgoRiscv32Cycle(void) {
     llgo_sys_calls++;
     /* CONF bits per the C3 TRM (systimer_reg.h): bit0 = SYSTIMER_CLK_FO
      * forces the peripheral clock on - without it the counter is clock
-     * gated and ticks at an irregular ~16 MHz instead of 40 MHz (measured
-     * on a real board: 40,000,083 ticks/s with the bit set, Sleep exact);
-     * bit30 = TIMER_UNIT0_WORK_EN enables the unit (set it explicitly
-     * instead of relying on the reset default). */
+     * gated; bit30 = TIMER_UNIT0_WORK_EN enables the unit (set it
+     * explicitly instead of relying on the reset default). */
     *conf |= (1u << 0) | (1u << 30);
     *op = 1u << 30;    /* timer_unit_update */
     /* The emulator advances the visible counter lazily (~10 000 ticks per

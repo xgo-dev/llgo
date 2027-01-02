@@ -722,19 +722,21 @@ static uint64_t c3_clock_ns;
 static int c3_clock_started;
 
 int64_t llgo_baremetal_nanotime(void) {
-    /* SYSTIMER ticks from the 40 MHz XTAL on real silicon.  The hardware
-     * counter is only 32 bits wide, so extend it with an unsigned delta:
-     * returning low*25 directly made time.Now jump backwards at each wrap
-     * (observed as a hang after ~268 s on the C3 board). */
+    /* The C3 SYSTIMER clock source is the 40 MHz XTAL through a fixed
+     * fractional divider of 2.5, so the counter resolution is 16 MHz
+     * (systimer.c: systimer_ticks_to_us = ticks / 16).  The hardware
+     * counter is only 32 bits wide (wraps every 268 s at 16 MHz), so
+     * extend it with an unsigned delta; multiplying by 25 ns made every
+     * monotonic deadline, timer and lwIP timeout run 2.5x slow. */
     uint32_t now = esp_c3_board_systimer();
     if (!c3_clock_started) {
         c3_clock_started = 1;
         c3_clock_last = now;
-        c3_clock_ns = (uint64_t)now * 25u;
+        c3_clock_ns = (uint64_t)now * 125u / 2u;
     } else {
         uint32_t delta = now - c3_clock_last;
         c3_clock_last = now;
-        c3_clock_ns += (uint64_t)delta * 25u;
+        c3_clock_ns += (uint64_t)delta * 125u / 2u;
     }
     return (int64_t)c3_clock_ns;
 }
@@ -744,10 +746,11 @@ void llgo_baremetal_sleep_ns(int64_t ns) {
         return;
     }
     uint32_t start = esp_c3_board_systimer();
-    uint32_t ticks = (uint32_t)((ns + 24) / 25);
-    if (ticks == 0) {
+    uint64_t want = ((uint64_t)ns * 2u + 124u) / 125u;
+    if (want == 0) {
         return;
     }
+    uint32_t ticks = want > 0xffffffffu ? 0xffffffffu : (uint32_t)want;
     /* Bound the wait so a stalled handshake cannot wedge the board. */
     for (uint32_t guard = 0; guard < (1u << 22); guard++) {
         if ((uint32_t)(esp_c3_board_systimer() - start) >= ticks) {
@@ -757,9 +760,9 @@ void llgo_baremetal_sleep_ns(int64_t ns) {
 }
 
 /* Cycle-source rate for drivers (rmt) that convert millisecond budgets to
- * mmio.Cycles ticks. If the XIP clock helper supplies the 40 MHz SYSTIMER
+ * mmio.Cycles ticks. If the XIP clock helper supplies the 16 MHz SYSTIMER
  * source, use it; otherwise mmio.c falls back to the CPU cycle CSR (160 MHz). */
 extern unsigned int llgoRiscv32Cycle(void) __attribute__((weak));
 unsigned int llgoTimeTicksPerUs(void) {
-    return llgoRiscv32Cycle ? 40u : 160u;
+    return llgoRiscv32Cycle ? 16u : 160u;
 }
