@@ -24,7 +24,8 @@ var sleepControllerEnabled = func() bool { return false }
 // sleep handshake in pkg/esp/internal/nimble; the host stub has no controller.
 var startSleepTimer = func() {}
 var stopSleepTimer = func() {}
-var setSleepHooks = func(acquire, release func()) {}
+var setSleepHooks = func(acquire, release func() error) {}
+var setSleepHold = func(on bool) {}
 
 var preInitHost = func() int32 { return 0 }
 var initHost = func() int32 { return errUnsupported }

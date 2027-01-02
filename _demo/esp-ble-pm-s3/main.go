@@ -63,5 +63,14 @@ func main() {
 	} else {
 		println("blepm: adv stop ok")
 	}
+	// Let the controller enter sleep again, then deinit while it sleeps:
+	// Deinit must wake the controller before disabling it.
+	idleWait(1 * time.Second)
+	if err := ble.Deinit(); err != nil {
+		println("blepm: Deinit failed:", err.Error())
+	} else {
+		println("blepm: deinit ok")
+	}
+	println(pm.DumpLocks())
 	println("blepm: DONE")
 }

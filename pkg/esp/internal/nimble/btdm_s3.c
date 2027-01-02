@@ -74,6 +74,8 @@ extern int btdm_controller_enable(esp_bt_mode_t mode);
 extern void btdm_controller_disable(void);
 extern void btdm_controller_enable_sleep(bool enable);
 extern int btdm_controller_get_sleep_mode(void);
+extern bool btdm_power_state_active(void);
+extern void btdm_in_wakeup_requesting_set(bool in_wakeup_requesting);
 extern uint8_t btdm_controller_get_mode(void);
 extern const char *btdm_controller_get_compile_version(void);
 extern bool btdm_lpclk_select_src(uint32_t sel);
@@ -807,13 +809,37 @@ esp_err_t esp_bt_controller_enable(esp_bt_mode_t mode) {
     return ESP_OK;
 }
 
+extern int llgo_nimble_sleep_phy_on(void);
+
+/* Wake a sleeping controller before disabling it, like IDF's
+ * async_wakeup_request(BTDM_ASYNC_WAKEUP_SRC_DISA) + wait for
+ * btdm_power_state_active(). The wait is bounded so a controller that never
+ * answers cannot hang the host task. */
+static void bt_wake_for_disable(void) {
+    if (btdm_controller_get_sleep_mode() != ESP_BT_SLEEP_MODE_1) {
+        return;
+    }
+    if (btdm_power_state_active()) {
+        return;
+    }
+    btdm_in_wakeup_requesting_set(true);
+    btdm_wakeup_request();
+    for (int i = 0; i < 50 && !btdm_power_state_active(); i++) {
+        bt_wait_park();
+    }
+    btdm_in_wakeup_requesting_set(false);
+}
+
 esp_err_t esp_bt_controller_disable(void) {
     if (s_bt_status != ESP_BT_CONTROLLER_STATUS_ENABLED) {
         return ESP_ERR_INVALID_STATE;
     }
-    btdm_controller_enable_sleep(false);
+    bt_wake_for_disable();
     btdm_controller_disable();
-    esp_phy_disable(PHY_MODEM_BT);
+    if (llgo_nimble_sleep_phy_on()) {
+        esp_phy_disable(PHY_MODEM_BT);
+    }
+    btdm_controller_enable_sleep(false);
     s_bt_status = ESP_BT_CONTROLLER_STATUS_INITED;
     return ESP_OK;
 }
@@ -846,18 +872,19 @@ bool esp_vhci_host_check_send_available(void) {
     return API_vhci_host_check_send_available();
 }
 
-extern bool btdm_power_state_active(void);
-extern void btdm_in_wakeup_requesting_set(bool in_wakeup_requesting);
-
 void esp_vhci_host_send_packet(uint8_t *data, uint16_t len) {
     /* While the controller sleeps, a host HCI packet must wake it first and
      * hold off re-entering sleep until the packet is queued, like IDF's
-     * esp_vhci_host_send_packet wrapper around async_wakeup_request(VHCI). */
-    bool waking = !btdm_power_state_active();
-    if (waking) {
+     * esp_vhci_host_send_packet wrapper around async_wakeup_request(VHCI).
+     * The wait is bounded: a controller that does not answer must not hang
+     * the host task. */
+    bool waking = false;
+    if (btdm_controller_get_sleep_mode() == ESP_BT_SLEEP_MODE_1 &&
+        !btdm_power_state_active()) {
+        waking = true;
         btdm_in_wakeup_requesting_set(true);
         btdm_wakeup_request();
-        while (!btdm_power_state_active()) {
+        for (int i = 0; i < 25 && !btdm_power_state_active(); i++) {
             bt_wait_park();
         }
     }

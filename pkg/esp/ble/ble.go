@@ -1043,6 +1043,7 @@ func pollEvents() {
 // is safe under the cooperative scheduler: Subscribe/Close only run when the
 // poller is parked in a blocking call, never mid-loop.
 func dispatch(ev Event) {
+	updateSleepHold(ev)
 	for _, s := range subscribers {
 		match := ev.Kind == EvOverflow
 		if !match {
@@ -1062,6 +1063,36 @@ func dispatch(ev Event) {
 		if match && len(s.ch) < cap(s.ch) {
 			s.ch <- ev
 		}
+	}
+}
+
+// sleepConns counts the live BLE connections seen on the event stream.
+var sleepConns int
+
+// updateSleepHold keeps the CPU awake while a BLE connection is active: the
+// controller sleep handshake then leaves the NoLightSleep reference held
+// (the controller still sleeps between events) so connection events are
+// serviced without the light-sleep wake latency. Advertising and idle keep
+// automatic light sleep.
+func updateSleepHold(ev Event) {
+	if !sleepControllerEnabled() {
+		return
+	}
+	wasHeld := sleepConns > 0
+	switch ev.Kind {
+	case EvPeriphConnect:
+		sleepConns++
+	case EvConnect:
+		if ev.Status == 0 {
+			sleepConns++
+		}
+	case EvPeriphDisconnect, EvDisconnect:
+		if sleepConns > 0 {
+			sleepConns--
+		}
+	}
+	if held := sleepConns > 0; held != wasHeld {
+		setSleepHold(held)
 	}
 }
 
@@ -1129,16 +1160,17 @@ func Init() error {
 			}
 			if sleepControllerEnabled() {
 				// The controller sleeps between events and its sleep
-				// handshake takes over the NoLightSleep lock: hand it the
-				// lock hooks, start the wake-up timer, and drop the
-				// bring-up reference so automatic light sleep can run.
+				// handshake takes over the NoLightSleep reference Init
+				// holds: hand it the lock hooks and start the wake-ahead
+				// timer. The handshake releases the reference when the
+				// controller enters sleep and takes it back before the
+				// controller's next event.
 				setSleepHooks(acquireBLELock, releaseBLELock)
 				startSleepTimer()
 				// Arm the BT wakeup trigger so a baseband event wakes
 				// the chip from light sleep, and keep the main XTAL
 				// powered in S3 light sleep (the controller's LP clock).
 				sleep.EnableBLE()
-				releaseBLELock()
 			}
 			return nil
 		case EvReset:

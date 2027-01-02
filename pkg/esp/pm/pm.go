@@ -544,6 +544,11 @@ type Stats struct {
 	// core-1 job vetoes each idle park on top of that; the hook stays
 	// installed across the veto.
 	LightSleep bool
+	// LightSleepConfigured reports whether pm.Configure asked for automatic
+	// light sleep, independent of the NoLightSleep locks: drivers that tune
+	// their wait granularity for light sleep use it to tell "not configured"
+	// from "configured but currently vetoed by a lock".
+	LightSleepConfigured bool
 	// LightSleeps counts the idle light sleeps the S31 hook entered.
 	LightSleeps uint64
 	// LightSleepMs is the LP timer time spent in those idle light sleeps.
@@ -555,14 +560,15 @@ func GetStats() Stats {
 	pmMu.Lock()
 	defer pmMu.Unlock()
 	return Stats{
-		Configured:   configured,
-		MaxFreqMHz:   config.MaxFreqMHz,
-		MinFreqMHz:   config.MinFreqMHz,
-		FreqMHz:      curFreq,
-		Switches:     switches,
-		LightSleep:   lightSleepOn,
-		LightSleeps:  lightSleeps,
-		LightSleepMs: lightSleepMs,
+		Configured:           configured,
+		MaxFreqMHz:           config.MaxFreqMHz,
+		MinFreqMHz:           config.MinFreqMHz,
+		FreqMHz:              curFreq,
+		Switches:             switches,
+		LightSleep:           lightSleepOn,
+		LightSleepConfigured: config.LightSleep,
+		LightSleeps:          lightSleeps,
+		LightSleepMs:         lightSleepMs,
 	}
 }
 

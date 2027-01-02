@@ -6,12 +6,14 @@
 // pre-wakes the chip before the next event and releases/re-acquires the
 // NoLightSleep lock around the controller's sleep phases.
 //
-// With controller sleep enabled, the "ble" lock is only held while the stack
-// is coming up and while the controller is awake: once the host has synced,
-// Init drops the bring-up reference and the sleep handshake owns the lock, so
-// the scheduler can enter automatic light sleep between events. Without
-// controller sleep (host stub, S31 Bluedroid) the lock stays held for the
-// whole lifetime of the stack.
+// With controller sleep enabled, Init hands the bring-up reference to the
+// sleep handshake after sync: the handshake holds it while the controller is
+// awake, drops it when the controller enters sleep and takes it back at the
+// wake-ahead deadline, so the scheduler can enter automatic light sleep
+// between events. While a BLE connection is active the handshake keeps the
+// reference held (SetSleepHold) so connection events are serviced reliably.
+// Without controller sleep (host stub, S31 Bluedroid) the lock stays held for
+// the whole lifetime of the stack.
 
 package ble
 
@@ -20,11 +22,11 @@ import (
 )
 
 // acquireBLELock takes the BLE NoLightSleep reference (sleep handshake exit).
-func acquireBLELock() {
-	_ = pm.HoldNoLightSleep(&noLightSleep, "ble")
+func acquireBLELock() error {
+	return pm.HoldNoLightSleep(&noLightSleep, "ble")
 }
 
 // releaseBLELock drops the BLE NoLightSleep reference (sleep handshake entry).
-func releaseBLELock() {
-	_ = pm.ReleaseNoLightSleep(&noLightSleep)
+func releaseBLELock() error {
+	return pm.ReleaseNoLightSleep(&noLightSleep)
 }

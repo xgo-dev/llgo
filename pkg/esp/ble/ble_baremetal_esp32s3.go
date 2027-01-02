@@ -35,10 +35,14 @@ func cStartSleepTimer()
 func cStopSleepTimer()
 
 //go:linkname cSetSleepHooks github.com/xgo-dev/llgo/pkg/esp/internal/nimble.SetSleepLockHooks
-func cSetSleepHooks(acquire, release func())
+func cSetSleepHooks(acquire, release func() error)
+
+//go:linkname cSetSleepHold github.com/xgo-dev/llgo/pkg/esp/internal/nimble.SetSleepHold
+func cSetSleepHold(on bool)
 
 func startSleepTimer() { cStartSleepTimer() }
 func stopSleepTimer()  { cStopSleepTimer() }
-func setSleepHooks(acquire, release func()) {
+func setSleepHooks(acquire, release func() error) {
 	cSetSleepHooks(acquire, release)
 }
+func setSleepHold(on bool) { cSetSleepHold(on) }

@@ -596,7 +596,7 @@ func TestConfigureLightSleepAccepted(t *testing.T) {
 	if len(ls.calls) != 1 || !ls.calls[0] {
 		t.Fatalf("Configure(LightSleep) hook calls = %v, want [true]", ls.calls)
 	}
-	if st := GetStats(); !st.Configured || !st.LightSleep {
+	if st := GetStats(); !st.Configured || !st.LightSleep || !st.LightSleepConfigured {
 		t.Fatalf("GetStats() after Configure(LightSleep) = %+v", st)
 	}
 
@@ -633,7 +633,7 @@ func TestLightSleepPolicyAndLocks(t *testing.T) {
 	if err := Configure(Config{MaxFreqMHz: Freq320MHz, MinFreqMHz: Freq80MHz, LightSleep: true}); err != nil {
 		t.Fatalf("Configure = %v", err)
 	}
-	if len(ls.calls) != 0 || GetStats().LightSleep {
+	if len(ls.calls) != 0 || GetStats().LightSleep || !GetStats().LightSleepConfigured {
 		t.Fatalf("hook enabled under NoLightSleep: calls=%v stats=%+v", ls.calls, GetStats())
 	}
 

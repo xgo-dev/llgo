@@ -6,32 +6,28 @@ import (
 	"sync/atomic"
 	"time"
 	_ "unsafe"
+
+	"github.com/xgo-dev/llgo/pkg/esp/pm"
 )
 
 // Controller sleep host side (BTDM sleep mode 1, main XTAL LP clock).
 //
-// The controller blob decides when it can sleep between BLE events and calls
-// the OSI callbacks wired in btdm_c3.c / btdm_s3.c:
+// The state machine is sleepCtrl (sleep_core.go). This file is the bare-metal
+// glue: it wires the controller sleep hooks to the C helpers, runs the
+// wake-ahead timer goroutine and exports the phase entry points the OSI
+// callbacks in btdm_c3.c / btdm_s3.c call.
 //
-//   - check_duration: the idle window must be at least BTDM_MIN_SLEEP_DURATION
-//     half-slots (15 ms) minus the modem wake-up delay.
-//   - enter_phase1(lpcycles): arm a wake-up timer that fires
-//     (sleep time - uncertainty) before the controller's next event, so the
-//     host is awake and the BT PHY is back on before the baseband needs it.
-//     IDF uses an esp_timer + an offload task for this; here the timer is a
-//     Go goroutine (the scheduler's idle park wakes on its deadline, which is
-//     what lets the CPU light sleep in the first place).
-//   - enter_phase2: power down the BT PHY and release the NoLightSleep lock
-//     (the ble package's lock, installed through SetSleepLockHooks) so the
-//     scheduler can enter light sleep.
-//   - exit_phase3: re-acquire the lock, power the BT PHY back up, cancel the
-//     wake-up timer and wait for the controller's sleep clock to sync.
+// The wake-ahead timer mirrors IDF's btdm_sleep_exit_phase0 for the timer
+// event: when it fires it only re-acquires the NoLightSleep reference, it
+// does not wake the controller — the controller wakes itself on its own
+// low-power timer before the next BLE event and raises the BT interrupt
+// (armed as a light-sleep wakeup source through sleep.EnableBLE).
 //
-// The wake-up timer mirrors IDF's btdm_sleep_exit_phase0 for the timer event:
-// when it fires it only re-acquires the NoLightSleep lock (so the scheduler
-// stays awake), it does not wake the controller — the controller wakes itself
-// on its own low-power timer before the next BLE event and raises the BT
-// interrupt (armed as a light-sleep wakeup source through sleep.EnableBLE).
+// Callback contract: phase1 runs on the controller task with CPU interrupts
+// masked by the OSI glue (bt_global_intr_disable). Its Go entry point only
+// reads the monotonic clock (osNanotime, no locks), does atomic stores and a
+// non-blocking send on the buffered wake channel; phase2/phase3 call the PM
+// lock hooks and the PHY/clock C helpers. None of them block or allocate.
 
 //go:linkname cSleepPhyDisable C.llgo_nimble_bt_phy_disable
 func cSleepPhyDisable()
@@ -45,125 +41,153 @@ func cSleepClockSync()
 //go:linkname cSetSleepPoll C.llgo_nimble_set_sleep_poll
 func cSetSleepPoll(on int32)
 
-const (
-	// sleepMinUncertaintyUs is the minimum wake-up margin before the next
-	// BLE event: the scheduler wakes the helper, the helper asks the
-	// controller to wake, the cooperative pump runs the BT ISR and
-	// exit_phase3 re-enables the PHY. 6 ms covers those steps plus the
-	// pump's 4 ms poll slice.
-	sleepMinUncertaintyUs = 6000
-	// sleepIdlePoll is the helper's poll period while no sleep is pending.
-	// It is also the scheduler's idle-park bound, so it must stay >= the
-	// runtime's 2 ms light-sleep threshold; 4 ms matches the S31 OSAL slice.
-	sleepIdlePoll = 4 * time.Millisecond
-)
-
 var (
-	sleepPending  atomic.Uint32
-	sleepDeadline atomic.Int64 // UnixNano
-	sleeping      atomic.Uint32
-	phyEnabled    atomic.Uint32
-	lockReleased  atomic.Uint32
-	sleepStarted  atomic.Uint32
-	sleepStop     atomic.Uint32
+	sleepCtrlState sleepCtrl
+	sleepEpoch     time.Time
+	sleepWakeCh    chan struct{}
+	sleepLoopOn    atomic.Uint32
 
-	sleepAcquire = func() {}
-	sleepRelease = func() {}
+	sleepHooksAcquire func() error
+	sleepHooksRelease func() error
 )
+
+// monoNowUs is the monotonic microsecond clock the sleep deadlines use:
+// time.Since reads the runtime monotonic clock, so wall-clock adjustments
+// (SNTP, SetWallTime) never move the wake-ahead point.
+func monoNowUs() int64 {
+	return int64(time.Since(sleepEpoch) / time.Microsecond)
+}
+
+// signalSleep wakes the timer goroutine without blocking. It is safe from the
+// interrupt-masked phase1 callback: the channel is buffered and this is the
+// non-blocking fast path.
+func signalSleep() {
+	if sleepWakeCh == nil {
+		return
+	}
+	select {
+	case sleepWakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// pmLightSleepConfigured reports whether the application asked pm.Configure
+// for automatic light sleep (independent of the NoLightSleep locks).
+func pmLightSleepConfigured() bool {
+	return pm.GetStats().LightSleepConfigured
+}
+
+// syncSleepPoll turns the 4 ms vendor-task parking on only while automatic
+// light sleep is actually configured and the CPU is allowed to sleep: with
+// PM light sleep off, or while a connection hold keeps the CPU awake, the
+// BLE OSI/NPL waits keep yielding (no 4 ms latency, prompt event service).
+func syncSleepPoll() {
+	on := pmLightSleepConfigured() && sleepCtrlState.stopped.Load() == 0 && sleepCtrlState.hold.Load() == 0
+	if on {
+		cSetSleepPoll(1)
+	} else {
+		cSetSleepPoll(0)
+	}
+}
 
 // SetSleepLockHooks installs the NoLightSleep acquire/release callbacks the
-// sleep phases call. pkg/esp/ble wires its "ble" lock here.
-func SetSleepLockHooks(acquire, release func()) {
-	sleepAcquire = acquire
-	sleepRelease = release
+// sleep handshake calls. pkg/esp/ble wires its "ble" lock here.
+func SetSleepLockHooks(acquire, release func() error) {
+	sleepHooksAcquire = acquire
+	sleepHooksRelease = release
 }
 
-// StartSleepTimer resets the sleep handshake state and starts the wake-up
-// timer goroutine once. Called from ble.Init after the host has synced.
+// SetSleepHold keeps the CPU awake while the controller still sleeps (an
+// active BLE connection). The controller's own sleep/wake cycle continues.
+func SetSleepHold(on bool) {
+	sleepCtrlState.setHold(on)
+	syncSleepPoll()
+}
+
+// StartSleepTimer resets the sleep handshake, wires its hooks and starts the
+// wake-ahead timer goroutine once. Called from ble.Init after the host has
+// synced: the handshake takes over the NoLightSleep reference Init held.
 func StartSleepTimer() {
-	phyEnabled.Store(1)
-	lockReleased.Store(0)
-	sleeping.Store(0)
-	sleepPending.Store(0)
-	sleepStop.Store(0)
-	cSetSleepPoll(1)
-	if sleepStarted.Swap(1) == 0 {
+	if sleepEpoch.IsZero() {
+		sleepEpoch = time.Now()
+	}
+	if sleepWakeCh == nil {
+		sleepWakeCh = make(chan struct{}, 1)
+	}
+	sleepCtrlState.acquire = sleepHooksAcquire
+	sleepCtrlState.release = sleepHooksRelease
+	sleepCtrlState.phyDisable = cSleepPhyDisable
+	sleepCtrlState.phyEnable = cSleepPhyEnable
+	sleepCtrlState.clockSync = cSleepClockSync
+	sleepCtrlState.notify = signalSleep
+	sleepCtrlState.start()
+	if sleepLoopOn.CompareAndSwap(0, 1) {
 		go sleepTimerLoop()
 	}
+	syncSleepPoll()
 }
 
-// StopSleepTimer disarms the controller sleep handshake (Deinit): the OSI
-// wait loops go back to yielding and pending wake-up timers are dropped.
+// StopSleepTimer parks the handshake (ble.Deinit): no new wake-ahead deadlines
+// are armed and the vendor tasks stop parking. The controller disable path
+// wakes a sleeping controller before disabling it; phase3 then restores the
+// PHY and the reference for Deinit's final release.
 func StopSleepTimer() {
-	sleepStop.Store(1)
+	sleepCtrlState.stop()
 	cSetSleepPoll(0)
-	sleepPending.Store(0)
-	if lockReleased.Swap(0) != 0 {
-		sleepAcquire()
-	}
 }
 
+// sleepTimerLoop is the wake-ahead timer goroutine. It sleeps on a Go timer
+// until the armed deadline or a wake signal (phase1 moved the deadline,
+// start/stop), so it never polls when idle and re-evaluates an earlier
+// deadline as soon as phase1 signals.
 func sleepTimerLoop() {
+	t := time.NewTimer(time.Hour)
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
 	for {
-		if sleepStop.Load() != 0 {
-			time.Sleep(sleepIdlePoll)
+		syncSleepPoll()
+		waitUs := sleepCtrlState.step(monoNowUs())
+		if waitUs <= 0 {
+			<-sleepWakeCh
 			continue
 		}
-		if sleepPending.Load() == 0 {
-			time.Sleep(sleepIdlePoll)
-			continue
-		}
-		dl := sleepDeadline.Load()
-		now := time.Now().UnixNano()
-		if now >= dl {
-			sleepPending.Store(0)
-			if lockReleased.Swap(0) != 0 {
-				sleepAcquire()
+		t.Reset(time.Duration(waitUs) * time.Microsecond)
+		select {
+		case <-t.C:
+		case <-sleepWakeCh:
+			if !t.Stop() {
+				select {
+				case <-t.C:
+				default:
+				}
 			}
-			continue
 		}
-		time.Sleep(time.Duration(dl - now))
 	}
 }
 
 //export llgo_nimble_sleep_phase1
 func llgo_nimble_sleep_phase1(lpcycles uint32) {
-	// Main XTAL / 40 = 1 MHz low-power clock: one lpcycle is one microsecond.
-	us := int64(lpcycles)
-	if us <= 0 {
-		return
-	}
-	uncertainty := us >> 11
-	if uncertainty < sleepMinUncertaintyUs {
-		uncertainty = sleepMinUncertaintyUs
-	}
-	if us <= uncertainty {
-		return
-	}
-	sleepDeadline.Store(time.Now().UnixNano() + (us-uncertainty)*1000)
-	sleepPending.Store(1)
+	sleepCtrlState.phase1(lpcycles, monoNowUs())
 }
 
 //export llgo_nimble_sleep_phase2
 func llgo_nimble_sleep_phase2() {
-	sleeping.Store(1)
-	if phyEnabled.Swap(0) != 0 {
-		cSleepPhyDisable()
-	}
-	if lockReleased.Swap(1) == 0 {
-		sleepRelease()
-	}
+	sleepCtrlState.phase2()
 }
 
 //export llgo_nimble_sleep_phase3
 func llgo_nimble_sleep_phase3() {
-	sleepPending.Store(0)
-	sleeping.Store(0)
-	if lockReleased.Swap(0) != 0 {
-		sleepAcquire()
+	sleepCtrlState.phase3()
+}
+
+//export llgo_nimble_sleep_phy_on
+func llgo_nimble_sleep_phy_on() int32 {
+	if sleepCtrlState.phyOn.Load() != 0 {
+		return 1
 	}
-	if phyEnabled.Swap(1) == 0 {
-		cSleepPhyEnable()
-	}
-	cSleepClockSync()
+	return 0
 }

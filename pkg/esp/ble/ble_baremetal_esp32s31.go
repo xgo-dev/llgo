@@ -41,6 +41,7 @@ func initHost() int32 {
 func sleepControllerEnabled() bool { return false }
 func startSleepTimer()             {}
 func stopSleepTimer()              {}
-func setSleepHooks(acquire, release func()) {
+func setSleepHooks(acquire, release func() error) {
 	_, _ = acquire, release
 }
+func setSleepHold(on bool) {}
