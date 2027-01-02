@@ -50,6 +50,13 @@ func sharedCmdCache(t *testing.T) string {
 	return filepath.Join(t.TempDir(), "cache")
 }
 
+func hostExecutableName(name string) string {
+	if runtime.GOOS == "windows" {
+		return name + ".exe"
+	}
+	return name
+}
+
 func sharedLLGOBinary(t *testing.T) string {
 	t.Helper()
 	cmdSharedBinOnce.Do(func() {
@@ -59,10 +66,7 @@ func sharedLLGOBinary(t *testing.T) string {
 			return
 		}
 		cmdSharedBinDir = dir
-		bin := filepath.Join(dir, "llgo")
-		if runtime.GOOS == "windows" {
-			bin += ".exe"
-		}
+		bin := filepath.Join(dir, hostExecutableName("llgo"))
 		cmd := exec.Command("go", "build", "-o", bin, ".")
 		if out, err := cmd.CombinedOutput(); err != nil {
 			cmdSharedBinErr = fmt.Errorf("go build cmd/llgo failed: %w\n%s", err, out)

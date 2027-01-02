@@ -11,20 +11,31 @@ import (
 	"testing"
 )
 
-// TestCompilerModeCacheParity exercises the program-dependent object in
-// #3420. A1 changes only the call argument. B makes an additional, potentially
-// suspending implementation reachable without changing the library source.
-func TestCompilerModeCacheParity(t *testing.T) {
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		t.Skip("native CLI link and run test requires a Unix host")
+func compilerTestBinary(t *testing.T) string {
+	t.Helper()
+	switch runtime.GOOS {
+	case "darwin", "linux", "windows":
+	default:
+		t.Skipf("native compiler tests require macOS, Linux or Windows, got %s", runtime.GOOS)
 	}
 	if _, err := exec.LookPath("clang"); err != nil {
 		t.Skip("clang not available on PATH")
 	}
-	llgo := filepath.Join(t.TempDir(), "llgo")
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", llgo, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build llgo: %v\n%s", err, out)
-	}
+	llgo := sharedLLGOBinary(t)
+	// Every cold build must execute its own compiler actions, even if the
+	// developer has additional cache layers configured.
+	t.Setenv("LLGOENV", "off")
+	t.Setenv("LLGO_REMOTE_CACHE", "")
+	t.Setenv("LLGO_SYSROOT_CACHE", "off")
+	t.Setenv("GOWORK", "off")
+	return llgo
+}
+
+// TestCompilerModeCacheParity exercises the program-dependent object in
+// #3420. A1 changes only the call argument. B makes an additional, potentially
+// suspending implementation reachable without changing the library source.
+func TestCompilerModeCacheParity(t *testing.T) {
+	llgo := compilerTestBinary(t)
 
 	const lib = `package lib
 type Op interface { Apply(int) int }
@@ -68,7 +79,7 @@ func main() {
 		first, other := pair[0], pair[1]
 		t.Run(first+"-cold", func(t *testing.T) {
 			cache := filepath.Join(t.TempDir(), "cache")
-			bin := filepath.Join(t.TempDir(), "app")
+			bin := filepath.Join(t.TempDir(), hostExecutableName("app"))
 			run := func(mode, action string, flags ...string) string {
 				t.Helper()
 				args := []string{action, "-compiler-mode=" + mode, "-O2", "-cache-dir=" + cache}
@@ -118,7 +129,7 @@ func main() {
 					}
 				}
 				out, err := exec.CommandContext(t.Context(), bin).CombinedOutput()
-				if err != nil || strings.TrimSpace(string(out)) != step.want {
+				if err != nil || strings.TrimSpace(strings.ReplaceAll(string(out), "\r\n", "\n")) != step.want {
 					t.Fatalf("%s (%s): got %q, %v, want %q", step.name, step.mode, out, err, step.want)
 				}
 				if step.name == "A" || step.name == "B" {
@@ -143,7 +154,7 @@ func main() {
 		if err != nil || !strings.Contains(string(out), "compiler_execs=") {
 			t.Fatalf("install with exec compiler: %v\n%s", err, out)
 		}
-		out, err = exec.CommandContext(t.Context(), filepath.Join(binDir, "split")).CombinedOutput()
+		out, err = exec.CommandContext(t.Context(), filepath.Join(binDir, hostExecutableName("split"))).CombinedOutput()
 		if err != nil || strings.TrimSpace(string(out)) != "13" {
 			t.Fatalf("installed executable: %v, output %q", err, out)
 		}
