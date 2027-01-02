@@ -103,6 +103,25 @@ func rtFindRunningMForG(gp *g, self *mState) *mState {
 	return nil
 }
 
+// rtGHasSavedAncestors reports whether gp has suspended ancestor frames
+// strictly above its active frame, letting Callers/Stack skip scratch buffer
+// setup on the common single-frame path.
+//
+//go:nosplit
+//go:nowritebarrierrec
+func rtGHasSavedAncestors(gp *g) bool {
+	if gp == nil {
+		return false
+	}
+	coro := &gp.coro
+	root := coro.rootFrame
+	if root == nil {
+		return false
+	}
+	af := coro.activeFrame
+	return af != nil && root != af
+}
+
 // rtTraceGCoroFrames walks gp's stackless coroutine chain in gp.coro, writing
 // innermost-first return PCs into dst[0:maxN].
 //
@@ -142,16 +161,22 @@ func rtTraceGStack(
 	dst *uintptr, flags *byte, maxN int, dropMarked bool,
 ) rtTraceGResult {
 	var res rtTraceGResult
-	if gp == nil || dst == nil || maxN <= 0 {
+	if gp == nil {
 		return res
 	}
 	if mode == rtTraceGModeAncestors {
+		if dst == nil || maxN <= 0 {
+			return res
+		}
 		res.savedLen = rtTraceGCoroFrames(gp, true, true, dst, maxN)
 		return res
 	}
 
 	const ptrSz = unsafe.Sizeof(uintptr(0))
 	rem := maxN
+	if dst == nil || rem < 0 {
+		rem = 0
+	}
 	used := 0
 	if gp.status == gRunning {
 		if mp := rtFindRunningMForG(gp, self); mp != nil {

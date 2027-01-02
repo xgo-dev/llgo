@@ -16,7 +16,7 @@ func rtConsumeOutlineParent(skipOutlineParent *string, name string) bool {
 
 func rtAppendResumedGoroutineTailSkip(pc []uintptr, remSkip, written *int, skipOutlineParent string) {
 	gp := rtCurrentG()
-	if gp != nil && !gp.isCoro {
+	if gp != nil && !gp.isCoro && rtGHasSavedAncestors(gp) {
 		var small [rtStackSmallCap]uintptr
 		pcs := rtCaptureSelfCoroAncestors(gp, &small)
 		for i := 0; i < len(pcs); i++ {

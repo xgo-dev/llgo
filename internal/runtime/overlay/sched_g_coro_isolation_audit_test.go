@@ -5,9 +5,13 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/xgo-dev/llgo/internal/backend"
 )
 
 func hasFuncDirective(fn *ast.FuncDecl, dir string) bool {
@@ -168,6 +172,7 @@ func auditGCoroIsolationAndBoundaries(rtFiles map[string]string) []string {
 		"rtCollectActiveGStackObjs",
 	})
 	checkBoundaryFuncs("callers_g_trace.go", []string{
+		"rtGHasSavedAncestors",
 		"rtTraceGStack",
 		"rtTraceGCoroFrames",
 		"rtCollectCoroChainPCs",
@@ -204,6 +209,31 @@ func auditGCoroIsolationAndBoundaries(rtFiles map[string]string) []string {
 	requireCallInFile("sched_g_roots.go", "gcScanSchedRoots", "rtScanGRoots")
 	requireCallInFile("callers_stack.go", "rtCaptureSelfCoroAncestors", "rtTraceGStack")
 	requireCallInFile("callers_stack.go", "rtSnapRecordG", "rtTraceGStack")
+	requireCallInFile("callers_outline.go", "rtAppendResumedGoroutineTailSkip", "rtGHasSavedAncestors")
+
+	// Verify rtSnapRecordG invokes rtTraceGStack at top level (not gated on rem > 0)
+	// so syscall status classification remains independent of the PC snapshot budget.
+	if csFile := parsed["callers_stack.go"]; csFile != nil {
+		for _, decl := range csFile.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Name.Name != "rtSnapRecordG" || fn.Body == nil {
+				continue
+			}
+			topLevelTrace := false
+			for _, st := range fn.Body.List {
+				if _, isIf := st.(*ast.IfStmt); isIf {
+					continue
+				}
+				if astHasCall(st, "rtTraceGStack") {
+					topLevelTrace = true
+					break
+				}
+			}
+			if !topLevelTrace {
+				errs = append(errs, "callers_stack.go:rtSnapRecordG must call rtTraceGStack unconditionally (not gated on PC budget)")
+			}
+		}
+	}
 
 	// GC root files must not touch .coro or .inlineLeaf directly.
 	for _, name := range names {
@@ -242,7 +272,14 @@ func auditGCoroIsolationAndBoundaries(rtFiles map[string]string) []string {
 		}
 
 		// Traceback/callers/pprof files outside callers_g_trace.go must not access
-		// .coro/.rootFrame/.activeFrame or call rtCollectCoroChainPCs directly.
+		// .coro/.rootFrame/.activeFrame or call low-level goroutine walkers directly.
+		forbiddenWalkers := map[string]bool{
+			"rtCollectCoroChainPCs": true,
+			"rtTraceGCoroFrames":    true,
+			"rtWalkSTWMStack":       true,
+			"rtFindRunningMForG":    true,
+			"rtGEntryPC":            true,
+		}
 		if (strings.HasPrefix(name, "callers") || strings.HasPrefix(name, "pprof")) && name != "callers_g_trace.go" {
 			ast.Inspect(f, func(n ast.Node) bool {
 				switch x := n.(type) {
@@ -252,8 +289,8 @@ func auditGCoroIsolationAndBoundaries(rtFiles map[string]string) []string {
 						errs = append(errs, fmt.Sprintf("%s: stack-trace file must not directly access .%s (route through rtTraceGStack)", name, x.Sel.Name))
 					}
 				case *ast.CallExpr:
-					if id, ok := x.Fun.(*ast.Ident); ok && id.Name == "rtCollectCoroChainPCs" {
-						errs = append(errs, fmt.Sprintf("%s: must not call rtCollectCoroChainPCs directly (route through rtTraceGStack)", name))
+					if id, ok := x.Fun.(*ast.Ident); ok && forbiddenWalkers[id.Name] {
+						errs = append(errs, fmt.Sprintf("%s: must not call %s directly (route through rtTraceGStack)", name, id.Name))
 					}
 				}
 				return true
@@ -337,9 +374,30 @@ func TestFormalGCoroIsolationAndCentralizedBoundaries(t *testing.T) {
 		{
 			name:      "Mutant_DropRtTraceGStackInSnapRecordG",
 			file:      "callers_stack.go",
-			oldText:   "\t\ttr := rtTraceGStack(gp, self, rtTraceGModeSTW, dst, flg, rem, dropMarked)",
-			newText:   "\t\tvar tr rtTraceGResult\n\t\t_, _, _, _, _ = self, dst, flg, rem, dropMarked",
+			oldText:   "\ttr := rtTraceGStack(gp, self, rtTraceGModeSTW, dst, flg, rem, dropMarked)",
+			newText:   "\tvar tr rtTraceGResult\n\t_, _, _, _, _ = self, dst, flg, rem, dropMarked",
 			wantMatch: "rtSnapRecordG must delegate through rtTraceGStack",
+		},
+		{
+			name:      "Mutant_DirectWalkSTWMStackWithRtTraceGStackRetained",
+			file:      "callers_stack.go",
+			oldText:   "\ttr := rtTraceGStack(gp, self, rtTraceGModeSTW, dst, flg, rem, dropMarked)",
+			newText:   "\tvar tr rtTraceGResult\n\tif gp.status == gRunning && rem > 0 {\n\t\ttr.liveLen = rtWalkSTWMStack(self, dst, flg, rem, dropMarked)\n\t} else {\n\t\ttr = rtTraceGStack(gp, self, rtTraceGModeSTW, dst, flg, rem, dropMarked)\n\t}",
+			wantMatch: "must not call rtWalkSTWMStack directly",
+		},
+		{
+			name:      "Mutant_GateRtTraceGStackOnRemBudget",
+			file:      "callers_stack.go",
+			oldText:   "\ttr := rtTraceGStack(gp, self, rtTraceGModeSTW, dst, flg, rem, dropMarked)\n\trec.isSyscall = tr.isSyscall",
+			newText:   "\tvar tr rtTraceGResult\n\tif rem > 0 {\n\t\ttr = rtTraceGStack(gp, self, rtTraceGModeSTW, dst, flg, rem, dropMarked)\n\t}\n\trec.isSyscall = tr.isSyscall",
+			wantMatch: "must call rtTraceGStack unconditionally",
+		},
+		{
+			name:      "Mutant_DropRtGHasSavedAncestorsInOutline",
+			file:      "callers_outline.go",
+			oldText:   "if gp != nil && !gp.isCoro && rtGHasSavedAncestors(gp) {",
+			newText:   "if gp != nil && !gp.isCoro {",
+			wantMatch: "rtAppendResumedGoroutineTailSkip must delegate through rtGHasSavedAncestors",
 		},
 		{
 			name:      "Mutant_DropNoWriteBarrierRecOnRtScanGRoots",
@@ -361,5 +419,177 @@ func TestFormalGCoroIsolationAndCentralizedBoundaries(t *testing.T) {
 			}
 			t.Fatalf("%s was NOT rejected (want %q, got %v)", tc.name, tc.wantMatch, errs)
 		})
+	}
+}
+
+// TestCallersOutlineSkipsScratchZeroingWithoutAncestors verifies that
+// runtime.rtAppendResumedGoroutineTailSkip checks gp.coro via
+// rtGHasSavedAncestors before zeroing the 1 KiB scratch array on the entry
+// block in -O2 LLVM IR on darwin/arm64 and linux/amd64.
+func TestCallersOutlineSkipsScratchZeroingWithoutAncestors(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		goos, goarch string
+	}{
+		{"darwin", "arm64"},
+		{"linux", "amd64"},
+	} {
+		tc := tc
+		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
+			t.Parallel()
+			spec := resolveSpec(t, tc.goos, tc.goarch)
+			art := getSharedRuntimeIR(t, spec, fullOpenWorldConfig(backend.OptO2), backend.OptO2)
+			body, ok := extractMProfIRFunc(art.ir, "runtime.rtAppendResumedGoroutineTailSkip")
+			if !ok {
+				t.Fatalf("missing runtime.rtAppendResumedGoroutineTailSkip in %s/%s -O2 IR", tc.goos, tc.goarch)
+			}
+			// Extract the entry basic block (before the first non-entry label).
+			lines := strings.Split(body, "\n")
+			var entryLines []string
+			seenFirstLabel := false
+			for _, ln := range lines[1:] {
+				trim := strings.TrimSpace(ln)
+				if trim == "" || trim == "}" {
+					continue
+				}
+				if strings.HasSuffix(trim, ":") && !strings.HasPrefix(trim, ";") {
+					if seenFirstLabel {
+						break
+					}
+					seenFirstLabel = true
+					continue
+				}
+				entryLines = append(entryLines, trim)
+			}
+			entry := strings.Join(entryLines, "\n")
+			if strings.Contains(entry, "llvm.memset") && strings.Contains(entry, "i64 1024") {
+				t.Fatalf("%s/%s: rtAppendResumedGoroutineTailSkip zeroes 1 KiB scratch array in entry block before checking rtGHasSavedAncestors:\n%s",
+					tc.goos, tc.goarch, entry)
+			}
+			// Verify the ancestor-presence check (either direct rtGHasSavedAncestors
+			// call or its inlined g.coro.rootFrame/activeFrame pointer checks) appears
+			// strictly before any 1 KiB scratch memset.
+			if memsetIdx := strings.Index(body, "i64 1024, i1 false)"); memsetIdx >= 0 {
+				prefix := body[:memsetIdx]
+				hasDirect := strings.Contains(prefix, "runtime.rtGHasSavedAncestors")
+				hasInlined := strings.Contains(prefix, ", i64 8\n") &&
+					strings.Contains(prefix, ", i64 16\n") &&
+					(strings.Contains(prefix, "icmp eq ptr") || strings.Contains(prefix, "icmp ne ptr"))
+				if !hasDirect && !hasInlined {
+					t.Fatalf("%s/%s: expected rtGHasSavedAncestors check before 1 KiB scratch memset:\n%s",
+						tc.goos, tc.goarch, prefix)
+				}
+			}
+		})
+	}
+}
+
+// TestStackSnapshotBudgetExhaustedPreservesSyscallStatus compiles and runs a
+// real LLGo program that exhausts the 65,536-PC runtime.Stack(buf, true)
+// snapshot budget with deep suspended goroutines and verifies that a subsequent
+// goroutine blocked in a raw kernel syscall is still classified as [syscall].
+func TestStackSnapshotBudgetExhaustedPreservesSyscallStatus(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("raw blocking syscall.Pipe/Read test requires unix")
+	}
+	llgoBin, cacheDir := getConcTestLLGO(t)
+	const progSrc = `package main
+
+import (
+	"fmt"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+)
+
+//go:noinline
+func deepPark(depth int, ready chan<- struct{}, stop <-chan struct{}) int {
+	if depth <= 0 {
+		ready <- struct{}{}
+		<-stop
+		return 1
+	}
+	return deepPark(depth-1, ready, stop) + 1
+}
+
+//go:noinline
+func spawnSyscallWaiter(rfd int, started chan<- struct{}, done chan<- struct{}) {
+	go func() {
+		defer close(done)
+		close(started)
+		var b [1]byte
+		for {
+			_, err := syscall.Read(rfd, b[:])
+			if err == syscall.EINTR {
+				continue
+			}
+			return
+		}
+	}()
+}
+
+func main() {
+	runtime.GOMAXPROCS(2)
+	const numDeep = 5
+	const depth = 14000
+	ready := make(chan struct{}, numDeep)
+	stop := make(chan struct{})
+	for i := 0; i < numDeep; i++ {
+		go deepPark(depth, ready, stop)
+	}
+	for i := 0; i < numDeep; i++ {
+		<-ready
+	}
+
+	var fds [2]int
+	if err := syscall.Pipe(fds[:]); err != nil {
+		panic(err)
+	}
+	defer syscall.Close(fds[0])
+
+	sysStarted := make(chan struct{})
+	sysDone := make(chan struct{})
+	spawnSyscallWaiter(fds[0], sysStarted, sysDone)
+	<-sysStarted
+
+	buf := make([]byte, 512<<10)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		n := runtime.Stack(buf, true)
+		all := string(buf[:n])
+		for _, sec := range strings.Split(all, "\n\n") {
+			if !strings.Contains(sec, "created by main.spawnSyscallWaiter") {
+				continue
+			}
+			header := strings.SplitN(sec, "\n", 2)[0]
+			if strings.Contains(header, "[syscall]") {
+				// Confirm PC snapshot budget was genuinely exhausted (0 frames printed before creator).
+				lines := strings.Split(strings.TrimSpace(sec), "\n")
+				if len(lines) > 3 {
+					panic(fmt.Sprintf("expected budget-exhausted 0-frame syscall section, got:\n%s", sec))
+				}
+				_, _ = syscall.Write(fds[1], []byte{'x'})
+				_ = syscall.Close(fds[1])
+				<-sysDone
+				close(stop)
+				fmt.Println("PASS_SYSCALL_BUDGET_EXHAUSTED")
+				return
+			}
+			if time.Now().After(deadline) {
+				panic(fmt.Sprintf("syscall goroutine misclassified after PC budget exhaustion:\n%s", sec))
+			}
+		}
+		if time.Now().After(deadline) {
+			panic("timed out waiting for syscall goroutine in Stack(true)")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+`
+	bin := compileLLGOProgramWithTags(t, llgoBin, cacheDir, progSrc, "")
+	out := runCompiledProgram(t, bin, nil, nil, 30*time.Second)
+	if !strings.Contains(out, "PASS_SYSCALL_BUDGET_EXHAUSTED") {
+		t.Fatalf("unexpected output:\n%s", out)
 	}
 }

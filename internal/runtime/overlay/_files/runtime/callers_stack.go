@@ -432,19 +432,22 @@ func rtSnapRecordG(
 	if rem > rtMaxUnwindFrames {
 		rem = rtMaxUnwindFrames
 	}
+	var dst *uintptr
+	var flg *byte
 	if rem > 0 {
-		dst := (*uintptr)(unsafe.Add(pcsBase, uintptr(baseUsed)*ptrSz))
-		var flg *byte
+		dst = (*uintptr)(unsafe.Add(pcsBase, uintptr(baseUsed)*ptrSz))
 		if flagsBase != nil {
 			flg = (*byte)(unsafe.Add(flagsBase, uintptr(baseUsed)))
 		}
-		tr := rtTraceGStack(gp, self, rtTraceGModeSTW, dst, flg, rem, dropMarked)
-		rec.isSyscall = tr.isSyscall
-		rec.liveLen = uint32(tr.liveLen)
-		rec.coroOff = uint32(baseUsed + tr.savedOff)
-		rec.coroLen = uint32(tr.savedLen)
-		*pcUsed = baseUsed + tr.savedOff + tr.savedLen
+	} else {
+		rem = 0
 	}
+	tr := rtTraceGStack(gp, self, rtTraceGModeSTW, dst, flg, rem, dropMarked)
+	rec.isSyscall = tr.isSyscall
+	rec.liveLen = uint32(tr.liveLen)
+	rec.coroOff = uint32(baseUsed + tr.savedOff)
+	rec.coroLen = uint32(tr.savedLen)
+	*pcUsed = baseUsed + tr.savedOff + tr.savedLen
 	*recCount++
 }
 
