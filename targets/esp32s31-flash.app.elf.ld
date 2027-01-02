@@ -73,6 +73,7 @@ SECTIONS
   .rodata 0x40000000 + _rodata_off :
   {
     *(.rodata .rodata.* .gnu.linkonce.r.*)
+    *(.dromdata .dromdata.*)
     *(.rodata1)
     *(.sdata2 .sdata2.* .gnu.linkonce.s2.*)
     *(.sbss2 .sbss2.* .gnu.linkonce.sb2.*)

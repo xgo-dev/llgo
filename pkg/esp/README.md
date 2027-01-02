@@ -78,8 +78,10 @@ esp32s3-psram; its emu gate is part of dev/check_esp_dev.sh). `ota` builds on
 programming). Bare-metal stdlib `net` and `net/http` overlays run over the
 same sockets; `_demo/esp-http-dev` verifies `http.Get` and
 `http.ListenAndServe` on C3 (`esp32c3-flash-basic`, `-tags
-nethttpomithttp2,wifiarena48k`) and S3 (`esp32s3-psram`, `-tags
-creds_local,nethttpomithttp2`); S31 is not yet validated. S3 peripheral
+nethttpomithttp2,wifiarena48k`), S3 (`esp32s3-psram`, `-tags
+creds_local,nethttpomithttp2`) and S31 (`esp32s31-f-flash`, `-tags
+creds_local,nethttpomithttp2`); S31 uses the flash DROM placement for
+allow-listed read-only tables to fit the SRAM budget. S3 peripheral
 hardware bring-up on the 585A board covers
 GPIO, I2C scan, SPI, UART, TWAI self-test, temp, touch, PCNT, DAC, LEDC,
 RMT, ADC, ULP-RISC-V, core1, PM frequency scaling, NVS, FS, light/deep
@@ -170,7 +172,7 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   gate additionally builds the net/tls/sntp/ws, stdlib net/http
   (`esp-http-dev`), perf, opus, wakenet, audio, voice-loop, voice-net,
   ble-s3, wifi-ble-s3, ble-pair, sleep-s31, softap-s3/c3/s31 and espnow
-  probes across their targets (53 build combinations total).
+  probes across their targets (54 build combinations total).
 - Emulator smoke: `llgo run -force-esp-clang -target=esp32c3-emu
   -emulator` on `_demo/esp-hello-dev` must print `hello esp baremetal`.
   `esp32c3-emu` is `esp32c3-basic` plus the UART0 console hook in

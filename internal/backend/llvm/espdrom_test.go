@@ -166,3 +166,23 @@ func TestESPDromS3PSRAMMovesTable(t *testing.T) {
 		t.Fatalf("S3 PSRAM allow-listed table not moved to .dromdata:\n%s", ir)
 	}
 }
+
+func TestESPDromS31FlashMovesTable(t *testing.T) {
+	cgu := lir.NewCGU("espdrom.test", 4)
+	i32 := cgu.AddType(lir.PhysI32, 4, 4)
+	arrID := cgu.AddArrayType(i32, 4)
+	cgu.Globals = append(cgu.Globals,
+		lir.Global{Sym: "internal/strconv.pow10Tab", TypeID: arrID, Linkage: lir.LinkExternal, Data: make([]byte, 16)},
+	)
+	opts := backend.Options{
+		Target: &target.Spec{GOOS: "none", GOARCH: "riscv32", Triple: "riscv32-esp-elf", BuildTags: []string{"esp32s31", "esp32s31.f", "esp32s31.flash", "baremetal"}},
+		EmitIR: true,
+	}
+	ir, err := llvm.EmitIR(cgu, opts)
+	if err != nil {
+		t.Fatalf("EmitIR: %v", err)
+	}
+	if !strings.Contains(ir, `@"internal/strconv.pow10Tab" = constant`) || !strings.Contains(ir, `.dromdata`) {
+		t.Fatalf("S31 flash allow-listed table not moved to .dromdata:\n%s", ir)
+	}
+}

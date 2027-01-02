@@ -28,7 +28,7 @@
 # across the ESP32-C3/S3/S31 targets, plus net/tls/sntp/ws, perf, opus,
 # wakenet, audio, voice-loop/voice-net, stdlib net/http (`esp-http-dev`),
 # BLE, Wi-Fi+BLE, sleep, SoftAP/APSTA and ESP-NOW probes (the matrix
-# currently has 53 build combinations), the
+# currently has 54 build combinations), the
 # ESP32-S3 emulator Wi-Fi loop (scan/assoc/DHCP/TCP/UDP/TLS/WS against local
 # host services), and the emulator checks: a hello smoke (esp32c3-emu by
 # default) and an optional ESP32-S31 main-return regression with an IDF boot
@@ -482,6 +482,14 @@ if [[ "$quick" != 1 ]]; then
 			echo "PASS build esp-http-dev (esp32s3-psram)"
 		else
 			echo "FAIL build esp-http-dev (esp32s3-psram)"
+			tail -n 20 "$log" | sed 's/^/  /'
+			fail=1
+		fi
+		log="$tmp/build-esp-http-dev-s31.log"
+		if (cd "$root/_demo/esp-http-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s31-f-flash -tags creds_local,nethttpomithttp2 -o "$tmp/esp-http-dev-s31.elf" .) >"$log" 2>&1; then
+			echo "PASS build esp-http-dev (esp32s31-f-flash)"
+		else
+			echo "FAIL build esp-http-dev (esp32s31-f-flash)"
 			tail -n 20 "$log" | sed 's/^/  /'
 			fail=1
 		fi
