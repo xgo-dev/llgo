@@ -43,3 +43,25 @@ startup (`ble_store_config_conf_init` in `ble_store_nvs.c`).
 The S3 peripheral uses the level-2 hardware BT interrupt (`s3_isr_base.c`),
 so the connection is serviced independently of the cooperative scheduler
 poll interval. `time.Sleep` in the loop is only for event polling cadence.
+
+ESP32-S31 uses the Bluedroid backend (`ble_glue_bluedroid.c`) for both roles.
+Build the S31 peripheral (or central) with the radio target, which provides the
+144 KiB OSAL SRAM arena used by the BT controller and Bluedroid tasks:
+
+```sh
+(cd _demo/esp-ble-pair && LLGO_ROOT=$PWD/../.. llgo build -force-esp-clang \
+  -target=esp32s31-f-flash-radio -obin -o /tmp/ble-pair-s31.bin ./periph)
+```
+
+The S31 peripheral advertises the same `llgo-s3-pair` name and GATT service;
+expected output starts with `init ok backend= bluedroid`, `bonds at-init = N`,
+`handles val= 42 wr= 45`, `adv ok`, then after a central connects:
+`CONNECT`, `bonds connect = N`, `WRITE handle= 42 ...`, `WRITE handle= 45 ...`,
+`SUBSCRIBED handle= 42 cccd= 1`, `notify sent`, `DISCONNECT`, and
+`bonds disconnect = N`. The S31 central uses the same `central` program and
+the same target; its pairing/bond count comes from the Bluedroid bond store
+(NVS). The 144 KiB OSAL SRAM arena is tight at the 16 KiB vendor task stack
+floor: a central scan can fail with `[sram] btdm alloc FAIL 12`. A 12 KiB
+floor frees 16 KiB and lets both central GATT client and peripheral pairing
+run without arena allocation failures, but it changes classic BT/A2DP stack
+headroom and is kept as a separate decision from this demo.

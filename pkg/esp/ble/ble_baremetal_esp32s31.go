@@ -3,6 +3,8 @@
 package ble
 
 import (
+	"time"
+
 	"github.com/xgo-dev/llgo/pkg/esp/internal/bluedroid"
 	_ "github.com/xgo-dev/llgo/pkg/esp/internal/radio" // S31 entropy/arena and radio-side BT support
 )
@@ -12,8 +14,13 @@ func bleEnsureBoot() {
 }
 
 func bleTaskDelay(ticks uint32) {
-	bluedroid.Idle()
-	cVTaskDelay(ticks * 10)
+	// The BLE mailbox poller is a Go goroutine, not a vendor task. Sleeping
+	// through the vendor OSAL path enters rtCgoCallbackSleep; while the
+	// application goroutine is in time.Sleep that path can leave the poller
+	// parked after its first event (the peripheral GATT demo then never sees
+	// connect/write events). Use the runtime timer so the poller wakes
+	// normally and still yields to vendor tasks.
+	time.Sleep(time.Duration(ticks) * 10 * time.Millisecond)
 }
 
 // preInitHost only brings up the shared BTDM/OSAL runtime; llgo_ble_init runs

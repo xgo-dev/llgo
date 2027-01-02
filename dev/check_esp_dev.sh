@@ -388,6 +388,16 @@ if [[ "$quick" != 1 ]]; then
 			tail -n 20 "$log" | sed 's/^/  /'
 			fail=1
 		fi
+		for role in periph central; do
+			log="$tmp/build-esp-ble-pair-$role-s31.log"
+			if (cd "$root/_demo/esp-ble-pair" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s31-f-flash-radio -o "$tmp/esp-ble-pair-$role-s31.elf" ./$role) >"$log" 2>&1; then
+				echo "PASS build esp-ble-pair ($role, esp32s31-f-flash-radio)"
+			else
+				echo "FAIL build esp-ble-pair ($role, esp32s31-f-flash-radio)"
+				tail -n 20 "$log" | sed 's/^/  /'
+				fail=1
+			fi
+		done
 		log="$tmp/build-esp-sleep-s31.log"
 		if (cd "$root/_demo/esp-sleep-s31" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s31-flash -o "$tmp/esp-sleep-s31.elf" .) >"$log" 2>&1; then
 			echo "PASS build esp-sleep-s31 (esp32s31-flash)"
