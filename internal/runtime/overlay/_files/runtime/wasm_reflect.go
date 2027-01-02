@@ -461,8 +461,29 @@ func rtWasmPanicMissingCallback() {
 //go:noinline
 //go:nosplit
 func rtWasmPanicMissingAdapter(ftyp *rtABIFuncType) {
-	_ = ftyp
-	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&rtErrWasmMFNoAdapter)))
+	ef := *(*efaceWord)(unsafe.Pointer(&rtErrWasmMFNoAdapter))
+	if ftyp != nil {
+		var sigBuf rtWasmSigBuf
+		rtWasmPlanFuncABI(ftyp, false, &sigBuf)
+		if sigBuf.n > 0 {
+			const prefix = "runtime.rtWasmMakeFuncCall: missing adapter for signature "
+			totalLen := len(prefix) + sigBuf.n
+			if buf := rtAllocZeroed(uintptr(totalLen)); buf != nil {
+				type strBox struct {
+					data unsafe.Pointer
+					len  int
+				}
+				if box := (*strBox)(rtAllocZeroed(unsafe.Sizeof(strBox{}))); box != nil {
+					memmove(buf, unsafe.Pointer(unsafe.StringData(prefix)), uintptr(len(prefix)))
+					memmove(unsafe.Add(buf, uintptr(len(prefix))), unsafe.Pointer(&sigBuf.data[0]), uintptr(sigBuf.n))
+					rtAtomicStorePtrWB(&box.data, buf)
+					box.len = totalLen
+					ef.data = unsafe.Pointer(box)
+				}
+			}
+		}
+	}
+	ehRaisePanicVal(ef)
 }
 
 // rtWasmPrepareMakeFuncFrame resolves the target callback/type, plans the ABI
