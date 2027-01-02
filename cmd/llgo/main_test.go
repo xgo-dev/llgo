@@ -729,13 +729,15 @@ func TestCLIEnvLLGORootDiscovery(t *testing.T) {
 		}
 	})
 
-	// 6. No root anywhere returns empty string.
+	// 6. No on-disk root anywhere falls back to materialized embedded targets.
 	t.Run("not_found", func(t *testing.T) {
 		t.Setenv("LLGO_ROOT", "")
+		t.Setenv("LLGO_CACHE", filepath.Join(t.TempDir(), "cache"))
 		t.Chdir(t.TempDir())
 		executablePath = func() (string, error) { return "", os.ErrNotExist }
-		if got := runEnvRoot(); got != "" {
-			t.Fatalf("not-found LLGO_ROOT = %q, want empty", got)
+		got := runEnvRoot()
+		if !target.IsValidLLGORoot(got) {
+			t.Fatalf("embedded fallback LLGO_ROOT = %q, want valid root containing targets/wasi.json", got)
 		}
 	})
 }

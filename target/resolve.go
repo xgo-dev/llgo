@@ -80,7 +80,16 @@ func resolveNamed(name, targetsDir string) (*Spec, error) {
 	load = func(ref string) error {
 		path := ref
 		if !strings.HasSuffix(path, ".json") && !hasPathSeparator(path) {
-			path = filepath.Join(baseDir, ref+".json")
+			cand := filepath.Join(baseDir, ref+".json")
+			if _, err := os.Stat(cand); err != nil && isFile && targetsDir == "" {
+				if fallbackDir, ferr := findTargetsDir(); ferr == nil {
+					alt := filepath.Join(fallbackDir, ref+".json")
+					if _, aerr := os.Stat(alt); aerr == nil {
+						cand = alt
+					}
+				}
+			}
+			path = cand
 		} else if !filepath.IsAbs(path) {
 			if _, err := os.Stat(path); err != nil {
 				alt := filepath.Join(baseDir, path)
@@ -201,7 +210,8 @@ func findLLGORootFromExecutable(exe string) string {
 
 // ResolveLLGORoot locates the LLGo root directory (containing targets/wasi.json)
 // by checking LLGO_ROOT, the current executable's installation layout (following
-// symlinks), and finally walking upward from the current working directory.
+// symlinks), walking upward from the current working directory, and finally
+// falling back to the embedded targets/ cache.
 // Invalid LLGO_ROOT values are ignored so callers and target resolution agree.
 func ResolveLLGORoot() string {
 	return ResolveLLGORootWith(executablePath)
@@ -234,7 +244,7 @@ func ResolveLLGORootWith(exePath func() (string, error)) string {
 			cur = parent
 		}
 	}
-	return ""
+	return ResolveEmbeddedLLGORoot()
 }
 
 func findTargetsDir() (string, error) {

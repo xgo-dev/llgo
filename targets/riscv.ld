@@ -10,6 +10,8 @@ SECTIONS
         *(.text.*)
         *(.rodata)
         *(.rodata.*)
+        *(.srodata)
+        *(.srodata.*)
         . = ALIGN(4);
     } >FLASH_TEXT
 
@@ -54,7 +56,7 @@ SECTIONS
         /* see https://gnu-mcu-eclipse.github.io/arch/riscv/programmer/#the-gp-global-pointer-register */
         PROVIDE( __global_pointer$ = . + (4K / 2) );
         _sdata = .;        /* used by startup code */
-        *(.sdata)
+        *(.sdata .sdata.*)
         *(.data .data.*)
         . = ALIGN(4);
         _edata = .;        /* used by startup code */
@@ -65,7 +67,7 @@ SECTIONS
     {
         . = ALIGN(4);
         _sbss = .;         /* used by startup code */
-        *(.sbss)
+        *(.sbss .sbss.*)
         *(.bss .bss.*)
         *(COMMON)
         . = ALIGN(4);

@@ -105,7 +105,7 @@ func resolveDefaultLLGORootFrom(wd string) string {
 			cur = parent
 		}
 	}
-	return ""
+	return target.ResolveEmbeddedLLGORoot()
 }
 
 func resolveEffectiveLLGORootInDir(fileEnv map[string]string, wd string) string {
