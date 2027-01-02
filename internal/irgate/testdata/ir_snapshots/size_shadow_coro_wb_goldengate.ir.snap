@@ -49,8 +49,7 @@ bb1:
   %v22 = call i1 @"llvm.expect.i1"(i1 %v21, i1 false)
   br i1 %v22, label %bb2, label %bb3
 bb2:
-  call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  ret i64 0
+  br label %bb4
 bb3:
   %v23 = add i64 %v13, %v18
   %v24 = load { ptr, ptr }, ptr %v0, align 8
@@ -69,8 +68,11 @@ bb3:
   %v37 = extractvalue { ptr, ptr } %v36, 0
   %v38 = load volatile i64, ptr %v37, align 8
   %v39 = add i64 %v35, %v38
+  br label %bb4
+bb4:
+  %v40 = phi i64 [ 0, %bb2 ], [ %v39, %bb3 ]
   call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  ret i64 %v39
+  ret i64 %v40
 }
 
 define hidden i64 @"main.ColdTrapDeferReadLoopShape"(ptr captures(none) %arg0, { ptr, i64, i64 } %arg1, i64 %arg2, { ptr, ptr } %arg3, ptr swiftself nonnull dereferenceable(64) %arg4) personality ptr @__llgo_eh_personality {
@@ -225,8 +227,7 @@ bb21:
   br i1 %v76, label %bb23, label %bb22
 bb22:
   %v77 = load volatile i64, ptr %v0, align 8
-  call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  ret i64 %v77
+  br label %bb32
 bb23:
   %v47 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
   store ptr %v4, ptr %arg4, align 8
@@ -261,8 +262,7 @@ bb26:
   br label %bb25
 bb27:
   %v91 = load volatile i64, ptr %v0, align 8
-  call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
-  ret i64 %v91
+  br label %bb32
 bb28:
   call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
   notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v88, ptr swiftself nonnull dereferenceable(64) %arg4)
@@ -280,6 +280,10 @@ bb30:
 bb31:
   %v45 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
   br label %bb10
+bb32:
+  %v94 = phi i64 [ %v77, %bb22 ], [ %v91, %bb27 ]
+  call preserve_mostcc void @"__llgo.pm.gcPop"(ptr swiftself nonnull dereferenceable(64) %arg4) nounwind
+  ret i64 %v94
 }
 
 define internal i32 @"main.SingleBodyDStackCompact$sb$resume"(ptr %arg0, ptr %arg1, ptr %arg2, ptr swiftself nonnull dereferenceable(64) %arg3) {

@@ -219,7 +219,7 @@ func buildSingleRegionPlan(
 			pushBlock = next
 		}
 	}
-	shrinkShadowRegionExit(preFn, in, rpo, inRegion, pushBlock, spBlocks)
+	shrinkShadowRegionExit(preFn, in, rpo, reachable, inRegion, pushBlock, spBlocks)
 	regionOf := make([]int, nBlocks)
 	for _, b := range rpo {
 		if inRegion[b] {
@@ -374,7 +374,7 @@ func tryMultiRegionPlan(
 					candRegion[b] = true
 				}
 			}
-			shrinkShadowRegionExit(preFn, in, rpo, candRegion, h, hdrSPs)
+			shrinkShadowRegionExit(preFn, in, rpo, reachable, candRegion, h, hdrSPs)
 
 			valid := h == maxHdr || !reentersHeaderWithinDom(preFn, dt, rpo, reachable, maxHdr, h, candRegion)
 			if valid {

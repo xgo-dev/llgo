@@ -149,6 +149,7 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 	ptrID ssa.ValueID,
 	elided map[ssa.ValueID]bool,
 	inReach []bool,
+	isInLoop func(ssa.BlockID) bool,
 ) (ssa.ValueID, bool) {
 	argV := nilCheck.Arg(0)
 	if !argV.Valid() {
@@ -172,7 +173,11 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 		}
 	}
 
-	derivedOff := map[ssa.ValueID]int64{ptrID: 0}
+	type zeroPageBound struct {
+		minOff int64
+		maxOff int64
+	}
+	derivedOff := map[ssa.ValueID]zeroPageBound{ptrID: {0, 0}}
 	var freshLocalAllocs map[ssa.ValueID]bool
 	markDerivedNoInBounds := func() {
 		for id := range derivedOff {
@@ -209,34 +214,48 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 			switch w.Op() {
 			case goir.OpFieldAddr:
 				if w.NumArgs() >= 1 {
-					if baseOff, ok := derivedOff[w.ArgID(0)]; ok {
+					if base, ok := derivedOff[w.ArgID(0)]; ok {
 						argT := w.Arg(0).Type()
 						fIdx := int(w.AuxInt())
 						if argT.Kind() == goir.TypePointer && argT.Elem().Kind() == goir.TypeStruct &&
 							fIdx >= 0 && fIdx < argT.Elem().NumFields() {
-							off := baseOff + argT.Elem().Field(fIdx).Offset
-							if off >= 0 {
-								derivedOff[w.ID()] = off
+							off := argT.Elem().Field(fIdx).Offset
+							if off >= 0 && base.maxOff <= implicitNilPageBytes-off {
+								derivedOff[w.ID()] = zeroPageBound{base.minOff + off, base.maxOff + off}
 							}
 						}
 					}
 				}
 			case goir.OpIndexAddr:
 				if w.NumArgs() >= 2 {
-					if baseOff, ok := derivedOff[w.ArgID(0)]; ok {
+					if base, ok := derivedOff[w.ArgID(0)]; ok {
 						idxV := w.Arg(1)
 						argT := w.Arg(0).Type()
-						if idxV.Op() == goir.OpConstInt && idxV.AuxInt() >= 0 && argT.Kind() == goir.TypePointer {
-							stride := int64(-1)
-							if argT.Elem().Kind() == goir.TypeArray {
-								stride = argT.Elem().Elem().Size()
-							} else if w.Type().Kind() == goir.TypePointer {
-								stride = w.Type().Elem().Size()
-							}
-							if stride >= 0 {
-								off := baseOff + idxV.AuxInt()*stride
-								if off >= 0 {
-									derivedOff[w.ID()] = off
+						if argT.Kind() == goir.TypePointer {
+							if idxV.Op() == goir.OpConstInt && idxV.AuxInt() >= 0 {
+								stride := int64(-1)
+								if argT.Elem().Kind() == goir.TypeArray {
+									stride = argT.Elem().Elem().Size()
+								} else if w.Type().Kind() == goir.TypePointer {
+									stride = w.Type().Elem().Size()
+								}
+								if stride >= 0 {
+									if stride == 0 {
+										derivedOff[w.ID()] = base
+									} else if idxV.AuxInt() <= (implicitNilPageBytes-base.maxOff)/stride {
+										off := idxV.AuxInt() * stride
+										derivedOff[w.ID()] = zeroPageBound{base.minOff + off, base.maxOff + off}
+									}
+								}
+							} else if argT.Elem().Kind() == goir.TypeArray && (isInLoop == nil || !isInLoop(curBID)) {
+								// Any intervening unchecked OpBoundsCheck already stopped the scan above,
+								// so reaching OpIndexAddr on *[N]T guarantees 0 <= idx < N.
+								// Skip inside natural loops so marking the indexed load volatile cannot
+								// inhibit LLVM SROA/LICM/SLP vectorization after inlining (e.g. nbody).
+								arrT := argT.Elem()
+								n, elemSz := arrT.ArrayLen(), arrT.Elem().Size()
+								if n > 0 && elemSz > 0 && (n-1) <= (implicitNilPageBytes-base.maxOff)/elemSz {
+									derivedOff[w.ID()] = zeroPageBound{base.minOff, base.maxOff + (n-1)*elemSz}
 								}
 							}
 						}
@@ -244,13 +263,11 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 				}
 			case goir.OpPtrAdd:
 				if w.NumArgs() >= 2 {
-					if baseOff, ok := derivedOff[w.ArgID(0)]; ok {
+					if base, ok := derivedOff[w.ArgID(0)]; ok {
 						offV := w.Arg(1)
-						if offV.Op() == goir.OpConstInt && offV.AuxInt() >= 0 {
-							off := baseOff + offV.AuxInt()
-							if off >= 0 {
-								derivedOff[w.ID()] = off
-							}
+						if offV.Op() == goir.OpConstInt && offV.AuxInt() >= 0 && offV.AuxInt() <= implicitNilPageBytes-base.maxOff {
+							off := offV.AuxInt()
+							derivedOff[w.ID()] = zeroPageBound{base.minOff + off, base.maxOff + off}
 						}
 					}
 				}
@@ -297,7 +314,7 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 				return ssa.NoValue, false
 			case goir.OpAtomic:
 				if w.NumArgs() >= 1 {
-					if off, ok := derivedOff[w.ArgID(0)]; ok {
+					if bound, ok := derivedOff[w.ArgID(0)]; ok {
 						resTypes := fl.dataResultTypes(w)
 						var sz int64
 						if w.NumArgs() == 1 && len(resTypes) == 1 {
@@ -305,7 +322,18 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 						} else if w.NumArgs() >= 2 && !w.Arg(1).Type().HasPointers() {
 							sz = w.Arg(1).Type().Size()
 						}
-						if sz > 0 && off >= 0 && off+sz <= implicitNilPageBytes {
+						if sz > 0 && bound.minOff >= 0 && bound.maxOff+sz <= implicitNilPageBytes {
+							markDerivedNoInBounds()
+							return w.ID(), true
+						}
+					}
+				}
+				return ssa.NoValue, false
+			case goir.OpCall:
+				if w.NumArgs() >= 1 {
+					if bound, ok := derivedOff[w.ArgID(0)]; ok {
+						if sz := inlineAtomicIntrinsicAccessSize(w, fl.tl.wordSize, fl.tl.addrSize); sz > 0 &&
+							bound.minOff >= 0 && bound.maxOff+sz <= implicitNilPageBytes {
 							markDerivedNoInBounds()
 							return w.ID(), true
 						}
@@ -314,10 +342,10 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 				return ssa.NoValue, false
 			case goir.OpStore:
 				if w.NumArgs() >= 2 {
-					if off, ok := derivedOff[w.ArgID(0)]; ok {
+					if bound, ok := derivedOff[w.ArgID(0)]; ok {
 						valT := w.Arg(1).Type()
 						sz := valT.Size()
-						if sz > 0 && !isLargeAggregate(valT) && off >= 0 && off+sz <= implicitNilPageBytes {
+						if sz > 0 && !isLargeAggregate(valT) && bound.minOff >= 0 && bound.maxOff+sz <= implicitNilPageBytes {
 							markDerivedNoInBounds()
 							return w.ID(), true
 						}
@@ -331,12 +359,12 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 				return ssa.NoValue, false
 			case goir.OpLoad:
 				if w.NumArgs() >= 1 {
-					if off, ok := derivedOff[w.ArgID(0)]; ok {
+					if bound, ok := derivedOff[w.ArgID(0)]; ok {
 						resTypes := fl.dataResultTypes(w)
 						if len(resTypes) == 1 {
 							elemT := resTypes[0]
 							sz := elemT.Size()
-							if sz > 0 && !isLargeAggregate(elemT) && off >= 0 && off+sz <= implicitNilPageBytes {
+							if sz > 0 && !isLargeAggregate(elemT) && bound.minOff >= 0 && bound.maxOff+sz <= implicitNilPageBytes {
 								markDerivedNoInBounds()
 								return w.ID(), true
 							}
@@ -351,12 +379,21 @@ func (fl *funcLowerer) findGuaranteedZeroPageAccess(
 				return ssa.NoValue, false
 			case goir.OpCallIndirect:
 				if !w.HasFlag(goir.FlagDirectCall) && w.NumArgs() >= 1 {
-					if off, ok := derivedOff[w.ArgID(0)]; ok && off == 0 && !w.Arg(0).Type().IsNativeFunc() {
+					if bound, ok := derivedOff[w.ArgID(0)]; ok && bound.minOff == 0 && bound.maxOff == 0 && !w.Arg(0).Type().IsNativeFunc() {
 						markDerivedNoInBounds()
 						return w.ID(), true
 					}
 				}
 				return ssa.NoValue, false
+			case goir.OpDiv, goir.OpRem:
+				if w.NumArgs() < 2 {
+					return ssa.NoValue, false
+				}
+				rhs := w.Arg(1)
+				if rhs.Op() != goir.OpConstInt || rhs.AuxInt() == 0 ||
+					(isSignedIntKind(w.Type().Kind()) && rhs.AuxInt() == -1) {
+					return ssa.NoValue, false
+				}
 			case goir.OpNilCheck:
 				if !w.HasFlag(goir.FlagNonNil) && !elided[w.ID()] {
 					if w.NumArgs() == 0 || w.Arg(0).Type().Kind() == goir.TypeInterface || w.Arg(0).Op() == goir.OpIfaceData {
@@ -571,8 +608,15 @@ func (fl *funcLowerer) markImplicitNilGuardVolatile(goOp goir.Op, beforeVals int
 			if op == lir.OpStore || op == lir.OpAtomicStore || op == lir.OpMemmove {
 				fl.lirFn.AddValueFlags(id, lir.FlagVolatile)
 			}
-		case goir.OpAtomic:
+		case goir.OpAtomic, goir.OpCall:
 			if op == lir.OpAtomicLoad || op == lir.OpAtomicStore || op == lir.OpAtomicRMW || op == lir.OpAtomicCmpXchg {
+				fl.lirFn.AddValueFlags(id, lir.FlagVolatile)
+				return
+			}
+		case goir.OpIfaceType:
+			if op == lir.OpICmp {
+				fl.lirFn.MutateValue(id, lir.OpConstInt, fl.tl.i1T, 1, "")
+			} else if op == lir.OpLoad {
 				fl.lirFn.AddValueFlags(id, lir.FlagVolatile)
 				return
 			}
