@@ -476,19 +476,22 @@ func (tl *typeLowerer) completeNamed(id TypeID, named *gotypes.Named) {
 			tl.b.pkg.CompleteVectorType(id, tl.basic(elemKind), length, max(layout.Align, 1))
 			return
 		}
-		fields := tl.lowerStructFields(u, layout)
-		if layout.HostLayout {
-			tl.b.pkg.CompleteHostStructType(id, layout.Size, max(layout.Align, 1), fields)
-		} else if layout.Align > 1 {
-			tl.b.pkg.CompleteAlignedStructType(id, layout.Align, fields)
-		} else {
-			tl.b.pkg.CompleteStructType(id, fields)
-		}
+		tl.completeStruct(id, tl.lowerStructFields(u, layout), layout)
 	case *gotypes.Interface:
 		methods := tl.lowerInterfaceMethods(u)
 		tl.b.pkg.CompleteInterfaceType(id, methods)
 	default:
 		tl.b.pkg.CompleteBasicType(id, TypeUnsafePtr)
+	}
+}
+
+func (tl *typeLowerer) completeStruct(id TypeID, fields []FieldDesc, layout types.LayoutInfo) {
+	if layout.HostLayout {
+		tl.b.pkg.CompleteHostStructType(id, layout.Size, max(layout.Align, 1), fields)
+	} else if layout.Align > 1 {
+		tl.b.pkg.CompleteAlignedStructType(id, layout.Align, fields)
+	} else {
+		tl.b.pkg.CompleteStructType(id, fields)
 	}
 }
 
@@ -499,14 +502,8 @@ func (tl *typeLowerer) completeAnon(id TypeID, typ gotypes.Type) {
 		tl.b.pkg.CompleteArrayType(id, elem, u.Len())
 	case *gotypes.Struct:
 		layout := tl.b.tpkg.Type(u).Layout()
-		fields := tl.lowerStructFields(u, layout)
-		if layout.HostLayout {
-			tl.b.pkg.CompleteHostStructType(id, layout.Size, max(layout.Align, 1), fields)
-		} else if layout.Align > 1 {
-			tl.b.pkg.CompleteAlignedStructType(id, layout.Align, fields)
-		} else {
-			tl.b.pkg.CompleteStructType(id, fields)
-		}
+		tl.completeStruct(id, tl.lowerStructFields(u, layout), layout)
+		tl.b.recordLoweredAnonStruct(u)
 	}
 }
 
@@ -547,6 +544,7 @@ func (tl *typeLowerer) lowerAnonStruct(st *gotypes.Struct) TypeID {
 	if id, ok := tl.structCache[key]; ok {
 		return id
 	}
+	tl.b.recordLoweredAnonStruct(st)
 	var id TypeID
 	if layout.HostLayout {
 		id = tl.b.pkg.AddHostStructType("", layout.Size, max(layout.Align, 1), fields)
