@@ -1,4 +1,4 @@
-//go:build llgo && (!freestanding || wasm || embedded)
+//go:build llgo && (!freestanding || wasm || (embedded && !avr))
 
 package runtime
 
