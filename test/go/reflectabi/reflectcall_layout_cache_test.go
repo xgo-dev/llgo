@@ -5,6 +5,8 @@ package reflectabi
 import (
 	"fmt"
 	"reflect"
+	"runtime"
+	"sync"
 	"testing"
 	"unsafe"
 )
@@ -112,13 +114,13 @@ func (r *layoutOverflowPtrRecv) MixIfaceOverflow(
 	return r.Accum + int64(tag.Code), f + 1.25, layoutOverflowTag{Code: tag.Code + 7, Flag: tag.Flag}
 }
 
-func assertZeroStringFallbacks(t *testing.T, context string) (slowHits, cacheEntries uint64) {
+func assertZeroLayoutMisses(t *testing.T, context string) (slowHits, cacheEntries uint64) {
 	t.Helper()
-	var fallbacks uint64
-	rtReadReflectSigStats(&fallbacks, &slowHits, &cacheEntries)
-	if fallbacks != 0 {
-		t.Fatalf("%s: rtReflectSigStringFallbacks = %d, want 0 (slowHits=%d cacheEntries=%d)",
-			context, fallbacks, slowHits, cacheEntries)
+	var misses uint64
+	rtReadReflectSigStats(&misses, &slowHits, &cacheEntries)
+	if misses != 0 {
+		t.Fatalf("%s: layout misses (rtReflectSigStringFallbacks) = %d, want 0 (slowHits=%d cacheEntries=%d)",
+			context, misses, slowHits, cacheEntries)
 	}
 	return slowHits, cacheEntries
 }
@@ -126,7 +128,7 @@ func assertZeroStringFallbacks(t *testing.T, context string) (slowHits, cacheEnt
 // TestReflectCallFullEntryCoverageZeroStringFallback exercises dynamic
 // reflect.FuncOf + MakeFunc, bound method values, interface method values,
 // mixed int+float args, 32-bit/small-struct returns, multi-returns, and the
-// directRegOnly fast path, asserting exact results and zero string fallbacks.
+// directRegOnly fast path, asserting exact results and zero layout misses.
 func TestReflectCallFullEntryCoverageZeroStringFallback(t *testing.T) {
 	// 1. Dynamic reflect.FuncOf + MakeFunc with mixed int/float/struct/multi-return.
 	dynType := reflect.FuncOf(
@@ -341,13 +343,13 @@ func TestReflectCallFullEntryCoverageZeroStringFallback(t *testing.T) {
 		}
 	}
 
-	assertZeroStringFallbacks(t, "TestReflectCallFullEntryCoverageZeroStringFallback")
+	assertZeroLayoutMisses(t, "TestReflectCallFullEntryCoverageZeroStringFallback")
 }
 
 // TestReflectCallFastCacheOverflowSlowMethodPath saturates all 256 slots of
 // rtReflectSigCache with distinct reflect.FuncOf signatures so every fresh
 // method call misses the fast cache and resolves {ftyp, isMethod} from the slow
-// rtReflectLayoutMap registry without ever falling back to string parsing.
+// rtReflectLayoutMap registry with zero layout registry misses.
 func TestReflectCallFastCacheOverflowSlowMethodPath(t *testing.T) {
 	primTypes := []reflect.Type{
 		reflect.TypeOf(int(0)),
@@ -378,14 +380,14 @@ func TestReflectCallFastCacheOverflowSlowMethodPath(t *testing.T) {
 		}
 		registered++
 		if registered >= 256 && registered%64 == 0 {
-			_, entries = assertZeroStringFallbacks(t, "saturating fast cache")
+			_, entries = assertZeroLayoutMisses(t, "saturating fast cache")
 			if entries == 256 {
 				break
 			}
 		}
 	}
 
-	slowBefore, entriesBefore := assertZeroStringFallbacks(t, "post-saturation")
+	slowBefore, entriesBefore := assertZeroLayoutMisses(t, "post-saturation")
 	if entriesBefore != 256 {
 		t.Fatalf("failed to saturate 256-entry fast cache after %d distinct FuncOf types: entries=%d",
 			registered, entriesBefore)
@@ -471,13 +473,143 @@ func TestReflectCallFastCacheOverflowSlowMethodPath(t *testing.T) {
 		wantSlowMin++
 	}
 
-	slowAfter, entriesAfter := assertZeroStringFallbacks(t, "post-overflow methods")
+	slowAfter, entriesAfter := assertZeroLayoutMisses(t, "post-overflow methods")
 	if slowAfter < slowBefore+wantSlowMin {
 		t.Fatalf("expected >= %d slow layout registry hits on saturated cache, got %d -> %d (entries=%d)",
 			wantSlowMin, slowBefore, slowAfter, entriesAfter)
 	}
-	t.Logf("saturated 256-entry fast cache after %d FuncOf types; slow layout hits %d -> %d; stringFallbacks = 0",
+	t.Logf("saturated 256-entry fast cache after %d FuncOf types; slow layout hits %d -> %d; layoutMisses = 0",
 		registered, slowBefore, slowAfter)
+}
+
+type layoutSpillPayload struct {
+	A, B, C int64
+}
+
+// TestReflectCallConcurrentFuncLayoutContention concurrently invokes first-time
+// reflect.Value.Call on fresh function types with spilled structs + later
+// register args under GOMAXPROCS(4) so concurrent layoutCache.LoadOrStore
+// contention/suspension in reflect.funcLayout is exercised end-to-end across
+// both dual-body and single-body coroutine lowering.
+func TestReflectCallConcurrentFuncLayoutContention(t *testing.T) {
+	prev := runtime.GOMAXPROCS(4)
+	defer runtime.GOMAXPROCS(prev)
+
+	const (
+		numWorkers    = 8
+		numSharedSigs = 16
+		numUniquePerW = 12
+	)
+	// Build fresh shared + per-worker distinct function types carrying spilled
+	// aggregates ([3]int64 / multi-field structs) followed by scalar & float
+	// register args (where an unregistered layout would either panic or corrupt
+	// ABI register assignment).
+	makeSpillFunc := func(tag int) (reflect.Value, reflect.Value) {
+		st := reflect.StructOf([]reflect.StructField{
+			{Name: fmt.Sprintf("F%d", tag), Type: reflect.TypeOf([3]int64{})},
+			{Name: "Extra", Type: reflect.TypeOf(int64(0))},
+		})
+		ft := reflect.FuncOf(
+			[]reflect.Type{
+				reflect.TypeOf(layoutSpillPayload{}),
+				st,
+				reflect.TypeOf(int(0)),
+				reflect.TypeOf(float64(0)),
+				reflect.TypeOf(int32(0)),
+			},
+			[]reflect.Type{
+				reflect.TypeOf(int64(0)),
+				reflect.TypeOf(float64(0)),
+			},
+			false,
+		)
+		fn := reflect.MakeFunc(ft, func(args []reflect.Value) []reflect.Value {
+			p := args[0].Interface().(layoutSpillPayload)
+			arr := args[1].Field(0).Interface().([3]int64)
+			ex := args[1].Field(1).Int()
+			regI := args[2].Int()
+			regF := args[3].Float()
+			regI32 := args[4].Int()
+			sum := p.A + p.B + p.C + arr[0] + arr[1] + arr[2] + ex + regI*10 + regI32*100
+			return []reflect.Value{
+				reflect.ValueOf(sum),
+				reflect.ValueOf(regF * 3.0),
+			}
+		})
+		sv := reflect.New(st).Elem()
+		sv.Field(0).Set(reflect.ValueOf([3]int64{1, 2, 3}))
+		sv.Field(1).SetInt(int64(tag))
+		return fn, sv
+	}
+
+	sharedFns := make([]reflect.Value, numSharedSigs)
+	sharedSVs := make([]reflect.Value, numSharedSigs)
+	for i := range numSharedSigs {
+		sharedFns[i], sharedSVs[i] = makeSpillFunc(i + 1)
+	}
+	uniqueFns := make([][]reflect.Value, numWorkers)
+	uniqueSVs := make([][]reflect.Value, numWorkers)
+	for w := range numWorkers {
+		uniqueFns[w] = make([]reflect.Value, numUniquePerW)
+		uniqueSVs[w] = make([]reflect.Value, numUniquePerW)
+		for j := range numUniquePerW {
+			tag := 1000 + w*100 + j
+			uniqueFns[w][j], uniqueSVs[w][j] = makeSpillFunc(tag)
+		}
+	}
+
+	start := make(chan struct{})
+	errCh := make(chan error, numWorkers)
+	var wg sync.WaitGroup
+	for w := range numWorkers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			payload := layoutSpillPayload{A: 10, B: 20, C: 30}
+			for i := range numSharedSigs {
+				tag := int64(i + 1)
+				out := sharedFns[i].Call([]reflect.Value{
+					reflect.ValueOf(payload),
+					sharedSVs[i],
+					reflect.ValueOf(id + 2),
+					reflect.ValueOf(1.5 + float64(id)),
+					reflect.ValueOf(int32(3)),
+				})
+				wantI := 60 + 6 + tag + int64(id+2)*10 + 300
+				wantF := (1.5 + float64(id)) * 3.0
+				if out[0].Int() != wantI || out[1].Float() != wantF {
+					errCh <- fmt.Errorf("worker %d shared %d = (%d, %v), want (%d, %v)",
+						id, i, out[0].Int(), out[1].Float(), wantI, wantF)
+					return
+				}
+			}
+			for j := range numUniquePerW {
+				tag := int64(1000 + id*100 + j)
+				out := uniqueFns[id][j].Call([]reflect.Value{
+					reflect.ValueOf(payload),
+					uniqueSVs[id][j],
+					reflect.ValueOf(j + 1),
+					reflect.ValueOf(2.25 + float64(j)),
+					reflect.ValueOf(int32(5)),
+				})
+				wantI := 60 + 6 + tag + int64(j+1)*10 + 500
+				wantF := (2.25 + float64(j)) * 3.0
+				if out[0].Int() != wantI || out[1].Float() != wantF {
+					errCh <- fmt.Errorf("worker %d unique %d = (%d, %v), want (%d, %v)",
+						id, j, out[0].Int(), out[1].Float(), wantI, wantF)
+					return
+				}
+			}
+		}(w)
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	assertZeroLayoutMisses(t, "TestReflectCallConcurrentFuncLayoutContention")
 }
 
 var (

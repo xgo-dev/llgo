@@ -143,8 +143,10 @@ func rtReflectPopulateFromFuncType(ftyp *rtABIFuncType, isMethod bool) rtReflect
 // rtPackReflectCallArgs translates Go-ABI (regArgs + stackArgs[0..stackRetOffset])
 // arguments into declaration-ordered CCGo register + stack slots using the
 // exact *rtABIFuncType descriptor recorded by reflect.funcLayout.
-// Returns true if exact signature packing succeeded; returns false only when
-// signature metadata is absent so the caller can fall back safely.
+// Returns true if exact signature packing succeeded; returns false when
+// signature metadata (info.ftyp) is absent or when argument packing / stack
+// bounds validation fails (e.g., nil stackArgs or receiver/argument exceeding
+// stackRetOffset).
 func rtPackReflectCallArgs(info rtReflectSigInfo, regArgs *abi.RegArgs, stackArgs unsafe.Pointer, stackRetOffset uint32, dst *rtReflectPackedArgs) bool {
 	if info.ftyp == nil {
 		return false

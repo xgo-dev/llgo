@@ -60,6 +60,9 @@ func reflectcall(stackArgsType *_type, fn, stackArgs unsafe.Pointer, stackArgsSi
 			info = rtReflectSigInfoFromLayout(rtReflectLayoutEntry{ftyp: ft, isMethod: false})
 		}
 	}
+	if stackArgsType != nil && info.ftyp == nil {
+		gopanic(plainError("runtime.reflectcall: unregistered function layout"))
+	}
 	shape := rtChooseReflectRetShape(info, stackRetBytes, regArgs)
 
 	prevCtx := gTLS.closureCtx
