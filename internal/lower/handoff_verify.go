@@ -25,9 +25,9 @@ const (
 	PreHandoffBeforeBarrier
 
 	// PreHandoffBetweenWindow requires zero CFG paths strictly between a
-	// WindowStartCallee call and a WindowEndCallee call (e.g. a detached-M
-	// entersyscallblock..exitsyscall window) to transitively reach any GC
-	// safepoint.
+	// WindowStartCallee call and a WindowEndCallee call (or strictly after
+	// WindowStartCallee through function exit when WindowEndCallee is empty)
+	// to transitively reach any GC safepoint.
 	PreHandoffBetweenWindow
 )
 
@@ -60,6 +60,13 @@ func DefaultRuntimePreHandoffRules() []PreHandoffRule {
 		}
 		return out
 	}
+	beforeIndirect := func(syms ...string) []PreHandoffRule {
+		out := make([]PreHandoffRule, len(syms))
+		for i, s := range syms {
+			out[i] = PreHandoffRule{Sym: s, Mode: PreHandoffBeforeBarrier, BarrierIndirect: true}
+		}
+		return out
+	}
 
 	rules := []PreHandoffRule{
 		// Native MakeFunc / methodValue full dispatch entrypoints.
@@ -68,32 +75,11 @@ func DefaultRuntimePreHandoffRules() []PreHandoffRule {
 			Mode:           PreHandoffBeforeBarrier,
 			BarrierCallees: []string{"runtime.rtCallRawFn2", "runtime.rtCallRawFn4"},
 		},
-		{
-			Sym:             "runtime.rtCallRawFn2",
-			Mode:            PreHandoffBeforeBarrier,
-			BarrierIndirect: true,
-		},
-		{
-			Sym:             "runtime.rtCallRawFn4",
-			Mode:            PreHandoffBeforeBarrier,
-			BarrierIndirect: true,
-		},
-
 		// Wasm MakeFunc / dynamic-iface / reflectcall dispatch entrypoints.
 		{
 			Sym:            "runtime.rtWasmMakeFuncCall",
 			Mode:           PreHandoffBeforeBarrier,
 			BarrierCallees: []string{"runtime.rtWasmInvokeReflectCallback", "runtime.rtWasmCallInvoker4"},
-		},
-		{
-			Sym:             "runtime.rtWasmInvokeReflectCallback",
-			Mode:            PreHandoffBeforeBarrier,
-			BarrierIndirect: true,
-		},
-		{
-			Sym:             "runtime.rtWasmCallInvoker4",
-			Mode:            PreHandoffBeforeBarrier,
-			BarrierIndirect: true,
 		},
 		{
 			Sym:                "runtime.reflectcall",
@@ -102,111 +88,126 @@ func DefaultRuntimePreHandoffRules() []PreHandoffRule {
 			WindowEndCallee:    "runtime.rtWasmCallInvoker4",
 			OnlyWhenSymDefined: "runtime.rtWasmPackReflectCallArgs",
 		},
-
-		// Detached-M syscall sleep window (no GC safepoint or heap alloc while detached).
+		// Coroutine initial-launch and resume handoff boundaries.
+		{
+			Sym:            "runtime.rtStepGRunInitial",
+			Mode:           PreHandoffBeforeBarrier,
+			BarrierCallees: []string{"runtime.rtCallFuncVal0", "runtime.rtCallRawFn1", "runtime.rtCallRawFn0"},
+		},
+		{
+			Sym:            "runtime.rtStepGResume",
+			Mode:           PreHandoffBeforeBarrier,
+			BarrierCallees: []string{"runtime.rtCallResume"},
+		},
+		{
+			Sym:            "runtime.rtStepGHandleUnwind",
+			Mode:           PreHandoffBeforeBarrier,
+			BarrierCallees: []string{"runtime.rtFinishGOnM"},
+		},
+		// Detached-M syscall sleep and foreign-thread attach/teardown windows.
 		{
 			Sym:               "runtime.rtProfWaitWake",
 			Mode:              PreHandoffBetweenWindow,
 			WindowStartCallee: "runtime.entersyscallblock",
 			WindowEndCallee:   "runtime.exitsyscall",
 		},
+		{
+			Sym:               "runtime.rtAttachForeignM",
+			Mode:              PreHandoffBetweenWindow,
+			WindowStartCallee: "runtime.rtExitIdleM",
+		},
+		{
+			Sym:               "runtime.rtExtThreadDestructor",
+			Mode:              PreHandoffBetweenWindow,
+			WindowStartCallee: "runtime.cgocallbackExit",
+		},
 	}
+
+	// Indirect-call pre-handoff trampolines (MakeFunc, coro launch/resume, EH defer resume).
+	rules = append(rules, beforeIndirect(
+		"runtime.rtCallRawFn2", "runtime.rtCallRawFn4",
+		"runtime.rtWasmInvokeReflectCallback", "runtime.rtWasmCallInvoker4",
+		"runtime.rtCallFuncVal0", "runtime.rtCallRawFn0", "runtime.rtCallRawFn1",
+		"runtime.rtCallResume", "runtime.rtCoroRunInitial", "runtime.rtCoroRunResume",
+		"runtime.ehDrivePanicDeferChild",
+	)...)
 
 	// Native MakeFunc / reflect pre-handoff helpers.
 	rules = append(rules, whole(
-		"runtime.rtResolveMethodFuncType",
-		"runtime.rtMakeFuncTypeUncommon",
-		"runtime.rtMakeFuncGoFrameLayout",
-		"runtime.rtPlanCCGoReturn",
-		"runtime.rtCCGoCountLeaves",
-		"(*runtime.rtCCGoArgReader).init",
-		"(*runtime.rtCCGoArgReader).readValue",
-		"(*runtime.rtCCGoArgReader).readIntLeaf",
-		"(*runtime.rtCCGoArgReader).readFloatLeaf",
-		"(*runtime.rtCCGoArgReader).readByVal",
-		"runtime.rtUnpackCCGoArgsToGoABI",
-		"(*runtime.rtGoABICursor).canRegAssign",
-		"(*runtime.rtGoABICursor).addArg",
-		"runtime.rtGoABICopyToRegs",
-		"runtime.rtGoABICopyFromRegs",
-		"runtime.rtPackGoABIResultsToCCGo",
-		"runtime.rtPackGoABIResultsToTupleBuf",
-		"runtime.rtStructCCGoPadding",
-		"runtime.rtReflectFuncConvMismatch",
-		"runtime.ehEnterWrap",
-		"runtime.ehEnterWrapWithCaller",
+		"runtime.rtResolveMethodFuncType", "runtime.rtMakeFuncTypeUncommon",
+		"runtime.rtMakeFuncGoFrameLayout", "runtime.rtPlanCCGoReturn",
+		"runtime.rtCCGoCountLeaves", "(*runtime.rtCCGoArgReader).init",
+		"(*runtime.rtCCGoArgReader).readValue", "(*runtime.rtCCGoArgReader).readIntLeaf",
+		"(*runtime.rtCCGoArgReader).readFloatLeaf", "(*runtime.rtCCGoArgReader).readByVal",
+		"runtime.rtUnpackCCGoArgsToGoABI", "(*runtime.rtGoABICursor).canRegAssign",
+		"(*runtime.rtGoABICursor).addArg", "runtime.rtGoABICopyToRegs",
+		"runtime.rtGoABICopyFromRegs", "runtime.rtPackGoABIResultsToCCGo",
+		"runtime.rtPackGoABIResultsToTupleBuf", "runtime.rtStructCCGoPadding",
+		"runtime.rtReflectFuncConvMismatch", "runtime.ehEnterWrap", "runtime.ehEnterWrapWithCaller",
 	)...)
 
 	// Wasm MakeFunc / dynamic-iface / reflectcall pure pre-handoff helpers.
 	rules = append(rules, whole(
-		"runtime.rtWasmPrepareMakeFuncFrame",
-		"runtime.rtWasmFinishMakeFuncReturn",
-		"runtime.rtWasmPrepareCompiledDynIfaceCall",
-		"runtime.rtWasmPlanFuncABI",
-		"runtime.rtWasmPlanFuncABIWithRecv",
-		"runtime.rtWasmFlattenType",
-		"runtime.rtWasmStructLayoutKind",
-		"runtime.rtWasmLLVMMetrics",
-		"runtime.rtWasmUnpackToGo",
-		"runtime.rtWasmPackFromGo",
-		"runtime.rtWasmCopyResultGoToSRet",
-		"runtime.rtWasmCopyResultSRetToGo",
-		"runtime.rtWasmPatchMakeFunc",
-		"runtime.rtWasmPatchMethodValue",
-		"runtime.rtWasmMethodValueFuncType",
-		"runtime.rtWasmFuncFrameLayout",
-		"runtime.rtWasmWrapDynIfaceMethodLocked",
-		"runtime.rtWasmDynIfaceWrapInsertLocked",
-		"runtime.rtWasmLookupDynIfaceWrap",
-		"runtime.rtWasmMatchAdapter",
-		"runtime.rtWasmLookupSig",
-		"runtime.rtWasmLookupFuncLayout",
-		"runtime.rtWasmPlanAndLookupReflectCall",
-		"runtime.rtWasmPackReflectCallArgs",
-		"runtime.rtWasmFinishReflectCallReturn",
-		"runtime.rtWasmRegisterFuncLayout",
+		"runtime.rtWasmPrepareMakeFuncFrame", "runtime.rtWasmFinishMakeFuncReturn",
+		"runtime.rtWasmPrepareCompiledDynIfaceCall", "runtime.rtWasmPlanFuncABI",
+		"runtime.rtWasmPlanFuncABIWithRecv", "runtime.rtWasmFlattenType",
+		"runtime.rtWasmStructLayoutKind", "runtime.rtWasmLLVMMetrics",
+		"runtime.rtWasmUnpackToGo", "runtime.rtWasmPackFromGo",
+		"runtime.rtWasmCopyResultGoToSRet", "runtime.rtWasmCopyResultSRetToGo",
+		"runtime.rtWasmPatchMakeFunc", "runtime.rtWasmPatchMethodValue",
+		"runtime.rtWasmMethodValueFuncType", "runtime.rtWasmFuncFrameLayout",
+		"runtime.rtWasmWrapDynIfaceMethodLocked", "runtime.rtWasmDynIfaceWrapInsertLocked",
+		"runtime.rtWasmLookupDynIfaceWrap", "runtime.rtWasmMatchAdapter",
+		"runtime.rtWasmLookupSig", "runtime.rtWasmLookupFuncLayout",
+		"runtime.rtWasmPlanAndLookupReflectCall", "runtime.rtWasmPackReflectCallArgs",
+		"runtime.rtWasmFinishReflectCallReturn", "runtime.rtWasmRegisterFuncLayout",
 	)...)
 
-	// Explicitly allowed non-triggering allocators themselves must remain
-	// strictly GC-safepoint-free.
+	// Explicitly allowed non-triggering allocators must stay strictly safepoint-free.
 	rules = append(rules, whole(
-		"runtime.rtAllocZeroed",
-		"runtime.gcAllocObjectNoTrigger",
-		"runtime.gcAllocSmall",
-		"runtime.gcAllocSmallRefillNoTrigger",
-		"runtime.gcLoadNextTarget",
-		"runtime.gcAllocLarge",
-		"runtime.gcAcquireSmallSpan",
-		"runtime.gcRefillTLABFromSpan",
+		"runtime.rtAllocZeroed", "runtime.gcAllocObjectNoTrigger",
+		"runtime.gcAllocSmall", "runtime.gcAllocSmallRefillNoTrigger",
+		"runtime.gcLoadNextTarget", "runtime.gcAllocLarge",
+		"runtime.gcAcquireSmallSpan", "runtime.gcRefillTLABFromSpan",
 	)...)
 
 	// Non-GC //go:nosplit OS / signal / COW-fork / idle-M / C-callback boundary helpers.
 	rules = append(rules, whole(
-		"runtime.osFutexWait",
-		"runtime.osFutexWake",
-		"runtime.osSleepNs",
-		"runtime.osYield",
-		"runtime.osNanotime",
-		"runtime.osSignalNanotime",
-		"runtime.osWalltime",
-		"runtime.osWalltimeNs",
-		"runtime.osWriteFD",
-		"runtime.rtMParkFutexWait",
-		"runtime.gcAfterFork",
-		"runtime.gcAfterForkInChild",
-		"runtime.gcAfterCOWForkInChild",
-		"runtime.cgocallbackExit",
-		"runtime.cgocallbackUnwind",
-		"runtime.rtExtCallbackCleanupBeforeIdle",
-		"runtime.rtSaveSTWFrame",
-		"runtime.rtClearSTWFrame",
-		"runtime.rtSigHandler",
-		"runtime.rtProfSigHandler",
-		"runtime.rtProfRecordSample",
-		"runtime.rtProfWaitHandlersDone",
-		"runtime.rtLinuxFaultSigHandler",
-		"runtime.rtDarwinFaultSigHandler",
+		"runtime.osFutexWait", "runtime.osFutexWake", "runtime.osSleepNs",
+		"runtime.osYield", "runtime.osNanotime", "runtime.osSignalNanotime",
+		"runtime.osWalltime", "runtime.osWalltimeNs", "runtime.osWriteFD",
+		"runtime.rtMParkFutexWait", "runtime.gcAfterFork",
+		"runtime.gcAfterForkInChild", "runtime.gcAfterCOWForkInChild",
+		"runtime.cgocallbackExit", "runtime.cgocallbackUnwind",
+		"runtime.rtExtCallbackCleanupBeforeIdle", "runtime.rtExtPublishTLS",
+		"runtime.rtExtClearTLS", "runtime.rtExtCallbackBegin",
+		"runtime.rtExtCallbackEnd", "runtime.rtRegisterExtThreadExitHook",
+		"runtime.rtSaveSTWFrame", "runtime.rtClearSTWFrame",
+		"runtime.rtSigHandler", "runtime.rtProfSigHandler",
+		"runtime.rtProfRecordSample", "runtime.rtProfWaitHandlersDone",
+		"runtime.rtLinuxFaultSigHandler", "runtime.rtDarwinFaultSigHandler",
 		"runtime.rtWinVEHHandler",
+	)...)
+
+	// Coroutine cross-M resume, completion-latch, and frame-pool ABI boundaries.
+	rules = append(rules, whole(
+		"runtime.rtCompletedChildResume", "runtime.rtStepGResumePopParent",
+		"runtime.rtRethrowChildResume", "runtime.rtCommitParkedG",
+		"runtime.rtAdvanceCursor", "runtime.rtStepGHandleDoneSusp",
+		"runtime.coroAllocFrame", "runtime.coroAllocFrameDesc",
+		"runtime.coroFreeFrame", "runtime.coroPoolAlloc",
+	)...)
+
+	// Panic / defer / recover Return-Flag EH and native unwind bridge boundaries.
+	rules = append(rules, whole(
+		"runtime.ehRaisePanicVal", "runtime.ehRaiseGoexit",
+		"runtime.ehTakeUnwind", "runtime.ehSetUnwind", "runtime.ehRethrow",
+		"__llgo_eh_enter_lpad", "__llgo_eh_end_catch", "runtime.ehRecoverDirect",
+		"runtime.ehSaveAndClear", "runtime.ehRestore",
+		"runtime.ehBridgeCatchNative", "runtime.ehBridgePrepareNative",
+		"__llgo_eh_personality", "runtime.ehWrapSuspendedPanicDefer",
+		"runtime.ehWrapSuspendedGoexitDefer", "runtime.rtWrapRecoveredSuspend",
+		"runtime.rtWrapAddNamedResult",
 	)...)
 
 	return rules
@@ -237,6 +238,7 @@ var gcSafepointSeedSyms = map[string]bool{
 	"runtime.entersyscallblock":              true,
 	"runtime.exitsyscall":                    true,
 	"runtime.exitsyscallSlow":                true,
+	"runtime.rtExitIdleM":                    true,
 	"runtime.rtEnterSyscallEnableMultiMSlow": true,
 	"runtime.preemptCheck":                   true,
 	"runtime.preemptPoll":                    true,
@@ -308,13 +310,17 @@ func isUnguardedGoIndirectCall(enclosingSym string, v *lir.Value) bool {
 	return true
 }
 
-// isNoReturnTrapCallSym reports whether sym is a non-returning trap or panic
-// callee (runtime.rtOOM, rtcontract.AttrNoReturn, or rtcontract.AttrPrePopTrap).
-// Because such callees never return to the audited function, pre-handoff
-// arguments are dead on those paths and only returning paths are checked for
-// safepoint reachability.
+// isNoReturnTrapCallSym reports whether sym is a non-returning trap, panic,
+// forced-unwind jump, or dead-branch LSDA anchor callee (runtime.rtOOM,
+// runtime.ehFaultAnchor, runtime.ehBridgeResumeFault, rtcontract.AttrNoReturn,
+// or rtcontract.AttrPrePopTrap). Because such callees never return through a
+// GC safepoint to the audited function, pre-handoff arguments cannot be lost
+// across them.
 func isNoReturnTrapCallSym(sym string) bool {
-	return sym == "runtime.rtOOM" || rtcontract.Lookup(sym).HasAny(rtcontract.AttrNoReturn|rtcontract.AttrPrePopTrap)
+	return sym == "runtime.rtOOM" ||
+		sym == "runtime.ehFaultAnchor" ||
+		sym == "runtime.ehBridgeResumeFault" ||
+		rtcontract.Lookup(sym).HasAny(rtcontract.AttrNoReturn|rtcontract.AttrPrePopTrap)
 }
 
 type safepointGraph struct {
@@ -599,9 +605,13 @@ func verifyFuncPreHandoffRule(fn *lir.Func, rule PreHandoffRule, sg safepointGra
 
 	case PreHandoffBetweenWindow:
 		reach := lirForwardReach(fn, []int{0}, nil)
-		firstEnd := findFirstMatchingInstr(fn, func(v *lir.Value) bool {
-			return v.Op == lir.OpCall && v.AuxSym == rule.WindowEndCallee
-		})
+		openEnd := rule.WindowEndCallee == ""
+		var firstEnd []int
+		if !openEnd {
+			firstEnd = findFirstMatchingInstr(fn, func(v *lir.Value) bool {
+				return v.Op == lir.OpCall && v.AuxSym == rule.WindowEndCallee
+			})
+		}
 		startTail := make([]int, n)
 		for bi := range n {
 			startTail[bi] = -1
@@ -619,23 +629,25 @@ func verifyFuncPreHandoffRule(fn *lir.Func, rule PreHandoffRule, sg safepointGra
 					continue
 				}
 				foundStart = true
-				sameBlkEnd := -1
-				for j := vi + 1; j < blk.NumValues(); j++ {
-					w := blk.Value(j)
-					if w.Op == lir.OpCall && w.AuxSym == rule.WindowEndCallee {
-						sameBlkEnd = j
-						break
+				if !openEnd {
+					sameBlkEnd := -1
+					for j := vi + 1; j < blk.NumValues(); j++ {
+						w := blk.Value(j)
+						if w.Op == lir.OpCall && w.AuxSym == rule.WindowEndCallee {
+							sameBlkEnd = j
+							break
+						}
 					}
-				}
-				if sameBlkEnd >= 0 {
-					foundSameBlkEnd = true
-					if chain := scanBlockRangeSafepoint(fn, bi, vi+1, sameBlkEnd, sg); len(chain) > 0 {
-						return fmt.Errorf(
-							"LLGO0180: runtime pre-handoff/boundary function %s reaches GC safepoint inside %s..%s window: %s",
-							fn.Spec.Sym, rule.WindowStartCallee, rule.WindowEndCallee, strings.Join(chain, " -> "),
-						)
+					if sameBlkEnd >= 0 {
+						foundSameBlkEnd = true
+						if chain := scanBlockRangeSafepoint(fn, bi, vi+1, sameBlkEnd, sg); len(chain) > 0 {
+							return fmt.Errorf(
+								"LLGO0180: runtime pre-handoff/boundary function %s reaches GC safepoint inside %s..%s window: %s",
+								fn.Spec.Sym, rule.WindowStartCallee, rule.WindowEndCallee, strings.Join(chain, " -> "),
+							)
+						}
+						continue
 					}
-					continue
 				}
 				if startTail[bi] < 0 {
 					startTail[bi] = vi + 1
@@ -647,6 +659,33 @@ func verifyFuncPreHandoffRule(fn *lir.Func, rule PreHandoffRule, sg safepointGra
 		}
 		if !foundStart {
 			return fmt.Errorf("LLGO0180: runtime pre-handoff/boundary function %s missing expected window start %s", fn.Spec.Sym, rule.WindowStartCallee)
+		}
+		if openEnd {
+			for bi := range n {
+				if startTail[bi] >= 0 {
+					blk := fn.Block(ssa.BlockID(bi))
+					if chain := scanBlockRangeSafepoint(fn, bi, startTail[bi], blk.NumValues(), sg); len(chain) > 0 {
+						return fmt.Errorf(
+							"LLGO0180: runtime pre-handoff/boundary function %s reaches GC safepoint after %s: %s",
+							fn.Spec.Sym, rule.WindowStartCallee, strings.Join(chain, " -> "),
+						)
+					}
+				}
+			}
+			fwd := lirForwardReach(fn, startSuccs, nil)
+			for bi := range n {
+				if !fwd[bi] {
+					continue
+				}
+				blk := fn.Block(ssa.BlockID(bi))
+				if chain := scanBlockRangeSafepoint(fn, bi, 0, blk.NumValues(), sg); len(chain) > 0 {
+					return fmt.Errorf(
+						"LLGO0180: runtime pre-handoff/boundary function %s reaches GC safepoint after %s: %s",
+						fn.Spec.Sym, rule.WindowStartCallee, strings.Join(chain, " -> "),
+					)
+				}
+			}
+			return nil
 		}
 		fwd := lirForwardReach(fn, startSuccs, firstEnd)
 		bwd, foundCrossEnd := lirBackwardFromEnds(fn, fwd, firstEnd)
