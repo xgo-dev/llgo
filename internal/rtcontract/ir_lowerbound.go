@@ -26,8 +26,9 @@ const (
 	// (gcWriteBarrier / gcWriteBarrierPtr / gcWriteBarrierRange / gcWriteBarrierCheck).
 	LowerBoundWriteBarrier
 	// LowerBoundParkTransition requires a surviving blocking/parking state
-	// transition (rtPark* / gopark* / rtPublishLeafFrame / chan*ParkSlow /
-	// chansend / chanrecv / rtSemaAcquire / SemacquireMutex / lockSlow / osFutexWait).
+	// transition (rtParkCurrent* / rtPark*Direct / rtMainWaitFlag / gopark* /
+	// rtPublishLeafFrame / chan*ParkSlow / chansend / chanrecv / rtSemaAcquire /
+	// SemacquireMutex / lockSlow / osFutexWait).
 	LowerBoundParkTransition
 )
 
@@ -88,7 +89,7 @@ var (
 		`(?:call|invoke)[^\n]*(?:gcWriteBarrier(?:Ptr|Range|Check)?|rtGCWriteBarrier(?:Range)?)`,
 	)
 	reIRParkTransition = regexp.MustCompile(
-		`(?:call|invoke)[^\n]*(?:rtPark\w*|gopark\w*|rtPublishLeafFrame|chansendParkSlow|chanrecvParkSlow|chanMainWait(?:Send|Recv)|rtGetLeafChan(?:Send|Recv(?:Go)?)ResumePC|chansend\b|chanrecv\w*|rtSemaAcquire|Semacquire\w*|lockSlow|osFutexWait|gcSTWPark)`,
+		`(?:call|invoke)[^\n]*(?:rtPark(?:Current(?:Poll|Forever|Yield)?|WaitFlagDirect|PollDirect|YieldDirect)|rtMainWaitFlag|gopark\w*|rtPublishLeafFrame|chansendParkSlow|chanrecvParkSlow|rtGetLeafChan(?:Send|Recv(?:Go)?)ResumePC|chansend\b|chanrecv\w*|rtSemaAcquire|Semacquire\w*|lockSlow|osFutexWait|gcSTWPark)`,
 	)
 )
 

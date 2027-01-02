@@ -151,3 +151,63 @@ entry:
 		}
 	})
 }
+
+func TestParkTransitionMatcherMatchesDefaultSpecs(t *testing.T) {
+	t.Parallel()
+
+	checkedSpecs := 0
+	for _, sp := range rtcontract.DefaultRuntimeLowerBoundSpecs() {
+		if sp.Kind != rtcontract.LowerBoundParkTransition {
+			continue
+		}
+		checkedSpecs++
+		if len(sp.RequireAny) == 0 {
+			t.Fatalf("spec %s (%s) has empty RequireAny", sp.ID, sp.FuncSym)
+		}
+		for _, marker := range sp.RequireAny {
+			ir := "\ndefine void @\"" + sp.FuncSym + "\"(ptr %arg) {\nentry:\n  call void @\"runtime." + marker + "\"(ptr %arg)\n  ret void\n}\n"
+			if viols := rtcontract.AuditLLVMIRLowerBounds(ir, []rtcontract.IRLowerBoundSpec{sp}); len(viols) != 0 {
+				t.Errorf("spec %s accepted marker %q in RequireAny, but failed audit: %v", sp.ID, marker, viols)
+			}
+			stripped := rtcontract.StripIRBarrierForTest(ir, sp.FuncSym, rtcontract.LowerBoundParkTransition)
+			if viols := rtcontract.AuditLLVMIRLowerBounds(stripped, []rtcontract.IRLowerBoundSpec{sp}); len(viols) == 0 {
+				t.Errorf("spec %s marker %q was not stripped by LowerBoundParkTransition", sp.ID, marker)
+			}
+		}
+	}
+	if checkedSpecs == 0 {
+		t.Fatal("expected at least one LowerBoundParkTransition spec in DefaultRuntimeLowerBoundSpecs")
+	}
+
+	customSpec := rtcontract.IRLowerBoundSpec{
+		ID:      "custom_park_transition",
+		FuncSym: "runtime.testParkCaller",
+		Kind:    rtcontract.LowerBoundParkTransition,
+	}
+	for _, wantMatch := range []string{
+		"rtParkCurrent",
+		"rtParkCurrentPoll",
+		"rtParkCurrentForever",
+		"rtParkCurrentYield",
+		"rtParkWaitFlagDirect",
+		"rtParkPollDirect",
+		"rtParkYieldDirect",
+		"rtMainWaitFlag",
+	} {
+		ir := "\ndefine void @\"runtime.testParkCaller\"(ptr %arg) {\nentry:\n  call void @\"runtime." + wantMatch + "\"(ptr %arg)\n  ret void\n}\n"
+		if viols := rtcontract.AuditLLVMIRLowerBounds(ir, []rtcontract.IRLowerBoundSpec{customSpec}); len(viols) != 0 {
+			t.Errorf("expected %q to satisfy LowerBoundParkTransition, got: %v", wantMatch, viols)
+		}
+	}
+	for _, wantReject := range []string{
+		"chanMainWaitSend",
+		"chanMainWaitRecv",
+		"rtParkPrepare",
+		"rtParkPreparePoll",
+	} {
+		ir := "\ndefine void @\"runtime.testParkCaller\"(ptr %arg) {\nentry:\n  call void @\"runtime." + wantReject + "\"(ptr %arg)\n  ret void\n}\n"
+		if viols := rtcontract.AuditLLVMIRLowerBounds(ir, []rtcontract.IRLowerBoundSpec{customSpec}); len(viols) == 0 {
+			t.Errorf("expected removed/non-park symbol %q to be rejected by LowerBoundParkTransition", wantReject)
+		}
+	}
+}
