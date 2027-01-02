@@ -131,3 +131,20 @@ func TestESPS31StackBudgetForNestedCallbacks(t *testing.T) {
 		t.Errorf("esp32s31-flash.app.elf.ld does not provide STACK_SIZE = 32K")
 	}
 }
+
+// S31 radio targets keep the full 144 KiB OSAL/coex arena, so the shared
+// 32K stack would overlap .wifiarena; they override the stack to 20K.
+func TestESPS31RadioStackFitsArena(t *testing.T) {
+	for _, name := range []string{"esp32s31-f-flash-radio.memory.ld", "esp32s31-flash-radio.memory.ld"} {
+		body, err := os.ReadFile(filepath.Join("..", "targets", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(body), "STACK_SIZE = 20K;") {
+			t.Errorf("%s does not set STACK_SIZE = 20K", name)
+		}
+		if !strings.Contains(string(body), "S31_OSAL_ARENA_RESERVE = 86016;") {
+			t.Errorf("%s does not keep S31_OSAL_ARENA_RESERVE = 86016", name)
+		}
+	}
+}

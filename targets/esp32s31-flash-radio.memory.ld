@@ -7,5 +7,9 @@
  * coexistence needs the extra headroom beyond the 128 KiB WiFi-only setup:
  * the controller's SRAM-only packed-pointer allocations and vendor task
  * stacks exhaust 128 KiB, causing small btdm allocations to fail. */
+/* The radio layout keeps the full 144 KiB OSAL/coex window; the shared
+ * 32K stack would overlap .wifiarena in SRAM, so radio builds use a 20K
+ * stack (still 2.5x the original 8K stack; BT/BLE/WiFi callbacks fit). */
+STACK_SIZE = 20K;
 S31_OSAL_ARENA_RESERVE = 86016;
 INCLUDE "targets/esp32s31-flash.memory.ld"
