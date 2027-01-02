@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/runtime/overlay"
 )
 
 // TestReflectCallWideAndSRetCrossTargetCompile compiles the full
@@ -87,11 +88,32 @@ func TestReflectCallWideAndSRetCrossTargetCompile(t *testing.T) {
 		t.Run(tc.goos+"_"+tc.goarch, func(t *testing.T) {
 			t.Parallel()
 			spec := resolveSpec(t, tc.goos, tc.goarch)
+			ps, err := overlay.Resolve("runtime", overlay.Config{Target: spec, GoMinor: 27})
+			if err != nil {
+				t.Fatalf("%s/%s: overlay.Resolve: %v", tc.goos, tc.goarch, err)
+			}
+			for _, sf := range ps.Sources {
+				if sf.Name == "reflectcall_token.go" {
+					t.Errorf("%s/%s: legacy reflectcall_token.go must be removed from runtime overlay", tc.goos, tc.goarch)
+				}
+			}
 			art := getSharedRuntimeIR(t, spec, fullOpenWorldConfig(backend.OptO2), backend.OptO2)
 			cgu := art.pipe.cgu
 
 			if cgu.Func("runtime.rtReflectCallDispatch") == nil {
 				t.Fatalf("%s/%s: missing runtime.rtReflectCallDispatch", tc.goos, tc.goarch)
+			}
+			if cgu.Func("runtime.rtPackReflectCallArgs") == nil {
+				t.Fatalf("%s/%s: missing runtime.rtPackReflectCallArgs", tc.goos, tc.goarch)
+			}
+			for _, removed := range []string{
+				"runtime.rtParseReflectSig",
+				"runtime.rtReflectEstimateToken",
+				"runtime.rtLookupTypelinkByName",
+			} {
+				if cgu.Func(removed) != nil {
+					t.Errorf("%s/%s: legacy string parser symbol %s must be removed", tc.goos, tc.goarch, removed)
+				}
 			}
 			if cgu.Func("runtime.rtReflectCallDispatchWide") == nil {
 				t.Fatalf("%s/%s: missing runtime.rtReflectCallDispatchWide", tc.goos, tc.goarch)

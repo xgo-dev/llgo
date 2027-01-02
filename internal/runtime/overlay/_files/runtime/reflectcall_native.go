@@ -7,8 +7,9 @@ import (
 	"unsafe"
 )
 
-// Exact reflect.funcLayout descriptor registry and native //llgo:cdecl /
-// //llgo:stdcall C ABI validation for runtime.reflectcall.
+// Exact reflect.funcLayout descriptor registry, typed Go-ABI -> CCGo-ABI
+// argument packing, and native //llgo:cdecl / //llgo:stdcall C ABI validation
+// for runtime.reflectcall.
 
 type rtReflectLayoutEntry struct {
 	ftyp     *rtABIFuncType
@@ -40,9 +41,8 @@ func rtReflectFuncConvMismatch(t, v unsafe.Pointer) bool {
 
 // rtRecordReflectFuncLayout associates a reflect.funcLayout frametype pointer
 // with its exact {ftyp, isMethod} descriptor (with isMethod derived directly
-// from rcvr != nil). The registry is the exact primary resolution path for
-// runtime.reflectcall; rtParseReflectSig remains only as a string-parsing
-// fallback on registry misses.
+// from rcvr != nil). The registry is the exact descriptor source for
+// runtime.reflectcall.
 // Hot reflect.funcLayout cache hits check the lock-free rtReflectSigCache
 // before taking rtReflectLayoutMu or writing rtReflectLayoutMap.
 func rtRecordReflectFuncLayout(frametype, ftyp, rcvr unsafe.Pointer) {
@@ -111,7 +111,6 @@ func rtReflectPopulateFromFuncType(ftyp *rtABIFuncType, isMethod bool) rtReflect
 	var info rtReflectSigInfo
 	info.ftyp = ftyp
 	info.isMethod = isMethod
-	info.sigParsed = true
 	info.retKnown = true
 	if isMethod {
 		info.argIntWords = 1
@@ -139,6 +138,44 @@ func rtReflectPopulateFromFuncType(ftyp *rtABIFuncType, isMethod bool) rtReflect
 	}
 	info.retTotalBytes = rtReflectAlignUp(info.retTotalBytes, maxAlign)
 	return info
+}
+
+// rtPackReflectCallArgs translates Go-ABI (regArgs + stackArgs[0..stackRetOffset])
+// arguments into declaration-ordered CCGo register + stack slots using the
+// exact *rtABIFuncType descriptor recorded by reflect.funcLayout.
+// Returns true if exact signature packing succeeded; returns false when
+// signature metadata (info.ftyp) is absent or when argument packing / stack
+// bounds validation fails (e.g., nil stackArgs or receiver/argument exceeding
+// stackRetOffset).
+func rtPackReflectCallArgs(info rtReflectSigInfo, regArgs *abi.RegArgs, stackArgs unsafe.Pointer, stackRetOffset uint32, dst *rtReflectPackedArgs) bool {
+	if info.ftyp == nil {
+		return false
+	}
+	ws := unsafe.Sizeof(uintptr(0))
+	var goCur rtReflectGoCursor
+
+	if info.isMethod {
+		if abi.IntArgRegs >= 1 {
+			dst.pushInt(rtReflectGetIntReg(regArgs, 0), ws)
+			goCur.iregs = 1
+		} else {
+			if stackArgs == nil || ws > uintptr(stackRetOffset) {
+				return false
+			}
+			dst.pushInt(*(*uintptr)(stackArgs), ws)
+			goCur.stackBytes = ws
+		}
+	}
+
+	base := rtReflectFuncParamBase(info.ftyp)
+	numIn := int(info.ftyp.inCount)
+	for i := 0; i < numIn; i++ {
+		t := rtReflectFuncParamAt(base, i)
+		if !dst.packOneABIType(t, &goCur, regArgs, stackArgs, stackRetOffset) {
+			return false
+		}
+	}
+	return true
 }
 
 func rtReflectIsNativeIntOrPtr(t *rtABIType) bool {
