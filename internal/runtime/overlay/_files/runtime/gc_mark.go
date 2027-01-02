@@ -144,6 +144,12 @@ func gcShade(ptr unsafe.Pointer) {
 	if ptr == nil {
 		return
 	}
+	if gcCheckmarkEnabled {
+		if gcCheckmarkActive() {
+			gcCheckmarkHookShade(ptr)
+			return
+		}
+	}
 	if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
 		gcWBBufferPtr(ptr)
 		return
@@ -182,6 +188,12 @@ func gcMarkOnly(ptr unsafe.Pointer) {
 	if ptr == nil {
 		return
 	}
+	if gcCheckmarkEnabled {
+		if gcCheckmarkActive() {
+			gcCheckmarkHookMarkOnly(ptr)
+			return
+		}
+	}
 	sp, slot, _, ok := gcFindObject(ptr)
 	if !ok {
 		if gcStackObjLen > 0 {
@@ -202,6 +214,12 @@ func gcShadeRangeWords(base unsafe.Pointer, size uintptr) {
 	const ptrSz = unsafe.Sizeof(unsafe.Pointer(nil))
 	if base == nil || size < ptrSz {
 		return
+	}
+	if gcCheckmarkEnabled {
+		if gcCheckmarkActive() {
+			gcCheckmarkHookRangeWords(base, size)
+			return
+		}
 	}
 	if rtAtomicLoadRelaxed32(&gcConcMarkingFlag) != 0 {
 		gcWBBufferRange(base, size)
@@ -371,6 +389,12 @@ func gcScanMaskWords(base unsafe.Pointer, ptrData uintptr, ptrMask *byte, maskBy
 	if base == nil || ptrData < ptrSz || ptrMask == nil {
 		return
 	}
+	if gcCheckmarkEnabled {
+		if gcCheckmarkActive() {
+			gcCheckmarkHookMaskWords(base, ptrData, ptrMask, maskBytes)
+			return
+		}
+	}
 	nWords := ptrData / ptrSz
 	if maskBytes > 0 {
 		maxWords := maskBytes * 8
@@ -400,6 +424,12 @@ func gcScanMaskWords(base unsafe.Pointer, ptrData uintptr, ptrMask *byte, maskBy
 
 //go:nosplit
 func gcScanShadowStack(top *shadowFrame) {
+	if gcCheckmarkEnabled {
+		if gcCheckmarkActive() {
+			gcCheckmarkHookShadowStack(top)
+			return
+		}
+	}
 	hdrSz := unsafe.Sizeof(shadowFrame{})
 	const ptrSz = unsafe.Sizeof(unsafe.Pointer(nil))
 	minAddr, rangeLen, soMin, soLen := gcSTWRangeBounds()
@@ -455,6 +485,12 @@ func gcFrameAllocSize(frame unsafe.Pointer) uintptr {
 
 //go:nosplit
 func gcScanCoroFrameChain(root unsafe.Pointer) {
+	if gcCheckmarkEnabled {
+		if gcCheckmarkActive() {
+			gcCheckmarkHookCoroFrameChain(root)
+			return
+		}
+	}
 	const ptrSz = unsafe.Sizeof(unsafe.Pointer(nil))
 	hdrSz := unsafe.Sizeof(coroFrameHeader{})
 	minAddr, rangeLen, soMin, soLen := gcSTWRangeBounds()
@@ -511,24 +547,19 @@ func gcScanCoroFrameChain(root unsafe.Pointer) {
 }
 
 //go:nosplit
-func gcScanAllRoots() {
-	// Ensure the O(1) coroutine frame descriptor hash table is materialized
-	// before scanning coroutine chains (no-op on steady-state GC cycles).
-	gcCoroDescEnsureHash()
-
-	// 0. Pre-register and sort all demand-tagged stack objects across every M,
-	//    goroutine, external thread, and nested callback stack before shading
-	//    any roots so cross-chain pointers always resolve via O(log n) lookup.
-	gcCollectAllStackObjs()
-
-	// 1. Scan all registered Ms (main + workers) shadow stacks, transient
-	//    suspFrame handoffs, active closureCtx, and per-M caches.
+func gcScanMRoots(allM *mState) {
 	scannedAnyM := false
-	for mp := (*mState)(rtAtomicLoadPtr(&rtAllM)); mp != nil; mp = mp.allNext {
+	for mp := allM; mp != nil; mp = mp.allNext {
+		if gcCheckmarkEnabled {
+			gcCheckmarkSetRoot(gcCheckRootM, uintptr(unsafe.Pointer(mp)))
+		}
 		gcScanOneM(mp)
 		scannedAnyM = true
 	}
 	if !scannedAnyM {
+		if gcCheckmarkEnabled {
+			gcCheckmarkSetRoot(gcCheckRootM, uintptr(unsafe.Pointer(&gTLS)))
+		}
 		gcScanShadowStack(gTLS.gcFrame)
 		if gTLS.suspFrame != nil {
 			gcScanCoroFrameChain(gTLS.suspFrame)
@@ -547,21 +578,75 @@ func gcScanAllRoots() {
 		}
 		gcScanDStackMain()
 	}
+}
 
-	// 2. All scheduler-managed goroutines (mainG, runnable, parked, pooled).
-	gcScanSchedRoots()
-
-	// 3. Registered global roots (dynamic + compiler-emitted package root tables).
+//go:nosplit
+func gcScanGlobalRoots(rootsPtr *gcRootEntry, rootsLen uintptr, tables *gcRootTableNode) {
 	if _, rLen, _, soLen := gcSTWRangeBounds(); rLen != 0 || soLen != 0 {
-		if gcRootsPtr != nil {
-			gcScanRootEntries(unsafe.Pointer(gcRootsPtr), gcRootsLen)
+		if rootsPtr != nil {
+			gcScanRootEntries(unsafe.Pointer(rootsPtr), rootsLen)
 		}
-		for tbl := gcRootTables; tbl != nil; tbl = tbl.next {
+		for tbl := tables; tbl != nil; tbl = tbl.next {
 			gcScanRootEntries(tbl.entries, tbl.count)
 		}
 	}
+}
 
-	// 4. Built-in runtime global pointer tables (iface, timers, netpoll, sudog, sync).
+//go:nosplit
+func gcScanRuntimeAuxRoots(itabOverflow unsafe.Pointer, allP *[rtMaxP]pState, pollAll, pollFree *pollDesc, sudogPool *sudog, semaTab *[syncTableBuckets]semaBucketList, notifyTab *[syncTableBuckets]*notifyWaiter, poolCleanup func()) {
+	if itabOverflow != nil {
+		gcShade(itabOverflow)
+	}
+	gcScanDynIfaceRoots()
+	gcScanTypelinkRoots()
+	gcScanReflectRoots()
+	gcScanProfRoots()
+	gcScanOSRoots()
+	for i := 0; i < rtMaxP; i++ {
+		if buf := allP[i].timers.heapBuf; buf != nil {
+			gcShade(buf)
+		}
+	}
+	if pollAll != nil {
+		gcShade(unsafe.Pointer(pollAll))
+	}
+	if pollFree != nil {
+		gcShade(unsafe.Pointer(pollFree))
+	}
+	if sudogPool != nil {
+		gcShade(unsafe.Pointer(sudogPool))
+	}
+	for i := 0; i < syncTableBuckets; i++ {
+		for w := semaTab[i].head; w != nil; w = w.next {
+			gcShade(unsafe.Pointer(w))
+			if w.addr != nil {
+				gcShade(unsafe.Pointer(w.addr))
+			}
+		}
+		for w := notifyTab[i]; w != nil; w = w.next {
+			gcShade(unsafe.Pointer(w))
+			if w.list != nil {
+				gcShade(w.list)
+			}
+		}
+	}
+	if poolCleanup != nil {
+		if fnVal := *(*unsafe.Pointer)(unsafe.Pointer(&poolCleanup)); fnVal != nil {
+			gcShade(fnVal)
+		}
+	}
+	pclnScanRoots()
+}
+
+//go:nosplit
+func gcScanAllRoots() {
+	gcCoroDescEnsureHash()
+	gcCollectAllStackObjs()
+
+	gcScanMRoots((*mState)(rtAtomicLoadPtr(&rtAllM)))
+	gcScanSchedRoots()
+	gcScanGlobalRoots(gcRootsPtr, gcRootsLen, gcRootTables)
+
 	for i := 0; i < itabCacheSize; i++ {
 		if inter := rtAtomicLoadPtr(&itabCache[i].inter); inter != nil {
 			gcShade(inter)
@@ -573,50 +658,9 @@ func gcScanAllRoots() {
 			}
 		}
 	}
-	if p := rtAtomicLoadPtr(&itabOverflowHead); p != nil {
-		gcShade(p)
-	}
-	gcScanDynIfaceRoots()
-	gcScanTypelinkRoots()
-	gcScanReflectRoots()
-	gcScanProfRoots()
-	gcScanOSRoots()
 	rtTimersCleanZombiesSTW()
-	for i := 0; i < rtMaxP; i++ {
-		if buf := rtAllP[i].timers.heapBuf; buf != nil {
-			gcShade(buf)
-		}
-	}
-	if rtPollAll != nil {
-		gcShade(unsafe.Pointer(rtPollAll))
-	}
-	if rtPollFree != nil {
-		gcShade(unsafe.Pointer(rtPollFree))
-	}
-	if rtSudogPool != nil {
-		gcShade(unsafe.Pointer(rtSudogPool))
-	}
-	for i := 0; i < syncTableBuckets; i++ {
-		for w := rtSemaTable[i].head; w != nil; w = w.next {
-			gcShade(unsafe.Pointer(w))
-			if w.addr != nil {
-				gcShade(unsafe.Pointer(w.addr))
-			}
-		}
-		for w := rtNotifyTable[i]; w != nil; w = w.next {
-			gcShade(unsafe.Pointer(w))
-			if w.list != nil {
-				gcShade(w.list)
-			}
-		}
-	}
-	if gcPoolCleanup != nil {
-		if fnVal := *(*unsafe.Pointer)(unsafe.Pointer(&gcPoolCleanup)); fnVal != nil {
-			gcShade(fnVal)
-		}
-	}
+	gcScanRuntimeAuxRoots(rtAtomicLoadPtr(&itabOverflowHead), &rtAllP, rtPollAll, rtPollFree, rtSudogPool, &rtSemaTable, &rtNotifyTable, gcPoolCleanup)
 	ehScanRoots()
-	pclnScanRoots()
 	gcScanFinRoots()
 	gcScanPinnedRoots()
 	gcScanExtThreadRoots()

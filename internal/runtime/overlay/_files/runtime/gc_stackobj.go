@@ -309,14 +309,18 @@ func gcStackObjWorkPush(idx uint32) {
 	gcStackObjWorkLen++
 }
 
+// gcFindStackObject resolves ptr to its demand-tagged stack-object table index
+// in [0, gcStackObjLen) without mutating formal mark bits or worklists.
+//
 //go:nosplit
-func gcShadeStackObject(ptr unsafe.Pointer) {
+//go:nowritebarrierrec
+func gcFindStackObject(ptr unsafe.Pointer) (uintptr, bool) {
 	if gcStackObjLen == 0 || ptr == nil {
-		return
+		return 0, false
 	}
 	addr := uintptr(ptr)
 	if addr < gcStackObjMinAddr || addr >= gcStackObjMaxAddr {
-		return
+		return 0, false
 	}
 	lo := uintptr(0)
 	hi := gcStackObjLen
@@ -329,15 +333,26 @@ func gcShadeStackObject(ptr unsafe.Pointer) {
 		}
 	}
 	if lo == 0 {
-		return
+		return 0, false
 	}
 	idx := lo - 1
 	e := gcStackObjEntryAt(idx)
 	if addr-e.base < e.size {
-		if e.marked == 0 {
-			e.marked = 1
-			gcStackObjWorkPush(uint32(idx))
-		}
+		return idx, true
+	}
+	return 0, false
+}
+
+//go:nosplit
+func gcShadeStackObject(ptr unsafe.Pointer) {
+	idx, ok := gcFindStackObject(ptr)
+	if !ok {
+		return
+	}
+	e := gcStackObjEntryAt(idx)
+	if e.marked == 0 {
+		e.marked = 1
+		gcStackObjWorkPush(uint32(idx))
 	}
 }
 
