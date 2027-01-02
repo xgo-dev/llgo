@@ -472,9 +472,11 @@ if [[ "$quick" != 1 ]]; then
 		log="$tmp/build-esp-http-dev.log"
 		http_c3_tags="nethttpomithttp2,wifiarena48k"
 		http_s3_tags="nethttpomithttp2"
+		http_s31_tags="nethttpomithttp2"
 		if [[ -f "$root/_demo/esp-http-dev/creds_local.go" ]]; then
 			http_c3_tags="$http_c3_tags,creds_local"
 			http_s3_tags="$http_s3_tags,creds_local"
+			http_s31_tags="$http_s31_tags,creds_local"
 		fi
 		if (cd "$root/_demo/esp-http-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32c3-flash-basic -tags "$http_c3_tags" -o "$tmp/esp-http-dev.elf" .) >"$log" 2>&1; then
 			echo "PASS build esp-http-dev (esp32c3-flash-basic)"
@@ -492,7 +494,7 @@ if [[ "$quick" != 1 ]]; then
 			fail=1
 		fi
 		log="$tmp/build-esp-http-dev-s31.log"
-		if (cd "$root/_demo/esp-http-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s31-f-flash -tags creds_local,nethttpomithttp2 -o "$tmp/esp-http-dev-s31.elf" .) >"$log" 2>&1; then
+		if (cd "$root/_demo/esp-http-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s31-f-flash -tags "$http_s31_tags" -o "$tmp/esp-http-dev-s31.elf" .) >"$log" 2>&1; then
 			echo "PASS build esp-http-dev (esp32s31-f-flash)"
 		else
 			echo "FAIL build esp-http-dev (esp32s31-f-flash)"
