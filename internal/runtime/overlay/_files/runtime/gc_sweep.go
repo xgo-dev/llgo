@@ -150,6 +150,14 @@ func gcUpdateTrigger() {
 	gcApplyMemLimitTriggerLocked(live, target)
 }
 
+// gcHeapOverCapacity reports whether the bounded bare-metal window is close
+// enough to exhaustion that a collection should run regardless of gcNextTarget.
+//
+//go:nosplit
+func gcHeapOverCapacity() bool {
+	return gcHeapCapacity != 0 && gcOSHeapBytes+cframeOSBytes+8*1024 > uint64(gcHeapCapacity)
+}
+
 //go:nosplit
 func gcMaybeTrigger(allocBytes uintptr) {
 	if rtAtomicLoad32(&gcPhase) != gcPhaseOff {
@@ -171,7 +179,7 @@ func gcMaybeTrigger(allocBytes uintptr) {
 	}
 	live := rtAtomicLoad64(&gcLiveBytes)
 	add := uint64(allocBytes)
-	heapFull := gcHeapCapacity != 0 && gcOSHeapBytes+cframeOSBytes+8*1024 > uint64(gcHeapCapacity)
+	heapFull := gcHeapOverCapacity()
 	if live > maxU64-add || live+add >= target || heapFull {
 		if !heapFull && gcLimiterShouldDefer(live, add) {
 			return

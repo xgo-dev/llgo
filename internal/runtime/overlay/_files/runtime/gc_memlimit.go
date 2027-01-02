@@ -710,6 +710,14 @@ func gcMinTarget() uint64 {
 	if gcIsNativeOS() {
 		return gcMinTargetNative
 	}
+	// On a bounded bare-metal window a flat 64 KiB floor is a large fraction of
+	// the entire heap, so collection starts only after garbage has already
+	// pinned most spans. Pace the floor to the window instead.
+	if gcHeapCapacity != 0 {
+		if floor := uint64(gcHeapCapacity) / 4; floor < gcMinTargetFreestanding {
+			return floor
+		}
+	}
 	return gcMinTargetFreestanding
 }
 

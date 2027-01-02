@@ -492,7 +492,7 @@ func gcAllocSmallRefill(mp *mState, cls int, ns uint8, canCollect, needZero bool
 		target := gcLoadNextTarget()
 		if target != maxU64 {
 			live := rtAtomicLoad64(&gcLiveBytes) + mp.localLiveBytes
-			if live > maxU64-uint64(elemSize) || live+uint64(elemSize) >= target {
+			if live > maxU64-uint64(elemSize) || live+uint64(elemSize) >= target || gcHeapOverCapacity() {
 				if rtMultiM != 0 {
 					gcFlushLocalCounters(mp)
 				}
