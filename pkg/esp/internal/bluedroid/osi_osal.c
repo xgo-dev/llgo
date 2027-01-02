@@ -425,10 +425,9 @@ static int osal_lib_printf(const char *format, va_list args) {
         if ((size_t)n >= sizeof(buf)) {
             n = (int)sizeof(buf) - 1;
         }
-        /* [S31-BT-P2 probe - NOT for commit] the lib logs went to stdout
-         * (USB-Serial-JTAG console, no visible reader on this board) - phy
-         * calibration errors were silently lost. Bridge them to the ROM
-         * UART so they land on the diagnostic port. */
+        /* Route the library's debug printf logs to the ROM UART so phy
+         * calibration diagnostics reach the diagnostic port instead of the
+         * USB-Serial-JTAG console. */
         extern int ets_printf(const char *, ...);
         buf[n] = '\0';
         ets_printf("%s", buf);
@@ -1873,9 +1872,7 @@ void llgo_osal_radio_clock_preinit(void) {
 }
 
 void llgo_osal_phy_enable(void) {
-    extern int ets_printf(const char *, ...);
     extern void llgo_osal_wifi_clock_enable(void);
-    ets_printf("[phyen] enter\n");
     /* The WiFi blob calls _wifi_clock_enable before it reaches the PHY, but a
      * BT-only build has no WiFi blob, so the MODEM_SYSCON clock deps for the
      * PHY/calibration domains stay gated (clk_conf1=0x705ff, req=0) and the
@@ -1948,38 +1945,13 @@ void llgo_osal_phy_enable(void) {
      * 0x3BE7FF, LPCON 0x7, FORCE_ON 0, power_st 0x64646400 = the IDF
      * modem_clock_module_enable set); nothing is ORed on top here. */
 
-    /* [S31-RX probe] PMU full-window dump: hp_sys[0..2] (active/modem/sleep)
-     * plus the lp block head, so regulator/bias/backup state can be diffed
-     * against the IDF reference state word by word. */
-    {
-        extern int ets_printf(const char *, ...);
-        volatile uint32_t *pmu = (volatile uint32_t *)0x20704000u;
-        for (uint32_t blk = 0; blk < 4; blk++) {
-            uint32_t base = blk * 0x3Cu;
-            const char *nm = blk == 0 ? "PMU-A" : blk == 1 ? "PMU-M" : blk == 2 ? "PMU-S" : "PMU-L";
-            for (uint32_t off = 0; off < 0x3C; off += 16) {
-                ets_printf("%s %03x:", nm, base + off);
-                for (uint32_t k = 0; k < 16; k += 4) {
-                    ets_printf(" %08x", pmu[(base + off + k) / 4u]);
-                }
-                ets_printf("\n");
-            }
-        }
-    }
-
-    ets_printf("[phyen] param_set enter\n");
     phy_init_param_set(1);
-    ets_printf("[phyen] param_set done\n");
     {
         uint8_t bod = 0;
         int brc = llgo_ulp_regi2c_xfer(0x05, &bod, 0);
-        ets_printf("[phyen] bod rc=%d raw=%02x thr=%u\n", brc, bod, (unsigned)(bod & 7u));
         if (brc == 0) {
             uint8_t nb = (uint8_t)((bod & ~7u) | 7u);
             llgo_ulp_regi2c_xfer(0x05, &nb, 1);
-            uint8_t rb = 0;
-            llgo_ulp_regi2c_xfer(0x05, &rb, 0);
-            ets_printf("[phyen] bod set thr=7 -> raw=%02x thr=%u\n", rb, (unsigned)(rb & 7u));
         }
     }
     if (!s_phy_calibrated) {
@@ -1993,7 +1965,6 @@ void llgo_osal_phy_enable(void) {
             __attribute__((section(".psram_bss.phytmp")));
         esp_phy_calibration_data_t *cal = &s_phy_cal_buf;
         memset(cal, 0, sizeof(*cal));
-        ets_printf("[phyen] cal=%p\n", (void *)cal);
         if (cal != 0) {
             /* Leaked deliberately: see the comment above. */
             s_cal_reserved = true;
@@ -2007,92 +1978,13 @@ void llgo_osal_phy_enable(void) {
                 memcpy(cal, s_phy_init_flash, sizeof(esp_phy_calibration_data_t) < 4096
                        ? sizeof(esp_phy_calibration_data_t) : 4096);
             }
-            /* TX needs the full RF calibration: PARTIAL skips the TX-chain items and
- * leaves the radio able to receive but unable to transmit - exactly the
- * "beacons land, auth never leaves" symptom. The IDF control firmware ran
- * a FULL calibration on its first boot here and joined in 70ms. */
-    {
-        uint32_t c1 = OSAL_REG32(0x20109C00u + 0x14u);
-        uint32_t lc = OSAL_REG32(0x2010F000u + 0x18u);
-        uint32_t mc = OSAL_REG32(0x20587000u + 0x1e0u);
-        uint32_t fo = OSAL_REG32(0x20109C00u + 0x08u);
-        ets_printf("[phyen] clkchk conf1=%08x lpcon18=%08x mconf=%08x fo=%08x req=%d lp=%d\n",
-                   (unsigned)c1, (unsigned)lc, (unsigned)mc, (unsigned)fo,
-                   ((c1 & 0x38E5FFu) == 0x38E5FFu) ? 1 : 0,
-                   ((lc & 7u) == 7u) ? 1 : 0);
-        ets_printf("[phyen] clk2 test=%08x conf=%08x pst=%08x lpfo=%08x lppst=%08x pmu14=%08x\n",
-                   (unsigned)OSAL_REG32(0x20109C00u + 0x00u),
-                   (unsigned)OSAL_REG32(0x20109C00u + 0x04u),
-                   (unsigned)OSAL_REG32(0x20109C00u + 0x0cu),
-                   (unsigned)OSAL_REG32(0x2010F000u + 0x1cu),
-                   (unsigned)OSAL_REG32(0x2010F000u + 0x20u),
-                   (unsigned)OSAL_REG32(0x20704000u + 0x14u));
-    }
-    ets_printf("[phyen] reg_phy enter\n");
-    int cal_rc = register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
-    ets_printf("[phyen] reg_phy done rc=%d\n", cal_rc);
-            /* [S31-PHYCAL probe - NOT for commit] calibration verdict + the
-             * phy SRAM tables the TX path consumes: rc, the cal record's
-             * head (checksum+rf results) and phy_param's head (TX power
-             * tables). */
-            {
-                extern int ets_printf(const char *, ...);
-                extern const unsigned char phy_param[];
-                ets_printf("[PHYCAL] rc=%d\n", cal_rc);
-                const unsigned char *c = (const unsigned char *)cal;
-                for (int i = 0; i < 64; i += 16) {
-                    ets_printf("[PHYCAL] cal+%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", i,
-                        c[i], c[i+1], c[i+2], c[i+3], c[i+4], c[i+5], c[i+6], c[i+7],
-                        c[i+8], c[i+9], c[i+10], c[i+11], c[i+12], c[i+13], c[i+14], c[i+15]);
-                }
-                for (int i = 0; i < 128; i += 16) {
-                    ets_printf("[PHYCAL] pp+%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", i,
-                        phy_param[i], phy_param[i+1], phy_param[i+2], phy_param[i+3],
-                        phy_param[i+4], phy_param[i+5], phy_param[i+6], phy_param[i+7],
-                        phy_param[i+8], phy_param[i+9], phy_param[i+10], phy_param[i+11],
-                        phy_param[i+12], phy_param[i+13], phy_param[i+14], phy_param[i+15]);
-                }
-                /* [S31-LPCLK probe - NOT for commit] the BT scheduler paces
-                 * off the LP main timer; a frozen timer hangs ble.Init's
-                 * EvSync wait and silences every scheduled TX slot. */
-                {
-                    volatile uint32_t *rt = (volatile uint32_t *)0x20800000u;
-                    rt[0x10u / 4u] = 1u << 27; /* main_timer_update */
-                    unsigned l0 = rt[0x14u / 4u], h0 = rt[0x18u / 4u];
-                    ets_delay_us(600000u);
-                    rt[0x10u / 4u] = 1u << 27;
-                    unsigned l1 = rt[0x14u / 4u], h1 = rt[0x18u / 4u];
-                    ets_printf("[LPCLK] t0=%08x%08x t1=%08x%08x %s\n",
-                        h0, l0, h1, l1,
-                        (l1 != l0 || h1 != h0) ? "ADVANCES" : "FROZEN");
-                }
-                /* [S31-SYSCLK probe - NOT for commit] the SYSTIMER (XTAL/2.5
-                 * = 16 MHz nominal) paces ble.Init's event waits via the
-                 * runtime clock. Measure the actual rate against the
-                 * CPU-referenced ets_delay_us second. */
-                {
-                    volatile uint32_t *clkrst = (volatile uint32_t *)0x20587120u;
-                    volatile uint32_t *conf = (volatile uint32_t *)0x20399000u;
-                    volatile uint32_t *op = (volatile uint32_t *)0x20399004u;
-                    volatile uint32_t *lo = (volatile uint32_t *)0x20399044u;
-                    uint32_t v = *clkrst;
-                    v &= ~(1u << 3);
-                    v |= (1u << 0) | (1u << 4);
-                    *clkrst = v;
-                    *conf |= (1u << 30) | (1u << 31);
-                    *op = 1u << 30;
-                    for (unsigned g = 0; g < 4096u && !((*op >> 29) & 1u); g++) {
-                    }
-                    unsigned s0 = *lo;
-                    ets_delay_us(1000000u);
-                    *op = 1u << 30;
-                    for (unsigned g = 0; g < 4096u && !((*op >> 29) & 1u); g++) {
-                    }
-                    unsigned s1 = *lo;
-                    ets_printf("[SYSCLK] 1s=%u ticks (16M nominal, delta=%d)\n",
-                        s1 - s0, (int)(s1 - s0) - 16000000);
-                }
-            }
+            /* TX needs the full RF calibration: PARTIAL skips the TX-chain items
+             * and leaves the radio able to receive but unable to transmit -
+             * exactly the "beacons land, auth never leaves" symptom. The IDF
+             * control firmware ran a FULL calibration on its first boot here
+             * and joined in 70ms. */
+            int cal_rc = register_chipv7_phy(&phy_init_data, cal, PHY_RF_CAL_FULL);
+            (void)cal_rc;
             extern void phy_version_print(void);
             phy_version_print();
         }
@@ -2124,13 +2016,9 @@ void llgo_osal_phy_enable(void) {
      * tracker as well. */
     {
         extern void phy_wifi_enable_set(uint8_t enable);
-        extern int ets_printf(const char *, ...);
         phy_wifi_enable_set(1);
-        ets_printf("[phyen] wifi_enable_set done\n");
         phy_param_track_tot(true, true);
-        ets_printf("[phyen] wifi track done\n");
         set_bb_wdg(true, false, 0x18, 0xaa, false, false, false);
-        ets_printf("[phyen] wdg done\n");
     }
     /* BB watchdog: IDF arms it (busy_chk 0x18/0xaa) to catch RX/TX panics
      * under coex, and its radio never sits idle enough to fill the counter.
@@ -3063,7 +2951,7 @@ const unsigned char s_phy_init_flash[4096] = {
     0x73, 0x65, 0x6d, 0x61, 0x70, 0x68, 0x6f, 0x72, 0x65, 0x20, 0x65, 0x72, 0x72, 0x6f, 0x72, 0x21,
 };
 
-/* [S31-RX probe] phy_change_channel wrap: the per-channel retune gate.
+/* phy_change_channel wrap: the per-channel retune gate.
  * The v6.1.1 S31 PHY takes four register arguments: the blob's
  * chm_phy_change_channel passes (freq, 1, 0, arg3) and phy_change_channel
  * forwards its fourth argument to phy_set_chanfreq.  Keep all four in the
