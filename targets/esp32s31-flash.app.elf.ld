@@ -18,7 +18,12 @@
 # maps linearly inside its page pair. The offsets chain from SIZEOF, which is
 # exactly the byte count the writer stores per section.
 
-PROVIDE(STACK_SIZE = 8K);
+/* The stackless Go scheduler runs synchronous C->Go callback steps on the
+ * current machine stack while goroutines block in C waits (lwIP/OSAL). The old
+ * 8K default left no headroom even for one nested step; match the 32K S3
+ * stack budget. This costs 24K of SRAM heap window; PSRAM remains the spill
+ * heap for radio/voice builds. */
+PROVIDE(STACK_SIZE = 32K);
 
 /* Optional internal-SRAM arena for the S31 OSAL/Bluedroid stack. Programs
  * that do not link the radio leave the .wifiarena input section empty and

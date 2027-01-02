@@ -119,3 +119,15 @@ func TestESPS3StackBudgetForNestedCallbacks(t *testing.T) {
 		}
 	}
 }
+
+// S31 flash images share the same stackless runtime; the 8K default was too
+// small for nested C->Go callback steps. Keep the broadcast 32K budget.
+func TestESPS31StackBudgetForNestedCallbacks(t *testing.T) {
+	body, err := os.ReadFile(filepath.Join("..", "targets", "esp32s31-flash.app.elf.ld"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "PROVIDE(STACK_SIZE = 32K);") {
+		t.Errorf("esp32s31-flash.app.elf.ld does not provide STACK_SIZE = 32K")
+	}
+}
