@@ -477,3 +477,78 @@ func TestLowerDebugContainerCrossPackageSameBasename(t *testing.T) {
 	}
 	_ = ssa.NoValue
 }
+
+func TestLowerLexicalScopesAndVarUpdates(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	const src = `package loweredbg
+
+func ScopeAndLoop(n int) int {
+	a := 1
+	if n > 0 {
+		b := 2
+		a = b + n
+	}
+	n = 7
+	for i := 0; i < n; i++ {
+		a += i
+	}
+	return a
+}
+`
+	pkg := buildGoIRFromSourceForLower(t, "example.com/loweredbg", src, spec)
+
+	fullCGU, err := lower.Run(pkg, nil, lower.Options{
+		Target:    spec,
+		GCCaps:    gc.ProfilePrecise.Caps(),
+		DebugInfo: true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run full debug: %v", err)
+	}
+	var sp *lir.DebugSubprogram
+	for i := range fullCGU.Debug.Subprograms {
+		if fullCGU.Debug.Subprograms[i].Sym == "example.com/loweredbg.ScopeAndLoop" {
+			sp = &fullCGU.Debug.Subprograms[i]
+			break
+		}
+	}
+	if sp == nil {
+		t.Fatal("missing ScopeAndLoop subprogram")
+	}
+	if len(sp.Scopes) < 2 {
+		t.Fatalf("ScopeAndLoop Scopes = %d, want >= 2 (if + for)", len(sp.Scopes))
+	}
+	var sawParamUpdate, sawScopedLocal bool
+	for _, dv := range sp.Vars {
+		if dv.Name == "n" && len(dv.Updates) > 0 {
+			sawParamUpdate = true
+		}
+		if dv.Name == "b" && dv.Scope > 0 {
+			sawScopedLocal = true
+		}
+	}
+	if !sawParamUpdate || !sawScopedLocal {
+		t.Fatalf("missing lowered update/scope metadata: paramUpdate=%v scopedLocal=%v vars=%+v",
+			sawParamUpdate, sawScopedLocal, sp.Vars)
+	}
+
+	// LineTablesOnly must omit lexical scopes and variable updates cleanly.
+	ltCGU, err := lower.Run(pkg, nil, lower.Options{
+		Target:         spec,
+		GCCaps:         gc.ProfilePrecise.Caps(),
+		DebugInfo:      true,
+		LineTablesOnly: true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run LineTablesOnly: %v", err)
+	}
+	for _, lsp := range ltCGU.Debug.Subprograms {
+		if len(lsp.Scopes) != 0 || len(lsp.Vars) != 0 {
+			t.Fatalf("LineTablesOnly subprogram %s unexpectedly kept %d scopes / %d vars",
+				lsp.Sym, len(lsp.Scopes), len(lsp.Vars))
+		}
+	}
+}

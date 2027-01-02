@@ -274,8 +274,8 @@ TEST_CASES = [
     test_case("function_values", [
         ("plain", "main.Plain", "summary"),
         ("named", "main.Plain", "summary"),
-        ("closure", "main.RuntimeFunctionValues$1 (closure)", "summary"),
-        ("bound", "main.(*Counter).Add$bound (bound method)", "summary"),
+        ("closure", "main.RuntimeFunctionValues$func1 (closure)", "summary"),
+        ("bound", "main.RuntimeFunctionValues$mval1 (bound method)", "summary"),
         ("nilFunc", "nil", "summary"),
         ("plainResult", "2"),
         ("namedResult", "3"),
@@ -319,10 +319,10 @@ TEST_CASES = [
     test_case("goroutine_values", [
         ("goroutineReadySum", "3"),
         ("goroutines",
-         "count=3 roots=1 children=2 running=1 waiting=2 mapped=3 "
-         "unique-threads=3",
+         "count=3 main=1 workers=2 running=1 waiting=2 chan-receive=2 "
+         "with-frames=3",
          "goroutines"),
-        ("goroutine stacks", "root=1 children=2", "goroutine-stacks"),
+        ("goroutine stacks", "main=1 workers=2", "goroutine-stacks"),
     ]),
     test_case("struct_values_initial", STRUCT_VALUES_INITIAL),
     test_case("struct_values_updated", STRUCT_VALUES_UPDATED),
@@ -705,87 +705,83 @@ class LLDBDebugger:
         lines = [line.strip() for line in (result.GetOutput() or "").splitlines()
                  if line.strip()]
         pattern = re.compile(
-            r"^goroutine ([0-9]+) \[([^]]+)\] parent=([0-9]+) "
-            r"tid=([0-9]+) thread=(unavailable|[0-9]+)$")
+            r"^goroutine ([0-9]+) \[([^]]+)\]( \[main\])? "
+            r"m=(none|-?[0-9]+) fn=(\S+) frames=([0-9]+)$")
         goroutines = []
         for line in lines:
             match = pattern.fullmatch(line)
             if match is None:
                 return None
+            state_text = match.group(2)
+            parts = [part.strip() for part in state_text.split(",", 1)]
             goroutines.append({
                 "goid": int(match.group(1)),
-                "status": match.group(2),
-                "parent": int(match.group(3)),
-                "tid": int(match.group(4)),
-                "thread": match.group(5),
+                "state": state_text,
+                "status": parts[0],
+                "wait_reason": parts[1] if len(parts) > 1 else "",
+                "is_main": match.group(3) is not None,
+                "m": match.group(4),
+                "fn": match.group(5),
+                "frames": int(match.group(6)),
             })
-        # The fixture asserts the main G and its two user workers. Windows/386
-        # GC also starts a persistent runtime service. Keep it visible in the
-        # adapter, and require a mapped, readable stack before excluding it
-        # from the fixture's user-worker assertions.
-        users = []
-        for goroutine in goroutines:
-            stack = lldb.SBCommandReturnObject()
-            self.debugger.GetCommandInterpreter().HandleCommand(
-                f"llgo goroutine {goroutine['goid']} bt", stack)
-            if (stack.Succeeded() and
-                    goroutine["thread"] != "unavailable" and
-                    "runtime.runExplicitGC" in (stack.GetOutput() or "")):
-                continue
-            users.append(goroutine)
-        return users
+        return goroutines
 
     def get_goroutine_summary(self) -> Optional[str]:
         goroutines = self.get_goroutines()
         if goroutines is None:
             return None
-        ids = {goroutine["goid"] for goroutine in goroutines}
-        roots = sum(goroutine["parent"] == 0 for goroutine in goroutines)
-        children = sum(
-            goroutine["parent"] in ids and goroutine["parent"] != 0
-            for goroutine in goroutines)
+        main_count = sum(goroutine["is_main"] for goroutine in goroutines)
+        workers = sum(not goroutine["is_main"] for goroutine in goroutines)
         running = sum(
             goroutine["status"] == "running" for goroutine in goroutines)
         waiting = sum(
             goroutine["status"] == "waiting" for goroutine in goroutines)
-        mapped = sum(
-            goroutine["thread"] != "unavailable" for goroutine in goroutines)
-        unique_threads = len({goroutine["thread"] for goroutine in goroutines
-                              if goroutine["thread"] != "unavailable"})
+        chan_receive = sum(
+            goroutine["wait_reason"] == "chan receive"
+            for goroutine in goroutines)
+        with_frames = sum(
+            goroutine["frames"] > 0 for goroutine in goroutines)
         return (
-            f"count={len(goroutines)} roots={roots} children={children} "
-            f"running={running} waiting={waiting} mapped={mapped} "
-            f"unique-threads={unique_threads}")
+            f"count={len(goroutines)} main={main_count} workers={workers} "
+            f"running={running} waiting={waiting} chan-receive={chan_receive} "
+            f"with-frames={with_frames}")
 
     def get_goroutine_stack_summary(self) -> Optional[str]:
         goroutines = self.get_goroutines()
         if goroutines is None:
             log("Unable to enumerate goroutines for the stack assertion")
             return None
-        roots = [goroutine for goroutine in goroutines
-                 if goroutine["parent"] == 0]
-        if len(roots) != 1:
-            log(f"Expected one root goroutine, got {goroutines!r}")
+        mains = [goroutine for goroutine in goroutines
+                 if goroutine["is_main"]]
+        if len(mains) != 1:
+            log(f"Expected one main goroutine, got {goroutines!r}")
             return None
-        children = [goroutine for goroutine in goroutines
-                    if goroutine["parent"] == roots[0]["goid"]]
-        if len(children) != 2:
-            log(f"Expected two child goroutines, got {goroutines!r}")
+        workers = [goroutine for goroutine in goroutines
+                   if not goroutine["is_main"]]
+        if len(workers) != 2:
+            log(f"Expected two worker goroutines, got {goroutines!r}")
             return None
 
-        expected_functions = [(roots[0], "main.InspectGoroutineValues")]
+        # Verify the active OS thread is stopped in main.InspectGoroutineValues
+        # while the layout-v4 coroutine frames unwind main.RuntimeGoroutineValues
+        # for the main G and main.RuntimeGoroutineValues$func1 for both workers.
+        if "main.InspectGoroutineValues" not in (self.get_current_function_name() or ""):
+            log(f"Unexpected stopped frame: {self.get_current_function_name()!r}")
+            return None
+        expected_functions = [(mains[0], "main.RuntimeGoroutineValues")]
         expected_functions.extend(
-            (goroutine, "main.RuntimeGoroutineValues")
-            for goroutine in children)
+            (goroutine, "main.RuntimeGoroutineValues$func1")
+            for goroutine in workers)
         for goroutine, expected_function in expected_functions:
             result = lldb.SBCommandReturnObject()
             self.debugger.GetCommandInterpreter().HandleCommand(
                 f"llgo goroutine {goroutine['goid']} bt", result)
             output = result.GetOutput() or ""
+            header = f"goroutine {goroutine['goid']} [{goroutine['state']}] @0x"
             if (not result.Succeeded() or
                     expected_function not in output or
-                    f"goroutine {goroutine['goid']} [{goroutine['status']}] thread "
-                    not in output):
+                    header not in output or
+                    "frame #0:" not in output):
                 log(f"Goroutine stack assertion failed: {goroutine!r}; "
                     f"expected function {expected_function!r}")
                 log(f"Adapter output:\n{output}\nAdapter error: {result.GetError() or ''}")
@@ -802,15 +798,12 @@ class LLDBDebugger:
                         log(f"Thread {thread.GetIndexID()} registers: "
                             f"pc={frame.GetPC():#x} sp={frame.GetSP():#x} "
                             f"fp={frame.GetFP():#x} lr={lr.GetValue() if lr else None}")
-                # Keep native diagnostics alongside the adapter failure: thread
-                # mapping can succeed even when the debugger cannot unwind a
-                # blocked worker through a platform library.
                 for command in ("thread list", "thread backtrace all"):
                     native = lldb.SBCommandReturnObject()
                     self.debugger.GetCommandInterpreter().HandleCommand(command, native)
                     log(f"{command}:\n{native.GetOutput() or ''}\n{native.GetError() or ''}")
                 return None
-        return f"root={len(roots)} children={len(children)}"
+        return f"main={len(mains)} workers={len(workers)}"
 
     def cleanup(self) -> None:
         if self.process and self.process.IsValid():

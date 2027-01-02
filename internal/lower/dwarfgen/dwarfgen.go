@@ -122,6 +122,9 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugS
 		if lineTablesOnly {
 			return sp
 		}
+		if len(dm.Scopes) > 0 {
+			sp.Scopes = slices.Clone(dm.Scopes)
+		}
 		for _, vm := range dm.Vars {
 			if vm.Name == "" || !cgu.ValidTypeID(vm.TypeID) {
 				continue
@@ -146,15 +149,37 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugS
 			default:
 				continue
 			}
+			scope := vm.Scope
+			if scope < 0 || int(scope) > len(sp.Scopes) {
+				scope = 0
+			}
+			var updates []lir.DebugVarUpdate
+			if len(vm.Updates) > 0 && vm.LocKind == lir.DebugLocValue {
+				updates = make([]lir.DebugVarUpdate, 0, len(vm.Updates))
+				for _, u := range vm.Updates {
+					if u.ValueID == lir.NoValue || uint64(u.ValueID) >= uint64(fn.NumValues()) {
+						continue
+					}
+					if u.AnchorID == lir.NoValue || uint64(u.AnchorID) >= uint64(fn.NumValues()) {
+						continue
+					}
+					if u.Scope < 0 || int(u.Scope) > len(sp.Scopes) {
+						u.Scope = 0
+					}
+					updates = append(updates, u)
+				}
+			}
 			sp.Vars = append(sp.Vars, lir.DebugVar{
 				Name:      vm.Name,
 				TypeID:    vm.TypeID,
 				DebugType: vm.DebugType,
 				ArgIdx:    vm.ArgIdx,
 				Loc:       vm.Loc,
+				Scope:     scope,
 				LocKind:   vm.LocKind,
 				ValueID:   vm.ValueID,
 				Offset:    vm.Offset,
+				Updates:   updates,
 			})
 		}
 		if usesCoroFrame {

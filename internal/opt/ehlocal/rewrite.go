@@ -700,6 +700,7 @@ func stampValDebug(fb *goir.FuncBuilder, id ssa.ValueID, src goir.Value, dbg *in
 	}
 	if site := dbg.mapSite(src.InlSite()); site != 0 {
 		fb.Value(id).SetInlSite(site)
+		fb.Value(id).SetScope(0)
 	}
 }
 

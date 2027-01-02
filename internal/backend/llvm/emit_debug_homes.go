@@ -11,7 +11,7 @@ import (
 
 func (e *emitter) setupO0ParamHomes(fs *funcState, fds *funcDebugState, addrTakenArg map[int32]bool) error {
 	for i, dv := range fds.sp.Vars {
-		if fds.varMD[i] == 0 || dv.ArgIdx <= 0 || dv.LocKind != lir.DebugLocValue || dv.ValueID == lir.NoValue {
+		if fds.varMD[i] == 0 || dv.ArgIdx <= 0 || dv.LocKind != lir.DebugLocValue || dv.ValueID == lir.NoValue || len(dv.Updates) > 0 {
 			continue
 		}
 		if addrTakenArg[dv.ArgIdx] {
@@ -183,7 +183,7 @@ func (e *emitter) setupO0ParamHomes(fs *funcState, fds *funcDebugState, addrTake
 
 func (e *emitter) setupO0LocalHomes(fs *funcState, fds *funcDebugState) error {
 	for i, dv := range fds.sp.Vars {
-		if fds.varMD[i] == 0 || dv.ArgIdx > 0 || dv.LocKind != lir.DebugLocValue || dv.ValueID == lir.NoValue {
+		if fds.varMD[i] == 0 || dv.ArgIdx > 0 || dv.LocKind != lir.DebugLocValue || dv.ValueID == lir.NoValue || len(dv.Updates) > 0 {
 			continue
 		}
 		vid := int(dv.ValueID)

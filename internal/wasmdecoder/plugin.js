@@ -928,7 +928,8 @@
       if (info?.name) {
         const clean = cleanSymbolName(info.name);
         let suffix = '';
-        if (spec.bound_symbol_suffix && clean.endsWith(spec.bound_symbol_suffix)) {
+        if ((spec.bound_symbol_suffix && clean.endsWith(spec.bound_symbol_suffix)) ||
+            (spec.bound_symbol_pattern && new RegExp(spec.bound_symbol_pattern).test(clean))) {
           suffix = ' (bound method)';
         } else if (spec.closure_symbol_pattern && new RegExp(spec.closure_symbol_pattern).test(clean)) {
           suffix = ' (closure)';

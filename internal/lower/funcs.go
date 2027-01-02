@@ -230,6 +230,8 @@ type funcLowerer struct {
 	lirPredOrder  [][]int // lirPredOrder[toGB][p] = GoIR pred index in toGB.preds
 	curBlk        ssa.BlockID
 	valMap        map[ssa.ValueID]ssa.ValueID
+	goValFirstLIR []ssa.ValueID // Lazy per-GoIR-value first emitted LIR ValueID (full debug only)
+	goValLastLIR  []ssa.ValueID // Lazy per-GoIR-value last emitted LIR ValueID (full debug only)
 	tupleResults  map[ssa.ValueID][]ssa.ValueID
 	sretParam     ssa.ValueID // Single ParamSRet at physical param index 0 (when lsig.hasSRet)
 	pendingPhis   []pendingPhi
@@ -487,6 +489,7 @@ func (fl *funcLowerer) run() error {
 			if fl.inColdBlock {
 				fl.markColdCallsFrom(beforeVals)
 			}
+			fl.recordLoweredValueSpan(v, beforeVals)
 			fl.stampLoweredLoc(beforeVals, v)
 			fl.postLowerValue(gb, vi, v, beforeVals)
 			// Derive GC safepoints from the canonical goir.IsLocalSafepointValue
@@ -498,14 +501,7 @@ func (fl *funcLowerer) run() error {
 		if err := fl.lowerTerminator(gb); err != nil {
 			return err
 		}
-		if fl.pl.opts.DebugInfo {
-			if tl := fl.pl.mapLoc(gb.TermLoc()); tl.FileIdx != 0 || tl.Line != 0 || tl.Col != 0 {
-				fl.lirFn.Block(fl.curBlk).SetTermLoc(tl)
-			}
-			if ti := gb.TermInlSite(); ti != 0 {
-				fl.lirFn.Block(fl.curBlk).SetTermInlSite(ti)
-			}
-		}
+		fl.setBlockDebug(gb)
 	}
 	if visited != nil {
 		for bi := range fl.goFn.NumBlocks() {

@@ -50,9 +50,10 @@ type ValueCloneOpts struct {
 // operand patching, optional linear-memory tracking, and metadata remapping
 // while reusing scratch slices to avoid per-instruction heap allocations.
 type CFGRewriter struct {
-	srcFn Func
-	fb    *FuncBuilder
-	rpo   []ssa.BlockID
+	srcFn      Func
+	fb         *FuncBuilder
+	rpo        []ssa.BlockID
+	copyScopes bool
 
 	inRPO    []bool
 	oldToNew []ssa.BlockID
@@ -84,6 +85,7 @@ func NewCFGRewriter(pkg *Package, fn Func, rpo []ssa.BlockID) *CFGRewriter {
 	fb := fn.CloneInto(pkg)
 	fb.ResetCFG()
 	fn.CopyInlSites(fb)
+	fn.CopyScopes(fb)
 	return NewCFGRewriterInto(fb, fn, rpo, ssa.NoBlock)
 }
 
@@ -107,7 +109,11 @@ func NewCFGRewriterInto(fb *FuncBuilder, srcFn Func, rpo []ssa.BlockID, entryTar
 			oldToNew[bid] = fb.AddBlock()
 		}
 	}
-	return NewCFGRewriterWithBlocks(fb, srcFn, rpo, oldToNew)
+	rw := NewCFGRewriterWithBlocks(fb, srcFn, rpo, oldToNew)
+	if entryTarget != ssa.NoBlock {
+		rw.copyScopes = false
+	}
+	return rw
 }
 
 // NewCFGRewriterWithBlocks initializes a CFGRewriter over caller-allocated
@@ -126,6 +132,7 @@ func NewCFGRewriterWithBlocks(fb *FuncBuilder, srcFn Func, rpo []ssa.BlockID, ol
 		srcFn:       srcFn,
 		fb:          fb,
 		rpo:         rpo,
+		copyScopes:  fb.Sym() == srcFn.Sym() && len(srcFn.rec.scopes) > 0 && len(fb.rec.scopes) == len(srcFn.rec.scopes),
 		inRPO:       inRPO,
 		oldToNew:    oldToNew,
 		valMap:      make([]ssa.ValueID, srcFn.NumValues()),
@@ -316,6 +323,11 @@ func (r *CFGRewriter) EmitPhisWith(oldBid ssa.BlockID, opts PhiEmitOpts) (memOld
 			if site := v.InlSite(); site != 0 {
 				r.fb.Value(newPhi).SetInlSite(site)
 			}
+			if r.copyScopes && v.InlSite() == 0 {
+				if sc := v.Scope(); sc != 0 {
+					r.fb.Value(newPhi).SetScope(sc)
+				}
+			}
 		}
 		r.valMap[v.ID()] = newPhi
 		r.emittedPhis[oldBid] = append(r.emittedPhis[oldBid], newPhi)
@@ -415,6 +427,11 @@ func (r *CFGRewriter) CloneValueWith(
 		}
 		nv.SetLoc(v.Loc())
 		nv.SetInlSite(v.InlSite())
+		if r.copyScopes && v.InlSite() == 0 {
+			if sc := v.Scope(); sc != 0 {
+				nv.SetScope(sc)
+			}
+		}
 		newID = nv.ID()
 	}
 	r.valMap[v.ID()] = newID
@@ -608,6 +625,11 @@ func (r *CFGRewriter) WireTerminatorWith(oldBid, exitBlk ssa.BlockID, opts TermW
 	r.fb.SetBlock(exitBlk, spec)
 	if !opts.SkipTermLoc {
 		r.fb.SetBlockLoc(exitBlk, ob.TermLoc(), ob.TermInlSite())
+		if r.copyScopes && ob.TermInlSite() == 0 {
+			if sc := ob.TermScope(); sc != 0 {
+				r.fb.Block(exitBlk).SetTermScope(sc)
+			}
+		}
 	}
 }
 
@@ -626,6 +648,11 @@ func (r *CFGRewriter) WireFoldedEdge(oldBid, exitBlk ssa.BlockID, chosenSuccSlot
 	}
 	r.fb.SetBlock(exitBlk, spec)
 	r.fb.SetBlockLoc(exitBlk, ob.TermLoc(), ob.TermInlSite())
+	if r.copyScopes && ob.TermInlSite() == 0 {
+		if sc := ob.TermScope(); sc != 0 {
+			r.fb.Block(exitBlk).SetTermScope(sc)
+		}
+	}
 }
 
 // AppendEdgePhis appends PhiIncoming entries for every emitted original Phi on

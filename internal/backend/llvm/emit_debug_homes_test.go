@@ -228,3 +228,105 @@ func TestEmitIRDebugO0NonCoroAndUnrelatedLoadPhiDoNotReuseHome(t *testing.T) {
 		})
 	}
 }
+
+// TestLexicalBlockAndReassignedParamDebugHomes verifies:
+//   - DILexicalBlock metadata is emitted for scoped variables and instructions.
+//   - At -O0 -g, a reassigned parameter uses a dedicated debug-only %dbg.v.N
+//     home (NOT reloading executable uses of OpParam from %dbg.v.N, so reading
+//     the original entry parameter value after reassignment cannot miscompile).
+//   - At -O2 -g, updates emit llvm.dbg.value without allocating %dbg.v.N homes.
+//   - With DebugInfo=false, zero debug metadata or allocas are emitted.
+func TestLexicalBlockAndReassignedParamDebugHomes(t *testing.T) {
+	spec := &target.Spec{GOOS: "darwin", GOARCH: "arm64", Triple: "arm64-apple-darwin"}
+	cgu := lir.NewCGU("example.com/reassigndbg", 8)
+	fIdx := cgu.InternSrcFile("/src/reassigndbg/main.go")
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	dtI64 := cgu.AddDebugType(lir.DebugType{
+		Kind: lir.DebugTypeBasic, Name: "int64", SizeBytes: 8, AlignBytes: 8, Encoding: lir.DWATESigned,
+	})
+
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/reassigndbg.Update",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{i64T}},
+	})
+	b0 := fn.AddBlock()
+	px := fn.AddValue(b0, lir.OpParam, i64T, 0, "x")
+	c99 := fn.AddValue(b0, lir.OpConstInt, i64T, 99, "")
+	// Executable body reads BOTH original px and 99 AFTER x=99 update anchor.
+	res := fn.AddValue(b0, lir.OpIAdd, i64T, 0, "", px, c99)
+	fn.Value(res).SetLoc(lir.SrcLoc{FileIdx: fIdx, Line: 14, Col: 2})
+	fn.Value(res).SetScope(1)
+	fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{res}, nil)
+	fn.Block(b0).SetTermLoc(lir.SrcLoc{FileIdx: fIdx, Line: 14, Col: 2})
+	fn.Block(b0).SetTermScope(1)
+
+	cgu.Debug = &lir.DebugInfo{
+		Producer: "LLGo", UnitName: cgu.ID, AddrSize: 8, DWARFVersion: 5,
+		Files: append([]string(nil), cgu.SrcFiles...),
+		Types: append([]lir.DebugType(nil), cgu.DebugTypes...),
+		Subprograms: []lir.DebugSubprogram{{
+			Sym: fn.Spec.Sym, Name: fn.Spec.Sym, LinkageName: fn.Spec.Sym,
+			IsDefined: true, Loc: lir.SrcLoc{FileIdx: fIdx, Line: 10, Col: 1}, Line: 10,
+			Scopes: []lir.DebugLexicalScope{
+				{Parent: 0, Loc: lir.SrcLoc{FileIdx: fIdx, Line: 12, Col: 2}},
+			},
+			Vars: []lir.DebugVar{
+				{
+					Name: "x", TypeID: i64T, DebugType: dtI64, ArgIdx: 1,
+					Loc: lir.SrcLoc{FileIdx: fIdx, Line: 10, Col: 13}, LocKind: lir.DebugLocValue, ValueID: px,
+					Updates: []lir.DebugVarUpdate{
+						{ValueID: c99, AnchorID: c99, Before: false, Loc: lir.SrcLoc{FileIdx: fIdx, Line: 13, Col: 2}, Scope: 1},
+					},
+				},
+				{
+					Name: "scoped", TypeID: i64T, DebugType: dtI64, ArgIdx: 0,
+					Loc: lir.SrcLoc{FileIdx: fIdx, Line: 12, Col: 3}, Scope: 1, LocKind: lir.DebugLocValue, ValueID: c99,
+				},
+			},
+		}},
+	}
+
+	irO0, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO0, DebugInfo: true})
+	if err != nil {
+		t.Fatalf("EmitIR(-O0 -g): %v", err)
+	}
+	for _, want := range []string{
+		"distinct !DILexicalBlock(",
+		"%dbg.v.0 = alloca i64, align 8",
+		"store i64 %p0, ptr %dbg.v.0, align 8",
+		"store i64 99, ptr %dbg.v.0, align 8",
+		"add i64 %p0, 99",
+	} {
+		if !strings.Contains(irO0, want) {
+			t.Fatalf("-O0 -g IR missing %q:\n%s", want, irO0)
+		}
+	}
+	if strings.Contains(irO0, "load i64, ptr %dbg.v.0") {
+		t.Fatalf("-O0 -g must not reload original OpParam from mutated debug-only home %%dbg.v.0:\n%s", irO0)
+	}
+
+	irO2, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2, DebugInfo: true})
+	if err != nil {
+		t.Fatalf("EmitIR(-O2 -g): %v", err)
+	}
+	for _, want := range []string{
+		"distinct !DILexicalBlock(",
+		"call void @llvm.dbg.value(metadata i64 99,",
+	} {
+		if !strings.Contains(irO2, want) {
+			t.Fatalf("-O2 -g IR missing %q:\n%s", want, irO2)
+		}
+	}
+	if strings.Contains(irO2, "%dbg.v.0") {
+		t.Fatalf("-O2 -g must not allocate %%dbg.v.0 stack home:\n%s", irO2)
+	}
+
+	irNoDbg, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO2, DebugInfo: false})
+	if err != nil {
+		t.Fatalf("EmitIR(-O2 no debug): %v", err)
+	}
+	if strings.Contains(irNoDbg, "!DILexicalBlock") || strings.Contains(irNoDbg, "@llvm.dbg.") || strings.Contains(irNoDbg, "%dbg.") {
+		t.Fatalf("DebugInfo=false leaked debug metadata or homes:\n%s", irNoDbg)
+	}
+}

@@ -288,3 +288,65 @@ func TestCFGRewriterTupleAndCrossPkgClone(t *testing.T) {
 		t.Fatalf("expected interned cross-pkg call symbol in cloned func:\n%s", dstPkg.Func("example.com/dst.Cloned").String())
 	}
 }
+
+func TestCFGRewriterCrossFuncSpliceDoesNotCopyScopes(t *testing.T) {
+	pkg := goir.NewPackage("example.com/splice", 8, 8)
+	fidx := pkg.InternSrcFile("splice.go")
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	sig := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	// Callee has one lexical scope and stamps both an instruction and block terminator with Scope 1.
+	cfb := pkg.NewFuncBuilder("example.com/splice.Callee", sig)
+	cfb.SetScopes([]goir.LexicalScope{{Parent: 0, Loc: goir.SrcLoc{FileIdx: fidx, Line: 10, Col: 1}}})
+	cb0 := cfb.NewBlock()
+	_ = cfb.InitMem()
+	p := cfb.Param(0)
+	c1 := cb0.AddConstInt(i64, 1)
+	add := cb0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, p, c1.ID())
+	add.SetScope(1)
+	cb0.Set(goir.Ret(add.ID()))
+	cb0.SetTermScope(1)
+	pkg.AddFunc(cfb)
+	pkg.Freeze()
+
+	// Splice Callee into Caller (which has 0 scopes) using NewCFGRewriterInto.
+	work := pkg.Derive()
+	callee := work.Func("example.com/splice.Callee")
+	callerFB := work.NewFuncBuilder("example.com/splice.Caller", sig)
+	callerEntry := callerFB.NewBlock()
+	_ = callerFB.InitMem()
+	callerP := callerFB.Param(0)
+	srw := goir.NewCFGRewriterInto(callerFB, callee, nil, callerEntry.BlockID())
+	for _, oldBid := range srw.RPO() {
+		ob := callee.Block(oldBid)
+		nb := srw.Block(oldBid)
+		for vi := range ob.NumValues() {
+			v := ob.Value(vi)
+			if v.Op() == goir.OpParam {
+				srw.MapValue(v.ID(), callerP)
+				continue
+			}
+			if v.Op() == goir.OpInitMem {
+				srw.MapValue(v.ID(), callerFB.InitMem())
+				continue
+			}
+			srw.CloneValue(nb, v)
+		}
+		srw.WireTerminator(oldBid, nb)
+	}
+	work.AddFunc(callerFB)
+	if err := work.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze failed after cross-func splice: %v", err)
+	}
+	caller := work.Func("example.com/splice.Caller")
+	for vi := range caller.NumValues() {
+		if sc := caller.Value(ssa.ValueID(vi)).Scope(); sc != 0 {
+			t.Fatalf("spliced value v%d leaked callee scope %d", vi, sc)
+		}
+	}
+	for bi := range caller.NumBlocks() {
+		if sc := caller.Block(ssa.BlockID(bi)).TermScope(); sc != 0 {
+			t.Fatalf("spliced block b%d leaked callee termScope %d", bi, sc)
+		}
+	}
+}

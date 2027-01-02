@@ -79,6 +79,21 @@ func (e *emitter) reloadHomedParamArgs(fs *funcState, argIDs []int, locID int) f
 	}
 }
 
+func (e *emitter) reloadHomedValArgs(fs *funcState, vid lir.ValueID, locID int) func() {
+	if fs.dbg == nil || len(fs.dbg.paramHomes) == 0 {
+		return nil
+	}
+	nArgs := fs.fn.NumValueArgs(vid)
+	if nArgs == 0 {
+		return nil
+	}
+	argIDs := make([]int, nArgs)
+	for ai := 0; ai < nArgs; ai++ {
+		argIDs[ai] = int(fs.fn.ValueArg(vid, ai))
+	}
+	return e.reloadHomedParamArgs(fs, argIDs, locID)
+}
+
 func (e *emitter) emitPhiParamReloadsForBlock(fs *funcState, bi int, locID int) {
 	if fs.dbg == nil || len(fs.dbg.phiParamReloads) == 0 {
 		return
@@ -124,7 +139,7 @@ func (e *emitter) ensureInlSite(fds *funcDebugState, idx, depth int) int {
 	return locID
 }
 
-func (e *emitter) debugLocFor(fs *funcState, loc lir.SrcLoc, inlSite int32) int {
+func (e *emitter) debugLocFor(fs *funcState, loc lir.SrcLoc, inlSite, lexicalScope int32) int {
 	if fs.dbg == nil {
 		return -1
 	}
@@ -137,10 +152,16 @@ func (e *emitter) debugLocFor(fs *funcState, loc lir.SrcLoc, inlSite int32) int 
 		inlinedAt = e.ensureInlSite(fds, idx, 0)
 		scope = fds.inlScopeIDs[idx]
 		baseFileID = fds.inlFileIDs[idx]
+	} else if lexicalScope > 0 && !e.lineTableOnly {
+		scope = fds.scopeMDFor(lexicalScope)
+		baseFileID = fds.scopeFileIDFor(lexicalScope)
 	}
 	if !loc.IsValid() {
 		if inlinedAt >= 0 {
 			return e.dbg.internLoc(0, 0, scope, inlinedAt)
+		}
+		if lexicalScope > 0 && !e.lineTableOnly {
+			return fds.scopeLine0LocFor(lexicalScope)
 		}
 		return fds.line0LocID
 	}
@@ -225,7 +246,7 @@ func (e *emitter) debugLocForValue(fs *funcState, v *lir.Value) int {
 			return -1
 		}
 	}
-	return e.debugLocFor(fs, v.Loc, v.InlSite)
+	return e.debugLocFor(fs, v.Loc, v.InlSite, v.Scope)
 }
 
 func (e *emitter) debugLocForBlock(fs *funcState, b *lir.Block) int {
@@ -240,7 +261,7 @@ func (e *emitter) debugLocForBlock(fs *funcState, b *lir.Block) int {
 	if e.lineTableOnly {
 		return -1
 	}
-	return e.debugLocFor(fs, b.TermLoc(), b.TermInlSite())
+	return e.debugLocFor(fs, b.TermLoc(), b.TermInlSite(), b.TermScope())
 }
 
 var (

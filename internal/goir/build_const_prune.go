@@ -210,12 +210,14 @@ func (fl *funcLowerer) lowerSwitchBodiesLive(clauses []*ast.CaseClause, bodyBlks
 		} else {
 			fl.labels[fallthroughKey] = doneBlk
 		}
+		prevCase := fl.pushScope(cc.Pos())
 		for _, stmt := range cc.Body {
 			fl.lowerStmt(stmt)
 		}
 		if fl.curBlk >= 0 {
 			fl.termPlain(doneBlk)
 		}
+		fl.popScope(prevCase)
 	}
 	fl.cfStack = fl.cfStack[:len(fl.cfStack)-1]
 	fl.curBlk = doneBlk
@@ -261,6 +263,7 @@ func (fl *funcLowerer) mergeLinearBlocks() {
 			blk.succs = succ.succs
 			blk.swCases = succ.swCases
 			blk.termPos = succ.termPos
+			blk.termScope = succ.termScope
 			for si, ns := range blk.succs {
 				nsBlk := fl.blocks[ns]
 				for pi := range nsBlk.preds {

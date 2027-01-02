@@ -429,6 +429,7 @@ func threadShortCircuitBoolPhisPass(pkg *goir.Package, fn goir.Func, dt *ssa.Dom
 	fb := fn.CloneInto(pkg)
 	fb.ResetCFG()
 	fn.CopyInlSites(fb)
+	fn.CopyScopes(fb)
 
 	oldToNew := make([]ssa.BlockID, nBlks)
 	for _, oldBid := range rpo {
@@ -611,6 +612,9 @@ func threadShortCircuitBoolPhisPass(pkg *goir.Package, fn goir.Func, dt *ssa.Dom
 					if site := v.InlSite(); site != 0 {
 						nv.SetInlSite(site)
 					}
+					if sc := v.Scope(); sc != 0 {
+						nv.SetScope(sc)
+					}
 					valMap[oldID] = nv.ID()
 				}
 			}
@@ -692,6 +696,9 @@ func threadShortCircuitBoolPhisPass(pkg *goir.Package, fn goir.Func, dt *ssa.Dom
 		fb.SetBlock(nb, spec)
 		if loc := ob.TermLoc(); loc.IsValid() {
 			fb.SetBlockLoc(nb, loc, ob.TermInlSite())
+		}
+		if sc := ob.TermScope(); sc != 0 {
+			fb.Block(nb).SetTermScope(sc)
 		}
 	}
 

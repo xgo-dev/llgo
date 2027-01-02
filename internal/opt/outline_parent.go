@@ -41,6 +41,7 @@ func rewriteParentWithOutlines(
 	fb := fn.CloneInto(work)
 	fb.ResetCFG()
 	fn.CopyInlSites(fb)
+	fn.CopyScopes(fb)
 
 	oldToNew := make([]ssa.BlockID, nBlocks)
 	for i := range oldToNew {
@@ -344,5 +345,8 @@ func cloneParentValue(fb *goir.FuncBuilder, dstBlk ssa.BlockID, v goir.Value, va
 	}
 	nv.SetLoc(v.Loc())
 	nv.SetInlSite(v.InlSite())
+	if sc := v.Scope(); sc != 0 {
+		nv.SetScope(sc)
+	}
 	return nv.ID()
 }

@@ -236,6 +236,7 @@ func rewriteFuncWithPolls(
 	fb.ResetCFG()
 	fb.SetLoc(fn.Loc())
 	fn.CopyInlSites(fb)
+	fn.CopyScopes(fb)
 
 	headBlk := make([]ssa.BlockID, nOld)
 	flagChkBlk := make([]ssa.BlockID, nOld)
@@ -705,5 +706,8 @@ func copyValMeta(dst, src goir.Value) {
 	}
 	if site := src.InlSite(); site != 0 {
 		dst.SetInlSite(site)
+	}
+	if sc := src.Scope(); sc != 0 {
+		dst.SetScope(sc)
 	}
 }

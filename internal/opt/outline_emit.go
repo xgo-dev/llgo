@@ -91,6 +91,7 @@ func emitOutlinedHelper(
 	hfb.SetPolicy((fn.Policy() & inheritPolicy) | goir.PolicyNoInline)
 	hfb.SetLoc(r.entryLoc)
 	fn.CopyInlSites(hfb)
+	fn.CopyScopes(hfb)
 
 	nBlocks := fn.NumBlocks()
 	oldToH := make([]ssa.BlockID, nBlocks)
@@ -194,6 +195,9 @@ func emitOutlinedHelper(
 				if site := v.InlSite(); site != 0 {
 					hfb.Value(newPhi).SetInlSite(site)
 				}
+				if sc := v.Scope(); sc != 0 {
+					hfb.Value(newPhi).SetScope(sc)
+				}
 				hValMap[v.ID()] = newPhi
 				emittedPhis[oldBid] = append(emittedPhis[oldBid], newPhi)
 				oldPhis[oldBid] = append(oldPhis[oldBid], v.ID())
@@ -227,6 +231,9 @@ func emitOutlinedHelper(
 			}
 			nv.SetLoc(v.Loc())
 			nv.SetInlSite(v.InlSite())
+			if sc := v.Scope(); sc != 0 {
+				nv.SetScope(sc)
+			}
 			hValMap[v.ID()] = nv.ID()
 		}
 

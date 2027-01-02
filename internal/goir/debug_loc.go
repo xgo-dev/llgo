@@ -32,6 +32,24 @@ type InlSite struct {
 	Parent    int32  // -1 for direct call in enclosing func, else 0-based index into funcData.inlSites
 }
 
+// LexicalScope records one nested lexical block inside a function, forming a
+// parent chain up to the enclosing function body (Parent == 0 => DISubprogram).
+type LexicalScope struct {
+	Parent int32  // 0 = function body; >0 = 1-based index into funcData.scopes
+	Loc    SrcLoc // Opening source location of this lexical block
+}
+
+// VarUpdate records a promoted variable reassignment or Phi merge point after
+// Stage 2 Mem2Reg so Stage 7 can update -O0 debug homes or emit -O2
+// llvm.dbg.value without disabling Mem2Reg or keeping dead stores.
+type VarUpdate struct {
+	ValueID  ssa.ValueID // Assigned or merged SSA ValueID
+	AnchorID ssa.ValueID // Instruction in the block where the update takes effect
+	Before   bool        // True to emit before AnchorID, false to emit after AnchorID
+	Loc      SrcLoc      // Source location of the assignment/merge
+	Scope    int32       // 0 = function body; >0 = 1-based index into funcData.scopes
+}
+
 // VarDebug preserves logical Go parameter and local variable identities across
 // Stage 2 Mem2Reg, L2 export serialization, Stage 4 opt, Stage 5 coro, and
 // Stage 6 lowering.
@@ -40,8 +58,22 @@ type VarDebug struct {
 	TypeID  TypeID
 	ArgIdx  int32       // 1-based logical user source parameter index (0 for locals)
 	Loc     SrcLoc      // Declaration source location
+	Scope   int32       // 0 = function body; >0 = 1-based index into funcData.scopes
 	ValueID ssa.ValueID // Bound GoIR SSA value (OpParam/SSA value, or ptr when IsAddr)
 	IsAddr  bool        // True when ValueID holds the memory address of the variable
+	Updates []VarUpdate // Optional promoted reassignments / Phi merges
+}
+
+func cloneVarDebugs(vars []VarDebug) []VarDebug {
+	if len(vars) == 0 {
+		return nil
+	}
+	out := make([]VarDebug, len(vars))
+	for i, vd := range vars {
+		vd.Updates = slices.Clone(vd.Updates)
+		out[i] = vd
+	}
+	return out
 }
 
 // NumSrcFiles returns the number of source filenames interned in p.
@@ -118,6 +150,15 @@ func (f Func) NumInlSites() int {
 
 func (f Func) InlSite(i int) InlSite { return f.rec.inlSites[i] }
 
+func (f Func) NumScopes() int {
+	if f.rec == nil {
+		return 0
+	}
+	return len(f.rec.scopes)
+}
+
+func (f Func) Scope(i int) LexicalScope { return f.rec.scopes[i] }
+
 func (f Func) ResolveLoc(loc SrcLoc) (file string, line, col uint32) {
 	if f.rec == nil || f.rec.pkg == nil {
 		return "", 0, 0
@@ -143,6 +184,29 @@ func (f Func) RemapVars(dst *FuncBuilder, lookup func(ssa.ValueID) ssa.ValueID) 
 		}
 		cp := vd
 		cp.ValueID = mapped
+		if len(vd.Updates) > 0 {
+			ups := make([]VarUpdate, 0, len(vd.Updates))
+			for _, u := range vd.Updates {
+				mv := ssa.NoValue
+				if u.ValueID != ssa.NoValue {
+					mv = lookup(u.ValueID)
+				}
+				ma := ssa.NoValue
+				if u.AnchorID != ssa.NoValue {
+					ma = lookup(u.AnchorID)
+				}
+				if mv == ssa.NoValue || ma == ssa.NoValue {
+					continue
+				}
+				ucp := u
+				ucp.ValueID = mv
+				ucp.AnchorID = ma
+				ups = append(ups, ucp)
+			}
+			cp.Updates = ups
+		} else {
+			cp.Updates = nil
+		}
 		out = append(out, cp)
 	}
 	if len(out) > 0 {
@@ -160,6 +224,15 @@ func (f Func) CopyInlSites(dst *FuncBuilder) {
 	dst.rec.inlSites = slices.Clone(f.rec.inlSites)
 }
 
+// CopyScopes copies f's lexical block scope table onto dst.
+func (f Func) CopyScopes(dst *FuncBuilder) {
+	if f.rec == nil || len(f.rec.scopes) == 0 {
+		return
+	}
+	dst.requireOpen()
+	dst.rec.scopes = slices.Clone(f.rec.scopes)
+}
+
 func (f *FuncBuilder) SetLoc(loc SrcLoc) {
 	f.requireOpen()
 	f.rec.loc = loc
@@ -167,7 +240,12 @@ func (f *FuncBuilder) SetLoc(loc SrcLoc) {
 
 func (f *FuncBuilder) SetVars(vars []VarDebug) {
 	f.requireOpen()
-	f.rec.vars = slices.Clone(vars)
+	f.rec.vars = cloneVarDebugs(vars)
+}
+
+func (f *FuncBuilder) SetScopes(scopes []LexicalScope) {
+	f.requireOpen()
+	f.rec.scopes = slices.Clone(scopes)
 }
 
 // AddInlSite appends an inlining call-site entry to f and returns its 1-based
@@ -201,12 +279,23 @@ func (v Value) InlSite() int32 {
 	return v.rec().inlSite
 }
 
+func (v Value) Scope() int32 {
+	if !v.Valid() {
+		return 0
+	}
+	return v.rec().scope
+}
+
 func (v Value) SetLoc(loc SrcLoc) {
 	v.builder().rec.values[v.id].loc = loc
 }
 
 func (v Value) SetInlSite(site int32) {
 	v.builder().rec.values[v.id].inlSite = site
+}
+
+func (v Value) SetScope(scope int32) {
+	v.builder().rec.values[v.id].scope = scope
 }
 
 func (b Block) TermLoc() SrcLoc {
@@ -223,12 +312,23 @@ func (b Block) TermInlSite() int32 {
 	return b.rec().termInl
 }
 
+func (b Block) TermScope() int32 {
+	if !b.Valid() {
+		return 0
+	}
+	return b.rec().termScope
+}
+
 func (b Block) SetTermLoc(loc SrcLoc) {
 	b.builder().rec.blocks[b.id].termLoc = loc
 }
 
 func (b Block) SetTermInlSite(site int32) {
 	b.builder().rec.blocks[b.id].termInl = site
+}
+
+func (b Block) SetTermScope(scope int32) {
+	b.builder().rec.blocks[b.id].termScope = scope
 }
 
 func (b *pkgBuilder) resolvePos(pos token.Pos) SrcLoc {

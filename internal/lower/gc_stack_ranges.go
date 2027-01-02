@@ -731,16 +731,5 @@ func rewriteLIRUsesKeepingDefs(fn *lir.Func, repl map[ssa.ValueID]ssa.ValueID) {
 			fn.SetBlock(bid, b.Kind(), ctrlBuf, succBuf, caseBuf...)
 		}
 	}
-	if fn.DebugMeta != nil {
-		for i := range fn.DebugMeta.Vars {
-			if nid, ok := repl[fn.DebugMeta.Vars[i].ValueID]; ok {
-				fn.DebugMeta.Vars[i].ValueID = nid
-			}
-		}
-		for i := range fn.DebugMeta.InlSites {
-			if nid, ok := repl[fn.DebugMeta.InlSites[i].CallVal]; ok {
-				fn.DebugMeta.InlSites[i].CallVal = nid
-			}
-		}
-	}
+	rewriteLIRDebugMetaValues(fn.DebugMeta, repl)
 }

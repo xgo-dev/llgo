@@ -472,6 +472,12 @@ class DevRuntimeLayoutV3Tests(unittest.TestCase):
                              self.target, self.process, int_val=0x4000)
         self.assertEqual(plugin.function_summary(fn_val, {}), "main.work$func1 (closure)")
 
+        self.mem.put(0x4010, struct.pack("<Q", 0x4110))
+        self.addr_to_sym[0x4110] = "main.work$mval1"
+        mval_fn = FakeSBValue("b", ValueType("func(int) int", pointee=ValueType("void")),
+                              self.target, self.process, int_val=0x4010)
+        self.assertEqual(plugin.function_summary(mval_fn, {}), "main.work$mval1 (bound method)")
+
         # SwissMap multi-table directory with shared table deduplication
         grp = bytearray(136)
         grp[0:8] = bytes([0x80, 0x11, 0xFE, 0x22, 0x80, 0x80, 0x80, 0x80])

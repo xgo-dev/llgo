@@ -360,3 +360,101 @@ func lineDirectives() {
 		t.Fatalf("multiline OpIfaceCall line = %d, want 52", ifaceCallLine)
 	}
 }
+
+func TestLexicalScopesAndMem2RegVarUpdates(t *testing.T) {
+	const src = `package scopedbg
+
+func Flat(x int) int {
+	if x > 0 {
+		return x + 1
+	}
+	return x
+}
+
+func ScopesAndUpdates(branch int) int {
+	a := 1
+	if branch == 1 {
+		b := 2
+		a = b + 3
+	} else {
+		d := 4
+		a = d + 5
+	}
+	branch = 99
+	sum := a + branch
+	for i := 0; i < 4; i++ {
+		sum += i
+	}
+	return sum
+}
+`
+	pkg := buildGoIRFromNamedSrc(t, "example.com/scopedbg", "/src/scopedbg/main.go", src)
+
+	// Flat has no nested-block local variables so scope compaction emits 0 scopes.
+	flatFn := pkg.Func("example.com/scopedbg.Flat")
+	if !flatFn.Valid() {
+		t.Fatal("Flat not found")
+	}
+	if flatFn.NumScopes() != 0 {
+		t.Fatalf("Flat.NumScopes() = %d, want 0 (empty scopes compacted)", flatFn.NumScopes())
+	}
+
+	checkFunc := func(label string, fn goir.Func) {
+		t.Helper()
+		if fn.NumScopes() < 3 {
+			t.Fatalf("%s: NumScopes() = %d, want >= 3 (then, else, for)", label, fn.NumScopes())
+		}
+		var branchVar, bVar, dVar, iVar goir.VarDebug
+		var hasBranch, hasB, hasD, hasI bool
+		for idx := range fn.NumVars() {
+			vd := fn.Var(idx)
+			switch vd.Name {
+			case "branch":
+				branchVar, hasBranch = vd, true
+			case "b":
+				bVar, hasB = vd, true
+			case "d":
+				dVar, hasD = vd, true
+			case "i":
+				iVar, hasI = vd, true
+			}
+		}
+		if !hasBranch || !hasB || !hasD || !hasI {
+			t.Fatalf("%s: missing vars branch=%v b=%v d=%v i=%v", label, hasBranch, hasB, hasD, hasI)
+		}
+		if branchVar.Scope != 0 || len(branchVar.Updates) == 0 {
+			t.Fatalf("%s: param branch = %+v, want Scope=0 and non-empty reassignment Updates", label, branchVar)
+		}
+		if bVar.Scope == 0 || dVar.Scope == 0 || bVar.Scope == dVar.Scope {
+			t.Fatalf("%s: expected distinct non-zero lexical scopes for b (%d) and d (%d)", label, bVar.Scope, dVar.Scope)
+		}
+		if iVar.Scope == 0 {
+			t.Fatalf("%s: expected non-zero for-loop scope for i", label)
+		}
+		sawLoopPhi := false
+		for _, u := range iVar.Updates {
+			if fn.Value(u.ValueID).Op() == goir.OpPhi {
+				sawLoopPhi = true
+			}
+		}
+		if !sawLoopPhi {
+			t.Fatalf("%s: expected loop OpPhi update on i, got %+v", label, iVar.Updates)
+		}
+	}
+
+	fn := pkg.Func("example.com/scopedbg.ScopesAndUpdates")
+	if !fn.Valid() {
+		t.Fatal("ScopesAndUpdates not found")
+	}
+	checkFunc("direct", fn)
+
+	raw, err := goir.EncodeExportedBodies(pkg, map[string]bool{"example.com/scopedbg.ScopesAndUpdates": true})
+	if err != nil {
+		t.Fatalf("EncodeExportedBodies: %v", err)
+	}
+	dec, err := goir.DecodeExportedBodies(raw)
+	if err != nil {
+		t.Fatalf("DecodeExportedBodies: %v", err)
+	}
+	checkFunc("decoded", dec.Func("example.com/scopedbg.ScopesAndUpdates"))
+}

@@ -356,11 +356,8 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 			phiVals = append(phiVals, vid)
 		}
 	}
-	for _, pvid := range phiVals {
-		fn.FillValue(pvid, &curVal)
-		if err := e.emitPostDefDebug(fs, &curVal); err != nil {
-			return err
-		}
+	if err := e.emitBlockPostPhiDebug(fs, bi, phiVals); err != nil {
+		return err
 	}
 
 	// 2. Emit hoisted static stack allocations, C ABI entry unmarshaling, and debug prologue.
@@ -390,24 +387,24 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 	for vi := 0; vi < nBVals; vi++ {
 		vid := fn.BlockValueID(bid, vi)
 		op := fn.ValOp(vid)
-		if op == lir.OpPhi || fs.isSkipEmitVal(vid) || fs.isHoistedAllocaVal(vid) || fs.isInvokeCtrlVal(vid) {
+		if op == lir.OpPhi || fs.isHoistedAllocaVal(vid) {
 			continue
+		}
+		if fs.isSkipEmitVal(vid) || fs.isInvokeCtrlVal(vid) {
+			if err := e.emitBlockSkippedValDebug(fs, vid, fs.isInvokeCtrlVal(vid)); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := e.emitBlockBeforeValDebug(fs, vid); err != nil {
+			return err
 		}
 		fn.FillValue(vid, &curVal)
 		locID := -1
 		if fs.dbg != nil {
 			locID = e.debugLocForValue(fs, &curVal)
 		}
-		var restore func()
-		if fs.dbg != nil && len(fs.dbg.paramHomes) > 0 {
-			if nArgs := fn.NumValueArgs(vid); nArgs > 0 {
-				argIDs := make([]int, nArgs)
-				for ai := 0; ai < nArgs; ai++ {
-					argIDs[ai] = int(fn.ValueArg(vid, ai))
-				}
-				restore = e.reloadHomedParamArgs(fs, argIDs, locID)
-			}
-		}
+		restore := e.reloadHomedValArgs(fs, vid, locID)
 		anchorCall := fs.outlineLocAnchors && locID >= 0 && curVal.Op != lir.OpInlineAsm &&
 			valueNeedsLineTableDebugLoc(&curVal, false)
 		if anchorCall && locID != lastInstLoc {
@@ -437,7 +434,7 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 			return err
 		}
 		if !term && fs.dbg != nil {
-			if err := e.emitPostDefDebug(fs, &curVal); err != nil {
+			if err := e.emitBlockAfterValDebug(fs, &curVal); err != nil {
 				return err
 			}
 		}

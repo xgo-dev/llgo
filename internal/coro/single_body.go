@@ -234,6 +234,7 @@ func lowerSingleBodyFunc(
 	fb := fn.CloneInto(work)
 	fb.ResetCFG()
 	fn.CopyInlSites(fb)
+	fn.CopyScopes(fb)
 
 	for _, nid := range g.rpoNodes {
 		g.nodes[nid].fbBlock = fb.AddBlock()

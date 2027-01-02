@@ -454,6 +454,9 @@ func cloneInstruction(
 	if site := v.InlSite(); site != 0 {
 		newV.SetInlSite(site)
 	}
+	if sc := v.Scope(); sc != 0 {
+		newV.SetScope(sc)
+	}
 
 	nextMem := curMem
 	if v.IsMemory() {

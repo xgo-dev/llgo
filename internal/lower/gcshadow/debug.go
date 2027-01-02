@@ -12,6 +12,9 @@ func copyValDebugID(dstFn *lir.Func, dstID ssa.ValueID, src *lir.Value) {
 	if src.InlSite != 0 {
 		dstFn.SetValueInlSite(dstID, src.InlSite)
 	}
+	if src.Scope != 0 {
+		dstFn.SetValueScope(dstID, src.Scope)
+	}
 }
 
 func copyBlockDebug(dst, src *lir.Block) {
@@ -20,6 +23,9 @@ func copyBlockDebug(dst, src *lir.Block) {
 	}
 	if ti := src.TermInlSite(); ti != 0 {
 		dst.SetTermInlSite(ti)
+	}
+	if ts := src.TermScope(); ts != 0 {
+		dst.SetTermScope(ts)
 	}
 }
 
@@ -32,6 +38,9 @@ func remapFuncDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.FuncD
 		Loc:          src.Loc,
 		IsGlue:       src.IsGlue,
 		RetDebugType: src.RetDebugType,
+	}
+	if len(src.Scopes) > 0 {
+		dst.Scopes = append([]lir.DebugLexicalScope(nil), src.Scopes...)
 	}
 	lookup := func(id ssa.ValueID) ssa.ValueID {
 		if id == ssa.NoValue || int(id) >= len(valMap) {
@@ -54,6 +63,22 @@ func remapFuncDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.FuncD
 				if cp.ValueID == ssa.NoValue {
 					continue
 				}
+			}
+			if len(vm.Updates) > 0 {
+				ups := make([]lir.DebugVarUpdate, 0, len(vm.Updates))
+				for _, u := range vm.Updates {
+					mv := lookup(u.ValueID)
+					ma := lookup(u.AnchorID)
+					if mv == ssa.NoValue || ma == ssa.NoValue {
+						continue
+					}
+					u.ValueID = mv
+					u.AnchorID = ma
+					ups = append(ups, u)
+				}
+				cp.Updates = ups
+			} else {
+				cp.Updates = nil
 			}
 			dst.Vars = append(dst.Vars, cp)
 		}

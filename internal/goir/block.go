@@ -26,15 +26,16 @@ func (e Edge) Index() int         { return int(e.i) }
 func (e Edge) String() string     { return fmt.Sprintf("{%s,%d}", e.b, e.i) }
 
 type blockData struct {
-	id       ssa.BlockID
-	preds    []Edge
-	succs    []Edge
-	values   []ssa.ValueID
-	kind     BlockKind
-	controls []ssa.ValueID
-	swCases  []int64
-	termLoc  SrcLoc
-	termInl  int32
+	id        ssa.BlockID
+	preds     []Edge
+	succs     []Edge
+	values    []ssa.ValueID
+	kind      BlockKind
+	controls  []ssa.ValueID
+	swCases   []int64
+	termLoc   SrcLoc
+	termInl   int32
+	termScope int32
 }
 
 // Block is a value handle to one basic block in a Func or open FuncBuilder,

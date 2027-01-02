@@ -276,9 +276,17 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache, checkDominance bool) error 
 		}
 	}
 
+	for si, sc := range r.scopes {
+		if sc.Parent < 0 || int(sc.Parent) > si {
+			return fmt.Errorf("goir: %s lexical scope %d has invalid parent %d", f.Sym(), si+1, sc.Parent)
+		}
+	}
 	for bi := range r.blocks {
 		b := &r.blocks[bi]
 		bid := ssa.BlockID(bi)
+		if b.termScope < 0 || int(b.termScope) > len(r.scopes) {
+			return fmt.Errorf("goir: %s %s termScope %d out of range [0,%d]", f.Sym(), bid, b.termScope, len(r.scopes))
+		}
 
 		// Verify exact bidirectional Edge cross-links (cmd/compile/internal/ssa/check.go).
 		for i, pe := range b.preds {
@@ -349,6 +357,9 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache, checkDominance bool) error 
 				return fmt.Errorf("goir: %s %s contains invalid ValueID %s", f.Sym(), bid, vid)
 			}
 			vd := &r.values[vid]
+			if vd.scope < 0 || int(vd.scope) > len(r.scopes) {
+				return fmt.Errorf("goir: %s %s %s scope %d out of range [0,%d]", f.Sym(), bid, vid, vd.scope, len(r.scopes))
+			}
 			if uint64(vd.argOff)+uint64(vd.argLen) > uint64(len(r.args)) {
 				return fmt.Errorf("goir: %s %s %s operand slice out of range", f.Sym(), bid, vid)
 			}

@@ -83,7 +83,7 @@ func (b *bufferedHasher) writeStr(s string) {
 // cguHashDomainTag versions the canonical CGU digest wire format.
 // Both (*CGU).ComputeHash and hashPlannedShard stream through cguHasher below,
 // guaranteeing bit-for-bit identical digests without duplicated wire encoders.
-const cguHashDomainTag = "llgo-lir-cgu-v8\x00"
+const cguHashDomainTag = "llgo-lir-cgu-v9\x00"
 
 var cguHashDomainTagBytes = []byte(cguHashDomainTag)
 
@@ -269,6 +269,7 @@ func (h *cguHasher) writeFunc(f *Func, link Linkage, vis Visibility, includeBody
 			if hasDebug {
 				h.writeLoc(v.loc)
 				bh.writeU64(uint64(v.inlSite))
+				bh.writeU64(uint64(v.scope))
 			}
 			bh.writeU64(uint64(v.argLen))
 			for _, aid := range f.args[v.argOff : v.argOff+uint32(v.argLen)] {
@@ -293,6 +294,7 @@ func (h *cguHasher) writeFunc(f *Func, link Linkage, vis Visibility, includeBody
 		if hasDebug {
 			h.writeLoc(b.termLoc)
 			bh.writeU64(uint64(b.termInl))
+			bh.writeU64(uint64(b.termScope))
 		}
 	}
 	bh.writeU64(uint64(len(f.callSigRefs)))
@@ -389,9 +391,19 @@ func (h *cguHasher) writeDebugSubprogram(sp *DebugSubprogram) {
 		bh.writeU64(uint64(h.mapDebugType(dv.DebugType)))
 		bh.writeU64(uint64(dv.ArgIdx))
 		h.writeLoc(dv.Loc)
+		bh.writeU64(uint64(dv.Scope))
 		bh.writeU64(uint64(dv.LocKind))
 		bh.writeU64(uint64(dv.ValueID))
 		bh.writeU64(uint64(dv.Offset))
+		bh.writeU64(uint64(len(dv.Updates)))
+		for ui := range dv.Updates {
+			u := &dv.Updates[ui]
+			bh.writeU64(uint64(u.ValueID))
+			bh.writeU64(uint64(u.AnchorID))
+			bh.writeBool(u.Before)
+			h.writeLoc(u.Loc)
+			bh.writeU64(uint64(u.Scope))
+		}
 	}
 	bh.writeU64(uint64(len(sp.InlSites)))
 	for i := range sp.InlSites {
@@ -402,6 +414,12 @@ func (h *cguHasher) writeDebugSubprogram(sp *DebugSubprogram) {
 		bh.writeU64(uint64(inl.Parent))
 		bh.writeU64(uint64(inl.CallVal))
 		bh.writeU64(uint64(inl.Line))
+	}
+	bh.writeU64(uint64(len(sp.Scopes)))
+	for i := range sp.Scopes {
+		sc := &sp.Scopes[i]
+		bh.writeU64(uint64(sc.Parent))
+		h.writeLoc(sc.Loc)
 	}
 }
 
