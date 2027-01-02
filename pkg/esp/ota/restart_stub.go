@@ -1,4 +1,4 @@
-//go:build !(llgo && baremetal && (esp32c3 || esp32s31 || esp32s3))
+//go:build !(llgo && baremetal && (esp32c3 || esp32s31 || esp32s3.flash))
 
 package ota
 

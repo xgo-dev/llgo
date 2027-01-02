@@ -5,10 +5,11 @@
 // An update downloads an application image (the llgo -obin output) from an
 // HTTP or HTTPS URL into the inactive OTA partition, validating the image
 // header, segments, app descriptor, XOR checksum and appended SHA-256 as the
-// bytes arrive. C3 and S31 stream directly to flash; S3 stages the image in
-// its PSRAM-backed heap first because its polled WiFi ISR cannot survive a
-// flash cache suspend during sector erase. Only after the partition is
-// written and read back successfully does it write a new entry to the otadata
+// bytes arrive. C3 and S31 stream directly to flash; the ESP32-S3 OTA target
+// stages the image in 16 KiB chunks in its PSRAM-backed heap first because
+// its polled WiFi ISR cannot survive a flash cache suspend during sector
+// erase. Only after the partition is written and read back successfully does
+// it write a new entry to the otadata
 // partition selecting the new slot; Restart reboots into it. A failed
 // download or a corrupted image leaves both the inactive partition and the
 // boot selection untouched.
@@ -29,12 +30,55 @@ import (
 // single shared resources.
 var updateMu sync.Mutex
 
-// memSink collects a download in memory when the target cannot keep its
-// radio alive across a flash erase (see bufferUpdate).
-type memSink struct{ buf []byte }
+// memSink collects a download in fixed-size chunks when the target cannot
+// keep its radio alive across a flash erase (see bufferUpdate). Chunking
+// avoids the 1.5-2x transient allocation of a growing []byte, which matters
+// on the ESP32-S3's ~3 MiB PSRAM GC heap: a 1.5 MiB OTA slot image must fit
+// without a second full copy while append grows.
+const memSinkChunkSize = 16 * 1024
+
+type memSink struct {
+	chunks [][]byte
+	length uint64
+	limit  uint64
+}
 
 func (m *memSink) Write(p []byte) error {
-	m.buf = append(m.buf, p...)
+	if len(p) == 0 {
+		return nil
+	}
+	if m.limit != 0 && (m.length > m.limit || uint64(len(p)) > m.limit-m.length) {
+		return esperr.Wrap("esp/ota: stage", ErrImageTooLarge)
+	}
+	for len(p) > 0 {
+		if n := len(m.chunks); n == 0 || len(m.chunks[n-1]) >= memSinkChunkSize {
+			m.chunks = append(m.chunks, make([]byte, 0, memSinkChunkSize))
+		}
+		i := len(m.chunks) - 1
+		c := m.chunks[i]
+		space := memSinkChunkSize - len(c)
+		n := len(p)
+		if n > space {
+			n = space
+		}
+		c = append(c, p[:n]...)
+		m.chunks[i] = c
+		m.length += uint64(n)
+		p = p[n:]
+	}
+	return nil
+}
+
+// writeTo replays the staged chunks through the flash sink in order.
+func (m *memSink) writeTo(sink imageSink) error {
+	for _, c := range m.chunks {
+		if len(c) == 0 {
+			continue
+		}
+		if err := sink.Write(c); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -219,7 +263,7 @@ func Update(dev Device, url string, cfg *Config) (*Result, error) {
 	}
 	var staged *memSink
 	if bufferUpdate {
-		staged = &memSink{}
+		staged = &memSink{limit: uint64(target.Size)}
 		opts.sink = staged
 	}
 	chipID, hdrSPIMode, ok, err := readImageHeader(dev, running)
@@ -243,10 +287,10 @@ func Update(dev Device, url string, cfg *Config) (*Result, error) {
 		return nil, err
 	}
 	if staged != nil {
-		if uint64(len(staged.buf)) != uint64(info.Length) {
+		if staged.length != uint64(info.Length) {
 			return nil, ErrVerifyFailed
 		}
-		if err := sink.Write(staged.buf); err != nil {
+		if err := staged.writeTo(sink); err != nil {
 			return nil, err
 		}
 	}

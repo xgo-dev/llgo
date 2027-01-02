@@ -51,9 +51,11 @@ so callers classify failures with `errors.Is`.
 3. Pick the inactive OTA slot (from factory, `ota_0`; from `ota_0`, `ota_1`;
    from `ota_1`, `ota_0`).
 4. Serve `GET <url>` with `Connection: close` (following up to 5 redirects)
-   and parse the response body as the image while streaming it straight into
-   the target partition. Sector erase happens lazily, once per 4 KiB sector
-   the image reaches.
+   and parse the response body as the image. C3 and S31 stream it straight
+   into the target partition; the ESP32-S3 OTA target first stages it in
+   16 KiB chunks in the PSRAM-backed heap, validates the complete image, then
+   programs the target partition. Sector erase happens lazily, once per
+   4 KiB sector the image reaches.
 5. Validate the image: magic/segment count/`hash_appended` header, chip id,
    segment lengths and bounds, first-segment `esp_app_desc` (magic, MMU page
    size, SPI flash mode), flash-mapped segment alignment
@@ -174,10 +176,14 @@ flash paths in this package are target-independent.
   bootloader OTA path.
 - `Update` requires the target OTA partition to be at least
   `SectorSize`-aligned in both offset and size (`ErrInvalidPartition`).
-- ESP32-S3 stages the download in the PSRAM-backed heap before programming
-  flash: its WiFi ISR runs from the Go scheduler, so a sector erase that
-  suspends the flash cache would otherwise starve the radio mid-stream.
-  C3 and S31 stream directly to the inactive partition.
+- ESP32-S3 stages the download in 16 KiB chunks in the PSRAM-backed heap
+  before programming flash: its WiFi ISR runs from the Go scheduler, so a
+  sector erase that suspends the flash cache would otherwise starve the radio
+  mid-stream. The staged image must fit the board's PSRAM GC heap (about
+  3 MiB on the 8 MiB-PSRAM layout after the reserved word-model/sbrk area),
+  so the 1.5 MiB OTA slots used by `esp32s3-psram-flash` fit; a larger slot
+  layout needs a bigger PSRAM part or a streaming redesign. C3 and S31 stream
+  directly to the inactive partition.
 - Only app images are supported; there is no NVS or filesystem migration and
   no version comparison between old and new firmware.
 

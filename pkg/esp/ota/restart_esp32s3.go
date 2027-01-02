@@ -1,4 +1,4 @@
-//go:build llgo && baremetal && esp32s3
+//go:build llgo && baremetal && esp32s3.flash
 
 package ota
 
