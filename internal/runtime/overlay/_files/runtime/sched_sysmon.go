@@ -399,7 +399,7 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 			if rtSchedStatsOn {
 				rtSchedStatIncSyscallRetake()
 			}
-			rtReleasePCommon(mp, pp, true, false)
+			rtReleasePSysmonRetake(mp, pp)
 		} else {
 			rtAtomicAndNotBit32(&mp.cSlow, mCSlowSysmon)
 		}
@@ -423,7 +423,7 @@ func rtSysmonRetakeOne(mp *mState, expected int32) bool {
 		if rtSchedStatsOn {
 			rtSchedStatIncSyscallRetake()
 		}
-		rtReleasePCommon(mp, pp, true, false)
+		rtReleasePSysmonRetake(mp, pp)
 	}
 	rtAtomicXadd32(&mp.retakePending, -1)
 	return pp != nil
@@ -520,7 +520,7 @@ func entersyscallblock() {
 		rtAtomicStoreSeq32((*uint32)(unsafe.Pointer(&mp.cState)), uint32(mCStateDetachedSysmon))
 		pp := rtClearMP(mp)
 		if pp != nil {
-			rtReleasePCommon(mp, pp, true, true)
+			rtReleasePDetach(mp, pp)
 		}
 		rtAtomicXadd32(&mp.retakePending, -1)
 		return
@@ -534,7 +534,7 @@ func entersyscallblock() {
 			rtAtomicStore32(&mp.inSyscallDetached, 1)
 			rtAtomicXadd32(&rtDetachedMs, 1)
 		}
-		rtReleasePCommon(mp, pp, true, true)
+		rtReleasePDetach(mp, pp)
 	}
 	rtAtomicXadd32(&mp.retakePending, -1)
 }

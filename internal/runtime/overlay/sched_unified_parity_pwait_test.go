@@ -637,11 +637,7 @@ func auditPWaitAndHandoffParity(
 			addErr("rtAttachP must bump mp.preemptRunSeq so 2-step sysmon observes a fresh slice before arming")
 		}
 	})
-	checkFunc("rtReleasePCommonMode", func(idents, sels, calls map[string]bool) {
-		if !calls["rtWakeOnePWaiter"] || !calls["rtReleaseRunningBitWithGrantRefresh"] {
-			addErr("rtReleasePCommonMode must release rtRunningPMask via rtReleaseRunningBitWithGrantRefresh and wake FIFO waiters via rtWakeOnePWaiter")
-		}
-	})
+	auditPReleasePolicies(funcs, parsedFiles, checkFunc, addErr)
 	checkFunc("rtPWaitPush", func(idents, sels, calls map[string]bool) {
 		fn := funcs["rtPWaitPush"]
 		hasMembershipGuard, hasLoop, hasCapReject := false, false, false

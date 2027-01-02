@@ -249,7 +249,7 @@ func rtExitWorkerMPrepare(mp *mState) {
 	mp.poolPinDepth = 0
 
 	if pp := rtClearMP(mp); pp != nil {
-		rtReleasePCommon(mp, pp, true, true)
+		rtReleasePDetach(mp, pp)
 	}
 	mp.spinning = false
 	mp.activeLoop = false
