@@ -31,28 +31,30 @@ const (
 )
 
 type funcState struct {
-	fn               *lir.Func
-	cabiPlan         *cabi.Plan
-	cabiCallPlans    map[int]*cabi.Plan
-	cabiAllocas      []cabiAlloca
-	cabiArrayElems   map[int][]string
-	cabiValExpr      map[int]string
-	invokeSplitLabel map[int]string
-	invokeSplitNorm  map[int]int
-	curBlockIdx      int
-	valExpr          []string // Allocated only when fs.dbg != nil && len(fs.dbg.paramHomes) > 0
-	valKind          []uint8  // 1 B per value, pointer-free (noscan)
-	valSlot          []int32  // Unnamed SSA slot per value (unnamed mode only, noscan)
-	blkSlot          []int32  // Unnamed BB slot per block (unnamed mode only, noscan)
-	lpadRawName      map[int]string
-	hoistedAllocas   []lir.ValueID
-	hasEH            bool
-	personality      string
-	unnamed          bool
-	totalSlots       int32
-	emittedSlot      int32
-	tmpCounter       int
-	dbg              *funcDebugState
+	fn                *lir.Func
+	cabiPlan          *cabi.Plan
+	cabiCallPlans     map[int]*cabi.Plan
+	cabiAllocas       []cabiAlloca
+	cabiArrayElems    map[int][]string
+	cabiValExpr       map[int]string
+	invokeSplitLabel  map[int]string
+	invokeSplitNorm   map[int]int
+	curBlockIdx       int
+	valExpr           []string // Allocated only when fs.dbg != nil && len(fs.dbg.paramHomes) > 0
+	valKind           []uint8  // 1 B per value, pointer-free (noscan)
+	valSlot           []int32  // Unnamed SSA slot per value (unnamed mode only, noscan)
+	blkSlot           []int32  // Unnamed BB slot per block (unnamed mode only, noscan)
+	lpadRawName       map[int]string
+	hoistedAllocas    []lir.ValueID
+	hasEH             bool
+	hardNoOutline     bool
+	outlineLocAnchors bool
+	personality       string
+	unnamed           bool
+	totalSlots        int32
+	emittedSlot       int32
+	tmpCounter        int
+	dbg               *funcDebugState
 }
 
 func (fs *funcState) isSkipEmitVal(id lir.ValueID) bool {
@@ -65,6 +67,19 @@ func (fs *funcState) isHoistedAllocaVal(id lir.ValueID) bool {
 
 func (fs *funcState) isInvokeCtrlVal(id lir.ValueID) bool {
 	return fs.valKind[int(id)]&vfInvokeCtrl != 0
+}
+
+func (fs *funcState) hasLaterEmittedVal(bid lir.BlockID, afterVI int) bool {
+	fn := fs.fn
+	nBVals := fn.BlockNumValues(bid)
+	for j := afterVI + 1; j < nBVals; j++ {
+		vid := fn.BlockValueID(bid, j)
+		if fn.ValOp(vid) == lir.OpPhi || fs.isSkipEmitVal(vid) || fs.isHoistedAllocaVal(vid) || fs.isInvokeCtrlVal(vid) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func (fs *funcState) setCABIValExpr(id lir.ValueID, expr string) {

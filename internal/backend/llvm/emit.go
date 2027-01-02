@@ -68,14 +68,16 @@ type emitter struct {
 
 	typeCache []string
 
-	definedGlobals   map[string]bool
-	tlsGlobals       map[string]bool
-	definedFuncs     map[string]*lir.Func
-	funcCABIPlans    map[string]*cabi.Plan
-	autoFuncs        map[string]*autoFuncDecl
-	refExtGlobals    map[string]bool
-	hiddenExtGlobals map[string]bool
-	hiddenExtFuncs   map[string]bool
+	definedGlobals    map[string]bool
+	tlsGlobals        map[string]bool
+	definedFuncs      map[string]*lir.Func
+	funcCABIPlans     map[string]*cabi.Plan
+	autoFuncs         map[string]*autoFuncDecl
+	refExtGlobals     map[string]bool
+	hiddenExtGlobals  map[string]bool
+	hiddenExtFuncs    map[string]bool
+	constDedupByIdx   map[int]constDedupEntry
+	constDedupEmitted map[string]bool
 
 	attrGroups       []string
 	attrGroupID      map[string]int
@@ -131,6 +133,7 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 		return "", nil, err
 	}
 	e.initDebugState()
+	e.prepareConstDedup()
 
 	// Module header.
 	modID := cgu.ID
@@ -162,6 +165,9 @@ func emitModuleIRToWriter(cgu *lir.CGU, rt resolvedTarget, opts backend.Options,
 	if len(cgu.Globals) > 0 {
 		e.out.WriteByte('\n')
 		for i := range cgu.Globals {
+			if e.emitConstDedupGlobal(i, &cgu.Globals[i]) {
+				continue
+			}
 			if err := e.emitGlobal(&cgu.Globals[i]); err != nil {
 				return "", nil, err
 			}
@@ -593,6 +599,13 @@ func (e *emitter) emitCOFFComdats() {
 	seen := make(map[string]bool)
 	var syms []string
 	for i := range e.cgu.Globals {
+		if ent, ok := e.constDedupByIdx[i]; ok {
+			if !ent.privateOnly && !seen[ent.canonSym] {
+				seen[ent.canonSym] = true
+				syms = append(syms, ent.canonSym)
+			}
+			continue
+		}
 		g := &e.cgu.Globals[i]
 		if !g.ExternDecl && needsCOFFComdat(g.Linkage) && !seen[g.Sym] {
 			seen[g.Sym] = true

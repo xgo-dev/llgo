@@ -69,15 +69,27 @@ func funcHasValidLoc(fn *lir.Func) bool {
 	return false
 }
 
-func (e *emitter) prepareFuncDebug(fs *funcState) error {
-	if e.dbg == nil {
+func (e *emitter) funcDebugSubprogram(fn *lir.Func) *lir.DebugSubprogram {
+	if e.dbg == nil || fn == nil || fn.NumBlocks() == 0 {
 		return nil
 	}
-	sp, ok := e.dbg.subprogramBySym[fs.fn.Spec.Sym]
+	sp, ok := e.dbg.subprogramBySym[fn.Spec.Sym]
 	if !ok || !sp.IsDefined || sp.IsArtificial {
 		return nil
 	}
-	if !e.lineTableOnly && sp.Line == 0 && !sp.Loc.IsValid() && len(sp.Vars) == 0 && len(sp.InlSites) == 0 && !funcHasValidLoc(fs.fn) {
+	if e.lineTableOnly && isNonStackRuntimeGlueSym(fn.Spec.Sym) &&
+		sp.Line == 0 && !sp.Loc.IsValid() && len(sp.InlSites) == 0 {
+		return nil
+	}
+	if !e.lineTableOnly && sp.Line == 0 && !sp.Loc.IsValid() && len(sp.Vars) == 0 && len(sp.InlSites) == 0 && !funcHasValidLoc(fn) {
+		return nil
+	}
+	return sp
+}
+
+func (e *emitter) prepareFuncDebug(fs *funcState) error {
+	sp := e.funcDebugSubprogram(fs.fn)
+	if sp == nil {
 		return nil
 	}
 
