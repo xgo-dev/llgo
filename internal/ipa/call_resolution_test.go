@@ -325,7 +325,7 @@ func main() {
 	}{
 		{"example.com/lib.CallPureCB", wantFacts{}},
 		{"example.com/lib.CallUncheckedPureCB", wantFacts{pan: true}},
-		{"example.com/lib.CallAllocCB", wantFacts{sp: true, pan: true, alloc: true}},
+		{"example.com/lib.CallAllocCB", wantFacts{sp: true, alloc: true}},
 		{"example.com/lib.CallPanicCB", wantFacts{sp: true, pan: true}},
 		{"example.com/lib.CallRecoverCB", wantFacts{sp: true, rec: true, alloc: true}},
 		{"example.com/lib.CallPureIface", wantFacts{}},

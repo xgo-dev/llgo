@@ -15,20 +15,8 @@ bb0:
 
 define hidden i64 @"main.callRecoverCB"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {
 bb0:
-  %v0 = getelementptr i8, ptr %arg1, i64 16
-  %v1 = load ptr, ptr %v0, align 8
-  %v2 = getelementptr i8, ptr %v1, i64 16
-  %v3 = load i32, ptr %v2, align 4
-  %v4 = add i32 %v3, 1
-  store i32 %v4, ptr %v2, align 4
-  %v5 = notail call i64 @"main.applyChecked"(ptr captures(none) @"main.recoverInc$fval", i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
-  %v6 = getelementptr i8, ptr %arg1, i64 16
-  %v7 = load ptr, ptr %v6, align 8
-  %v8 = getelementptr i8, ptr %v7, i64 16
-  %v9 = load i32, ptr %v8, align 4
-  %v10 = sub i32 %v9, 1
-  store i32 %v10, ptr %v8, align 4
-  ret i64 %v5
+  %v0 = notail call i64 @"main.applyChecked"(ptr captures(none) @"main.recoverInc$fval", i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1)
+  ret i64 %v0
 }
 
 define hidden i64 @"main.callPureIface"(i64 %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {

@@ -152,6 +152,8 @@ func (a *analyzeState) propagateCallFacts() {
 			mayPanic:          b&spBitPanic != 0,
 			mayNilFault:       b&spBitNilFault != 0,
 			mayRecover:        b&spBitRecover != 0,
+			mayBareRecover:    b&spBitBareRecover != 0,
+			deferBareRecover:  spRes.deferBare[uid],
 			mayAlloc:          b&spBitAlloc != 0,
 			noNormalSafepoint: pureLeaf,
 			baseMaySuspend:    suspRes.base[uid],
@@ -222,30 +224,36 @@ const (
 	spBitRecover
 	spBitAlloc
 	spBitNilFault
-	spNumBits = 5
-	spBitAll  = spBitSafepoint | spBitPanic | spBitRecover | spBitAlloc | spBitNilFault
+	spBitBareRecover
+	spNumBits       = 6
+	spBitNonBareAll = spBitSafepoint | spBitPanic | spBitRecover | spBitAlloc | spBitNilFault
+	spBitAll        = spBitNonBareAll | spBitBareRecover
 )
 
 type safepointResult struct {
-	funcBits []uint8
-	slotBits []uint8
-	sigBits  []uint8
+	funcBits  []uint8
+	deferBare []bool
+	slotBits  []uint8
+	sigBits   []uint8
 }
 
 type safepointSolver struct {
-	cr            *callResolution
-	baseBits      []uint8
-	actualArgBits [][spNumBits]uint64
-	totalBits     []uint8
-	slotBits      []uint8
-	sigBits       []uint8
-	prov          *attrTraceRecorder
+	cr                *callResolution
+	bareMeta          *bareRecoverMeta
+	dynBarePropagated bool
+	baseBits          []uint8
+	actualArgBits     [][spNumBits]uint64
+	totalBits         []uint8
+	slotBits          []uint8
+	sigBits           []uint8
+	prov              *attrTraceRecorder
 }
 
 func (a *analyzeState) solveSafepointAndPanic(cr *callResolution) safepointResult {
 	numFuncs := len(cr.reachFuncs)
 	s := &safepointSolver{
 		cr:            cr,
+		bareMeta:      a.buildBareRecoverMeta(cr),
 		baseBits:      make([]uint8, numFuncs),
 		actualArgBits: make([][spNumBits]uint64, numFuncs),
 		totalBits:     make([]uint8, numFuncs),
@@ -261,9 +269,10 @@ func (a *analyzeState) solveSafepointAndPanic(cr *callResolution) safepointResul
 		s.prov.finish(a.attrTrace)
 	}
 	return safepointResult{
-		funcBits: s.totalBits,
-		slotBits: s.slotBits,
-		sigBits:  s.sigBits,
+		funcBits:  s.totalBits,
+		deferBare: s.computeDeferBareRecover(),
+		slotBits:  s.slotBits,
+		sigBits:   s.sigBits,
 	}
 }
 
@@ -369,63 +378,20 @@ func (s *safepointSolver) maskBits(uid int, mask uint64) uint8 {
 	return out
 }
 
-func (s *safepointSolver) seedIndirectSig(uid int, sk string) {
+func (s *safepointSolver) seedIndirectSig(uid int, sk string, deferOnly bool) {
 	_, kind, reason := s.cr.resolveIndirectSig(uid, sk)
 	switch kind {
 	case indirectSigRuntimeHook:
 		s.addBase(uid, spBitSafepoint|spBitPanic, "runtime indirect hook", sk, "")
 	case indirectSigOpen:
-		s.addBase(uid, spBitAll, reason, "", "")
+		s.addCallerBase(uid, deferOnly || s.isClosedRuntimeOrShared(uid), spBitAll, reason, "", "")
 	}
 }
 
 func (s *safepointSolver) initSeeds() {
 	cr := s.cr
 	a := cr.a
-
-	for si, sl := range cr.calledSlots {
-		if !cr.slotClosedUnderDynIface[si] {
-			s.addSlotBits(si, spBitAll, "open-or-shared-iface", sl, "")
-			continue
-		}
-		if a.slotHasEmbeddedDeleg[sl] {
-			s.addSlotBits(si, spBitPanic, "embedded interface delegation", "", "")
-		} else if a.slotNoDevirt[sl] {
-			s.addSlotBits(si, spBitPanic, "promoted embedded deref", "", "")
-		}
-		targets := a.sortedSlotTargets[sl]
-		if len(targets) == 0 && !a.slotHasEmbeddedDeleg[sl] {
-			if a.anyMissingReach {
-				s.addSlotBits(si, spBitAll, "missing reach summary on empty slot", "", "")
-			} else {
-				s.addSlotBits(si, spBitPanic|spBitNilFault, "no closed-world concrete target", "", "")
-			}
-			continue
-		}
-		for _, tgt := range targets {
-			if isValueRecvMethodSym(tgt) {
-				// Value-receiver methods invoked through an interface (e.g. boxed *T)
-				// run a wrapper thunk that calls runtime.rtPanicWrap on nil *T.
-				s.addSlotBits(si, spBitPanic, "value-receiver panicwrap", tgt, "")
-			}
-		}
-		if unres := cr.slotUnresolved[si]; unres != "" {
-			s.addSlotBits(si, spBitAll, "unresolved impl", unres, "")
-		}
-	}
-
-	for gi, sk := range cr.funcSigIdx.sigs {
-		if cr.funcSigIdx.unknown[sk] {
-			s.addSigBits(gi, spBitAll, "open indirect signature", "", "")
-			continue
-		}
-		if cr.funcSigIdx.mayPanic[sk] {
-			s.addSigBits(gi, spBitPanic, "reflect pointer-promoted method", sk, "")
-		}
-		if len(cr.funcSigIdx.targets[sk]) > 0 {
-			s.addSigBits(gi, spBitSafepoint, "indirect function call", "", "")
-		}
-	}
+	s.seedSlotsAndSigs()
 
 	for uid, rec := range cr.reachFuncs {
 		fs := rec.fs
@@ -459,6 +425,8 @@ func (s *safepointSolver) initSeeds() {
 			s.addBase(uid, spBitPanic, "local panic/trap/check", "", "")
 		} else if pkg == nil || pkg.Reach == nil {
 			s.addBase(uid, spBitPanic|spBitNilFault, "missing package reach summary", "", "")
+		} else if s.bareMeta.nilParamPanic[uid] != 0 && s.prov != nil {
+			s.prov.recordNode("fn:"+fs.Sym, spBitPanic, formatAttrReason("local nil-param check", ""), "")
 		}
 		if fs.LocalMayNilFault {
 			s.addBase(uid, spBitNilFault, "local implicit nil fault", "", "")
@@ -466,11 +434,14 @@ func (s *safepointSolver) initSeeds() {
 		if fs.LocalRecover {
 			s.addBase(uid, spBitRecover, "local recover", "", "")
 		}
+		if fs.LocalBareRecover {
+			s.addBase(uid, spBitBareRecover, "local bare recover", "", "")
+		}
 		if fs.HasIndirectCall {
-			s.addBase(uid, spBitAll, "unresolved indirect call", "", "")
+			s.addCallerBase(uid, fs.DeferOnlyHasIndirectCall || s.isClosedRuntimeOrShared(uid), spBitAll, "unresolved indirect call", "", "")
 		}
 		if reason := cr.paramFailReason[uid]; reason != "" {
-			s.addBase(uid, spBitAll, reason, "", "")
+			s.addCallerBase(uid, s.isDeferOnlyParamFail(uid, fs) || s.isClosedRuntimeOrShared(uid), spBitAll, reason, "", "")
 		}
 
 		for _, c := range fs.DirectCalls {
@@ -495,7 +466,7 @@ func (s *safepointSolver) initSeeds() {
 						s.addBase(uid, spBitPanic, "SIMD intrinsic trap", c, "")
 					}
 				} else {
-					s.addBase(uid, spBitAll, "unresolved call", c, "")
+					s.addCallerBase(uid, s.bareMeta.isDeferOnlyDirect(uid, c), spBitAll, "unresolved call", c, "")
 				}
 			}
 		}
@@ -505,28 +476,24 @@ func (s *safepointSolver) initSeeds() {
 			if sl == "" || sOnly[sl] {
 				continue
 			}
-			if _, closed, reason := cr.resolveIfaceSlot(uid, sl); !closed {
-				s.addBase(uid, spBitAll, reason, "", "")
-			}
+			s.seedIfaceSlot(uid, sl)
 		}
 		for _, gic := range fs.GlobalIfaceCalls {
 			rg := cr.resolveGlobalIfaceCall(uid, gic)
 			if rg.kind == globalIfaceNil || rg.kind == globalIfaceConcrete {
 				continue
 			}
-			if _, closed, reason := cr.resolveIfaceSlot(uid, rg.slotKey); !closed {
-				s.addBase(uid, spBitAll, reason, "", "")
-			}
+			s.seedIfaceSlot(uid, rg.slotKey)
 		}
 		for _, sk := range fs.IndirectCallSigs {
 			if sk == "" {
 				continue
 			}
-			s.seedIndirectSig(uid, sk)
+			s.seedIndirectSig(uid, sk, s.bareMeta.isDeferOnlySig(uid, sk))
 		}
 		for _, fc := range fs.FactoryClosureCalls {
 			if fres := cr.resolveFactoryCallSite(uid, fc); !fres.resolved {
-				s.seedIndirectSig(uid, fres.sigKey)
+				s.seedIndirectSig(uid, fres.sigKey, false)
 			}
 		}
 		for _, gc := range fs.GlobalFuncCalls {
@@ -539,48 +506,24 @@ func (s *safepointSolver) initSeeds() {
 				}
 			case globalFuncFactory:
 				if fres := cr.resolveFactoryCallSite(uid, rg.factorySite); !fres.resolved {
-					s.seedIndirectSig(uid, fres.sigKey)
+					s.seedIndirectSig(uid, fres.sigKey, false)
 				}
 			case globalFuncSig:
-				s.seedIndirectSig(uid, rg.sigKey)
+				s.seedIndirectSig(uid, rg.sigKey, false)
 			}
 		}
-		s.totalBits[uid] = s.baseBits[uid]
+		tb := s.baseBits[uid]
+		if s.bareMeta.nilParamPanic[uid] != 0 {
+			tb |= spBitPanic
+		}
+		s.totalBits[uid] = tb
 	}
 }
 
 func (s *safepointSolver) runFixpoint() {
 	cr := s.cr
 	for changed := true; changed; {
-		changed = false
-
-		for si := range cr.calledSlots {
-			if s.slotBits[si] == spBitAll {
-				continue
-			}
-			for _, tid := range cr.slotTargetIDs[si] {
-				if s.addSlotBits(si, s.totalBits[tid], "impl", cr.reachFuncs[tid].fs.Sym, "fn:"+cr.reachFuncs[tid].fs.Sym) {
-					changed = true
-				}
-			}
-			for _, esi := range cr.slotDelegIDs[si] {
-				if s.addSlotBits(si, s.slotBits[esi], "delegates to", cr.calledSlots[esi], "slot:"+cr.calledSlots[esi]) {
-					changed = true
-				}
-			}
-		}
-
-		for gi, sk := range cr.funcSigIdx.sigs {
-			if s.sigBits[gi] == spBitAll || cr.funcSigIdx.unknown[sk] {
-				continue
-			}
-			for _, tid := range cr.funcSigIdx.targets[sk] {
-				if s.addSigBits(gi, s.totalBits[tid], "target", cr.reachFuncs[tid].fs.Sym, "fn:"+cr.reachFuncs[tid].fs.Sym) {
-					changed = true
-				}
-			}
-		}
-
+		changed = s.stepOpenSlotsAndUnknownSigs()
 		for uid, rec := range cr.reachFuncs {
 			if s.stepFunc(uid, rec) {
 				changed = true
@@ -603,10 +546,8 @@ func (s *safepointSolver) stepFunc(uid int, rec funcRecord) bool {
 			if sl == "" || sOnly[sl] {
 				continue
 			}
-			if si, closed, _ := cr.resolveIfaceSlot(uid, sl); closed {
-				if s.addBase(uid, s.slotBits[si], "iface call", sl, "slot:"+sl) {
-					changed = true
-				}
+			if s.stepIfaceSlot(uid, sl) {
+				changed = true
 			}
 		}
 		for _, gic := range fs.GlobalIfaceCalls {
@@ -630,17 +571,15 @@ func (s *safepointSolver) stepFunc(uid int, rec funcRecord) bool {
 								changed = true
 							}
 						case ifaceTargetUnknown:
-							if s.addBase(uid, spBitAll, label, "", "") {
+							if s.addBase(uid, s.unknownIfaceTargetBits(uid, rg.slotKey), label, "", "") {
 								changed = true
 							}
 						}
 						return true
 					})
 			case globalIfaceSlot:
-				if si, closed, _ := cr.resolveIfaceSlot(uid, rg.slotKey); closed {
-					if s.addBase(uid, s.slotBits[si], "iface call", rg.slotKey, "slot:"+rg.slotKey) {
-						changed = true
-					}
+				if s.stepIfaceSlot(uid, rg.slotKey) {
+					changed = true
 				}
 			}
 		}
@@ -649,7 +588,7 @@ func (s *safepointSolver) stepFunc(uid int, rec funcRecord) bool {
 				continue
 			}
 			if gi, kind, _ := cr.resolveIndirectSig(uid, sk); kind == indirectSigClosed {
-				if s.addBase(uid, s.sigBits[gi], "indirect call", sk, "sig:"+sk) {
+				if s.addCallerBase(uid, s.bareMeta.isDeferOnlySig(uid, sk), s.sigBits[gi], "indirect call", sk, "sig:"+sk) {
 					changed = true
 				}
 			}
@@ -671,26 +610,37 @@ func (s *safepointSolver) stepFunc(uid int, rec funcRecord) bool {
 		if !ok || peMap[cid] {
 			continue
 		}
-		if s.addBase(uid, s.baseBits[cid], "calls", c, "fn:"+c) {
+		deferOnly := s.bareMeta.isDeferOnlyDirect(uid, c)
+		if s.propagateDirectCallee(uid, cid, c, deferOnly) {
 			changed = true
 		}
 		if cr.paramMask[cid] != 0 {
-			if ch, _ := s.applyCalleeParamArgs(uid, cid, c, goir.ParamCallEdge{Callee: c}); ch {
+			if ch, _ := s.applyCalleeParamArgs(uid, cid, c, goir.ParamCallEdge{Callee: c}, deferOnly); ch {
 				changed = true
 			}
 		}
 	}
 
-	stepDirectEdge := func(callee string, e goir.ParamCallEdge) {
+	stepDirectEdge := func(callee string, e goir.ParamCallEdge, allowNonNil, deferOnly bool) {
 		cid, ok := cr.funcID[callee]
 		if !ok {
 			return
 		}
-		if s.addBase(uid, s.baseBits[cid], "calls", callee, "fn:"+callee) {
-			changed = true
+		if allowNonNil {
+			if s.propagateDirectCallee(uid, cid, callee, deferOnly) {
+				changed = true
+			}
+		} else {
+			bits := s.baseBits[cid]
+			if s.bareMeta.nilParamPanic[cid] != 0 {
+				bits |= spBitPanic
+			}
+			if s.addCallerBase(uid, deferOnly, bits, "calls", callee, "fn:"+callee) {
+				changed = true
+			}
 		}
 		if cr.paramMask[cid] != 0 {
-			if ch, _ := s.applyCalleeParamArgs(uid, cid, callee, e); ch {
+			if ch, _ := s.applyCalleeParamArgs(uid, cid, callee, e, deferOnly); ch {
 				changed = true
 			}
 		}
@@ -703,7 +653,7 @@ func (s *safepointSolver) stepFunc(uid int, rec funcRecord) bool {
 		}
 	}
 	for _, e := range fs.ParamCallEdges {
-		stepDirectEdge(e.Callee, e)
+		stepDirectEdge(e.Callee, e, true, s.bareMeta.isDeferOnlyDirect(uid, e.Callee))
 	}
 	for _, fc := range fs.FactoryClosureCalls {
 		if s.stepFactoryCallSite(uid, fc) {
@@ -714,7 +664,7 @@ func (s *safepointSolver) stepFunc(uid int, rec funcRecord) bool {
 		rg := cr.resolveGlobalFuncCall(uid, gc)
 		switch rg.kind {
 		case globalFuncDirect:
-			stepDirectEdge(rg.targetSym, rg.callArgs)
+			stepDirectEdge(rg.targetSym, rg.callArgs, false, false)
 		case globalFuncFactory:
 			if s.stepFactoryCallSite(uid, rg.factorySite) {
 				changed = true
@@ -734,7 +684,12 @@ func (s *safepointSolver) stepFunc(uid int, rec funcRecord) bool {
 		changed = true
 	}
 
-	b := s.baseBits[uid] | s.maskBits(uid, cr.paramMask[uid])
+	b := s.baseBits[uid] |
+		(s.maskBits(uid, cr.paramMask[uid]) &^ spBitBareRecover) |
+		(s.maskBits(uid, cr.paramMask[uid]&^s.bareMeta.deferOnlyParamMask[uid]) & spBitBareRecover)
+	if s.bareMeta.nilParamPanic[uid] != 0 {
+		b |= spBitPanic
+	}
 	oid := cr.factoryOwner[uid]
 	if oid >= 0 {
 		b |= s.maskBits(oid, cr.factoryOwnerMask[uid])

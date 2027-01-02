@@ -108,23 +108,26 @@ func ParseAttrExpectation(spec string) (FuncAttrExpectation, error) {
 // FuncAttrReport summarizes the compiler-proven attributes and violation
 // provenance chains for a single analyzed function symbol.
 type FuncAttrReport struct {
-	Sym            string
-	PkgPath        string
-	Reachable      bool
-	NoSuspend      bool
-	NoAlloc        bool
-	NoEscape       bool
-	NoPanic        bool
-	NoSafepoint    bool
-	PureLeaf       bool
-	MayRecover     bool
-	ParamCount     int
-	EscapingParams []int
-	SuspendChain   []string
-	AllocChain     []string
-	SafepointChain []string
-	PanicChain     []string
-	RecoverChain   []string
+	Sym              string
+	PkgPath          string
+	Reachable        bool
+	NoSuspend        bool
+	NoAlloc          bool
+	NoEscape         bool
+	NoPanic          bool
+	NoSafepoint      bool
+	PureLeaf         bool
+	MayRecover       bool
+	MayBareRecover   bool
+	DeferBareRecover bool
+	ParamCount       int
+	EscapingParams   []int
+	SuspendChain     []string
+	AllocChain       []string
+	SafepointChain   []string
+	PanicChain       []string
+	RecoverChain     []string
+	BareRecoverChain []string
 }
 
 // Has reports whether r satisfies attribute a.
@@ -287,18 +290,20 @@ func buildAttrReport(a *analyzeState, summaries []*goir.RawSummary, suspTrace *m
 	for sym, ff := range facts.funcs {
 		noEsc, escParams := evalNoEscape(ff)
 		fr := &FuncAttrReport{
-			Sym:            sym,
-			PkgPath:        pkgBySym[sym],
-			Reachable:      ff.Reachable(),
-			NoSuspend:      ff.Reachable() && !ff.MaySuspend(),
-			NoAlloc:        ff.Reachable() && !ff.MayAlloc(),
-			NoEscape:       noEsc,
-			NoPanic:        ff.Reachable() && !ff.MayPanic(),
-			NoSafepoint:    ff.Reachable() && !ff.MaySafepoint(),
-			PureLeaf:       ff.Reachable() && ff.IsPureLeaf() && !ff.MaySuspend() && !ff.MaySafepoint() && !ff.MayAlloc(),
-			MayRecover:     ff.Reachable() && ff.MayRecover(),
-			ParamCount:     ff.ParamCount(),
-			EscapingParams: escParams,
+			Sym:              sym,
+			PkgPath:          pkgBySym[sym],
+			Reachable:        ff.Reachable(),
+			NoSuspend:        ff.Reachable() && !ff.MaySuspend(),
+			NoAlloc:          ff.Reachable() && !ff.MayAlloc(),
+			NoEscape:         noEsc,
+			NoPanic:          ff.Reachable() && !ff.MayPanic(),
+			NoSafepoint:      ff.Reachable() && !ff.MaySafepoint(),
+			PureLeaf:         ff.Reachable() && ff.IsPureLeaf() && !ff.MaySuspend() && !ff.MaySafepoint() && !ff.MayAlloc(),
+			MayRecover:       ff.Reachable() && ff.MayRecover(),
+			MayBareRecover:   ff.Reachable() && ff.MayBareRecover(),
+			DeferBareRecover: ff.Reachable() && ff.DeferBareRecover(),
+			ParamCount:       ff.ParamCount(),
+			EscapingParams:   escParams,
 		}
 		if ff.Reachable() {
 			if ff.MaySuspend() {
@@ -319,6 +324,9 @@ func buildAttrReport(a *analyzeState, summaries []*goir.RawSummary, suspTrace *m
 			}
 			if ff.MayRecover() {
 				fr.RecoverChain = at.recover.chain(sym)
+			}
+			if ff.MayBareRecover() {
+				fr.BareRecoverChain = at.bareRecover.chain(sym)
 			}
 		}
 		rep.Funcs[sym] = fr
@@ -505,10 +513,11 @@ func (p *attrProvenance) chain(sym string) []string {
 }
 
 type attrTraceSet struct {
-	alloc     *attrProvenance
-	safepoint *attrProvenance
-	panic     *attrProvenance
-	recover   *attrProvenance
+	alloc       *attrProvenance
+	safepoint   *attrProvenance
+	panic       *attrProvenance
+	recover     *attrProvenance
+	bareRecover *attrProvenance
 }
 
 func formatAttrReason(tag, detail string) string {
@@ -518,7 +527,7 @@ func formatAttrReason(tag, detail string) string {
 	return tag + " " + detail
 }
 
-var tracedSPBits = [4]uint8{spBitAlloc, spBitSafepoint, spBitPanic, spBitRecover}
+var tracedSPBits = [5]uint8{spBitAlloc, spBitSafepoint, spBitPanic, spBitRecover, spBitBareRecover}
 
 type attrCause struct {
 	reason   string
@@ -526,16 +535,17 @@ type attrCause struct {
 }
 
 // attrTraceRecorder captures first-hit witness provenance for MayAlloc,
-// MaySafepoint, MayPanic, and MayRecover directly during solveSafepointAndPanic
-// so ExplainFuncAttrs and ExplainProgram share the exact unified solver.
+// MaySafepoint, MayPanic, MayRecover, and MayBareRecover directly during
+// solveSafepointAndPanic so ExplainFuncAttrs and ExplainProgram share the
+// exact unified solver.
 type attrTraceRecorder struct {
-	prov     [4]*attrProvenance
-	argCause [4][]map[uint8]attrCause
+	prov     [5]*attrProvenance
+	argCause [5][]map[uint8]attrCause
 }
 
 func newAttrTraceRecorder(numFuncs int) *attrTraceRecorder {
 	r := &attrTraceRecorder{}
-	for k := range 4 {
+	for k := range 5 {
 		r.prov[k] = &attrProvenance{
 			reason: make(map[string]string),
 			next:   make(map[string]string),
@@ -655,4 +665,5 @@ func (r *attrTraceRecorder) finish(dst *attrTraceSet) {
 	dst.safepoint = r.prov[1]
 	dst.panic = r.prov[2]
 	dst.recover = r.prov[3]
+	dst.bareRecover = r.prov[4]
 }

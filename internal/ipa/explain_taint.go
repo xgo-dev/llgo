@@ -25,6 +25,12 @@ func (f *FuncDiag) ActiveAttrs() []string {
 	if f.MayRecover {
 		out = append(out, "MayRecover")
 	}
+	if f.MayBareRecover {
+		out = append(out, "MayBareRecover")
+	}
+	if f.DeferBareRecover {
+		out = append(out, "DeferBareRecover")
+	}
 	if f.MayAlloc {
 		out = append(out, "MayAlloc")
 	}
@@ -67,6 +73,14 @@ func NormalizeDiagAttr(raw string) (canonical string, wantFalse bool, err error)
 		return "MayRecover", false, nil
 	case "norecover":
 		return "MayRecover", true, nil
+	case "maybarerecover", "barerecover":
+		return "MayBareRecover", false, nil
+	case "nobarerecover":
+		return "MayBareRecover", true, nil
+	case "deferbarerecover":
+		return "DeferBareRecover", false, nil
+	case "nodeferbarerecover":
+		return "DeferBareRecover", true, nil
 	case "mayalloc", "alloc":
 		return "MayAlloc", false, nil
 	case "noalloc":
@@ -85,7 +99,7 @@ func NormalizeDiagAttr(raw string) (canonical string, wantFalse bool, err error)
 		return "PkgInternal", false, nil
 	default:
 		return "", false, fmt.Errorf(
-			"unknown IPA attribute %q (supported: MaySuspend, NoSuspend, MaySafepoint, NoSafepoint, MayPanic, NoPanic, MayRecover, NoRecover, MayAlloc, NoAlloc, MayAtomic, NoAtomic, PureLeaf, NoEscape, MayEscape, PkgInternal)",
+			"unknown IPA attribute %q (supported: MaySuspend, NoSuspend, MaySafepoint, NoSafepoint, MayPanic, NoPanic, MayRecover, NoRecover, MayBareRecover, NoBareRecover, DeferBareRecover, NoDeferBareRecover, MayAlloc, NoAlloc, MayAtomic, NoAtomic, PureLeaf, NoEscape, MayEscape, PkgInternal)",
 			raw,
 		)
 	}
@@ -110,6 +124,10 @@ func (f *FuncDiag) MatchAttr(raw string) (bool, error) {
 		v = f.MayPanic
 	case "MayRecover":
 		v = f.MayRecover
+	case "MayBareRecover":
+		v = f.MayBareRecover
+	case "DeferBareRecover":
+		v = f.DeferBareRecover
 	case "MayAlloc":
 		v = f.MayAlloc
 	case "MayAtomic":
@@ -141,6 +159,8 @@ func (f *FuncDiag) ChainForAttr(canon string) []string {
 		return f.PanicChain
 	case "MayRecover":
 		return f.RecoverChain
+	case "MayBareRecover":
+		return f.BareRecoverChain
 	case "MayAlloc":
 		return f.AllocChain
 	case "MayAtomic":
