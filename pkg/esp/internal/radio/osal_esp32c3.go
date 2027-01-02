@@ -33,6 +33,9 @@ func rtCgoCallbackStep() bool
 //go:linkname rtCgoCallbackSleep runtime.rtCgoCallbackSleep
 func rtCgoCallbackSleep(ns int64)
 
+//go:linkname rtMarkVendorProxy runtime.rtMarkVendorProxy
+func rtMarkVendorProxy()
+
 var (
 	schedStarted    bool
 	wifiInitDone    atomic.Uint32
@@ -65,6 +68,10 @@ func ticksToMicroseconds(ticks uint32) uint64 {
 func startSchedTicker() {
 	schedStarted = true
 	go func() {
+		// The radio pump is part of the vendor wait progress: nested C->Go
+		// callback steps must be able to run it (drain ISR/event/timer work)
+		// without running ordinary handler goroutines on the outer stack.
+		rtMarkVendorProxy()
 		for {
 			waitSchedKick()
 			schedOnce()

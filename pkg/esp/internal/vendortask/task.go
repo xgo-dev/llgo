@@ -52,6 +52,12 @@ func rtVendorCallbackSuspend(buf unsafe.Pointer, stackLo, stackHi uintptr) int32
 //go:linkname rtVendorCallbackResume runtime.rtVendorCallbackResume
 func rtVendorCallbackResume(buf unsafe.Pointer)
 
+//go:linkname rtMarkVendorProxy runtime.rtMarkVendorProxy
+func rtMarkVendorProxy()
+
+//go:linkname rtClearVendorProxy runtime.rtClearVendorProxy
+func rtClearVendorProxy()
+
 func allocStack(size uint32) (base, top unsafe.Pointer, keep []byte) {
 	if p := cStackAlloc(size); p != nil {
 		return p, unsafe.Pointer(uintptr(p) + uintptr(size)), nil
@@ -79,6 +85,8 @@ func Run(fn, param unsafe.Pointer, stackDepth uint32) {
 	if Active() {
 		panic("vendortask: nested Run on a vendor stack")
 	}
+	rtMarkVendorProxy()
+	defer rtClearVendorProxy()
 	size := normalizeStackSize(stackDepth)
 	base, top, keep := allocStack(size)
 	if base == nil || top == nil {
