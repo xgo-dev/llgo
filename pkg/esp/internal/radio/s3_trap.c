@@ -14,7 +14,9 @@
 #define S3_RTC_STORE0_REG  0x60008050u
 #define S3_RTC_STORE1_REG  0x60008054u
 #define S3_RTC_STORE2_REG  0x60008058u
+#define S3_RTC_STORE3_REG  0x6000805Cu
 #define S3_EXC_MARKER      0x55570000u
+#define S3_ISR_STACK_OVERFLOW_MARKER 0x53544B4Fu /* "STKO" */
 
 static volatile uint32_t s_isr_kicked;
 static volatile uint32_t s_hw_wifi_isr_count;
@@ -39,6 +41,10 @@ void espradio_c3_check_rtc_exc(void) {
                (unsigned long)REG32(S3_RTC_STORE1_REG),
                (unsigned long)REG32(S3_RTC_STORE2_REG));
         REG32(S3_RTC_STORE0_REG) = 0;
+    }
+    if (REG32(S3_RTC_STORE3_REG) == S3_ISR_STACK_OVERFLOW_MARKER) {
+        printf("s3: PREV_ISR_STACK_OVERFLOW\n");
+        REG32(S3_RTC_STORE3_REG) = 0;
     }
 }
 

@@ -68,6 +68,9 @@ void espradio_lower_intlevel(void) {
  * loop state, SAR and optional NCP registers) on the interrupted stack,
  * switches to a dedicated 4 KiB ISR stack, calls the C dispatcher in
  * windowed ABI with window overflow enabled, then restores and rfi 2.
+ * The bottom 32 bytes of the ISR stack hold a canary checked on every
+ * dispatch entry/exit; an overflow latches a flag and an RTC-store marker
+ * that survives reset for the next boot's diagnostics.
  */
 extern void espradio_set_isr(int32_t n, void *f, void *arg);
 extern void espradio_clear_bt_isr_slot(int32_t n);
@@ -77,6 +80,51 @@ extern void espradio_exit_hw_isr(void);
 extern void espradio_c3_set_kick(void);
 
 uint8_t llgo_s3_radio_isr_stack[4096u] __attribute__((aligned(16)));
+
+/* The level-2 path is deliberately integer-only.  Xtensa does not save FPU
+ * state on interrupt entry, and IDF's high-priority interrupt contract also
+ * forbids float use in level-2+ handlers (CONFIG_FREERTOS_FPU_IN_ISR only
+ * covers level 1).  The S3 BT blob and this dispatcher are audited to contain
+ * no FP instructions on the ISR path, so the interrupted thread's f0-f15,
+ * FCR and FSR stay untouched.  If float is ever added here, it must be saved
+ * and restored explicitly. */
+#define LLGO_S3_ISR_STACK_CANARY_WORDS 8u
+#define LLGO_S3_RTC_STORE3_REG 0x6000805Cu
+#define LLGO_S3_ISR_STACK_OVERFLOW_MARKER 0x53544B4Fu /* "STKO" */
+
+static const uint32_t s_isr_stack_canary[LLGO_S3_ISR_STACK_CANARY_WORDS] = {
+    0x53495352u, 0x43414E41u, 0x52595354u, 0x41434B21u,
+    0x5A5A5A5Au, 0xA5A5A5A5u, 0x13572468u, 0x24681357u,
+};
+static volatile uint32_t s_isr_stack_armed;
+static volatile uint32_t s_isr_stack_overflow;
+
+static void s3_isr_stack_arm(void) {
+    volatile uint32_t *p = (volatile uint32_t *)llgo_s3_radio_isr_stack;
+    for (uint32_t i = 0; i < LLGO_S3_ISR_STACK_CANARY_WORDS; i++) {
+        p[i] = s_isr_stack_canary[i];
+    }
+    __asm__ volatile("memw" ::: "memory");
+    s_isr_stack_armed = 1u;
+}
+
+static void s3_isr_stack_check(void) {
+    if (!s_isr_stack_armed) return;
+    const volatile uint32_t *p = (const volatile uint32_t *)llgo_s3_radio_isr_stack;
+    for (uint32_t i = 0; i < LLGO_S3_ISR_STACK_CANARY_WORDS; i++) {
+        if (p[i] != s_isr_stack_canary[i]) {
+            s_isr_stack_overflow = 1u;
+            *(volatile uint32_t *)(uintptr_t)LLGO_S3_RTC_STORE3_REG =
+                LLGO_S3_ISR_STACK_OVERFLOW_MARKER;
+            return;
+        }
+    }
+}
+
+__attribute__((used))
+uint32_t espradio_s3_isr_stack_overflowed(void) {
+    return s_isr_stack_overflow;
+}
 
 static inline uint32_t s3_rsr_intenable(void) {
     uint32_t v;
@@ -112,6 +160,7 @@ int espradio_s3_bt_isr_alloc(uint32_t source, void (*fn)(void *), void *arg, uin
         }
     }
     if (inum == 0u) return 0x101; /* ESP_ERR_NO_MEM */
+    if (!s_isr_stack_armed) s3_isr_stack_arm();
     intr_matrix_set(0, source, inum);
     espradio_set_isr((int32_t)inum, (void *)fn, arg);
     espradio_mark_bt_isr_slot((int32_t)inum);
@@ -130,6 +179,7 @@ void espradio_s3_bt_isr_free(uint32_t inum) {
 
 __attribute__((used, noinline))
 void llgo_s3_radio_isr_dispatch(void) {
+    s3_isr_stack_check();
     const uint32_t mask = (1u << 19) | (1u << 20) | (1u << 21);
     uint32_t pending = s3_rsr_interrupt() & s3_rsr_intenable() & mask;
     if (!pending) return;
@@ -141,6 +191,7 @@ void llgo_s3_radio_isr_dispatch(void) {
         espradio_invoke_isr_slot(n);
     }
     espradio_exit_hw_isr();
+    s3_isr_stack_check();
     espradio_c3_set_kick();
 }
 
