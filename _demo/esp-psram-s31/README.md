@@ -32,6 +32,6 @@ LLGO_ROOT=$PWD/../.. llgo build -force-esp-clang \
 
 Flash the app image at the factory partition offset of the board's partition
 table (`0x10000` on the IDF 6.3-dev layout). Expected markers: `psram: base320`
-with ~43 ms write / ~51 ms read (200 MHz bus), `psram: DFS OK`,
+with ~56 ms write / ~71 ms read (200 MHz bus), `psram: DFS OK`,
 `psram: idle sleeps delta` with a non-zero count, `psram: LIGHTSLEEP OK`,
 `psram: CONCURRENT OK` and `psram: DONE`.

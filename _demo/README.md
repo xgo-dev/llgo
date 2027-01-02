@@ -18,7 +18,7 @@ gitignored `creds_local.go`; nothing in this tree contains real credentials.
 | [`esp-vtask-c3`](esp-vtask-c3/README.md) | Stackful vendor-task scheduling | `esp32c3-flash-basic` |
 | [`esp-vtask-isr-c3`](esp-vtask-isr-c3/README.md) | Vendor-task ISR yield guard | `esp32c3-flash-basic` |
 | [`esp-sleep-s31`](esp-sleep-s31/README.md) | Sleep/wake and goroutine regression | `esp32s31-flash` |
-| [`esp-psram-s31`](esp-psram-s31/README.md) | PSRAM read/write bandwidth probe | `esp32s31-f-flash` |
+| [`esp-psram-s31`](esp-psram-s31/README.md) | S31 PSRAM 200 MHz bandwidth and DFS/light-sleep speed-sync probe | `esp32s31-f-flash` |
 
 ## Wi-Fi, network and entropy
 
