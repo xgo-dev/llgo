@@ -58,7 +58,7 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `usbhost` | S3, S31 | USB OTG host (DWC2): enumeration, HID keyboard, hub, CDC ACM, MSC/SCSI; C3 returns `ErrNotSupported` |
 | `lcd` | C3, S3, S31 | SPI TFT panel driver (ST7789, ILI9341), framebuffer-free RGB565 streaming on `spi` + `gpio` |
 | `camera` | S3 | LCD_CAM DVP camera capture via AHB-GDMA; other targets return `ErrUnsupported` |
-| `sleep` | C3, S3, S31 | Deep/light sleep with timer/GPIO/touch/UART/WiFi/BLE wakeups (per-chip), wake cause, retention memory |
+| `sleep` | C3, S3, S31 | Deep/light sleep with timer/GPIO/touch/UART/WiFi/BLE wakeups (per-chip), wake cause, retention memory; C3 parks/restores the clock path across light sleep |
 | `pm` | C3, S3, S31 | Reference-counted PM locks and CPU frequency scaling (C3 80/160 MHz, S3 80/160/240 MHz, S31 53/80/160/320 MHz); other targets return `ErrUnsupported` |
 | `wdt` | C3, S3, S31 | Main watchdog timer (TIMG0 MWDT0) enable/feed/disable |
 | `twai` | C3, S3, S31 | CAN controller (classic TWAI on C3/S3, TWAIFD in classic mode on S31); timeouts in milliseconds |
@@ -75,7 +75,12 @@ esp32s3-psram; its emu gate is part of dev/check_esp_dev.sh). `ota` builds on
 `internal/flash` for partition/otadata and image validation and uses
 `net`/`tls` for downloads; C3/S31/S3 OTA updates are hardware-validated
 (S3 uses `esp32s3-psram-flash` and stages the image in PSRAM before flash
-programming). S3 peripheral hardware bring-up on the 585A board covers
+programming). Bare-metal stdlib `net` and `net/http` overlays run over the
+same sockets; `_demo/esp-http-dev` verifies `http.Get` and
+`http.ListenAndServe` on C3 (`esp32c3-flash-basic`, `-tags
+nethttpomithttp2,wifiarena48k`) and S3 (`esp32s3-psram`, `-tags
+creds_local,nethttpomithttp2`); S31 is not yet validated. S3 peripheral
+hardware bring-up on the 585A board covers
 GPIO, I2C scan, SPI, UART, TWAI self-test, temp, touch, PCNT, DAC, LEDC,
 RMT, ADC, ULP-RISC-V, core1, PM frequency scaling, NVS, FS, light/deep
 sleep and WDT status. Bluetooth is ported for C3 (NimBLE), S31
@@ -162,10 +167,10 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   are built with `llgo build -force-esp-clang` for
   `esp32c3-basic`, `esp32c3-emu`, `esp32c3-flash-basic`, `esp32c3-flash`,
   `esp32s3`, `esp32s3-psram`, `esp32s31-flash` and `esp32s31-basic`. The full
-  gate additionally builds the net/tls/sntp/ws, perf, opus, wakenet, audio,
-  voice-loop, voice-net, ble-s3, wifi-ble-s3, ble-pair, sleep-s31,
-  softap-s3/c3/s31 and espnow probes across their targets (52 build
-  combinations total).
+  gate additionally builds the net/tls/sntp/ws, stdlib net/http
+  (`esp-http-dev`), perf, opus, wakenet, audio, voice-loop, voice-net,
+  ble-s3, wifi-ble-s3, ble-pair, sleep-s31, softap-s3/c3/s31 and espnow
+  probes across their targets (53 build combinations total).
 - Emulator smoke: `llgo run -force-esp-clang -target=esp32c3-emu
   -emulator` on `_demo/esp-hello-dev` must print `hello esp baremetal`.
   `esp32c3-emu` is `esp32c3-basic` plus the UART0 console hook in
