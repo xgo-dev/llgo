@@ -13,7 +13,7 @@
 #   6. _demo/embed/test-esp-serial-startup.sh (chello, gc-runtime, int64slice on esp32c3 + esp32)
 #   7. test/debug/embedded/runtest.py (Cortex-M QEMU live GDB/LLDB + explicit -load + DWARF verify)
 #   8. dev/test_helloworld.sh 1.24 (native CGo + cortex-m3 embedded smoke)
-#   9. test/sizebuild/runtest.py (emscripten + emscripten-memory64, plus wasi when wasmtime/wasmer is installed)
+#   9. test/sizebuild/runtest.py (emscripten + emscripten-memory64, wasi when wasmtime/wasmer is installed, cortex-m-mps2 + esp32c3 bare-metal)
 
 set -euo pipefail
 
@@ -283,7 +283,7 @@ SEC=$(( $(date +%s) - T0 ))
 SUMMARY_ROWS+=("| dev/test_helloworld.sh (1.24) | native + cortex-m3 | ${SEC}s |")
 echo "==> [compat-targets] dev/test_helloworld.sh passed (${SEC}s)"
 
-# 9. test/sizebuild/runtest.py Wasm targets (emscripten + wasi)
+# 9. test/sizebuild/runtest.py Wasm & bare-metal targets (emscripten, wasi, cortex-m-mps2, esp32c3)
 PYTHON_BIN=""
 for py in python3 python; do
   if command -v "$py" >/dev/null 2>&1 && "$py" -c 'import sys' >/dev/null 2>&1; then
@@ -326,6 +326,30 @@ if [[ -n "$PYTHON_BIN" ]]; then
   else
     echo "==> [compat-targets] 9b. SKIP test/sizebuild/runtest.py --target wasi (no wasmtime/wasmer runner configured)"
   fi
+
+  T0="$(date +%s)"
+  echo "==> [compat-targets] 9c. test/sizebuild/runtest.py --target cortex-m-mps2"
+  "$PYTHON_BIN" "$REPO_ROOT/test/sizebuild/runtest.py" \
+    --target cortex-m-mps2 \
+    --llgo "$LLGO_ABS" \
+    --cache-dir "$SIZE_CACHE"
+  SEC=$(( $(date +%s) - T0 ))
+  MPS2_SCOPE="-Oz ELF"
+  if command -v qemu-system-arm >/dev/null 2>&1; then
+    MPS2_SCOPE="-Oz ELF + QEMU"
+  fi
+  SUMMARY_ROWS+=("| test/sizebuild/runtest.py (cortex-m-mps2) | ${MPS2_SCOPE} | ${SEC}s |")
+  echo "==> [compat-targets] test/sizebuild cortex-m-mps2 passed (${SEC}s)"
+
+  T0="$(date +%s)"
+  echo "==> [compat-targets] 9d. test/sizebuild/runtest.py --target esp32c3"
+  "$PYTHON_BIN" "$REPO_ROOT/test/sizebuild/runtest.py" \
+    --target esp32c3 \
+    --llgo "$LLGO_ABS" \
+    --cache-dir "$SIZE_CACHE"
+  SEC=$(( $(date +%s) - T0 ))
+  SUMMARY_ROWS+=("| test/sizebuild/runtest.py (esp32c3) | -Oz ELF | ${SEC}s |")
+  echo "==> [compat-targets] test/sizebuild esp32c3 passed (${SEC}s)"
 fi
 
 TOTAL=$(( $(date +%s) - START_TS ))

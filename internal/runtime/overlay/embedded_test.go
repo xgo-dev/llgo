@@ -329,8 +329,18 @@ func TestBareMetalStdlibOverlaysAndHooks(t *testing.T) {
 				t.Fatalf("overlay.Resolve(runtime): %v", err)
 			}
 			var rtNames []string
+			hasRuntimeWrite := false
 			for _, sf := range ps.Sources {
 				rtNames = append(rtNames, sf.Name)
+				if strings.Contains(string(sf.Src), "func write(fd uintptr, p unsafe.Pointer, n int32) int32") {
+					hasRuntimeWrite = true
+				}
+				if strings.Contains(string(sf.Src), "internal/godebug.write") {
+					t.Fatalf("%s runtime overlay %s must export runtime.write, not internal/godebug.write", targetName, sf.Name)
+				}
+			}
+			if !hasRuntimeWrite {
+				t.Fatalf("%s runtime overlay missing runtime.write for internal/godebug", targetName)
 			}
 			for _, want := range []string{"stdlib_hooks_common.go", "baremetal_stdlib_hooks.go", "baremetal_sync_atomic.go", "typelinks.go"} {
 				if !slices.Contains(rtNames, want) {

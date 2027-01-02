@@ -17,7 +17,7 @@
 #  10. test/debug (CLI validation, hardware opt-in guard, embedded cortex-m3 DWARF build, live LLDB/GDB sessions & plugin ABI guards)
 #  11. test/buildcache (DAG incremental cache matrix: ExportHash early-cutoff, multi-pkg llgo test L3 reuse, -ldflags -X isolation)
 #  12. test/cmptest (_cmptest/* 41 Go-vs-LLGo differential output fixtures)
-#  13. test/sizebuild/runtest.py --target native (-Oz/-Os/-lto=thin/-lto=full, codec, env, pipe/SIGPIPE, cache-switch, traceback/recover; Unix only)
+#  13. test/sizebuild/runtest.py --target native (-Oz/-Os/-lto=thin/-lto=full, codec, env, pipe/SIGPIPE, cache-switch, traceback/recover; Unix only; emscripten/wasi/cortex-m-mps2/esp32c3 run in ci_compat_targets.sh)
 #  14. dev/test_helloworld.sh 1.24 (CGo + fmt + println smoke with LLGO_HELLO_EMBED=0; Unix only)
 #  15. dev/test_std_buildmodes.sh (c-shared and c-archive test libraries for strings and bytes; Unix only)
 #  16. dev/test_runtime_go_versions.sh (runtime overlay smoke across Go 1.26 and Go 1.27 + internal/runtime/gc; Unix only)
@@ -30,7 +30,6 @@
 #   - test/cgo (lib/c & legacy)   : c_test/cgo_string_test depend on goplus/lib#76; allthreads_linux_test tests retired split allthreads transport and bdw-gc/libffi; foreigncallback/capi uses retired package C auto-export; linkname_vars/TestCFault depend on legacy implicit C-funcptr/unconditional C-fault semantics
 #   - test/llgoext{,/intrinsics}  : uses retired //llgo:type (LLGO0105) and llgo.umulOverflow (LLGO0106)
 #   - test/debug/{wasi,wasm}      : wasi/wasm require custom Rust llgo-wasi-debug or Chrome DevTools extension hosts (embedded/runtest.py runs in ci_compat_targets.sh)
-#   - test/sizebuild/runtest.py (cortex-m-mps2, esp32c3) : fmtprintf-struct pending bare-metal syscall.Timespec overlay (native runs here; wasi and emscripten run in ci_compat_targets.sh)
 #   - test/wasm/{frontendcache,optimization/test.py,workers,wasi-thread-exit,reflect-workers,reflect-native-convert} : depend on removed legacy internal/build/testdata, retired LLGoFiles, WASI/Emscripten pthreads, or //llgo:cdecl reflect.Convert
 #   - _demo/c/* (other 17 dirs)   : depend on retired github.com/goplus/lib/c, LLGoFiles, or LLGoPackage
 

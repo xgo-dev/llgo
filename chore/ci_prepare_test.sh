@@ -625,8 +625,14 @@ for tokens in (
     ("bash", '"$REPO_ROOT/dev/test_helloworld.sh"', "1.24"),
     ('"$PYTHON_BIN"', '"$REPO_ROOT/test/sizebuild/runtest.py"', "--target emscripten", "--llgo", "--cache-dir"),
     ('"$PYTHON_BIN"', '"$REPO_ROOT/test/sizebuild/runtest.py"', "--target wasi", "--llgo", "--cache-dir"),
+    ('"$PYTHON_BIN"', '"$REPO_ROOT/test/sizebuild/runtest.py"', "--target cortex-m-mps2", "--llgo", "--cache-dir"),
+    ('"$PYTHON_BIN"', '"$REPO_ROOT/test/sizebuild/runtest.py"', "--target esp32c3", "--llgo", "--cache-dir"),
 ):
     assert_has_cmd(targets_cmds, "ci_compat_targets.sh", tokens)
+
+assert "pending bare-metal syscall.Timespec" not in extras_raw, (
+    "ci_compat_extras.sh must not retain stale deferred bare-metal sizebuild note"
+)
 
 assert '"${WASMTIME:-}"' in targets_raw and '"${WASMER:-}"' in targets_raw, (
     "ci_compat_targets.sh WASI guard must honor explicit WASMTIME and WASMER env vars"
