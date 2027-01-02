@@ -13,8 +13,8 @@ import (
 // InlineHookOptions configures target-dependent inline runtime hooks.
 type InlineHookOptions struct {
 	UseNativeTLS          bool       // Emit TLSInitialExec on external runtime.gTLS decl.
-	OptimizeSize          bool       // -Os/-Oz: outline heavy runtime hooks (dstack/coroSuspend) and non-loop WBs.
-	OutlineDenseNonLoopWB bool       // -O2: outline non-loop WBs in $resume bodies and WB-dense functions (>= 8 non-loop WBs) via preserve_mostcc *Check thunks.
+	OptimizeSize          bool       // -Os/-Oz: outline heavy runtime hooks (dstack/coroSuspend), non-loop WBs, and (with OutlineDenseNonLoopWB) gcPush*/gcPop via __llgo.pm.* helpers.
+	OutlineDenseNonLoopWB bool       // Non-runtime CGU on preserve_mostcc target: outline dense/$resume non-loop WBs at -O2, and gate -Os/-Oz __llgo.pm.gcPush*/__llgo.pm.gcPop outlining.
 	MinSize               bool       // -Oz: outline all write barriers.
 	SkipVerify            bool       // Skip redundant cgu.Verify+ComputeHash when caller verifies immediately after.
 	Cache                 *ssa.Cache // Optional caller-owned scratch cache reused across functions.
@@ -30,11 +30,19 @@ func AttachRuntimeInlineHooks(cgu *lir.CGU, wordSize int64) error {
 // AttachRuntimeInlineHooksWithOptions attaches Stage 6 alwaysinline LIR
 // fast-path bodies onto a verified CGU for hot externally-defined runtime
 // GC/TLS/coro hooks:
-//   - runtime.gcPush*, runtime.gcPop, runtime.tlsPtr, runtime.getClosureCtx,
-//     runtime.setClosureCtx, runtime.coroSuspend: emitted as
+//   - runtime.gcPush*, runtime.gcPop: at -O2 (or when !OutlineDenseNonLoopWB,
+//     in the runtime CGU, or for landingpad gcPop), emitted as
 //     LinkAvailableExternally + AttrAlwaysInline | AttrNoUnwind definitions.
-//     When any hook references runtime.gTLS, an explicit external decl is
-//     emitted with TLSInitialExec iff opts.UseNativeTLS is true.
+//     Under -Os/-Oz with OutlineDenseNonLoopWB (non-runtime CGUs), rewritten to
+//     compact 1-arg __llgo.pm.gcPush*(frame) and 0-arg __llgo.pm.gcPop()
+//     helpers (LinkOnceODR + VisHidden + AttrNoInline | AttrNoUnwind, later
+//     upgraded in place to LinkWeakODR preserve_mostcc by lower).
+//   - runtime.tlsPtr, runtime.getClosureCtx, runtime.setClosureCtx,
+//     runtime.coroSuspend: emitted as LinkAvailableExternally +
+//     AttrAlwaysInline | AttrNoUnwind definitions (coroSuspend and dstack hooks
+//     stay outlined under -Os/-Oz). When any hook references runtime.gTLS, an
+//     explicit external decl is emitted with TLSInitialExec iff
+//     opts.UseNativeTLS is true.
 //   - runtime.gcWriteBarrier, runtime.gcWriteBarrierRange: non-invoke calls in
 //     all non-cold functions are routed through LinkInternal + AttrAlwaysInline
 //     | AttrNoUnwind wrappers that gate the slow runtime call behind a plain
@@ -65,6 +73,10 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 	}
 	wantHooks := make(map[string]bool)
 	wantLocalHooks := make(map[string]bool)
+	// Under -Os/-Oz on preserve_mostcc targets (non-runtime CGUs), rewrite
+	// gcPush*(tls, frame) -> __llgo.pm.gcPush*(frame) and non-landingpad
+	// gcPop(tls, frame) -> __llgo.pm.gcPop() (upgraded to LinkWeakODR
+	// preserve_mostcc by lower) instead of inlining runtime.gcPush*/gcPop.
 	outlineGCShadow := (opts.OptimizeSize || opts.MinSize) && opts.OutlineDenseNonLoopWB && !defined["runtime.gcPop"]
 	domCache := opts.Cache
 	if domCache == nil && (opts.OptimizeSize || opts.OutlineDenseNonLoopWB) {

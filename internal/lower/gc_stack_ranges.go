@@ -474,13 +474,14 @@ func (fl *funcLowerer) packStackRanges() {
 		return
 	}
 
-	alwaysStrong, skipZero := gcshadow.ComputeAlwaysStrongRanges(fl.pl.cgu, fl.lirFn, gcshadow.Input{
+	alwaysStrong, skipZero, precomp := gcshadow.ComputeAlwaysStrongRanges(fl.pl.cgu, fl.lirFn, gcshadow.Input{
 		RootInput:     fl.meta.rootInput,
 		StackRanges:   fl.meta.stackRanges,
 		HasDefer:      fl.meta.hasDefer,
 		EHSlot:        fl.meta.ehSlot,
 		DeferDrainBlk: fl.meta.deferDrainBlk,
 	}, fl.pl.opts.Cache)
+	fl.meta.precomputedRanges = precomp
 	if len(alwaysStrong) < 2 {
 		return
 	}
@@ -643,6 +644,7 @@ func (fl *funcLowerer) packStackRanges() {
 	if len(repl) == 0 {
 		return
 	}
+	precomp.InvalidateRanges()
 
 	if fl.hasDefer {
 		rewriteLIRUsesKeepingDefs(fl.lirFn, repl)

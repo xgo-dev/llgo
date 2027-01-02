@@ -13,17 +13,19 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-// StackRange describes one pointer-bearing entry-block OpStackAlloc range
-// present in a region's ShadowFrame.Ranges ({Base, RTTI}). Per-safepoint
-// liveness transitions each range between dead (Base = nil), strong (RTTI),
-// and demand-tagged (RTTI | 1) for address-taken stack objects.
+// StackRange describes one logical pointer-bearing entry-block OpStackAlloc
+// range tracked by shadow-stack lowering. After colorRegionRanges, one or more
+// disjoint StackRange members may share a single physical {Base, RTTI} slot
+// (physRange.members) in ShadowFrame.Ranges; per-safepoint liveness transitions
+// each logical member between dead (Base = nil), strong (RTTI), and
+// demand-tagged (RTTI | 1) for address-taken stack objects.
 type StackRange struct {
 	Slot     ssa.ValueID
 	Offset   int64
 	Size     int64
 	RTTISym  string
 	NoDemand bool // Never downgrade to demand-scanned (e.g. NotInHeap local)
-	SkipZero bool // Every member slot is already proven overwritten before first read/safepoint
+	SkipZero bool // Slot is proven overwritten before first read/safepoint (including packed groups)
 }
 
 // Types supplies the pre-interned LIR physical types and target word/address
@@ -52,6 +54,7 @@ type Input struct {
 	EHSlot                     ssa.ValueID
 	DeferDrainBlk              ssa.BlockID
 	DeferDrainExPhi            ssa.ValueID
+	PrecomputedRanges          *PrecomputedRangeAnalysis
 	ExtractPaths               func(val ssa.ValueID) [][]int
 }
 
@@ -137,21 +140,13 @@ func Apply(
 		return nil
 	}
 
-	// Build dominator tree (reusing per-worker scratch cache when provided).
-	if cache != nil {
-		cache.Reset()
-	}
-	dt := ssa.BuildDomTreeWithCache(preFn, cache)
-	rpo := dt.RPO()
-	reachable := make([]bool, preFn.NumBlocks())
-	for _, b := range rpo {
-		reachable[b] = true
-	}
+	// Reuse precomputed dominator tree / active StackRanges when available.
+	dt, rpo, reachable := in.PrecomputedRanges.domTree(preFn, cache)
 
 	var activeRanges []StackRange
 	var zeroRangeSlots []ssa.ValueID
 	if maybeRanges {
-		activeRanges, zeroRangeSlots = filterActiveStackRanges(preFn, &in, rpo, reachable)
+		activeRanges, zeroRangeSlots = in.PrecomputedRanges.filterRanges(preFn, &in, rpo, reachable)
 	}
 	needShadow := needSlots || len(activeRanges) > 0
 
@@ -270,7 +265,9 @@ func Apply(
 	tlsBlock := selectSharedTLSBlock(dt, isResumeTLS, needSavedTop, needShadow, existingTLSBlocks, &sp)
 
 	// Rebuild postFn cleanly in one pass with hoisted TLS, shadow frame, slot spills,
-	// and balanced 2-operand gcPush*(tls, frame) / gcPop(tls, frame).
+	// and balanced 2-operand runtime.gcPush*(tls, frame) / runtime.gcPop(tls, frame)
+	// (kept inline at -O2; later outlined to __llgo.pm.gcPush*/__llgo.pm.gcPop under
+	// -Os/-Oz on preserve_mostcc targets by AttachRuntimeInlineHooksWithOptions).
 	// Use NewDetachedFunc so distinct fnIdx entries can run concurrently with zero
 	// mutation to cgu.Funcs's slice header while preserving deterministic order.
 	postFn := cgu.NewDetachedFunc(preFn.Spec)
@@ -368,7 +365,7 @@ func Apply(
 	var rangeInStates [][]physRangeState
 	var edgeRangeSyncs [][]rangeSyncOp
 	if needShadow && sp.maxRangeCount > 0 {
-		rangePlan = analyzeStackRangeLiveness(cgu, preFn, rpo, reachable, &in, activeRanges)
+		rangePlan = in.PrecomputedRanges.liveness(cgu, preFn, rpo, reachable, &in, activeRanges)
 		rangePlan.pruneRedundantZeroSlots(&sp)
 		rangeInStates, edgeRangeSyncs = initRegionRangePlans(preFn, dt, rpo, reachable, &in, &sp, rangePlan)
 	}

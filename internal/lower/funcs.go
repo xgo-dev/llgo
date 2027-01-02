@@ -184,20 +184,18 @@ type funcLowerMeta struct {
 	tlsCalls                                                 []ssa.ValueID
 	stackRanges                                              []gcshadow.StackRange
 	hasDefer, hasEHWrap, noInlineCalls, usedImplicitNilCheck bool
-	ehSlot                                                   ssa.ValueID
+	ehSlot, deferDrainExPhi, deferMaskSlot                   ssa.ValueID
 	deferDrainBlk                                            ssa.BlockID
-	deferDrainExPhi                                          ssa.ValueID
-	deferMaskSlot                                            ssa.ValueID
 	deferLiveSlots                                           []ssa.ValueID
+	precomputedRanges                                        *gcshadow.PrecomputedRangeAnalysis
 }
 
 type deferEntry struct {
-	bit      uint
-	sym      string
-	argTypes []goir.Type
-	resTypes []goir.Type
-	argSlots []ssa.ValueID
-	sretSlot ssa.ValueID
+	bit                uint
+	sym                string
+	argTypes, resTypes []goir.Type
+	argSlots           []ssa.ValueID
+	sretSlot           ssa.ValueID
 }
 
 type pendingPhi struct {
@@ -448,6 +446,8 @@ func (fl *funcLowerer) run() error {
 	if err := fl.scanAndAllocEntrySlots(b0, rpo); err != nil {
 		return err
 	}
+	// Single-body $sb$resume trampolines skip initDStackEntry; their owner frame
+	// anchor is restored via restoreSingleBodyDStackAnchor.
 	if !fl.isSingleBodyResumeTrampoline() {
 		fl.initDStackEntry(b0, rpo)
 	}

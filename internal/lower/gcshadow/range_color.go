@@ -295,18 +295,39 @@ func colorRegionRanges(
 	}
 }
 
-// ComputeAlwaysStrongRanges runs StackRange liveness on preFn and returns the
-// set of single-range slots that are strictly rangeStrong at every reachable
-// non-prepop safepoint (along with whether prologue entry zeroing is skipped).
-// Used by entry-block StackRange packing prior to concurrent gcshadow.Apply.
-func ComputeAlwaysStrongRanges(
-	cgu *lir.CGU,
-	preFn *lir.Func,
-	in Input,
-	cache *ssa.Cache,
-) (alwaysStrong map[ssa.ValueID]bool, skipZero map[ssa.ValueID]bool) {
-	if preFn == nil || preFn.NumBlocks() == 0 || len(in.StackRanges) < 2 || len(in.RootInput.Safepoints) == 0 {
-		return nil, nil
+// PrecomputedRangeAnalysis caches dominator-tree and StackRange analysis
+// results from ComputeAlwaysStrongRanges so a subsequent gcshadow.Apply on the
+// same pre-shadow function avoids redundant DomTree construction,
+// filterActiveStackRanges, and analyzeStackRangeLiveness passes.
+type PrecomputedRangeAnalysis struct {
+	fn              *lir.Func
+	dt              *ssa.DomTree
+	rpo             []ssa.BlockID
+	reachable       []bool
+	rangesValid     bool
+	origStackRanges int
+	origSafepoints  int
+	activeRanges    []StackRange
+	zeroRangeSlots  []ssa.ValueID
+	rplan           *rangeLivenessPlan
+}
+
+// InvalidateRanges discards cached StackRange lists and liveness after
+// entry-block StackRange packing rewrites slots/ranges, while preserving the
+// CFG dominator tree (packing never alters blocks or edges).
+func (p *PrecomputedRangeAnalysis) InvalidateRanges() {
+	if p == nil {
+		return
+	}
+	p.rangesValid = false
+	p.activeRanges = nil
+	p.zeroRangeSlots = nil
+	p.rplan = nil
+}
+
+func (p *PrecomputedRangeAnalysis) domTree(preFn *lir.Func, cache *ssa.Cache) (*ssa.DomTree, []ssa.BlockID, []bool) {
+	if p != nil && p.fn == preFn && p.dt != nil {
+		return p.dt, p.rpo, p.reachable
 	}
 	if cache != nil {
 		cache.Reset()
@@ -317,13 +338,77 @@ func ComputeAlwaysStrongRanges(
 	for _, b := range rpo {
 		reachable[b] = true
 	}
-	activeRanges, _ := filterActiveStackRanges(preFn, &in, rpo, reachable)
+	return dt, rpo, reachable
+}
+
+func (p *PrecomputedRangeAnalysis) matchesRanges(preFn *lir.Func, in *Input) bool {
+	return p != nil && p.fn == preFn && p.rangesValid &&
+		len(in.StackRanges) == p.origStackRanges &&
+		len(in.RootInput.Safepoints) == p.origSafepoints
+}
+
+func (p *PrecomputedRangeAnalysis) filterRanges(preFn *lir.Func, in *Input, rpo []ssa.BlockID, reachable []bool) ([]StackRange, []ssa.ValueID) {
+	if p.matchesRanges(preFn, in) {
+		return p.activeRanges, p.zeroRangeSlots
+	}
+	return filterActiveStackRanges(preFn, in, rpo, reachable)
+}
+
+func (p *PrecomputedRangeAnalysis) liveness(cgu *lir.CGU, preFn *lir.Func, rpo []ssa.BlockID, reachable []bool, in *Input, activeRanges []StackRange) *rangeLivenessPlan {
+	if p.matchesRanges(preFn, in) && p.rplan != nil {
+		return p.rplan
+	}
+	return analyzeStackRangeLiveness(cgu, preFn, rpo, reachable, in, activeRanges)
+}
+
+// ComputeAlwaysStrongRanges runs StackRange liveness on preFn and returns the
+// set of single-range slots (appearing once in in.StackRanges) whose active
+// StackRange is strictly rangeStrong at every reachable non-prepop safepoint,
+// along with whether prologue entry zeroing is skipped and a reusable
+// PrecomputedRangeAnalysis bundle for the subsequent gcshadow.Apply pass.
+func ComputeAlwaysStrongRanges(
+	cgu *lir.CGU,
+	preFn *lir.Func,
+	in Input,
+	cache *ssa.Cache,
+) (alwaysStrong map[ssa.ValueID]bool, skipZero map[ssa.ValueID]bool, precomp *PrecomputedRangeAnalysis) {
+	if preFn == nil || preFn.NumBlocks() == 0 || len(in.StackRanges) < 2 || len(in.RootInput.Safepoints) == 0 {
+		return nil, nil, nil
+	}
+	if cache != nil {
+		cache.Reset()
+	}
+	dt := ssa.BuildDomTreeWithCache(preFn, cache)
+	rpo := dt.RPO()
+	reachable := make([]bool, preFn.NumBlocks())
+	for _, b := range rpo {
+		reachable[b] = true
+	}
+	activeRanges, zeroRangeSlots := filterActiveStackRanges(preFn, &in, rpo, reachable)
+	precomp = &PrecomputedRangeAnalysis{
+		fn:              preFn,
+		dt:              dt,
+		rpo:             rpo,
+		reachable:       reachable,
+		rangesValid:     true,
+		origStackRanges: len(in.StackRanges),
+		origSafepoints:  len(in.RootInput.Safepoints),
+		activeRanges:    activeRanges,
+		zeroRangeSlots:  zeroRangeSlots,
+	}
 	if len(activeRanges) < 2 {
-		return nil, nil
+		return nil, nil, precomp
 	}
 	rplan := analyzeStackRangeLiveness(cgu, preFn, rpo, reachable, &in, activeRanges)
 	if rplan == nil {
-		return nil, nil
+		return nil, nil, precomp
+	}
+	// When a reachable DeferDrainBlk exists, markNoUnwindCalls runs between
+	// packStackRanges and gcshadow.Apply and can tighten FlagNoUnwind edges into
+	// DeferDrainBlk; only cache rplan when no defer-drain edges are present.
+	hasDeferDrain := in.HasDefer && in.DeferDrainBlk != 0 && int(in.DeferDrainBlk) < preFn.NumBlocks() && reachable[in.DeferDrainBlk]
+	if !hasDeferDrain {
+		precomp.rplan = rplan
 	}
 
 	nr := len(activeRanges)
@@ -356,13 +441,17 @@ func ComputeAlwaysStrongRanges(
 			}
 		}
 	}
+	slotCount := make(map[ssa.ValueID]int, len(in.StackRanges))
+	for _, sr := range in.StackRanges {
+		slotCount[sr.Slot]++
+	}
 	for ri, sr := range activeRanges {
-		if seenStrong[ri] && !seenNonStrong[ri] {
+		if slotCount[sr.Slot] == 1 && seenStrong[ri] && !seenNonStrong[ri] {
 			if alwaysStrong == nil {
 				alwaysStrong = make(map[ssa.ValueID]bool)
 			}
 			alwaysStrong[sr.Slot] = true
 		}
 	}
-	return alwaysStrong, rplan.skipEntryZero
+	return alwaysStrong, rplan.skipEntryZero, precomp
 }
