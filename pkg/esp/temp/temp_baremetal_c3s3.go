@@ -87,10 +87,12 @@ var (
 	bmHasDeltaT bool
 )
 
-// bmDelayUS spins approximately us microseconds (the family's tick).
+// bmDelayUS spins approximately us microseconds at the linked target's
+// counter rate (C3 XIP SYSTIMER 16 MHz, C3 SRAM cycle CSR 160 MHz, S3
+// CCOUNT 240/160/80 MHz).
 func bmDelayUS(us uint32) {
 	start := mmio.Cycles()
-	for uint32(mmio.Cycles()-start) < us*160 {
+	for uint32(mmio.Cycles()-start) < us*mmio.TicksPerUs() {
 	}
 }
 

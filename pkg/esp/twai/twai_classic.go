@@ -208,7 +208,7 @@ func classicInit(reg hwReg, cfg *hwConfig) int32 {
 
 func classicSend(reg hwReg, f *Frame, self bool, timeoutUS uint32) int32 {
 	// Wait for the TX buffer to become free (TBS set), bounded by timeout.
-	wait := newPollBudget(reg, timeoutUS, 2, twaiCyclesPerUS)
+	wait := newPollBudget(reg, timeoutUS, 2, reg.cyclesPerUS())
 	for {
 		st := reg.read(twaiBase + twaiRegStatus)
 		if st&twaiStatusBS != 0 {
@@ -262,7 +262,7 @@ func classicSend(reg hwReg, f *Frame, self bool, timeoutUS uint32) int32 {
 	// Give the command a moment to clear TBS, then wait for the controller to
 	// release the buffer and report TCS (success) or an error.
 	reg.delayUS(1)
-	wait = newPollBudget(reg, timeoutUS, 2, twaiCyclesPerUS)
+	wait = newPollBudget(reg, timeoutUS, 2, reg.cyclesPerUS())
 	for {
 		st := reg.read(twaiBase + twaiRegStatus)
 		if st&twaiStatusBS != 0 {
@@ -313,7 +313,7 @@ func classicReadFrame(reg hwReg) Frame {
 }
 
 func classicRecv(reg hwReg, f *Frame, timeoutUS uint32, filter Filter) int32 {
-	poll := newPollBudget(reg, timeoutUS, 1, twaiCyclesPerUS)
+	poll := newPollBudget(reg, timeoutUS, 1, reg.cyclesPerUS())
 	for {
 		st := reg.read(twaiBase + twaiRegStatus)
 		if st&twaiStatusBS != 0 {
@@ -398,7 +398,7 @@ func classicRecover(reg hwReg, timeoutUS uint32) int32 {
 	if !classicExitReset(reg) {
 		return errTxFailed
 	}
-	p := newPollBudget(reg, timeoutUS, 2, twaiCyclesPerUS)
+	p := newPollBudget(reg, timeoutUS, 2, reg.cyclesPerUS())
 	for {
 		if reg.read(twaiBase+twaiRegStatus)&twaiStatusBS == 0 {
 			return 0

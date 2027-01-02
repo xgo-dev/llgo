@@ -50,3 +50,8 @@ func SARRelease(owner uint32) {
 func Cycles() uint32 {
 	panic(noRegisterLayer)
 }
+
+// TicksPerUs reports that no counter rate exists in a hosted build.
+func TicksPerUs() uint32 {
+	panic(noRegisterLayer)
+}

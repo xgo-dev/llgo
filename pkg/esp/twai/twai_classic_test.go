@@ -82,7 +82,8 @@ func (f *classicFake) clear(addr uintptr, mask uint32) {
 	f.write(addr, f.read(addr)&^mask)
 }
 
-func (f *classicFake) cycles() uint32 { return f.cyc }
+func (f *classicFake) cycles() uint32      { return f.cyc }
+func (f *classicFake) cyclesPerUS() uint32 { return twaiCyclesPerUS }
 
 func (f *classicFake) delayUS(us uint32) {
 	f.cyc += us * twaiCyclesPerUS

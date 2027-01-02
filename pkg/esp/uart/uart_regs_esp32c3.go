@@ -119,13 +119,14 @@ const (
 	uartIoMuxFuncGPIO uint32  = 1 // PIN_FUNC_GPIO (io_mux_reg.h:120)
 
 	// UART source clock and divider limits: APB 80 MHz, clkdiv 12-bit.
-	// uartCyclesPerMs is the runtime cycle source's tick rate: the C3
-	// runtime clock is the 40 MHz XTAL-driven SYSTIMER, not the 160 MHz CPU
-	// clock (targets/device/esp/esp32c3-flash.c).
+	// uartCyclesPerMs is the nominal C3 XIP tick rate: SYSTIMER runs at
+	// 16 MHz (XTAL 40 MHz divided by 2.5). The backend reads
+	// mmio.TicksPerUs() so the SRAM target's 160 MHz cycle CSR also uses
+	// the right scale.
 	uartSourceHz    = 80_000_000
 	uartClkdivMax   = 0xFFF
 	uartFifoLen     = 128
-	uartCyclesPerMs = 40_000
+	uartCyclesPerMs = 16_000
 )
 
 // uartSigs holds the per-port GPIO-matrix signal index (gpio_sig_map.h:19,24;

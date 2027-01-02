@@ -148,12 +148,16 @@ const busClearPulses = 9
 // iteration cap is the cycle budget divided by 24 with a floor, and the cycle
 // budget itself comes from the bus time the transfer can legitimately take.
 const (
-	pollCyclesPerIter   = 24
-	transferSlackCycles = cyclesPerMs // 1 ms of scheduling and clock skew
+	pollCyclesPerIter = 24
 	// 9 SCL periods per byte, with a factor 20 for arbitration losses and
 	// clock stretching.
 	busCyclesPerByteFactor = 9 * 20
 )
+
+// cyclesPerMsNow reads the C3/S3/S31 counter rate from the board C. The C3
+// XIP target runs the 16 MHz SYSTIMER while its SRAM target runs the 160 MHz
+// cycle CSR, so a compile-time constant cannot serve both.
+func cyclesPerMsNow() uint32 { return mmio.TicksPerUs() * 1000 }
 
 // budget is one bounded wait: a cycle-counter deadline plus an iteration cap.
 type budget struct {
@@ -163,9 +167,10 @@ type budget struct {
 
 // transferBudget bounds one transfer of n bytes at speedHz.
 func transferBudget(speedHz uint32, n int32) budget {
-	perByte := uint64(cyclesPerMs*1000) * busCyclesPerByteFactor / uint64(speedHz)
-	c := uint64(transferSlackCycles) + perByte*uint64(n)
-	if max := uint64(cyclesPerMs) * DefaultTimeoutMs; c > max {
+	cpm := uint64(cyclesPerMsNow())
+	perByte := cpm * 1000 * busCyclesPerByteFactor / uint64(speedHz)
+	c := cpm + perByte*uint64(n) // 1 ms slack for scheduling and clock skew
+	if max := cpm * uint64(DefaultTimeoutMs); c > max {
 		c = max
 	}
 	return budget{expire: mmio.Cycles() + uint32(c), iters: int32(c/pollCyclesPerIter) + 64}
@@ -346,7 +351,8 @@ func routePin(port int32, pin int32, isSDA bool) {
 func clearBus(base uintptr) {
 	mmio.Write32(base+i2cRegSclSpConf, busClearPulses<<1|1)
 	mmio.Set32(base+i2cRegCtr, ctrConfUpgate)
-	b := budget{expire: mmio.Cycles() + 5*cyclesPerMs, iters: 5*cyclesPerMs/pollCyclesPerIter + 64}
+	cpm := cyclesPerMsNow()
+	b := budget{expire: mmio.Cycles() + 5*cpm, iters: int32(5*cpm/pollCyclesPerIter) + 64}
 	for {
 		if mmio.Read32(base+i2cRegSclSpConf)&1 == 0 {
 			return
@@ -864,7 +870,8 @@ func waitEvent(t *transfer, done uint32) int32 {
 // unwind the ESP-IDF driver makes (i2c_master.c: after a NACK it loops on
 // i2c_ll_is_bus_busy before quitting).
 func settleBus(base uintptr) {
-	idle := budget{expire: mmio.Cycles() + 5*cyclesPerMs, iters: 5*cyclesPerMs/pollCyclesPerIter + 64}
+	cpm := cyclesPerMsNow()
+	idle := budget{expire: mmio.Cycles() + 5*cpm, iters: int32(5*cpm/pollCyclesPerIter) + 64}
 	waitIdle(base, &idle)
 }
 

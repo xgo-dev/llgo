@@ -117,10 +117,11 @@ const (
 	i2sIoMuxMcuSel   uint32  = 0x7 << 12
 	i2sIoMuxFuncGPIO uint32  = 1
 
-	// The C3 runtime clock is the 40 MHz XTAL-driven SYSTIMER: mmio.Cycles
-	// counts 40 ticks per microsecond.
-	i2sCyclesPerMs = 40_000
-	i2sCyclesPerUs = 40
+	// Nominal C3 XIP tick rate: the SYSTIMER runs at 16 MHz (XTAL 40 MHz
+	// divided by 2.5). The backend reads mmio.TicksPerUs() so the SRAM
+	// target's 160 MHz cycle CSR also uses the right scale.
+	i2sCyclesPerMs = 16_000
+	i2sCyclesPerUs = 16
 
 	// bmChipFullDuplexShare: on the C3 (I2S HW v2) a full-duplex pair
 	// shares BCK/WS internally via tx_conf.sig_loopback (i2s_std.c:162-165).

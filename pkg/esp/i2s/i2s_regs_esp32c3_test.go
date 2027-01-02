@@ -83,7 +83,7 @@ func TestI2SFieldBitsC3(t *testing.T) {
 		i2sIoMuxFunIE != 1<<9 || i2sIoMuxMcuSel != 0x7<<12 || i2sIoMuxFuncGPIO != 1 {
 		t.Fatal("gpio/io_mux fields drifted")
 	}
-	if i2sCyclesPerMs != 40_000 || i2sCyclesPerUs != 40 {
+	if i2sCyclesPerMs != 16_000 || i2sCyclesPerUs != 16 {
 		t.Fatal("cycle scale drifted")
 	}
 }

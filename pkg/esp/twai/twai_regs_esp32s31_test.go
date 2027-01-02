@@ -164,7 +164,8 @@ func (f *s31Fake) set(addr uintptr, mask uint32) { f.write(addr, f.read(addr)|ma
 func (f *s31Fake) clear(addr uintptr, mask uint32) {
 	f.write(addr, f.read(addr)&^mask)
 }
-func (f *s31Fake) cycles() uint32 { return f.cyc }
+func (f *s31Fake) cycles() uint32      { return f.cyc }
+func (f *s31Fake) cyclesPerUS() uint32 { return twaiCyclesPerUS }
 func (f *s31Fake) delayUS(us uint32) {
 	f.cyc += us * twaiCyclesPerUS
 }

@@ -75,12 +75,22 @@ func SARAcquire(owner uint32) bool { return sarOwnerAcquire(owner) == 0 }
 // SARRelease releases one ownership token.
 func SARRelease(owner uint32) { sarOwnerRelease(owner) }
 
-// Cycles returns the low 32 bits of the chip's free-running cycle counter, the
-// tick source the driver deadlines are measured against: the RISC-V cycle CSR
-// on ESP32-C3/ESP32-S31 (160 MHz, 6.25 ns/tick) and the Xtensa CCOUNT register
-// on ESP32-S3 (40 MHz XTAL, 25 ns/tick). Callers must treat it as a bound only:
-// a chip whose counter stays frozen reports a constant value, so every deadline
+// Cycles returns the low 32 bits of the chip's free-running counter, the
+// tick source the driver deadlines are measured against. The counter's rate
+// is target-specific and must be read from TicksPerUs: the C3 XIP target uses
+// the 16 MHz SYSTIMER (40 MHz XTAL divided by 2.5), the C3 SRAM target uses
+// the 160 MHz cycle CSR, the S31 cycle CSR follows the CPU frequency, and the
+// S3 CCOUNT follows 240/160/80 MHz. Callers must treat it as a bound only: a
+// chip whose counter stays frozen reports a constant value, so every deadline
 // built on top of it needs an iteration cap as well.
 //
 //go:linkname Cycles C.llgo_mmio_cycles
 func Cycles() uint32
+
+// TicksPerUs returns the rate of the counter Cycles reads, in ticks per
+// microsecond. The board C file defines llgoTimeTicksPerUs for the linked
+// target, so drivers convert microsecond budgets with this instead of
+// hard-coding a chip frequency (the C3 XIP and SRAM targets differ by 10x).
+//
+//go:linkname TicksPerUs C.llgoTimeTicksPerUs
+func TicksPerUs() uint32

@@ -289,7 +289,7 @@ func uartWrite(port int32, data *byte, length int32, outN *int32) int32 {
 	// iteration cap is the honest terminator.
 	// 10 bits per byte at a 115200-baud-equivalent wire time, doubled,
 	// plus a 100 ms floor (100 ms at the chip's tick rate).
-	budgetCycles := uint32(length)*10*(uartSourceHz/115200)*2 + 100*uartCyclesPerMs
+	budgetCycles := uint32(length)*10*(uartSourceHz/115200)*2 + 100*(mmio.TicksPerUs()*1000)
 	start := mmio.Cycles()
 	sent := int32(0)
 	for i := 0; ; i++ {
@@ -346,8 +346,8 @@ func uartRead(port int32, buf *byte, length int32, timeoutMs int32, outN *int32)
 		return espErrInvalidArgU
 	}
 	base := portBase(idx)
-	// ms -> cycle ticks at the chip's counter tick rate (uartCyclesPerMs).
-	budgetCycles := uint32(timeoutMs) * uartCyclesPerMs
+	// ms -> counter ticks at the linked target's runtime rate.
+	budgetCycles := uint32(timeoutMs) * (mmio.TicksPerUs() * 1000)
 	if budgetCycles == 0 && timeoutMs > 0 {
 		budgetCycles = 1
 	}
@@ -451,7 +451,7 @@ func uartFlushOutput(port int32, timeoutMs int32) int32 {
 		return espErrInvalidArgU
 	}
 	base := portBase(idx)
-	budgetCycles := uint32(timeoutMs) * uartCyclesPerMs
+	budgetCycles := uint32(timeoutMs) * (mmio.TicksPerUs() * 1000)
 	start := mmio.Cycles()
 	for i := 0; ; i++ {
 		fifoEmpty := uartTxSpace(base) == uartFifoLen

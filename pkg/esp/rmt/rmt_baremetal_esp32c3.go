@@ -22,7 +22,8 @@ import (
 )
 
 // ticksPerUs is the runtime clock's calibrated tick rate (ticks per
-// microsecond): the C3 runtime clock is the 40 MHz SYSTIMER.
+// microsecond): the C3 XIP target uses the 16 MHz SYSTIMER and the SRAM
+// target the 160 MHz cycle CSR, supplied by C.llgoTimeTicksPerUs.
 //
 //go:linkname ticksPerUs C.llgoTimeTicksPerUs
 func ticksPerUs() uint32

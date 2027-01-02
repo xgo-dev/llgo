@@ -107,10 +107,11 @@ var (
 	bmBuf   [bmSlotCount][bmDescNum][bmBufWords]uint32
 )
 
-// bmDelayUS spins approximately us microseconds (the adc backend's tick).
+// bmDelayUS spins approximately us microseconds at the linked target's
+// counter rate (16 MHz C3 XIP SYSTIMER or 160 MHz C3 SRAM cycle CSR).
 func bmDelayUS(us uint32) {
 	start := mmio.Cycles()
-	for uint32(mmio.Cycles()-start) < us*i2sCyclesPerUs {
+	for uint32(mmio.Cycles()-start) < us*mmio.TicksPerUs() {
 	}
 }
 
@@ -397,7 +398,7 @@ func write(chan_ uintptr, data *uint8, length int32, written *int32, timeoutMs i
 	si := int(chan_ - 1)
 	var n int32
 	start := mmio.Cycles()
-	budget := uint32(timeoutMs) * i2sCyclesPerMs
+	budget := uint32(timeoutMs) * (mmio.TicksPerUs() * 1000)
 	for n < length {
 		d := &bmDesc[si][s.fill]
 		if mmio.Read32(uintptr(unsafe.Pointer(&d.Dw0)))&(1<<31) == 0 { // owner says CPU: the buffer came around
@@ -438,7 +439,7 @@ func read(chan_ uintptr, data *uint8, length int32, filled *int32, timeoutMs int
 	si := int(chan_ - 1)
 	var n int32
 	start := mmio.Cycles()
-	budget := uint32(timeoutMs) * i2sCyclesPerMs
+	budget := uint32(timeoutMs) * (mmio.TicksPerUs() * 1000)
 	for n < length {
 		d := &bmDesc[si][s.fill]
 		if mmio.Read32(uintptr(unsafe.Pointer(&d.Dw0)))&(1<<31) == 0 {

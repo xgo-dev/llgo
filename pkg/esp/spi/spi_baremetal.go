@@ -91,13 +91,12 @@ const (
 )
 
 // Wait bounds for one FIFO transaction. The deadline is generous beyond any
-// real transaction (64 bytes at 10 MHz completes in ~51 us of wall time =
-// 8.2K cycles at the 160 MHz cycle tick); the iteration cap is the
-// frozen-counter fallback.
-const (
-	spiChunkDeadlineCycles = 20_000_000 // 20 ms at 6.25 ns/tick
-	spiChunkIterCap        = 1 << 20
-)
+// real transaction (64 bytes at 10 MHz completes in ~51 us); it is expressed
+// as 20 ms in the linked target's runtime tick rate, and the iteration cap is
+// the frozen-counter fallback.
+const spiChunkIterCap = 1 << 20
+
+func spiChunkDeadlineCycles() uint32 { return mmio.TicksPerUs() * 20_000 }
 
 // The driver state, in static storage (the family rule: no allocation, no
 // handles on the Go side). The fields track what the ESP-IDF glue tracks in
@@ -467,11 +466,12 @@ func spiChunk(tx *byte, txLen int32, rx *byte, rxLen int32, keepCS bool) int32 {
 	// Wait for trans_done, bounded twice: the cycle deadline trips on a
 	// working counter, the iteration cap on a frozen one.
 	start := mmio.Cycles()
+	deadline := spiChunkDeadlineCycles()
 	for i := 0; i < spiChunkIterCap; i++ {
 		if mmio.Read32(spi2Base+spiRegIntRaw)&spiIntTransDone != 0 {
 			goto done
 		}
-		if uint32(mmio.Cycles()-start) >= spiChunkDeadlineCycles {
+		if uint32(mmio.Cycles()-start) >= deadline {
 			return espErrTimeoutSPI
 		}
 	}

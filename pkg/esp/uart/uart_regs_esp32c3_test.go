@@ -85,7 +85,7 @@ func TestUARTClockTreeC3(t *testing.T) {
 	if systemUart1Bit != 1<<5 {
 		t.Fatalf("UART1 clock bit = %#x, want 1<<5", systemUart1Bit)
 	}
-	if uartSourceHz != 80_000_000 || uartClkdivMax != 0xFFF || uartFifoLen != 128 || uartCyclesPerMs != 40_000 {
+	if uartSourceHz != 80_000_000 || uartClkdivMax != 0xFFF || uartFifoLen != 128 || uartCyclesPerMs != 16_000 {
 		t.Fatalf("UART clock/fifo constants drifted: %d %d %d %d", uartSourceHz, uartClkdivMax, uartFifoLen, uartCyclesPerMs)
 	}
 }

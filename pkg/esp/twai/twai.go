@@ -512,6 +512,7 @@ type hwReg interface {
 	set(addr uintptr, mask uint32)
 	clear(addr uintptr, mask uint32)
 	cycles() uint32
+	cyclesPerUS() uint32
 	delayUS(us uint32)
 }
 

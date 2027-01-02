@@ -83,7 +83,6 @@ const (
 	c3DoneIterCap   = 1 << 20
 	c3Regi2cIterCap = 100_000
 	c3StartDelayUs  = 3 // adc_oneshot_hal.c: sample_delay_us at APB 80 MHz
-	c3CyclesPerUs   = 40
 )
 
 // Static state: two unit slots and the SAR power reference count.
@@ -157,10 +156,11 @@ func c3SetField(addr uintptr, shift uint, mask, v uint32) {
 	mmio.Write32(addr, (cur&^(mask<<shift))|((v&mask)<<shift))
 }
 
-// c3DelayUS spins approximately us microseconds on the 40 MHz SYSTIMER.
+// c3DelayUS spins approximately us microseconds at the linked target's
+// counter rate (16 MHz XIP SYSTIMER or 160 MHz SRAM cycle CSR).
 func c3DelayUS(us uint32) {
 	start := mmio.Cycles()
-	for uint32(mmio.Cycles()-start) < us*c3CyclesPerUs {
+	for uint32(mmio.Cycles()-start) < us*mmio.TicksPerUs() {
 	}
 }
 

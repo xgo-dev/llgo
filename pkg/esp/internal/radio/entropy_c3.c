@@ -114,8 +114,9 @@ static int regi2c_write_mask(uint8_t reg, uint8_t msb, uint8_t lsb, uint8_t data
 }
 
 /* Hardware RNG word. The C3 hw_random contract spaces reads by at least
- * 16 APB cycles; the C3 clock source ticks at 40 MHz on the XIP target, so
- * 16 of its ticks are a conservative 32 APB cycles at 80 MHz. */
+ * 16 APB cycles; the C3 XIP SYSTIMER ticks at 16 MHz (40 MHz XTAL / 2.5),
+ * so 16 of its ticks are 1 us = 80 APB cycles at 80 MHz, still a
+ * conservative spacing. */
 static uint32_t c3_cycles(void) {
     if (llgoRiscv32Cycle) return llgoRiscv32Cycle();
     return 0;

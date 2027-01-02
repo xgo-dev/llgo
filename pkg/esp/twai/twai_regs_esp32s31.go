@@ -251,7 +251,7 @@ func twaiS31Init(reg hwReg, cfg *hwConfig) int32 {
 
 	// Soft-reset the TWAIFD block and wait for the self-clearing RST bit.
 	reg.write(base+twaiS31RegMode, twaiS31ModeRST)
-	rst := newPollBudget(reg, 1000, 2, twaiCyclesPerUS)
+	rst := newPollBudget(reg, 1000, 2, reg.cyclesPerUS())
 	for reg.read(base+twaiS31RegMode)&twaiS31ModeRST != 0 {
 		if !rst.more() {
 			return errTxFailed
@@ -355,7 +355,7 @@ func twaiS31FaultBusOff(reg hwReg, base uintptr) bool {
 // transmit, so an immediate Send would otherwise return ErrBusOff. On an
 // absent or stuck bus the wait is capped and the controller stays bus-off.
 func twaiS31WaitIntegration(reg hwReg, base uintptr) {
-	p := newPollBudget(reg, 10_000, 2, twaiCyclesPerUS)
+	p := newPollBudget(reg, 10_000, 2, reg.cyclesPerUS())
 	for twaiS31FaultBusOff(reg, base) {
 		if !p.more() {
 			return
@@ -381,7 +381,7 @@ func twaiS31Send(reg hwReg, ctrl int, f *Frame, self bool, timeoutUS uint32) int
 	// Ensure buffer 0 is empty before mounting a fresh frame.
 	if twaiS31TxState(reg, base) != twaiS31TxStateEmpty {
 		twaiS31ClearTxBuffer(reg, base)
-		wait := newPollBudget(reg, timeoutUS, 2, twaiCyclesPerUS)
+		wait := newPollBudget(reg, timeoutUS, 2, reg.cyclesPerUS())
 		for twaiS31TxState(reg, base) != twaiS31TxStateEmpty {
 			if !wait.more() {
 				return errTimeout
@@ -395,7 +395,7 @@ func twaiS31Send(reg hwReg, ctrl int, f *Frame, self bool, timeoutUS uint32) int
 		reg.write(base+twaiS31RegTxBuf0+uintptr(i)*4, words[i])
 	}
 	reg.write(base+twaiS31RegTxCmd, twaiS31TxCR|twaiS31TxB0)
-	wait := newPollBudget(reg, timeoutUS, 2, twaiCyclesPerUS)
+	wait := newPollBudget(reg, timeoutUS, 2, reg.cyclesPerUS())
 	for {
 		st := twaiS31TxState(reg, base)
 		switch st {
@@ -425,7 +425,7 @@ func twaiS31Send(reg hwReg, ctrl int, f *Frame, self bool, timeoutUS uint32) int
 
 func twaiS31Recv(reg hwReg, ctrl int, f *Frame, timeoutUS uint32, filter Filter) int32 {
 	base := twaiS31Base(ctrl)
-	poll := newPollBudget(reg, timeoutUS, 1, twaiCyclesPerUS)
+	poll := newPollBudget(reg, timeoutUS, 1, reg.cyclesPerUS())
 	for {
 		if twaiS31FaultBusOff(reg, base) {
 			return errBusOff
@@ -507,7 +507,7 @@ func twaiS31Recover(reg hwReg, ctrl int, timeoutUS uint32) int32 {
 	if !twaiS31SetOperateCmd(reg, base, twaiS31CmdERCRST) {
 		return errTxFailed
 	}
-	p := newPollBudget(reg, timeoutUS, 2, twaiCyclesPerUS)
+	p := newPollBudget(reg, timeoutUS, 2, reg.cyclesPerUS())
 	for twaiS31FaultBusOff(reg, base) {
 		if !p.more() {
 			return errTimeout
