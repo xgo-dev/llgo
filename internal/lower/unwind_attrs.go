@@ -302,6 +302,9 @@ func isRuntimeRecoverFrameSym(sym string) bool {
 		"runtime.rtReflectCallDispatch", "runtime.rtReflectCallDispatch$resume",
 		"runtime.rtReflectCallDispatchWide", "runtime.rtReflectCallDispatchWide$resume",
 		"runtime.rtReflectMakeFuncCall", "runtime.rtReflectMakeFuncResume",
+		"runtime.rtWasmMakeFuncCall", "runtime.rtWasmMakeFuncResume",
+		"runtime.rtWasmInvokeReflectCallback", "runtime.rtWasmCallInvoker4",
+		"runtime.rtWasmReflectCallInvoke", "runtime.rtWasmReflectCallResume",
 		"runtime.rtCallRawFn4":
 		return true
 	}

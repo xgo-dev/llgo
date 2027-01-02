@@ -368,12 +368,41 @@ func rtWasmFuncFrameLayout(ft *rtABIFuncType, prependRecvPtr bool) (retOff, tota
 	return retOff, totalSize
 }
 
+// rtWasmMakeFuncState is allocated via rtAllocZeroed (noscan=false, no GC
+// trigger) so all live pointers in ctx, ftyp, and frame remain strongly rooted
+// throughout reflect.callReflect / reflect.callMethod execution and across
+// coroutine suspension.
+type rtWasmMakeFuncState struct {
+	cbAddr       unsafe.Pointer
+	ctx          unsafe.Pointer
+	ftyp         *rtABIFuncType
+	frame        unsafe.Pointer
+	sretPtr      unsafe.Pointer
+	retOff       uintptr
+	explicitSRet bool
+	hiddenSRet   bool
+	retValid     bool
+	retChar      byte
+	emptyRegs    [4]byte
+}
+
+// rtWasmMakeFuncCoroFrame links a suspended reflect.callReflect /
+// reflect.callMethod child coroutine frame to its caller's coroutine resume
+// state machine. Allocated from coroPoolAlloc so caller $resume frames can
+// free it via coroFreeFrame.
+type rtWasmMakeFuncCoroFrame struct {
+	hdr   coroFrameHeader
+	state *rtWasmMakeFuncState
+}
+
 // rtWasmInvokeReflectCallback dispatches a 4-arg reflect callback without
 // heap-allocating a funcval closure (re-entrant via per-M scratch slots).
-// Intentionally non-nosplit so it owns a shadow frame and supports coroutine
-// suspension inside user callbacks.
+// Marked //go:nosplit so coro lowering does not wrap a suspended child in a
+// void $resume frame that discards caller retOut; reflect.callReflect and
+// reflect.callMethod root ctx, frame, retValid, and regs on their own frames.
 //
 //go:noinline
+//go:nosplit
 func rtWasmInvokeReflectCallback(cbAddr, ctx, frame unsafe.Pointer, retValid *bool, regs unsafe.Pointer) {
 	if cbAddr == nil {
 		return
@@ -390,10 +419,12 @@ func rtWasmInvokeReflectCallback(cbAddr, ctx, frame unsafe.Pointer, retValid *bo
 }
 
 // rtWasmCallInvoker4 dispatches a 4-pointer compiled __llgo.wasm.rc.<S>
-// adapter without heap-allocating a funcval closure. Intentionally non-nosplit
-// so it owns a shadow frame and supports coroutine suspension inside callees.
+// adapter without heap-allocating a funcval closure. Marked //go:nosplit so
+// coro lowering passes a suspended callee's coroutine frame directly back to
+// rtWasmMakeFuncCall / rtWasmReflectCallInvoke without stripping retOut.
 //
 //go:noinline
+//go:nosplit
 func rtWasmCallInvoker4(rcAddr, codePtr, ctx, args, ret unsafe.Pointer) {
 	if rcAddr == nil {
 		return
@@ -409,26 +440,35 @@ func rtWasmCallInvoker4(rcAddr, codePtr, ctx, args, ret unsafe.Pointer) {
 	invoke(codePtr, ctx, args, ret)
 }
 
+var (
+	rtErrWasmMFNilCtx     any = plainError("runtime.rtWasmMakeFuncCall: nil closure context")
+	rtErrWasmMFNoCallback any = plainError("runtime.rtWasmMakeFuncCall: missing reflect callback or func type")
+	rtErrWasmMFNoAdapter  any = plainError("runtime.rtWasmMakeFuncCall: missing adapter for signature")
+)
+
 //go:noinline
+//go:nosplit
 func rtWasmPanicNilCtx() {
-	gopanic(plainError("runtime.rtWasmMakeFuncCall: nil closure context"))
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&rtErrWasmMFNilCtx)))
 }
 
 //go:noinline
+//go:nosplit
 func rtWasmPanicMissingCallback() {
-	gopanic(plainError("runtime.rtWasmMakeFuncCall: missing reflect callback or func type"))
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&rtErrWasmMFNoCallback)))
 }
 
 //go:noinline
+//go:nosplit
 func rtWasmPanicMissingAdapter(ftyp *rtABIFuncType) {
-	var sigBuf rtWasmSigBuf
-	rtWasmPlanFuncABI(ftyp, false, &sigBuf)
-	gopanic(plainError("runtime.rtWasmMakeFuncCall: missing adapter for signature " + string(sigBuf.data[:sigBuf.n])))
+	_ = ftyp
+	ehRaisePanicVal(*(*efaceWord)(unsafe.Pointer(&rtErrWasmMFNoAdapter)))
 }
 
 // rtWasmPrepareMakeFuncFrame resolves the target callback/type, plans the ABI
-// on stack, allocates the GC-scanned Go argument frame via rtAllocZeroed
-// (no GC trigger), and unpacks rawArgs before any GC safepoint can run.
+// on stack, allocates the GC-scanned state and Go argument frame via
+// rtAllocZeroed (no GC trigger), and unpacks rawArgs before any GC safepoint
+// can run.
 //
 //go:noinline
 //go:nosplit
@@ -437,16 +477,11 @@ func rtWasmPrepareMakeFuncFrame(
 	rawArgs *uint64,
 	nRawArgs int32,
 	isMethod bool,
-) (
-	cbAddr, resolvedCtx unsafe.Pointer,
-	ftyp *rtABIFuncType,
-	frame, sretPtr unsafe.Pointer,
-	retOff, frameSize uintptr,
-	explicitSRet, hiddenSRet bool,
-	retChar byte,
-) {
+) *rtWasmMakeFuncState {
 	directIfaceRecv := false
-	resolvedCtx = ctx
+	resolvedCtx := ctx
+	var ftyp *rtABIFuncType
+	var cbAddr unsafe.Pointer
 	if isMethod {
 		ftyp = rtWasmMethodValueFuncType((*rtWasmMethodValue)(ctx))
 		cbAddr = rtWasmCallMethodFn
@@ -460,16 +495,22 @@ func rtWasmPrepareMakeFuncFrame(
 		cbAddr = rtWasmCallReflectFn
 	}
 	if ftyp == nil || cbAddr == nil {
-		return nil, nil, nil, nil, nil, 0, 0, false, false, 0
+		return nil
 	}
 
 	var sigBuf rtWasmSigBuf
-	explicitSRet, hiddenSRet, retChar = rtWasmPlanFuncABIWithRecv(ftyp, false, directIfaceRecv, &sigBuf)
-	retOff, frameSize = rtWasmFuncFrameLayout(ftyp, false)
-	// Reserve 8 tail bytes inside the GC-scanned frame for retValid and
-	// emptyRegs so rtWasmMakeFuncCall has zero address-taken locals.
-	frame = rtAllocZeroed(frameSize + 8)
+	explicitSRet, hiddenSRet, retChar := rtWasmPlanFuncABIWithRecv(ftyp, false, directIfaceRecv, &sigBuf)
+	retOff, frameSize := rtWasmFuncFrameLayout(ftyp, false)
+	state := (*rtWasmMakeFuncState)(rtAllocZeroed(unsafe.Sizeof(rtWasmMakeFuncState{})))
+	if state == nil {
+		return nil
+	}
+	frame := rtAllocZeroed(frameSize)
+	if frame == nil {
+		return nil
+	}
 
+	var sretPtr unsafe.Pointer
 	argIdx := 0
 	if explicitSRet || hiddenSRet {
 		if rawArgs != nil && nRawArgs > 0 {
@@ -509,7 +550,48 @@ func rtWasmPrepareMakeFuncFrame(
 		}
 		goOff += pt.size
 	}
-	return cbAddr, resolvedCtx, ftyp, frame, sretPtr, retOff, frameSize, explicitSRet, hiddenSRet, retChar
+	state.cbAddr = cbAddr
+	state.ctx = resolvedCtx
+	state.ftyp = ftyp
+	state.frame = frame
+	state.sretPtr = sretPtr
+	state.retOff = retOff
+	state.explicitSRet = explicitSRet
+	state.hiddenSRet = hiddenSRet
+	state.retChar = retChar
+	return state
+}
+
+// rtWasmCopyResultGoToRetOut copies Go return values from frame+retOff into a
+// coroutine caller's *retOut tuple buffer (Go struct layout matching
+// goir.MultiResultLayout / coro multiRetStructType) with hybrid write barriers.
+//
+//go:nosplit
+func rtWasmCopyResultGoToRetOut(ft *rtABIFuncType, frame unsafe.Pointer, retOff uintptr, retOut unsafe.Pointer) {
+	if ft == nil || frame == nil || retOut == nil {
+		return
+	}
+	nIn, nOut := rtWasmFuncCounts(ft)
+	if nOut == 0 {
+		return
+	}
+	base := rtWasmFuncParamBase(ft)
+	goOff := retOff
+	var dstOff uintptr
+	for i := 0; i < nOut; i++ {
+		rt := rtWasmFuncParamAt(base, nIn+i)
+		al := uintptr(rt.align)
+		if al < 1 {
+			al = 1
+		}
+		goOff = rtWasmAlignUp(goOff, al)
+		dstOff = rtWasmAlignUp(dstOff, al)
+		if rt.size > 0 {
+			rtGCWriteBarrierRange(unsafe.Add(retOut, dstOff), unsafe.Add(frame, goOff), rt.size)
+		}
+		goOff += rt.size
+		dstOff += rt.size
+	}
 }
 
 //go:noinline
@@ -553,11 +635,47 @@ func rtWasmFinishMakeFuncReturn(
 	}
 }
 
+// rtWasmMakeFuncResume drives a suspended reflect.callReflect or
+// reflect.callMethod coroutine frame to completion and copies the Go result
+// tuple into caller-provided retOut.
+//
+//go:noinline
+//go:nosplit
+func rtWasmMakeFuncResume(tls, frame, retOut unsafe.Pointer) int32 {
+	if frame == nil {
+		return coroDone
+	}
+	cf := (*rtWasmMakeFuncCoroFrame)(frame)
+	child := cf.hdr.child
+	if child != nil {
+		childHdr := (*coroFrameHeader)(child)
+		status := rtCallResume(childHdr.resume, tls, child, nil)
+		if status != coroDone {
+			return coroSuspended
+		}
+		// Holder-Unlinks-Before-Free invariant.
+		cf.hdr.child = nil
+		coroFreeFrame(child)
+	}
+	if state := cf.state; state != nil {
+		if state.retValid && retOut != nil && state.ftyp != nil {
+			rtWasmCopyResultGoToRetOut(state.ftyp, state.frame, state.retOff, retOut)
+		}
+		cf.state = nil
+	}
+	return coroDone
+}
+
 // rtWasmMakeFuncCall is invoked by generated __llgo.wasm.mf.<S> and
 // __llgo.wasm.mv.<S> adapters and by reflect.makeFuncStub / methodValueCall.
-// Intentionally non-nosplit with zero address-taken locals so it owns a full
-// shadow frame across user callbacks while triggering zero GC allocations
-// before rawArgs are copied into GC-scanned memory.
+// Marked //go:nosplit (matching native rtReflectMakeFuncCall) so coro lowering
+// does not synthesize a void $resume wrapper: when a callback suspends, we
+// publish rtWasmMakeFuncCoroFrame on gTLS.suspFrame so the caller's $resume
+// delivers Go return values into its *retOut slot without touching popped
+// stack allocas.
+//
+//go:noinline
+//go:nosplit
 func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, rawRet *uint64, isMethod bool) {
 	if ctx == nil {
 		rtWasmPanicNilCtx()
@@ -571,23 +689,32 @@ func rtWasmMakeFuncCall(ctx unsafe.Pointer, rawArgs *uint64, nRawArgs int32, raw
 				rtWasmPanicMissingAdapter(w.ftyp)
 				return
 			}
-			prevCtx := gTLS.closureCtx
 			rtWasmCallInvoker4(rcAddr, origCode, origCtx, unsafe.Pointer(expanded), unsafe.Pointer(rawRet))
-			gTLS.closureCtx = prevCtx
-			keepAlive(unsafe.Pointer(expanded))
+			gTLS.closureCtx = unsafe.Pointer(w)
 			return
 		}
 	}
 
-	cbAddr, resolvedCtx, ftyp, frame, sretPtr, retOff, frameSize, explicitSRet, hiddenSRet, retChar :=
-		rtWasmPrepareMakeFuncFrame(ctx, rawArgs, nRawArgs, isMethod)
-	if ftyp == nil || cbAddr == nil {
+	state := rtWasmPrepareMakeFuncFrame(ctx, rawArgs, nRawArgs, isMethod)
+	if state == nil {
 		rtWasmPanicMissingCallback()
 		return
 	}
-	retValid := (*bool)(unsafe.Add(frame, frameSize))
-	emptyRegs := unsafe.Add(frame, frameSize+4)
-	rtWasmInvokeReflectCallback(cbAddr, resolvedCtx, frame, retValid, emptyRegs)
-	rtWasmFinishMakeFuncReturn(ftyp, frame, retOff, explicitSRet, hiddenSRet, retChar, sretPtr, rawRet)
-	keepAlive(frame)
+	rtWasmInvokeReflectCallback(state.cbAddr, state.ctx, state.frame, &state.retValid, unsafe.Pointer(&state.emptyRegs[0]))
+	if gTLS.suspFrame != nil {
+		state.sretPtr = nil
+		cf := (*rtWasmMakeFuncCoroFrame)(coroPoolAlloc(unsafe.Sizeof(rtWasmMakeFuncCoroFrame{})))
+		if cf != nil {
+			cf.hdr.child = gTLS.suspFrame
+			cf.hdr.resume = rtResumeCodePtr(rtWasmMakeFuncResume)
+			cf.hdr.state = 0
+			cf.hdr.flags = cframeFlagCFrame
+			cf.state = state
+			gTLS.suspFrame = unsafe.Pointer(cf)
+		}
+		return
+	}
+	if state.retValid {
+		rtWasmFinishMakeFuncReturn(state.ftyp, state.frame, state.retOff, state.explicitSRet, state.hiddenSRet, state.retChar, state.sretPtr, rawRet)
+	}
 }
