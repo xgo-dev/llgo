@@ -1176,33 +1176,69 @@ assert "-parallel 4 -timeout 20m ./internal/runtime/overlay" in linux_run and "P
 )
 assert "unset GOMEMLIMIT" not in linux_run, "linux Pass 3 must keep GOMEMLIMIT bounded on e2b sandboxes"
 print(f"PASS [ci.yml bash 3.2 compatibility & bash -n]: {bash_blocks} bash steps + fail-closed package guards + Linux e2b RSS bounds verified")
+PYEOF
+fi
 
-# Verify setup-clang/ubuntu_apt.py disables unrelated packages.microsoft.com APT lists
-# while preserving Ubuntu and apt.llvm.org sources and strict APT::Update::Error-Mode.
+# 12. Validate setup-clang/ubuntu_apt.py independently of PyYAML using stdlib Python 3.
+APT_PY=""
+for py in python3 /usr/bin/python3; do
+  if command -v "$py" >/dev/null 2>&1; then
+    APT_PY="$py"
+    break
+  fi
+done
+if [[ -z "$APT_PY" ]]; then
+  echo "FAIL: python3 not found for setup-clang/ubuntu_apt.py regression check" >&2
+  exit 1
+fi
+"$APT_PY" - "$REPO_ROOT" <<'PYEOF'
+import os, subprocess, sys, tempfile
+root = sys.argv[1]
 with tempfile.TemporaryDirectory() as td:
     apt_dir = os.path.join(td, "apt")
     sources_dir = os.path.join(apt_dir, "sources.list.d")
     os.makedirs(sources_dir, exist_ok=True)
     ms_list = os.path.join(sources_dir, "microsoft-prod.list")
     ms_sources = os.path.join(sources_dir, "azure-cli.sources")
+    mixed_list = os.path.join(sources_dir, "mixed.list")
+    mixed_sources = os.path.join(sources_dir, "mixed.sources")
     llvm_list = os.path.join(sources_dir, "llvm.list")
     with open(ms_list, "w", encoding="utf-8") as fh:
         fh.write("deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n")
     with open(ms_sources, "w", encoding="utf-8") as fh:
         fh.write("Types: deb\nURIs: https://packages.microsoft.com/repos/azure-cli/\n")
+    with open(mixed_list, "w", encoding="utf-8") as fh:
+        fh.write(
+            "deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n"
+            "deb https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main\n"
+        )
+    with open(mixed_sources, "w", encoding="utf-8") as fh:
+        fh.write(
+            "Types: deb\nURIs: https://packages.microsoft.com/ubuntu/24.04/prod\nSuites: noble\n\n"
+            "Types: deb\nURIs: https://ports.ubuntu.com/ubuntu-ports/\nSuites: noble\n"
+        )
     with open(llvm_list, "w", encoding="utf-8") as fh:
         fh.write("deb https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main\n")
-    proc = subprocess.run(
+    subprocess.run(
         [sys.executable, os.path.join(root, ".github/actions/setup-clang/ubuntu_apt.py"), apt_dir, "arm64"],
         capture_output=True, text=True, check=True,
     )
     assert not os.path.exists(ms_list) and os.path.exists(ms_list + ".disabled"), "microsoft-prod.list must be disabled"
     assert not os.path.exists(ms_sources) and os.path.exists(ms_sources + ".disabled"), "azure-cli.sources must be disabled"
+    assert os.path.exists(mixed_list) and not os.path.exists(mixed_list + ".disabled"), "mixed.list must stay active"
+    mixed_list_text = open(mixed_list, encoding="utf-8").read()
+    assert "packages.microsoft.com" not in mixed_list_text and "apt.llvm.org" in mixed_list_text, (
+        f"mixed.list should drop only Microsoft entries: {mixed_list_text!r}"
+    )
+    assert os.path.exists(mixed_sources) and not os.path.exists(mixed_sources + ".disabled"), "mixed.sources must stay active"
+    mixed_sources_text = open(mixed_sources, encoding="utf-8").read()
+    assert "packages.microsoft.com" not in mixed_sources_text and "ports.ubuntu.com" in mixed_sources_text, (
+        f"mixed.sources should drop only Microsoft stanza: {mixed_sources_text!r}"
+    )
     assert os.path.exists(llvm_list) and not os.path.exists(llvm_list + ".disabled"), "llvm.list must remain active"
     conf = open(os.path.join(apt_dir, "apt.conf.d/80-llgo-downloads"), encoding="utf-8").read()
     assert 'APT::Update::Error-Mode "any";' in conf, "strict APT error mode must remain enabled"
-print("PASS [setup-clang/ubuntu_apt.py]: disables packages.microsoft.com lists while keeping llvm.list active")
+print("PASS [setup-clang/ubuntu_apt.py]: strips only packages.microsoft.com across pure and mixed .list/.sources files")
 PYEOF
-fi
 
 echo "ALL CI PREPARE & WORKFLOW VALIDATION CHECKS PASSED"
