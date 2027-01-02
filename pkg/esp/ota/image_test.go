@@ -268,33 +268,44 @@ func TestReadExact(t *testing.T) {
 
 func TestImageHelpers(t *testing.T) {
 	cases := []struct {
-		addr uint32
-		want bool
+		addr   uint32
+		chipID uint16
+		want   bool
 	}{
-		{0x3BFFFFFF, false},
-		{0x3C000000, true},
-		{0x3DFFFFFF, true},
-		{0x3E000000, false},
-		{0x3FFFFFFF, false},
-		{0x40000000, true},
-		{0x43FFFFFF, true},
-		{0x44000000, false},
+		{0x3BFFFFFF, chipIDESP32C3, false},
+		{0x3C000000, chipIDESP32C3, true},
+		{0x3C7FFFFF, chipIDESP32C3, true},
+		{0x3C800000, chipIDESP32C3, false},
+		{0x3FC80000, chipIDESP32C3, false},
+		{0x403BA000, chipIDESP32C3, false},
+		{0x42000000, chipIDESP32C3, true},
+		{0x427FFFFF, chipIDESP32C3, true},
+		{0x42800000, chipIDESP32C3, false},
+		{0x40000000, chipIDESP32S31, true},
+		{0x43FFFFFF, chipIDESP32S31, true},
+		{0x44000000, chipIDESP32S31, false},
+		{0x40000000, 0, true},
 	}
 	for _, c := range cases {
-		if got := isFlashMapped(c.addr); got != c.want {
-			t.Errorf("isFlashMapped(%#x) = %v, want %v", c.addr, got, c.want)
+		if got := isFlashMapped(c.addr, c.chipID); got != c.want {
+			t.Errorf("isFlashMapped(%#x, %#x) = %v, want %v", c.addr, c.chipID, got, c.want)
 		}
 	}
-	if err := checkSegmentAlign(0x20000, 0x20, 0x3C000020, 0x10000); err != nil {
+	if err := checkSegmentAlign(0x20000, 0x20, 0x3C000020, 0x10000, chipIDESP32C3); err != nil {
 		t.Fatalf("aligned: %v", err)
 	}
-	if err := checkSegmentAlign(0x20000, 0x24, 0x3C000020, 0x10000); !errors.Is(err, ErrBadImage) {
+	if err := checkSegmentAlign(0x20000, 0x24, 0x3C000020, 0x10000, chipIDESP32C3); !errors.Is(err, ErrBadImage) {
 		t.Fatalf("misaligned err = %v", err)
 	}
-	if err := checkSegmentAlign(0x20000, 0x24, 0x3FC80000, 0x10000); err != nil {
+	if err := checkSegmentAlign(0x20000, 0x24, 0x3FC80000, 0x10000, chipIDESP32C3); err != nil {
 		t.Fatalf("non-mapped: %v", err)
 	}
-	if err := checkSegmentAlign(0x20000, 0x24, 0x3C000020, 0); err != nil {
+	// C3 internal IRAM at 0x403ba000 overlaps S31's unified flash window but
+	// is not flash-mapped on C3.
+	if err := checkSegmentAlign(0x210000, 0x24, 0x403BA000, 0x10000, chipIDESP32C3); err != nil {
+		t.Fatalf("c3 IRAM segment must not require flash alignment: %v", err)
+	}
+	if err := checkSegmentAlign(0x20000, 0x24, 0x3C000020, 0, chipIDESP32C3); err != nil {
 		t.Fatalf("zero page size: %v", err)
 	}
 	if err := checkImageBounds(10, 5, 0); err != nil {

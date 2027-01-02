@@ -128,18 +128,34 @@ func parseAppDesc(b []byte) (AppDesc, error) {
 	return d, nil
 }
 
+const (
+	chipIDESP32C3  uint16 = 5
+	chipIDESP32S31 uint16 = 0x20
+)
+
 // isFlashMapped reports whether a segment load address lives in one of the
-// XIP flash windows (C3/S3 DROM/IROM and S31's unified 0x40000000 window).
-func isFlashMapped(addr uint32) bool {
-	return (addr >= 0x40000000 && addr < 0x44000000) ||
-		(addr >= 0x3C000000 && addr < 0x3E000000)
+// XIP flash windows for the image's chip. ESP32-C3 has internal IRAM/DRAM at
+// 0x403xxxxx, which overlaps the ESP32-S31 unified flash window; keep the
+// windows chip-specific so internal RAM segments are not alignment-checked as
+// flash-mapped data.
+func isFlashMapped(addr uint32, chipID uint16) bool {
+	switch chipID {
+	case chipIDESP32C3:
+		return (addr >= 0x3C000000 && addr < 0x3C800000) ||
+			(addr >= 0x42000000 && addr < 0x42800000)
+	case chipIDESP32S31:
+		return addr >= 0x40000000 && addr < 0x44000000
+	default:
+		return (addr >= 0x40000000 && addr < 0x44000000) ||
+			(addr >= 0x3C000000 && addr < 0x3E000000)
+	}
 }
 
 // checkSegmentAlign mirrors the bootloader's verify_segment_header check:
 // a flash-mapped segment's data offset and load address must agree modulo
 // the MMU page size taken from the app descriptor.
-func checkSegmentAlign(partOffset, dataOff, loadAddr, pageSize uint32) error {
-	if !isFlashMapped(loadAddr) || pageSize == 0 {
+func checkSegmentAlign(partOffset, dataOff, loadAddr, pageSize uint32, chipID uint16) error {
+	if !isFlashMapped(loadAddr, chipID) || pageSize == 0 {
 		return nil
 	}
 	if (partOffset+dataOff)%pageSize != loadAddr%pageSize {
@@ -282,7 +298,7 @@ func parseImage(r byteReader, opts *imageOpts) (*ImageInfo, error) {
 				desc.SPIFlashMode != opts.spiMode {
 				return nil, esperr.Wrap("esp/ota: image flash mode", ErrFlashModeMismatch)
 			}
-			if err := checkSegmentAlign(opts.partitionOffset, dataOff, loadAddr, pageSize); err != nil {
+			if err := checkSegmentAlign(opts.partitionOffset, dataOff, loadAddr, pageSize, chipID); err != nil {
 				return nil, err
 			}
 			remaining := dataLen - appDescSize
@@ -303,7 +319,7 @@ func parseImage(r byteReader, opts *imageOpts) (*ImageInfo, error) {
 			continue
 		}
 
-		if err := checkSegmentAlign(opts.partitionOffset, dataOff, loadAddr, pageSize); err != nil {
+		if err := checkSegmentAlign(opts.partitionOffset, dataOff, loadAddr, pageSize, chipID); err != nil {
 			return nil, err
 		}
 		remaining := dataLen
