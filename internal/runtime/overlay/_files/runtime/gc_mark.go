@@ -63,7 +63,7 @@ var (
 	gcMarkOverflow bool
 
 	// Unmanaged registered global roots.
-	gcRootsBoot  [128]gcRootEntry
+	gcRootsBoot  [gcRootsBootLen]gcRootEntry
 	gcRootsPtr   *gcRootEntry
 	gcRootsLen   uintptr
 	gcRootsCap   uintptr

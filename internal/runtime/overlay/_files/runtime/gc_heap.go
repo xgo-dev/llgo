@@ -20,8 +20,7 @@ const (
 	// slots per span (class 13 = 1024 B -> 4 slots). Larger small classes keep
 	// 16 KiB spans so class 14..17 do not get 1-2 slot spans and repeated
 	// gcAcquireSmallSpan contention.
-	gcCompactSmallSpanMaxClass = 13
-	gcIdleLargeBucketShift     = 14 // 16 KiB granularity for large idle buckets
+	gcIdleLargeBucketShift = 14 // 16 KiB granularity for large idle buckets
 
 	gcSpanSmall uint8 = 0
 	gcSpanLarge uint8 = 1

@@ -13,4 +13,17 @@ const (
 	gcSpanBootLen                   = 16
 	gcSpanIdxBootLen                = 128
 	gcPageCacheShift                = 12 // 4 KiB page granularity for compact spans
+
+	// Bare-metal C3/S31/S3 memory budgets use smaller GC bootstrap tables and
+	// allow compact 4 KiB spans for classes 14..17 so net/http startup does not
+	// strand 16 KiB per size class.
+	gcCompactSmallSpanMaxClass = 17
+	gcFinBootCap               = 8
+	gcWeakBucketCount          = 64
+	gcWeakBootLen              = 16
+	gcStackObjBootLen          = 8
+	gcStackObjWorkBootLen      = 8
+	gcRootsBootLen             = 32
+	cframeSlabSize             = 8192
+	cframeSlabShift            = 13
 )

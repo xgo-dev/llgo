@@ -77,7 +77,7 @@ func TestGCCompactSmallSpanPolicyModel(t *testing.T) {
 
 	tuning := src["gc_span_tuning_baremetal.go"]
 	compactBytes := runtimeConst(t, tuning, "gcCompactSmallSpanBytes")
-	maxClass := runtimeConst(t, heap, "gcCompactSmallSpanMaxClass")
+	maxClass := runtimeConst(t, tuning, "gcCompactSmallSpanMaxClass")
 	bitmapWords := runtimeConst(t, tuning, "gcBitmapWords")
 	spanBootLen := runtimeConst(t, tuning, "gcSpanBootLen")
 	hdrSlabBytes := runtimeConst(t, tuning, "gcSpanHdrSlabBytes")
@@ -89,7 +89,7 @@ func TestGCCompactSmallSpanPolicyModel(t *testing.T) {
 	if largeBucketShift != 14 {
 		t.Fatalf("gcIdleLargeBucketShift = %d, want 14", largeBucketShift)
 	}
-	if compactBytes != 4096 || maxClass != 13 || bitmapWords != 8 ||
+	if compactBytes != 4096 || maxClass != 17 || bitmapWords != 8 ||
 		spanBootLen != 16 || hdrSlabBytes != 4096 || idxBootLen != 128 || pageShift != 12 {
 		t.Fatalf("unexpected compact constants: compact=%d maxClass=%d words=%d boot=%d hdrSlab=%d idxBoot=%d pageShift=%d",
 			compactBytes, maxClass, bitmapWords, spanBootLen, hdrSlabBytes, idxBootLen, pageShift)
@@ -109,10 +109,17 @@ func TestGCCompactSmallSpanPolicyModel(t *testing.T) {
 		}
 		spanByClass[cls] = span
 		slots := span / size
-		if cls <= maxClass && slots < 4 {
+		// Classes 0..13 keep at least four slots per compact span; classes
+		// 14..17 are allowed single-slot 4 KiB spans on bare metal to keep
+		// the C3 net/http startup heap inside SRAM.
+		minSlots := 1
+		if cls <= 13 {
+			minSlots = 4
+		}
+		if cls <= maxClass && slots < minSlots {
 			t.Fatalf("compact class %d (%d B) has only %d slots in %d B span", cls, size, slots, span)
 		}
-		if cls >= 14 && cls <= 17 && span != 16384 {
+		if cls >= 14 && cls <= 17 && maxClass < 14 && span != 16384 {
 			t.Fatalf("class %d (%d B) must keep 16 KiB spans, got %d", cls, size, span)
 		}
 		if spanByClass[cls] > 4096 && slots > 16 {

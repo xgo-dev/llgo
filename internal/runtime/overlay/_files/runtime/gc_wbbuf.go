@@ -25,6 +25,10 @@ type gcWBBuf struct {
 	ptrs  [gcWBBufCap]unsafe.Pointer
 }
 
+// gcWBSlabBytes is the actual size of gcWBSlabBufs records rounded to the
+// allocator granularity. On 32-bit this is 8 KiB instead of the 16 KiB page.
+var gcWBSlabBytes = (gcWBSlabBufs*unsafe.Sizeof(gcWBBuf{}) + 7) &^ 7
+
 var (
 	// Unbounded intrusive free list of unmanaged gcWBBuf records carved from 16 KiB OS pages.
 	gcWBSlabLock rtMutex
@@ -50,7 +54,7 @@ func gcWBAllocBuf() *gcWBBuf {
 	}
 	gcWBSlabLock.unlock()
 
-	raw := osAllocPages(gcSmallSpan16K)
+	raw := osAllocPages(gcWBSlabBytes)
 	if raw == nil {
 		return nil
 	}

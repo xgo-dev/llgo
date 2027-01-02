@@ -249,7 +249,12 @@ func gcCoroDescEnsureHash() {
 			gcRootRegLock.unlock()
 			raw := osAllocPages(allocBytes)
 			if raw == nil {
-				rtOOM()
+				// Low-memory bare-metal fallback: keep the linear descriptor
+				// list and clear the dirty bit so lookups use the existing
+				// gcLookupCoroFrameDesc linear path instead of OOMing.
+				rtAtomicStore32(&gcCoroDescHashDirty, 0)
+				gcRootRegLock.unlock()
+				return
 			}
 			memclrNoHeapPointers(raw, allocBytes)
 			gcRootRegLock.lock()

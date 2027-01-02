@@ -11,4 +11,14 @@ const (
 	gcSpanBootLen                   = 8
 	gcSpanIdxBootLen                = 256
 	gcPageCacheShift                = 14 // 16 KiB page granularity
+
+	gcCompactSmallSpanMaxClass = 13
+	gcFinBootCap               = 64
+	gcWeakBucketCount          = 256
+	gcWeakBootLen              = 64
+	gcStackObjBootLen          = 64
+	gcStackObjWorkBootLen      = 64
+	gcRootsBootLen             = 128
+	cframeSlabSize             = 16384
+	cframeSlabShift            = 14
 )

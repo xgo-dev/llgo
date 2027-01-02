@@ -27,7 +27,7 @@
 # (gpio + i2c + spi + uart plus link probes for wdt/twai/lpcore/core1/fs/nvs/sdcard/usbhost/lcd/camera/sleep/pm)
 # across the ESP32-C3/S3/S31 targets, plus net/tls/sntp/ws, perf, opus,
 # wakenet, audio, voice-loop/voice-net, BLE, Wi-Fi+BLE, sleep, SoftAP/APSTA
-# and ESP-NOW probes (the matrix currently has 51 build combinations), the
+# and ESP-NOW probes (the matrix currently has 52 build combinations), the
 # ESP32-S3 emulator Wi-Fi loop (scan/assoc/DHCP/TCP/UDP/TLS/WS against local
 # host services), and the emulator checks: a hello smoke (esp32c3-emu by
 # default) and an optional ESP32-S31 main-return regression with an IDF boot
@@ -469,10 +469,18 @@ if [[ "$quick" != 1 ]]; then
 			fi
 		done
 		log="$tmp/build-esp-http-dev.log"
-		if (cd "$root/_demo/esp-http-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32c3-flash-basic -o "$tmp/esp-http-dev.elf" .) >"$log" 2>&1; then
+		if (cd "$root/_demo/esp-http-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32c3-flash-basic -tags nethttpomithttp2,wifiarena48k -o "$tmp/esp-http-dev.elf" .) >"$log" 2>&1; then
 			echo "PASS build esp-http-dev (esp32c3-flash-basic)"
 		else
 			echo "FAIL build esp-http-dev (esp32c3-flash-basic)"
+			tail -n 20 "$log" | sed 's/^/  /'
+			fail=1
+		fi
+		log="$tmp/build-esp-http-dev-s3.log"
+		if (cd "$root/_demo/esp-http-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s3-psram -tags nethttpomithttp2 -o "$tmp/esp-http-dev-s3.elf" .) >"$log" 2>&1; then
+			echo "PASS build esp-http-dev (esp32s3-psram)"
+		else
+			echo "FAIL build esp-http-dev (esp32s3-psram)"
 			tail -n 20 "$log" | sed 's/^/  /'
 			fail=1
 		fi

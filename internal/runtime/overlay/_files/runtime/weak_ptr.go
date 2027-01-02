@@ -13,8 +13,6 @@ import "unsafe"
 // equality identity before and after reclamation, and are collected
 // automatically once dropped.
 
-const gcWeakBucketCount = 256
-
 type gcWeakEntry struct {
 	origPtr uintptr
 	objBase uintptr
@@ -26,7 +24,7 @@ var (
 	gcWeakLock    rtMutex
 	gcWeakInited  bool
 	gcWeakBuckets [gcWeakBucketCount]int32
-	gcWeakBoot    [64]gcWeakEntry
+	gcWeakBoot    [gcWeakBootLen]gcWeakEntry
 	gcWeakPtr     *gcWeakEntry
 	gcWeakLen     uintptr
 	gcWeakCap     uintptr

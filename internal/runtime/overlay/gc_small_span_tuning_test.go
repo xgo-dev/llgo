@@ -142,8 +142,8 @@ func TestGCCompactSmallSpanTuning(t *testing.T) {
 			if !strings.Contains(src["gc_heap.go"], "return gcCompactSmallSpanBytes") {
 				t.Fatal("gc_heap.go must select gcCompactSmallSpanBytes for eligible classes")
 			}
-			if !strings.Contains(src["gc_heap.go"], "gcCompactSmallSpanMaxClass = 13") {
-				t.Fatal("gc_heap.go must restrict compact spans to classes with >=4 slots")
+			if !strings.Contains(got, "gcCompactSmallSpanMaxClass") {
+				t.Fatal("tuning file must set gcCompactSmallSpanMaxClass")
 			}
 			if !strings.Contains(src["gc_heap.go"], "gcOSHeapBytes += uint64(slabBytes)") {
 				t.Fatal("gc_heap.go must account header slab allocations")
