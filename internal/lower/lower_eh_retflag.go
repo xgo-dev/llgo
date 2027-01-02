@@ -1,8 +1,6 @@
 package lower
 
 import (
-	"encoding/binary"
-	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -189,9 +187,17 @@ func rewriteFuncReturnFlagEH(
 	postFn := cgu.NewDetachedFunc(spec)
 	postFn.Reserve(preFn.NumBlocks()+12, preFn.NumValues()+32, preFn.NumValues()*2+16)
 
+	pureDStack := analyzePureDStackCleanup(preFn, needs)
+	dstackAnchor := findDStackAnchorSlot(preFn)
+	preTrapSafeFrames := computePreTrapSafeShadowFrames(preFn)
+
 	nBlocks := preFn.NumBlocks()
 	newBlk := make([]ssa.BlockID, nBlocks)
 	for bi := range nBlocks {
+		if pureDStack.active && pureDStack.lpadBlks[bi] {
+			newBlk[bi] = ssa.NoBlock
+			continue
+		}
 		newBlk[bi] = postFn.AddBlock()
 	}
 
@@ -216,13 +222,22 @@ func rewriteFuncReturnFlagEH(
 	var b1Ex2Val, b1Ex3Val ssa.ValueID
 	b1AnchorInTier2 := false
 	if injectB1 {
-		b1TargetOrig = needs.firstTier2LPad
-		b1AnchorInTier2 = preFnHasTier2PredTo(preFn, rpo, b1TargetOrig)
-		if !b1AnchorInTier2 {
-			b1AnchorOrig = findB1AnchorBlock(preFn, dt, b1TargetOrig)
+		if pureDStack.active {
+			b1AnchorInTier2 = pureDStackHasTier2Invoke(preFn, rpo, pureDStack)
+			if !b1AnchorInTier2 {
+				b1AnchorOrig = ssa.BlockID(0)
+			}
+			b1Tier2Take = postFn.AddBlock()
+			b1FaultLP = postFn.AddBlock()
+		} else {
+			b1TargetOrig = needs.firstTier2LPad
+			b1AnchorInTier2 = preFnHasTier2PredTo(preFn, rpo, b1TargetOrig)
+			if !b1AnchorInTier2 {
+				b1AnchorOrig = findB1AnchorBlock(preFn, dt, b1TargetOrig)
+			}
+			b1Tier2Take = postFn.AddBlock()
+			b1FaultLP = postFn.AddBlock()
 		}
-		b1Tier2Take = postFn.AddBlock()
-		b1FaultLP = postFn.AddBlock()
 	}
 
 	tier2TargetBlk := func(origLPad ssa.BlockID) ssa.BlockID {
@@ -316,23 +331,7 @@ func rewriteFuncReturnFlagEH(
 	}
 
 	emitZeroOrCoroRet := func(blk ssa.BlockID) {
-		resTys := postFn.Spec.Sig.Results
-		var rets []ssa.ValueID
-		if len(resTys) > 0 {
-			rets = make([]ssa.ValueID, len(resTys))
-			if coroUnwRet && len(resTys) == 1 && cgu.Type(resTys[0]).Kind() == lir.PhysI32 {
-				rets[0] = postFn.AddValue(blk, lir.OpConstInt, resTys[0], retFlagCoroUnwindCode, "")
-			} else {
-				for i, rt := range resTys {
-					if cgu.Type(rt).Kind() == lir.PhysPtr {
-						rets[i] = postFn.AddValue(blk, lir.OpConstNull, rt, 0, "")
-					} else {
-						rets[i] = postFn.AddValue(blk, lir.OpConstZero, rt, 0, "")
-					}
-				}
-			}
-		}
-		postFn.SetBlock(blk, lir.BlockRet, rets, nil)
+		emitRetFlagZeroOrCoroRet(cgu, postFn, blk, coroUnwRet)
 	}
 
 	emitUnwindRet := func(blk ssa.BlockID, activeShadow []shadowPair) {
@@ -344,31 +343,13 @@ func rewriteFuncReturnFlagEH(
 		emitZeroOrCoroRet(blk)
 	}
 
-	type unwExitEntry struct {
-		blk    ssa.BlockID
-		shadow []shadowPair
-	}
-	var unwExits []unwExitEntry
+	var unwExits []retFlagShadowExit
+	var dstackUnwExits []retFlagShadowExit
 	getUnwExit := func(active []shadowPair) ssa.BlockID {
-		for i := range unwExits {
-			if len(unwExits[i].shadow) == len(active) {
-				match := true
-				for j := range active {
-					if unwExits[i].shadow[j] != active[j] {
-						match = false
-						break
-					}
-				}
-				if match {
-					return unwExits[i].blk
-				}
-			}
-		}
-		blk := postFn.AddBlock()
-		cp := make([]shadowPair, len(active))
-		copy(cp, active)
-		unwExits = append(unwExits, unwExitEntry{blk: blk, shadow: cp})
-		return blk
+		return getRetFlagShadowExit(postFn, &unwExits, active)
+	}
+	getDStackUnwExit := func(active []shadowPair) ssa.BlockID {
+		return getRetFlagShadowExit(postFn, &dstackUnwExits, active)
 	}
 
 	emitCheckUnwindBranch := func(blk, unwTarget, normTarget ssa.BlockID) {
@@ -416,8 +397,13 @@ func rewriteFuncReturnFlagEH(
 	}
 	var deferred []deferredArgs
 	b1AnchorEmitted := b1AnchorInTier2
+	b1EntrySavedTop := ssa.NoValue
+	entrySavedTopCaptured := !(pureDStack.active && injectB1 && pureDStack.needEntryShadowRestore && pureDStack.existingEntrySavedTop == ssa.NoValue)
 
 	for _, origBID := range blockOrder {
+		if pureDStack.active && pureDStack.lpadBlks[origBID] {
+			continue
+		}
 		ob := preFn.Block(origBID)
 		curBlk := newBlk[origBID]
 		curShadow := append([]shadowPair(nil), shadowIn[origBID]...)
@@ -435,6 +421,13 @@ func rewriteFuncReturnFlagEH(
 
 		for vi := range ob.NumValues() {
 			pv := preFn.Value(ob.ValueID(vi))
+			if origBID == 0 && !entrySavedTopCaptured && pv.Op != lir.OpParam && pv.Op != lir.OpStackAlloc {
+				usedGTLS = true
+				tlsAddr := postFn.AddValue(curBlk, lir.OpSymAddr, types.ptrT, tlsLayout.GCFrameOffset, "runtime.gTLS")
+				b1EntrySavedTop = postFn.AddValue(curBlk, lir.OpLoad, types.ptrT, types.ptrAlign, "", tlsAddr)
+				postFn.Value(b1EntrySavedTop).AddFlags(lir.FlagVolatile)
+				entrySavedTopCaptured = true
+			}
 			if !depthEntered && pv.Op != lir.OpParam && pv.Op != lir.OpStackAlloc {
 				dVal := emitDepthDelta(curBlk, lir.OpIAdd)
 				if needSavedDepth {
@@ -528,6 +521,12 @@ func rewriteFuncReturnFlagEH(
 				}
 				argBuf = append(argBuf, mapped)
 			}
+			if isRetFlagGCPop(pv) && !needDefer && isPreTrapElidableGCPop(
+				preFn, ob, vi, invokeCtrl, curShadow, argBuf[0], argBuf[1], pv.ArgID(1),
+				facts, cguNoUnwind, wordSize, rttiSizes, preTrapSafeFrames,
+			) {
+				continue
+			}
 			var nv ssa.ValueID
 			if needDefer {
 				nv = postFn.AddValue(curBlk, pv.Op, pv.TypeID, pv.AuxInt, pv.AuxSym)
@@ -536,6 +535,14 @@ func rewriteFuncReturnFlagEH(
 				nv = postFn.AddValue(curBlk, pv.Op, pv.TypeID, pv.AuxInt, pv.AuxSym, argBuf...)
 			}
 			flags := pv.Flags
+			if injectB1 && dstackAnchor != ssa.NoValue &&
+				(pv.Op == lir.OpLoad || pv.Op == lir.OpStore) && pv.NumArgs() > 0 && pv.ArgID(0) == dstackAnchor {
+				flags |= lir.FlagVolatile
+			}
+			if pureDStack.active && injectB1 && pv.ID == pureDStack.existingEntrySavedTop {
+				flags |= lir.FlagVolatile
+				b1EntrySavedTop = nv
+			}
 			isUnwPlainCall := (pv.Op == lir.OpCall || pv.Op == lir.OpCallIndirect) &&
 				pv.ID != invokeCtrl && !isReturnFlagNonUnwindingCall(pv, facts, cguNoUnwind) &&
 				!isCallSiteSafeNoPanicMapOp(preFn, pv, cgu.AddrSize, blkNonNilMaps) &&
@@ -593,6 +600,13 @@ func rewriteFuncReturnFlagEH(
 		if terminated {
 			continue
 		}
+		if origBID == 0 && !entrySavedTopCaptured {
+			usedGTLS = true
+			tlsAddr := postFn.AddValue(curBlk, lir.OpSymAddr, types.ptrT, tlsLayout.GCFrameOffset, "runtime.gTLS")
+			b1EntrySavedTop = postFn.AddValue(curBlk, lir.OpLoad, types.ptrT, types.ptrAlign, "", tlsAddr)
+			postFn.Value(b1EntrySavedTop).AddFlags(lir.FlagVolatile)
+			entrySavedTopCaptured = true
+		}
 		if !depthEntered {
 			dVal := emitDepthDelta(curBlk, lir.OpIAdd)
 			if needSavedDepth {
@@ -625,6 +639,18 @@ func rewriteFuncReturnFlagEH(
 				!blockStartsWithPhi(preFn.Block(bLPad)) {
 				recordPred(origBID, bNorm)
 				postFn.SetBlock(curBlk, lir.BlockPlain, nil, []ssa.BlockID{newBlk[bNorm]})
+				copyRetFlagBlockDebug(postFn.Block(curBlk), ob)
+			} else if pureDStack.active && pureDStack.lpadBlks[bLPad] {
+				unwBlk := b1Tier2Take
+				if !injectB1 {
+					unwBlk = getDStackUnwExit(curShadow)
+				}
+				if preFn.Block(bNorm).Kind() == lir.BlockUnreachable && preFn.Block(bNorm).NumValues() == 0 {
+					postFn.SetBlock(curBlk, lir.BlockPlain, nil, []ssa.BlockID{unwBlk})
+				} else {
+					recordPred(origBID, bNorm)
+					emitCheckUnwindBranch(curBlk, unwBlk, newBlk[bNorm])
+				}
 				copyRetFlagBlockDebug(postFn.Block(curBlk), ob)
 			} else if preFn.Block(bNorm).Kind() == lir.BlockUnreachable && preFn.Block(bNorm).NumValues() == 0 {
 				recordPred(origBID, bLPad)
@@ -670,6 +696,17 @@ func rewriteFuncReturnFlagEH(
 		}
 	}
 
+	if pureDStack.active {
+		if finalizePureDStackExits(
+			postFn, dstackUnwExits, injectB1, b1AnchorInTier2, b1Tier2Take, b1FaultLP,
+			types, tlsLayout, valMap[pureDStack.anchorSlot], b1EntrySavedTop,
+			needs.entryWrapTokVal, valMap, coroUnwRet, needSavedDepth, trackDepth,
+			getUnwExit, emitDepthRestore, emitDepthDelta, emitZeroOrCoroRet,
+		) {
+			usedGTLS = true
+		}
+	}
+
 	for i := range unwExits {
 		emitUnwindRet(unwExits[i].blk, unwExits[i].shadow)
 	}
@@ -695,56 +732,4 @@ func rewriteFuncReturnFlagEH(
 
 	postFn.DebugMeta = remapRetFlagDebugMeta(preFn.DebugMeta, valMap)
 	return postFn, usedGTLS, usedGlobalDepth
-}
-
-func buildCGURTTISizes(cgu *lir.CGU, wordSize int64) map[string]uint64 {
-	if cgu == nil || (wordSize != 4 && wordSize != 8) {
-		return nil
-	}
-	var out map[string]uint64
-	for i := range cgu.Globals {
-		g := &cgu.Globals[i]
-		if g.ExternDecl || len(g.Data) < int(wordSize) ||
-			(!strings.HasPrefix(g.Sym, "rtti.type.") && !strings.HasPrefix(g.Sym, "rtti.llgo.gc.") && !strings.HasPrefix(g.Sym, "rtti.llgo.noscan.")) {
-			continue
-		}
-		if hasRelocBefore(g.Relocs, wordSize) {
-			continue
-		}
-		if out == nil {
-			out = make(map[string]uint64, 32)
-		}
-		if wordSize == 8 {
-			out[g.Sym] = binary.LittleEndian.Uint64(g.Data[:8])
-		} else {
-			out[g.Sym] = uint64(binary.LittleEndian.Uint32(g.Data[:4]))
-		}
-	}
-	return out
-}
-
-func hasRelocBefore(relocs []lir.Reloc, limit int64) bool {
-	for _, rel := range relocs {
-		if rel.Offset < limit {
-			return true
-		}
-	}
-	return false
-}
-
-func resolveRTTIElemSize(fn *lir.Func, argID ssa.ValueID, rttiSizes map[string]uint64) (uint64, bool) {
-	v := fn.Value(argID)
-	if v.Op == lir.OpConstNull {
-		return 1, true
-	}
-	if v.Op != lir.OpSymAddr || v.AuxInt != 0 {
-		return 0, false
-	}
-	if rest, ok := strings.CutPrefix(v.AuxSym, "rtti.llgo.noscan."); ok {
-		if n, err := strconv.ParseUint(rest, 10, 64); err == nil {
-			return n, true
-		}
-	}
-	sz, ok := rttiSizes[v.AuxSym]
-	return sz, ok
 }

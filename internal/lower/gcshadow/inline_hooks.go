@@ -224,6 +224,9 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 		}
 	}
 	if len(wantHooks) == 0 && len(wantLocalHooks) == 0 && len(pmShadowCalls) == 0 {
+		if opts.OptimizeSize || opts.MinSize {
+			CompactGCPopExits(cgu, domCache)
+		}
 		return nil
 	}
 
@@ -290,6 +293,9 @@ func AttachRuntimeInlineHooksWithOptions(cgu *lir.CGU, wordSize int64, opts Inli
 			w.SetAuxSym("__llgo.inline." + w.AuxSym[len("runtime."):] + "Cond")
 			cr.fn.SetValueArgs(w.ID, wbOn, a0, a1)
 		}
+	}
+	if opts.OptimizeSize || opts.MinSize {
+		CompactGCPopExits(cgu, domCache)
 	}
 
 	// When any attached inline hook directly references runtime.gTLS, emit an

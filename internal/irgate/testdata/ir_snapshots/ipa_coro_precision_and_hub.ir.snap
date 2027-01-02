@@ -261,10 +261,10 @@ define hidden { ptr, i64 } @"main.SuspVariadicCaller"(ptr %arg0, ptr swiftself n
 bb0:
   %v0 = alloca [8 x i8], align 8
   %v1 = alloca [8 x i8], align 8
-  %v2 = load ptr, ptr %arg1, align 8
-  store ptr null, ptr %v1, align 8
+  %v2 = load volatile ptr, ptr %arg1, align 8
+  store volatile ptr null, ptr %v1, align 8
   %v3 = call ptr @"runtime.dstackPush"(i64 32, i64 15, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  store ptr %v3, ptr %v1, align 8
+  store volatile ptr %v3, ptr %v1, align 8
   %v4 = ptrtoint ptr %v3 to i64
   %v5 = insertvalue { ptr, i64 } zeroinitializer, ptr @"main.$str.2", 0
   %v6 = insertvalue { ptr, i64 } %v5, i64 7, 1
@@ -300,7 +300,7 @@ bb0:
   %v30 = load i32, ptr %v29, align 4
   %v31 = icmp ne i32 %v30, 0
   %v32 = call i1 @"llvm.expect.i1"(i1 %v31, i1 false)
-  br i1 %v32, label %bb5, label %bb3
+  br i1 %v32, label %bb4, label %bb3
 bb1:
   %v33 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 32, ptr @"main.$4$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
   %v34 = getelementptr inbounds i8, ptr %v33, i64 0
@@ -318,7 +318,7 @@ bb1:
   ret { ptr, i64 } undef
 bb2:
   %v42 = inttoptr i64 %v4 to ptr
-  store ptr null, ptr %v1, align 8
+  store volatile ptr null, ptr %v1, align 8
   call void @"runtime.dstackPop"(ptr %v42, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   ret { ptr, i64 } %v28
 bb3:
@@ -328,26 +328,26 @@ bb3:
   %v44 = call i1 @"llvm.expect.i1"(i1 %v43, i1 false)
   br i1 %v44, label %bb1, label %bb2
 bb4:
-  %v45 = phi ptr [ %v46, %bb6 ], [ %v47, %bb7 ]
-  store ptr %v2, ptr %arg1, align 8
-  %v48 = load ptr, ptr %v1, align 8
-  store ptr null, ptr %v1, align 8
-  call void @"runtime.dstackUnwindIncluding"(ptr %v48, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v45, ptr swiftself nonnull dereferenceable(64) %arg1)
-  ret { ptr, i64 } zeroinitializer
-bb5:
   invoke void @"runtime.ehFaultAnchor"(ptr swiftself nonnull dereferenceable(64) %arg1) cold noinline
-          to label %bb7 unwind label %bb6
-bb6:
-  %v49 = landingpad { ptr, i32 }
+          to label %bb7 unwind label %bb5
+bb5:
+  %v45 = landingpad { ptr, i32 }
           cleanup
           catch ptr null
-  %v50 = extractvalue { ptr, i32 } %v49, 0
-  %v46 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v50, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br label %bb4
+  %v46 = extractvalue { ptr, i32 } %v45, 0
+  %v47 = call ptr @"runtime.ehBridgeCatchNative"(ptr %v46, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb6
+bb6:
+  %v48 = phi ptr [ %v47, %bb5 ], [ %v49, %bb7 ]
+  store ptr %v2, ptr %arg1, align 8
+  %v50 = load volatile ptr, ptr %v1, align 8
+  store volatile ptr null, ptr %v1, align 8
+  call void @"runtime.dstackUnwindIncluding"(ptr %v50, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  notail call void @"runtime.ehResumeFaultOrSetUnwind"(ptr %v48, ptr swiftself nonnull dereferenceable(64) %arg1)
+  ret { ptr, i64 } zeroinitializer
 bb7:
-  %v47 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br label %bb4
+  %v49 = call ptr @"runtime.ehTakeUnwind"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
+  br label %bb6
 }
 
 define hidden { ptr, i64 } @"main.MixedSingleSuspendWithPureVariadic"(ptr captures(none) %arg0, i64 %arg1, ptr swiftself nonnull dereferenceable(64) %arg2) {
@@ -425,7 +425,7 @@ bb1:
   %v49 = load i32, ptr %v48, align 4
   %v50 = icmp ne i32 %v49, 0
   %v51 = call i1 @"llvm.expect.i1"(i1 %v50, i1 false)
-  br i1 %v51, label %bb11, label %bb10
+  br i1 %v51, label %bb10, label %bb9
 bb2:
   store ptr null, ptr %v20, align 8
   %v52 = getelementptr inbounds i8, ptr %v21, i64 0
@@ -438,7 +438,7 @@ bb2:
   %v59 = load i32, ptr %v58, align 4
   %v60 = icmp ne i32 %v59, 0
   %v61 = call i1 @"llvm.expect.i1"(i1 %v60, i1 false)
-  br i1 %v61, label %bb11, label %bb12
+  br i1 %v61, label %bb10, label %bb11
 bb3:
   %v62 = load i64, ptr %v2, align 8
   %v63 = getelementptr inbounds i8, ptr %v21, i64 24
@@ -452,8 +452,8 @@ bb3:
   store ptr %v1, ptr %v68, align 8
   br label %bb4
 bb4:
-  %v69 = phi { ptr, i64 } [ %v64, %bb3 ], [ %v47, %bb10 ]
-  %v70 = phi i64 [ %v62, %bb3 ], [ %v71, %bb10 ]
+  %v69 = phi { ptr, i64 } [ %v64, %bb3 ], [ %v47, %bb9 ]
+  %v70 = phi i64 [ %v62, %bb3 ], [ %v71, %bb9 ]
   store i64 %v70, ptr %v0, align 8
   %v72 = call ptr @"runtime.convT"(ptr @"rtti.type.int.<hash>", ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   %v73 = insertvalue { ptr, ptr } zeroinitializer, ptr @"rtti.type.int.<hash>", 0
@@ -495,8 +495,9 @@ bb4:
   %v98 = load i32, ptr %v97, align 4
   %v99 = icmp ne i32 %v98, 0
   %v100 = call i1 @"llvm.expect.i1"(i1 %v99, i1 false)
-  br i1 %v100, label %bb11, label %bb13
+  br i1 %v100, label %bb10, label %bb12
 bb5:
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   ret { ptr, i64 } undef
 bb6:
   store ptr null, ptr %v52, align 8
@@ -513,17 +514,14 @@ bb7:
   %v107 = getelementptr inbounds i8, ptr %v102, i64 20
   store i32 1048581, ptr %v107, align 4
   store ptr %v102, ptr %v20, align 8
+  call void @"runtime.gcPop"(ptr %arg2, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   ret { ptr, i64 } undef
 bb8:
   %v102 = call preserve_mostcc ptr @"__llgo.pm.coroAllocFrameDesc"(i64 40, ptr @"main.$5$gcCoroNode", ptr swiftself nonnull dereferenceable(64) %arg2) cold nounwind
   %v108 = getelementptr inbounds i8, ptr %v102, i64 24
   store { ptr, i64 } %v47, ptr %v108, align 8
-  call void @"runtime.gcPop"(ptr %arg2, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   br label %bb7
 bb9:
-  call void @"runtime.gcPop"(ptr %arg2, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
-  br label %bb5
-bb10:
   %v109 = extractvalue { ptr, i64 } %v47, 0
   %v110 = getelementptr i8, ptr %v6, i64 16
   store ptr %v109, ptr %v110, align 8
@@ -532,13 +530,13 @@ bb10:
   %v111 = icmp ne ptr %v103, null
   %v112 = call i1 @"llvm.expect.i1"(i1 %v111, i1 false)
   br i1 %v112, label %bb8, label %bb4
-bb11:
+bb10:
   call void @"runtime.gcPop"(ptr %arg2, ptr %v6, ptr swiftself nonnull dereferenceable(64) %arg2) nounwind
   ret { ptr, i64 } zeroinitializer
-bb12:
+bb11:
   %v113 = icmp ne i32 %v57, 0
-  br i1 %v113, label %bb9, label %bb6
-bb13:
+  br i1 %v113, label %bb5, label %bb6
+bb12:
   store { ptr, i64 } %v69, ptr %v0, align 8
   %v114 = extractvalue { ptr, i64 } %v96, 0
   %v115 = getelementptr i8, ptr %v6, i64 24

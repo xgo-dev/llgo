@@ -295,6 +295,7 @@ func shrinkShadowRegionExit(
 	preFn *lir.Func,
 	in *Input,
 	rpo []ssa.BlockID,
+	reachable []bool,
 	inRegion []bool,
 	pushBlock ssa.BlockID,
 	spBlocks []ssa.BlockID,
@@ -366,6 +367,7 @@ func shrinkShadowRegionExit(
 			drainBack()
 		}
 	}
+	reabsorbSafepointFreeTrailingBlocks(preFn, in, rpo, reachable, inRegion, tight, pushBlock)
 	copy(inRegion, tight)
 }
 

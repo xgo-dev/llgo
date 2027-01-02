@@ -393,13 +393,13 @@ bb0:
   %v9 = call { ptr, ptr } @"runtime.gorecover"(ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v10 = extractvalue { ptr, ptr } %v9, 0
   %v11 = icmp ne ptr %v10, null
-  br i1 %v11, label %bb1, label %bb12
+  br i1 %v11, label %bb1, label %bb4
 bb1:
   %v12 = extractvalue { ptr, ptr } %v9, 0
   %v13 = extractvalue { ptr, ptr } %v9, 1
   %v14 = icmp eq ptr %v12, @"rtti.type.main.localTag.<hash>"
   %v15 = call i1 @"llvm.expect.i1"(i1 %v14, i1 true)
-  br i1 %v15, label %bb13, label %bb6
+  br i1 %v15, label %bb5, label %bb6
 bb2:
   %v16 = extractvalue { i64 } %v17, 0
   %v18 = add i64 %v16, 300
@@ -408,6 +408,7 @@ bb2:
 bb3:
   br label %bb4
 bb4:
+  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   %v19 = getelementptr i8, ptr %arg1, i64 16
   %v20 = load ptr, ptr %v19, align 8
   %v21 = getelementptr i8, ptr %v20, i64 16
@@ -416,24 +417,23 @@ bb4:
   store i32 %v23, ptr %v21, align 4
   ret void
 bb5:
-  %v24 = phi i1 [ %v25, %bb8 ], [ true, %bb13 ], [ false, %bb14 ], [ false, %bb15 ]
+  %v24 = phi i1 [ true, %bb1 ], [ false, %bb6 ], [ false, %bb7 ], [ %v25, %bb8 ]
   br i1 %v24, label %bb9, label %bb10
 bb6:
   %v26 = icmp eq ptr %v12, null
-  br i1 %v26, label %bb14, label %bb7
+  br i1 %v26, label %bb5, label %bb7
 bb7:
   %v27 = getelementptr i8, ptr %v12, i64 16
   %v28 = getelementptr i8, ptr @"rtti.type.main.localTag.<hash>", i64 16
   %v29 = load i32, ptr %v27, align 4
   %v30 = load i32, ptr %v28, align 4
   %v31 = icmp eq i32 %v29, %v30
-  br i1 %v31, label %bb8, label %bb15
+  br i1 %v31, label %bb8, label %bb5
 bb8:
   %v32 = extractvalue { ptr, ptr } %v9, 1
   %v33 = getelementptr i8, ptr %v0, i64 24
   store ptr %v32, ptr %v33, align 8
   %v25 = call preserve_mostcc i1 @"__llgo.pm.assertI2TCheck"(ptr @"rtti.type.main.localTag.<hash>", i8 1, ptr %v12, ptr swiftself nonnull dereferenceable(64) %arg1) cold nounwind
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
   br label %bb5
 bb9:
   %v34 = load { i64 }, ptr %v13, align 8
@@ -443,18 +443,6 @@ bb10:
 bb11:
   %v17 = phi { i64 } [ %v34, %bb9 ], [ zeroinitializer, %bb10 ]
   br i1 %v24, label %bb2, label %bb3
-bb12:
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br label %bb4
-bb13:
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br label %bb5
-bb14:
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br label %bb5
-bb15:
-  call void @"runtime.gcPop"(ptr %arg1, ptr %v0, ptr swiftself nonnull dereferenceable(64) %arg1) nounwind
-  br label %bb5
 }
 
 define hidden i64 @"main.repanicNonMatching"({ ptr, ptr } %arg0, ptr swiftself nonnull dereferenceable(64) %arg1) {

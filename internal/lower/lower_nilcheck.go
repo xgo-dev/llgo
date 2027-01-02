@@ -454,7 +454,22 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueI
 		!fl.pl.pkg.Policy().IsRuntimePkg() &&
 		!fl.goFn.Sig().IsNativeFunc() &&
 		!fl.pl.cCallbackTargets[fl.goFn.Sym()] &&
-		!fl.hasDefer && !fl.ownsDStackFrame
+		((!fl.hasDefer && !fl.ownsDStackFrame) || fl.canUseFaultB1ImplicitNil(rpo))
+
+	var inLoop []bool
+	isInLoop := func(b ssa.BlockID) bool {
+		if inLoop == nil {
+			inLoop = make([]bool, nBlks)
+			for _, lp := range dt.Loops(fn) {
+				for _, lb := range lp.Blocks {
+					if int(lb) < nBlks {
+						inLoop[lb] = true
+					}
+				}
+			}
+		}
+		return int(b) < len(inLoop) && inLoop[b]
+	}
 
 	var dfs func(bid ssa.BlockID)
 	dfs = func(bid ssa.BlockID) {
@@ -497,8 +512,21 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueI
 					markPtr(vid)
 				}
 			case goir.OpIfaceType:
-				if v.NumArgs() >= 1 && isIfaceVal(v.Arg(0)) && isKnownNonNilIface(v.ArgID(0), bid, pos) {
-					markPtr(vid)
+				if v.NumArgs() >= 1 && isIfaceVal(v.Arg(0)) {
+					argID := v.ArgID(0)
+					argV := v.Arg(0)
+					if isKnownNonNilIface(argID, bid, pos) {
+						markPtr(vid)
+					} else if canUseImplicitNil && !argV.Type().IsEmptyInterface() &&
+						fl.tl.wordSize+fl.tl.addrSize <= implicitNilPageBytes {
+						if nilCheckID, ok := fl.findGuaranteedFollowingNilCheck(bid, gb, pos, vid, elided, inReach); ok {
+							markElided(nilCheckID)
+							markImplicitGuard(vid)
+							fl.meta.usedImplicitNilCheck = true
+							markIface(argID)
+							markPtr(vid)
+						}
+					}
 				}
 			case goir.OpMakeIface:
 				if v.NumArgs() >= 1 && isIfaceVal(v) && isIfaceVal(v.Arg(0)) && isKnownNonNilIface(v.ArgID(0), bid, pos) {
@@ -545,7 +573,7 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueI
 					if !v.HasFlag(goir.FlagNonNil) && isKnownNonNilPtr(argID, bid, pos, 0) {
 						markElided(vid)
 					} else if !v.HasFlag(goir.FlagNonNil) && canUseImplicitNil {
-						if guardID, ok := fl.findGuaranteedZeroPageAccess(bid, gb, pos, v, argID, elided, inReach); ok {
+						if guardID, ok := fl.findGuaranteedZeroPageAccess(bid, gb, pos, v, argID, elided, inReach, isInLoop); ok {
 							markElided(vid)
 							markImplicitGuard(guardID)
 							fl.meta.usedImplicitNilCheck = true
