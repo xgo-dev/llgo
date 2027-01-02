@@ -48,6 +48,7 @@ type Options struct {
 	MaxCost         int32
 	HotMaxCost      int32             // Optional budget for PGO-hot call sites (defaults to 4*MaxCost)
 	OptimizeSize    bool              // -Os/-Oz: tighten inline budget and reject suspend/cold/alloc bloat
+	MinSize         bool              // -Oz: tighter size-mode inline thresholds than -Os
 	Race            bool              // -race: block inlining //go:norace callees into non-norace callers
 	PGO             *pgo.Profile      // Optional parsed Go CPU pprof profile for hot-edge inlining
 	HotEdges        map[string]uint64 // Optional PGO hotness weights keyed by "callerSym->calleeSym"
@@ -313,6 +314,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	}
 	if opts.OptimizeSize && pkg.Policy().IsRuntimePkg() {
 		opts.OptimizeSize = false
+		opts.MinSize = false
 	}
 	lim := resolveInlineLimits(opts)
 	pgoProf := opts.PGO.WithIndexes()
@@ -370,7 +372,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 				if c >= 0 {
 					return local, c, sinfo, false, sup, false, false, true
 				}
-				if local.HasFeature(goir.FeatHasDefer) && (!opts.OptimizeSize || (localCallCount[sym] <= 1 && !local.IsExported())) {
+				if local.HasFeature(goir.FeatHasDefer) && (!opts.OptimizeSize || (localCallCount[sym] <= 1 && !local.IsExported() && !localAddrTaken[sym])) {
 					dc, dcached := localDeferCostCache[sym]
 					if !dcached {
 						dc = computeLocalDeferInlineCost(pkg, local)
@@ -487,7 +489,9 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 		initColdSite := isInitCaller(pkg.PkgPath(), caller.Sym()) && loopDepth == 0
 		budget = siteInlineBudget(caller, callVal, argOffset, callee, prof, siteInlineContext{
 			optimizeSize:    opts.OptimizeSize,
+			minSize:         opts.MinSize,
 			crossPkg:        crossPkg,
+			addrTaken:       localAddrTaken[callee.Sym()],
 			isThinWrapper:   isThinWrapperCall,
 			isInitColdSite:  initColdSite,
 			isColdSite:      isColdSite,

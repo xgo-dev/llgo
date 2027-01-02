@@ -10,7 +10,6 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir/summary"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
-	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
 func finalizeRawSummary(
@@ -316,8 +315,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 	fvClass := classifyLocalFuncVals(f)
 
 	disallowInline := false
-	var dom *ssa.DomTree
-	var predCount []int
+	var pdTrack summaryPanicDeferTracker
 
 	for bi := range f.NumBlocks() {
 		blk := f.BlockAt(bi)
@@ -338,18 +336,14 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 			if IsLocalPanicValue(v) {
 				fs.RuntimeInit |= UsesPanic
 			}
-			if !fs.LocalMayPanic && valueLocalMayPanic(p, f, v) {
-				fs.LocalMayPanic = true
-			}
-			if !fs.LocalMayNilFault && pkgPath != "runtime" && !f.Sig().IsNativeFunc() && !f.HasFeature(FeatHasDefer) && valueLocalMayNilFault(v) {
-				fs.LocalMayNilFault = true
-			}
+			pdTrack.checkValuePanicAndNil(p, f, blk, v, &fs)
 			switch op {
 			case OpAtomic:
 				fs.HasAtomicOp = true
 			case OpCall:
 				if name := v.SymName(); name != "" {
 					directCalls[name] = struct{}{}
+					pdTrack.recordDirectCallArgs(p, f, blk, v, name, 0)
 					if IsAtomicCall(name) {
 						fs.HasAtomicOp = true
 					}
@@ -360,8 +354,9 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 					if name == "runtime.rtPublishLeafFrame" {
 						fs.LocalSuspend = true
 					}
-					if name == "runtime.gorecover" || name == "runtime.gorecoverDefer" {
+					if name == "runtime.gorecover" || name == "runtime.gorecoverDefer" || name == "runtime.ehRecoverDirect" {
 						fs.LocalRecover = true
+						fs.LocalBareRecover = true
 					}
 					// Exclude package runtime (always seeded via SeedAllFuncsInReach) so internal
 					// runtime helpers never trigger UsesGoSpawn for single-goroutine programs.
@@ -389,7 +384,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 				}
 				if !v.HasFlag(FlagDirectCall) && !v.HasFlag(FlagNonNil) && !(pkgPath == "runtime" && f.IsNoSplit()) {
 					fs.RuntimeInit |= UsesPanic
-					if v.NumArgs() == 0 || !isLocalNonNilCallTarget(p, f, blk, v.Arg(0), &dom, &predCount) {
+					if v.NumArgs() == 0 || !isLocalNonNilCallTarget(p, f, blk, v.Arg(0), &pdTrack.dom, &pdTrack.predCount) {
 						fs.LocalMayPanic = true
 					}
 				}
@@ -398,6 +393,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 						calleeSym, isParam, pIdx, isNil := resolveLocalFuncVal(v.Arg(0))
 						if calleeSym != "" {
 							directCalls[calleeSym] = struct{}{}
+							pdTrack.recordDirectCallArgs(p, f, blk, v, calleeSym, 1)
 							if edge, okEdge := buildIndirectParamCallEdge(p, f, v, calleeSym, ifaceMethodSets); okEdge {
 								paramCallEdges = append(paramCallEdges, edge)
 							}
@@ -407,6 +403,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 							if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
 								if isParam {
 									fs.ParamCallMask |= 1 << uint(pIdx)
+									pdTrack.nonDeferParamMask |= 1 << uint(pIdx)
 									paramCallSigs = append(paramCallSigs, ParamSig{ParamIdx: uint8(pIdx), SigKey: sk})
 									paramInvokeEdges = append(paramInvokeEdges, ParamInvokeEdge{
 										ParamIdx: uint8(pIdx),
@@ -419,21 +416,28 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 									})
 								} else {
 									indirectCallSigs[sk] = struct{}{}
+									if pdTrack.nonDeferIndirectSigs == nil {
+										pdTrack.nonDeferIndirectSigs = make(map[string]bool, 2)
+									}
+									pdTrack.nonDeferIndirectSigs[sk] = true
 								}
 							} else {
 								fs.HasIndirectCall = true
+								pdTrack.nonDeferHasIndirect = true
 							}
 						} else {
 							fs.HasIndirectCall = true
+							pdTrack.nonDeferHasIndirect = true
 						}
 					} else {
 						fs.HasIndirectCall = true
+						pdTrack.nonDeferHasIndirect = true
 					}
 				}
 			case OpIfaceCall:
 				if !v.HasFlag(FlagNonNil) && !(pkgPath == "runtime" && f.IsNoSplit()) {
 					fs.RuntimeInit |= UsesPanic
-					if v.NumArgs() == 0 || !isLocalNonNilCallTarget(p, f, blk, v.Arg(0), &dom, &predCount) {
+					if v.NumArgs() == 0 || !isLocalNonNilCallTarget(p, f, blk, v.Arg(0), &pdTrack.dom, &pdTrack.predCount) {
 						fs.LocalMayPanic = true
 					}
 				}
@@ -596,46 +600,10 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 					}
 				}
 			case OpDeferPush:
-				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
-				if name := v.SymName(); name != "" {
-					directCalls[name] = struct{}{}
-					summary.RecordReflectTypeCapRef(sym, name, &fs)
-					if pkgPath != "runtime" && summary.IsDynamicIfaceMethodSym(name) {
-						fs.UsesDynamicIfaceMethod = true
-						fs.RuntimeInit |= UsesPanic | UsesAlloc
-					}
-					for ai := 1; ai < v.NumArgs(); ai++ {
-						if !v.Arg(ai).IsMemory() {
-							at := v.Arg(ai).Type()
-							ak := at.Kind()
-							if ak == TypeFunc || ak == TypeInterface || (ak == TypeSlice && at.Elem().Kind() == TypeInterface) {
-								paramCallEdges = append(paramCallEdges, ParamCallEdge{Callee: name})
-								break
-							}
-						}
-					}
-				} else if v.NumArgs() > 0 {
-					calleeSym, isParam, pIdx, isNil := resolveLocalFuncVal(v.Arg(0))
-					if calleeSym != "" {
-						directCalls[calleeSym] = struct{}{}
-					} else if isNil {
-						// Deferring literal nil panics without suspending.
-					} else if sk := CanonicalFuncSigKey(v.Arg(0).Type()); sk != "" {
-						if isParam {
-							fs.ParamCallMask |= 1 << uint(pIdx)
-							fs.ParamInvokeIncompleteMask |= 1 << uint(pIdx)
-							paramCallSigs = append(paramCallSigs, ParamSig{ParamIdx: uint8(pIdx), SigKey: sk})
-						} else {
-							indirectCallSigs[sk] = struct{}{}
-						}
-					} else {
-						fs.HasIndirectCall = true
-					}
-				} else {
-					fs.HasIndirectCall = true
-				}
+				pdTrack.recordDeferPush(p, sym, v, &fs, directCalls, indirectCallSigs, &paramCallSigs, &paramCallEdges)
 			case OpDeferRun:
+				fs.HasDefer = true
 				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
 			case OpPanic:
@@ -650,6 +618,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 				}
 			case OpRecover:
 				fs.LocalRecover = true
+				fs.LocalBareRecover = true
 				fs.RuntimeInit |= UsesPanic
 				disallowInline = true
 			case OpBoundsCheck, OpSliceBoundsCheck, OpNilCheck:
@@ -677,6 +646,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 			case OpForeignCall:
 				if v.SymName() == "" && !rtcontract.IsNonSuspendingRuntimeIndirect(pkgPath, sym) {
 					fs.HasIndirectCall = true
+					pdTrack.nonDeferHasIndirect = true
 				}
 				if !v.HasFlag(FlagNonBlock) && isBlockingNativeCallSym(p, v.SymName()) {
 					dataRefs["runtime.exitsyscall"] = struct{}{}
@@ -694,6 +664,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 
 	fs.DirectCalls = sortedKeys(directCalls)
 	fs.IfaceCallSlots = sortedKeys(ifaceSlots)
+	pdTrack.finalize(&fs)
 	fs.IfaceMethodNames = sortedKeys(ifaceMethodNames)
 	fs.BoxedTypes = sortedKeys(boxedTypes)
 	fs.TypeAssertTypes = sortedKeys(typeAssertTypes)

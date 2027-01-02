@@ -22,22 +22,27 @@ const (
 	// (such as internal/runtime/maps putSlotSmall / mapassign) from hitting the
 	// per-caller cap mid-function and leaving one un-inlined pointer-receiver
 	// accessor that forces a local struct onto the heap.
-	sizeSharedMaxCost           = 14
-	sizePrivatePtrLeafMaxCost   = 24
-	sizeFastPathGuardMaxCost    = 24
-	sizeDevirtWrapperMaxCost    = 36
-	sizeLocalClosureSuspMaxCost = 100
-	sizeMaxInlinesPerCaller     = 24
-	sizeMaxCallerValueLimit     = 2048
-	sizeTinyLeafMaxCost         = sizeSharedMaxCost
-	sizeMaxTinyLeafInlines      = 64
-	sizeMaxTinyLeafCallerValues = 4096
-	sizeThinWrapperBudgetFactor = 2
-	sizeThinWrapperMaxBudget    = 64
-	sizeThinWrapperMaxCallSites = 1
-	sizeFollowUpRoundMaxCost    = sizeSharedMaxCost
-	sizeRuntimeHelperMaxCost    = 15
-	singleUseLoopHelperMaxCost  = 240
+	sizeSharedMaxCost            = 14
+	sizeOptLeafMaxCost           = 10
+	sizeOptPrivatePtrLeafMaxCost = 16
+	sizeOptPrivatePtrCallMaxCost = 18
+	sizeOptForwardWrapperMaxCost = 6
+	minSizeDefaultMaxCost        = 32
+	minSizeSharedMaxCost         = 6
+	sizeFastPathGuardMaxCost     = 24
+	sizeDevirtWrapperMaxCost     = 36
+	sizeLocalClosureSuspMaxCost  = 100
+	sizeMaxInlinesPerCaller      = 24
+	sizeMaxCallerValueLimit      = 2048
+	sizeTinyLeafMaxCost          = sizeOptLeafMaxCost
+	sizeMaxTinyLeafInlines       = 64
+	sizeMaxTinyLeafCallerValues  = 4096
+	sizeThinWrapperBudgetFactor  = 2
+	sizeThinWrapperMaxBudget     = 64
+	sizeThinWrapperMaxCallSites  = 1
+	sizeFollowUpRoundMaxCost     = sizeSharedMaxCost
+	sizeRuntimeHelperMaxCost     = 15
+	singleUseLoopHelperMaxCost   = 240
 	// Hot/cold -O2 non-loop duplication limits (never applied inside loops,
 	// PGO-hot sites, single-use private helpers, or thin forwarding wrappers).
 	o2NonLoopSuspMaxFullCost  = 24
@@ -64,22 +69,29 @@ type inlinePolicyLimits struct {
 }
 
 func resolveInlineLimits(opts Options) inlinePolicyLimits {
-	if opts.OptimizeSize {
+	if opts.OptimizeSize || opts.MinSize {
 		mc := opts.MaxCost
 		if mc <= 0 {
 			mc = DefaultSizeMaxCost
+			if opts.MinSize {
+				mc = minSizeDefaultMaxCost
+			}
 		}
 		hmc := opts.HotMaxCost
 		if hmc <= 0 {
 			hmc = mc * 2
+		}
+		tinyLeaf, followUp := int32(sizeTinyLeafMaxCost), int32(sizeFollowUpRoundMaxCost)
+		if opts.MinSize {
+			tinyLeaf, followUp = minSizeSharedMaxCost, minSizeSharedMaxCost
 		}
 		return inlinePolicyLimits{
 			maxCost:                 mc,
 			hotMaxCost:              hmc,
 			maxInlinesPerCaller:     sizeMaxInlinesPerCaller,
 			maxCallerValueLimit:     sizeMaxCallerValueLimit,
-			tinyLeafMaxCost:         sizeTinyLeafMaxCost,
-			smallLoopHelperMaxCost:  sizeTinyLeafMaxCost,
+			tinyLeafMaxCost:         tinyLeaf,
+			smallLoopHelperMaxCost:  tinyLeaf,
 			maxTinyLeafInlines:      sizeMaxTinyLeafInlines,
 			maxTinyLeafCallerValues: sizeMaxTinyLeafCallerValues,
 			loopDepthBonusStep:      0,
@@ -87,7 +99,7 @@ func resolveInlineLimits(opts Options) inlinePolicyLimits {
 			thinWrapperBudgetFactor: sizeThinWrapperBudgetFactor,
 			thinWrapperMaxBudget:    sizeThinWrapperMaxBudget,
 			thinWrapperMaxCallSites: sizeThinWrapperMaxCallSites,
-			followUpRoundMaxCost:    sizeFollowUpRoundMaxCost,
+			followUpRoundMaxCost:    followUp,
 			runtimeHelperMaxCost:    sizeRuntimeHelperMaxCost,
 		}
 	}
@@ -128,6 +140,10 @@ type calleeProfile struct {
 	hasColdOrAlloc       bool
 	hasPanicOrCold       bool
 	hasContainerAlloc    bool
+	hasWriteBarrier      bool
+	hasHeapAlloc         bool
+	hasSizeAlloc         bool
+	hasTrapCheck         bool
 	hasIfaceBox          bool
 	hasIfaceCall         bool
 	hasLocalIfaceSrc     bool
@@ -196,7 +212,11 @@ func analyzeCalleeProfile(fn goir.Func, facts *ipa.ProgramFacts, optimizeSize bo
 			case goir.OpBoundsCheck, goir.OpSliceBoundsCheck:
 				if v.HasFlag(goir.FlagInBounds) || isRuntimeNoSplit {
 					c = 0
+				} else {
+					info.hasTrapCheck = true
 				}
+			case goir.OpTypeAssert:
+				info.hasTrapCheck = true
 			case goir.OpPanic:
 				info.hasColdOrAlloc = true
 				info.hasPanicOrCold = true
@@ -205,9 +225,28 @@ func analyzeCalleeProfile(fn goir.Func, facts *ipa.ProgramFacts, optimizeSize bo
 				if v.NumArgs() > 0 && isBoxingMakeIface(v) {
 					info.hasIfaceBox = true
 				}
+			case goir.OpStore:
+				if v.NumArgs() >= 2 && v.Arg(1).Type().HasPointers() {
+					info.hasWriteBarrier = true
+				}
+			case goir.OpSliceCopy:
+				if v.NumArgs() >= 1 {
+					t := v.Arg(0).Type()
+					if t.Kind() == goir.TypeSlice && t.Elem().HasPointers() {
+						info.hasWriteBarrier = true
+					}
+				}
+			case goir.OpHeapAlloc:
+				info.hasHeapAlloc = true
+			case goir.OpSliceAppend, goir.OpStringConcat, goir.OpMapDelete, goir.OpMapClear:
+				info.hasSizeAlloc = true
+			case goir.OpMapAssign:
+				info.hasWriteBarrier = true
+				info.hasSizeAlloc = true
 			case goir.OpSliceMake, goir.OpMapMake, goir.OpChanMake, goir.OpMakeClosure:
 				info.hasColdOrAlloc = true
 				info.hasContainerAlloc = true
+				info.hasSizeAlloc = true
 			case goir.OpChanSend, goir.OpChanRecv, goir.OpChanSelect:
 				if !v.HasFlag(goir.FlagNonBlock) {
 					info.maySuspend = true
@@ -490,7 +529,9 @@ func funcMaySuspendQuick(fn goir.Func, facts *ipa.ProgramFacts) bool {
 // site inline policy.
 type siteInlineContext struct {
 	optimizeSize    bool
+	minSize         bool
 	crossPkg        bool
+	addrTaken       bool
 	isThinWrapper   bool
 	isInitColdSite  bool
 	isColdSite      bool
@@ -539,7 +580,8 @@ func siteInlineBudget(
 		info.callCount <= 2 && info.fullCost <= sizeFastPathGuardMaxCost &&
 		callPassesLocalClosure(caller, callVal, argOffset, info.guardedFuncParamMask)
 
-	if ctx.optimizeSize {
+	if ctx.optimizeSize || ctx.minSize {
+		sizeSingleUsePrivate := singleUsePrivate && !ctx.addrTaken
 		if info.maySuspend {
 			if isDevirtWrapper {
 				return min(baseBudget, sizeDevirtWrapperMaxCost)
@@ -550,34 +592,52 @@ func siteInlineBudget(
 			if isFastPathClosureGuard {
 				return min(baseBudget, sizeFastPathGuardMaxCost)
 			}
-			if singleUsePrivate {
+			if sizeSingleUsePrivate {
 				return baseBudget
 			}
 			isLocalClosure := !ctx.crossPkg && strings.Contains(callee.Sym(), "$func")
-			if isLocalClosure && ctx.localCalls >= 1 && ctx.localCalls <= 2 && !info.hasPanicOrCold {
+			if !ctx.minSize && isLocalClosure && ctx.localCalls <= 2 && !info.hasPanicOrCold {
 				return max(baseBudget, sizeLocalClosureSuspMaxCost)
 			}
 			return -1
 		}
-		if info.hasColdOrAlloc {
-			if !singleUsePrivate && isDevirtWrapper {
-				return min(baseBudget, sizeDevirtWrapperMaxCost)
-			}
-			if !singleUsePrivate && isFastPathClosureGuard {
-				return min(baseBudget, sizeFastPathGuardMaxCost)
-			}
-			if !singleUsePrivate {
-				return -1
-			}
+		if sizeSingleUsePrivate {
 			return baseBudget
 		}
-		if !singleUsePrivate {
-			if !ctx.crossPkg && !callee.IsExported() && info.callCount == 0 && !callee.HasLoops() && funcHasPointerParam(callee) {
-				return min(baseBudget, sizePrivatePtrLeafMaxCost)
-			}
-			return min(baseBudget, sizeSharedMaxCost)
+		if isDevirtWrapper {
+			return min(baseBudget, sizeDevirtWrapperMaxCost)
 		}
-		return baseBudget
+		if isFastPathClosureGuard {
+			return min(baseBudget, sizeFastPathGuardMaxCost)
+		}
+		if info.hasColdOrAlloc || info.hasWriteBarrier || info.hasSizeAlloc || info.hasIfaceBox || callee.HasLoops() ||
+			(ctx.minSize && info.hasHeapAlloc) {
+			return -1
+		}
+		isPrivatePtrHelper := !ctx.crossPkg && !callee.IsExported() && funcHasPointerParam(callee)
+		if info.callCount >= 1 {
+			if info.callCount == 1 {
+				if !ctx.minSize && !info.hasTrapCheck {
+					if isPrivatePtrHelper {
+						return min(baseBudget, sizeOptPrivatePtrCallMaxCost)
+					}
+					if callee.NumBlocks() == 1 && (info.hasHeapAlloc || info.hasLocalIfaceSrc) {
+						return min(baseBudget, sizeSharedMaxCost)
+					}
+				}
+				if callee.NumBlocks() == 1 && info.fullCost <= sizeOptForwardWrapperMaxCost {
+					return min(baseBudget, sizeOptForwardWrapperMaxCost)
+				}
+			}
+			return -1
+		}
+		if ctx.minSize {
+			return min(baseBudget, minSizeSharedMaxCost)
+		}
+		if isPrivatePtrHelper && !info.hasTrapCheck {
+			return min(baseBudget, sizeOptPrivatePtrLeafMaxCost)
+		}
+		return min(baseBudget, sizeOptLeafMaxCost)
 	}
 
 	// Unified -O2 hot/cold discipline:

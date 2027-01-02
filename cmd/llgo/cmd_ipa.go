@@ -33,7 +33,7 @@ func (f *ipaCLIFlags) bind(fs *flag.FlagSet) {
 	fs.BoolVar(&f.why, "why", false, "print exact causal propagation chains, interface receiver sets, and capability triggers")
 	fs.StringVar(&f.funcPat, "func", "", "filter functions by symbol substring or glob pattern")
 	fs.StringVar(&f.pkgPat, "pkg", "", "filter functions by package substring or glob pattern")
-	fs.StringVar(&f.attr, "attr", "", "filter functions by IPA attribute (MaySuspend|NoSuspend, MaySafepoint|NoSafepoint, MayPanic|NoPanic, MayRecover|NoRecover, MayAlloc|NoAlloc, MayAtomic|NoAtomic, PureLeaf, NoEscape|MayEscape, PkgInternal)")
+	fs.StringVar(&f.attr, "attr", "", "filter functions by IPA attribute (MaySuspend|NoSuspend, MaySafepoint|NoSafepoint, MayPanic|NoPanic, MayRecover|NoRecover, MayBareRecover|NoBareRecover, DeferBareRecover|NoDeferBareRecover, MayAlloc|NoAlloc, MayAtomic|NoAtomic, PureLeaf, NoEscape|MayEscape, PkgInternal)")
 	fs.IntVar(&f.top, "top", 20, "maximum functions and taint hubs to display (0 for all)")
 	fs.BoolVar(&f.all, "all", false, "include all reachable packages instead of only the entry package when no filter is specified")
 	fs.StringVar(&f.format, "format", "", "output format: text or json (default: text)")
@@ -45,7 +45,7 @@ func ipaCommand() cliCommand {
 		name:    "ipa",
 		usage:   "llgo ipa [-why] [-func pattern] [-pkg pattern] [-attr name] [-top N] [-all] [-format text|json] [-json] [build flags] [packages]",
 		summary: "inspect whole-program IPA facts and causal propagation chains",
-		long:    "Run whole-program interprocedural analysis (without LLVM codegen) and report function attributes (MaySuspend, MaySafepoint, MayPanic, MayRecover, MayAlloc, MayAtomic, PureLeaf, NoEscape, PkgInternal), interface devirtualization receiver sets, and aggregate taint hubs. Pass -why for exact causal propagation chains.",
+		long:    "Run whole-program interprocedural analysis (without LLVM codegen) and report function attributes (MaySuspend, MaySafepoint, MayPanic, MayRecover, MayBareRecover, DeferBareRecover, MayAlloc, MayAtomic, PureLeaf, NoEscape, PkgInternal), interface devirtualization receiver sets, and aggregate taint hubs. Pass -why for exact causal propagation chains.",
 		run: func(workDir string, args []string, _ io.Reader, stdout, stderr io.Writer) int {
 			return runIPA(workDir, args, stdout, stderr)
 		},
@@ -98,7 +98,7 @@ func runIPA(preWorkDir string, args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 		switch canon {
-		case "MaySuspend", "MaySafepoint", "MayPanic", "MayRecover", "MayAlloc", "MayAtomic":
+		case "MaySuspend", "MaySafepoint", "MayPanic", "MayRecover", "MayBareRecover", "MayAlloc", "MayAtomic":
 			taintAttr = canon
 		}
 	}
@@ -145,6 +145,8 @@ type ipaCountsView struct {
 	MaySafepoint       int `json:"may_safepoint"`
 	MayPanic           int `json:"may_panic"`
 	MayRecover         int `json:"may_recover"`
+	MayBareRecover     int `json:"may_bare_recover"`
+	DeferBareRecover   int `json:"defer_bare_recover"`
 	MayAlloc           int `json:"may_alloc"`
 	MayAtomic          int `json:"may_atomic"`
 	PureLeaf           int `json:"pure_leaf"`
@@ -170,6 +172,8 @@ type ipaFuncView struct {
 	MaySafepoint      bool                `json:"may_safepoint"`
 	MayPanic          bool                `json:"may_panic"`
 	MayRecover        bool                `json:"may_recover"`
+	MayBareRecover    bool                `json:"may_bare_recover"`
+	DeferBareRecover  bool                `json:"defer_bare_recover"`
 	MayAlloc          bool                `json:"may_alloc"`
 	MayAtomic         bool                `json:"may_atomic"`
 	PureLeaf          bool                `json:"pure_leaf"`
@@ -182,6 +186,7 @@ type ipaFuncView struct {
 	SafepointChain    []string            `json:"safepoint_chain,omitempty"`
 	PanicChain        []string            `json:"panic_chain,omitempty"`
 	RecoverChain      []string            `json:"recover_chain,omitempty"`
+	BareRecoverChain  []string            `json:"bare_recover_chain,omitempty"`
 	AllocChain        []string            `json:"alloc_chain,omitempty"`
 	AtomicChain       []string            `json:"atomic_chain,omitempty"`
 	IfaceCalls        []ipa.IfaceSlotDiag `json:"iface_calls,omitempty"`
@@ -246,6 +251,12 @@ func buildIPADiagView(diag *ipa.ProgramDiag, entryPkg, taintAttr string, fl *ipa
 		if fd.MayRecover {
 			view.Summary.MayRecover++
 		}
+		if fd.MayBareRecover {
+			view.Summary.MayBareRecover++
+		}
+		if fd.DeferBareRecover {
+			view.Summary.DeferBareRecover++
+		}
 		if fd.MayAlloc {
 			view.Summary.MayAlloc++
 		}
@@ -289,18 +300,20 @@ func buildIPADiagView(diag *ipa.ProgramDiag, entryPkg, taintAttr string, fl *ipa
 	for i := range limit {
 		fd := matched[i]
 		fv := ipaFuncView{
-			Sym:          fd.Sym,
-			PkgPath:      fd.PkgPath,
-			Attrs:        fd.ActiveAttrs(),
-			MaySuspend:   fd.MaySuspend,
-			MaySafepoint: fd.MaySafepoint,
-			MayPanic:     fd.MayPanic,
-			MayRecover:   fd.MayRecover,
-			MayAlloc:     fd.MayAlloc,
-			MayAtomic:    fd.MayAtomic,
-			PureLeaf:     fd.PureLeaf,
-			NoEscape:     fd.NoEscape,
-			PkgInternal:  fd.PkgInternal,
+			Sym:              fd.Sym,
+			PkgPath:          fd.PkgPath,
+			Attrs:            fd.ActiveAttrs(),
+			MaySuspend:       fd.MaySuspend,
+			MaySafepoint:     fd.MaySafepoint,
+			MayPanic:         fd.MayPanic,
+			MayRecover:       fd.MayRecover,
+			MayBareRecover:   fd.MayBareRecover,
+			DeferBareRecover: fd.DeferBareRecover,
+			MayAlloc:         fd.MayAlloc,
+			MayAtomic:        fd.MayAtomic,
+			PureLeaf:         fd.PureLeaf,
+			NoEscape:         fd.NoEscape,
+			PkgInternal:      fd.PkgInternal,
 		}
 		if fl.why {
 			fv.PkgInternalReason = fd.PkgInternalReason
@@ -310,6 +323,7 @@ func buildIPADiagView(diag *ipa.ProgramDiag, entryPkg, taintAttr string, fl *ipa
 			fv.SafepointChain = fd.SafepointChain
 			fv.PanicChain = fd.PanicChain
 			fv.RecoverChain = fd.RecoverChain
+			fv.BareRecoverChain = fd.BareRecoverChain
 			fv.AllocChain = fd.AllocChain
 			fv.AtomicChain = fd.AtomicChain
 			for _, sl := range fd.IfaceCallSlots {
@@ -384,8 +398,8 @@ func renderIPAText(w io.Writer, v *ipaDiagView) {
 	s := v.Summary
 	fmt.Fprintf(w, "llgo ipa: %s (reachable %d/%d funcs across %d/%d pkgs)\n",
 		v.EntryPackage, s.ReachableFunctions, s.TotalFunctions, s.ReachablePackages, s.TotalPackages)
-	fmt.Fprintf(w, "  attrs: MaySuspend=%d  MaySafepoint=%d  MayPanic=%d  MayRecover=%d  MayAlloc=%d  MayAtomic=%d  PureLeaf=%d  NoEscape=%d  PkgInternal=%d\n",
-		s.MaySuspend, s.MaySafepoint, s.MayPanic, s.MayRecover, s.MayAlloc, s.MayAtomic, s.PureLeaf, s.NoEscape, s.PkgInternal)
+	fmt.Fprintf(w, "  attrs: MaySuspend=%d  MaySafepoint=%d  MayPanic=%d  MayRecover=%d  MayBareRecover=%d  DeferBareRecover=%d  MayAlloc=%d  MayAtomic=%d  PureLeaf=%d  NoEscape=%d  PkgInternal=%d\n",
+		s.MaySuspend, s.MaySafepoint, s.MayPanic, s.MayRecover, s.MayBareRecover, s.DeferBareRecover, s.MayAlloc, s.MayAtomic, s.PureLeaf, s.NoEscape, s.PkgInternal)
 	d := v.Dispatch
 	fmt.Fprintf(w, "  iface: called=%d (mono=%d bi=%d poly=%d delegated=%d open=%d unimpl=%d)\n",
 		d.Total, d.Monomorphic, d.Bimorphic, d.Polymorphic, d.Delegated, d.OpenWorld, d.Unimplemented)
@@ -465,6 +479,9 @@ func renderIPAText(w io.Writer, v *ipaDiagView) {
 		}
 		if fn.MayRecover && len(fn.RecoverChain) > 0 {
 			fmt.Fprintf(w, "    MayRecover:   %s\n", ipa.FormatProvenanceChain(fn.RecoverChain))
+		}
+		if fn.MayBareRecover && len(fn.BareRecoverChain) > 0 {
+			fmt.Fprintf(w, "    MayBareRec:   %s\n", ipa.FormatProvenanceChain(fn.BareRecoverChain))
 		}
 		if fn.MayAlloc && len(fn.AllocChain) > 0 {
 			fmt.Fprintf(w, "    MayAlloc:     %s\n", ipa.FormatProvenanceChain(fn.AllocChain))

@@ -1,6 +1,8 @@
 package lower
 
 import (
+	"encoding/binary"
+	"strconv"
 	"strings"
 
 	"github.com/xgo-dev/llgo/internal/goir"
@@ -60,6 +62,7 @@ func lowerReturnFlagEH(
 	if implicitNilActive && !hasFaultB1 {
 		cguDef, cguMayNilFault = computeCGUMayNilFault(cgu, pkg, facts, implicitNilFuncs)
 	}
+	rttiSizes := buildCGURTTISizes(cgu, wordSize)
 
 	usedGTLS := false
 	usedGlobalDepth := false
@@ -92,8 +95,8 @@ func lowerReturnFlagEH(
 		if pkg != nil {
 			goFn = pkg.Func(sym)
 		}
+		needs := scanRetFlagEHNeeds(preFn, facts, cguNoUnwind, wordSize, rttiSizes)
 		trackDepth := shouldTrackReturnFlagDepth(pkg, preFn, goFn, facts, mayRecover)
-		needs := scanRetFlagEHNeeds(preFn, facts, cguNoUnwind)
 
 		usedImplicitNil := implicitNilFuncs[sym]
 		_, factsKnown := factsMayNilFaultForSym(pkg, facts, sym)
@@ -129,7 +132,7 @@ func lowerReturnFlagEH(
 		coroUnwRet := isCoroUnwindRetFunc(pkg, goFn, preFn)
 		cBoundaryUncaught := !isRuntimePkg && preFn.Spec.Sig.CallConv != lir.CCGo
 		postFn, uTLS, uGlobDepth := rewriteFuncReturnFlagEH(
-			cgu, preFn, types, tlsLayout, facts, cguNoUnwind,
+			cgu, preFn, types, tlsLayout, facts, cguNoUnwind, wordSize, rttiSizes,
 			trackDepth, useNativeTLS, fnFaultB1,
 			fnFaultUWAttr, coroUnwRet, cBoundaryUncaught, needs, keepUnwindable, needSyncUW,
 		)
@@ -159,6 +162,8 @@ func rewriteFuncReturnFlagEH(
 	tlsLayout gc.TLSLayout,
 	facts *ipa.ProgramFacts,
 	cguNoUnwind map[string]bool,
+	wordSize int64,
+	rttiSizes map[string]uint64,
 	trackDepth bool,
 	useNativeTLS bool,
 	hasFaultB1 bool,
@@ -533,7 +538,8 @@ func rewriteFuncReturnFlagEH(
 			flags := pv.Flags
 			isUnwPlainCall := (pv.Op == lir.OpCall || pv.Op == lir.OpCallIndirect) &&
 				pv.ID != invokeCtrl && !isReturnFlagNonUnwindingCall(pv, facts, cguNoUnwind) &&
-				!isCallSiteSafeNoPanicMapOp(preFn, pv, cgu.AddrSize, blkNonNilMaps)
+				!isCallSiteSafeNoPanicMapOp(preFn, pv, cgu.AddrSize, blkNonNilMaps) &&
+				!isCallSiteSafeNoPanicSliceOrStrOp(preFn, pv, wordSize, rttiSizes)
 			if pv.Op == lir.OpCall && pv.ID != invokeCtrl && pv.NumArgs() >= 2 &&
 				(pv.AuxSym == "runtime.mapassign_faststr" || pv.AuxSym == "runtime.mapassign_fast64" || pv.AuxSym == "runtime.mapassign_fast32") {
 				if blkNonNilMaps == nil {
@@ -689,4 +695,56 @@ func rewriteFuncReturnFlagEH(
 
 	postFn.DebugMeta = remapRetFlagDebugMeta(preFn.DebugMeta, valMap)
 	return postFn, usedGTLS, usedGlobalDepth
+}
+
+func buildCGURTTISizes(cgu *lir.CGU, wordSize int64) map[string]uint64 {
+	if cgu == nil || (wordSize != 4 && wordSize != 8) {
+		return nil
+	}
+	var out map[string]uint64
+	for i := range cgu.Globals {
+		g := &cgu.Globals[i]
+		if g.ExternDecl || len(g.Data) < int(wordSize) ||
+			(!strings.HasPrefix(g.Sym, "rtti.type.") && !strings.HasPrefix(g.Sym, "rtti.llgo.gc.") && !strings.HasPrefix(g.Sym, "rtti.llgo.noscan.")) {
+			continue
+		}
+		if hasRelocBefore(g.Relocs, wordSize) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]uint64, 32)
+		}
+		if wordSize == 8 {
+			out[g.Sym] = binary.LittleEndian.Uint64(g.Data[:8])
+		} else {
+			out[g.Sym] = uint64(binary.LittleEndian.Uint32(g.Data[:4]))
+		}
+	}
+	return out
+}
+
+func hasRelocBefore(relocs []lir.Reloc, limit int64) bool {
+	for _, rel := range relocs {
+		if rel.Offset < limit {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveRTTIElemSize(fn *lir.Func, argID ssa.ValueID, rttiSizes map[string]uint64) (uint64, bool) {
+	v := fn.Value(argID)
+	if v.Op == lir.OpConstNull {
+		return 1, true
+	}
+	if v.Op != lir.OpSymAddr || v.AuxInt != 0 {
+		return 0, false
+	}
+	if rest, ok := strings.CutPrefix(v.AuxSym, "rtti.llgo.noscan."); ok {
+		if n, err := strconv.ParseUint(rest, 10, 64); err == nil {
+			return n, true
+		}
+	}
+	sz, ok := rttiSizes[v.AuxSym]
+	return sz, ok
 }

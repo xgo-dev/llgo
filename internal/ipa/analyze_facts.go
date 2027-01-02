@@ -288,7 +288,7 @@ func (a *analyzeState) buildIfaceSlots() {
 			if !a.anyMissingReach {
 				// Closed-world unimplemented slot traps on nil iface without suspending,
 				// hitting a normal GC safepoint, or recovering.
-				a.pf.ifaceSlots[sl] = IfaceSlotFacts{noSuspend: true, noSafepoint: true, noRecover: true}
+				a.pf.ifaceSlots[sl] = IfaceSlotFacts{noSuspend: true, noSafepoint: true, noRecover: true, noBareRecover: true}
 			}
 			continue
 		}
@@ -307,6 +307,7 @@ func (a *analyzeState) buildIfaceSlots() {
 		anySP := anySusp || sb&spBitSafepoint != 0
 		anyPanic := a.slotNoDevirt[sl] || hasDeleg || sb&spBitPanic != 0
 		anyRecover := sb&spBitRecover != 0
+		anyBareRecover := sb&spBitBareRecover != 0
 		for _, tgt := range targets {
 			tf := a.pf.Func(tgt)
 			if tf.MaySuspend() {
@@ -322,7 +323,10 @@ func (a *analyzeState) buildIfaceSlots() {
 			if tf.MayRecover() {
 				anyRecover = true
 			}
-			if anySusp && anySP && anyPanic && anyRecover {
+			if tf.MayBareRecover() {
+				anyBareRecover = true
+			}
+			if anySusp && anySP && anyPanic && anyRecover && anyBareRecover {
 				break
 			}
 		}
@@ -330,6 +334,7 @@ func (a *analyzeState) buildIfaceSlots() {
 		sf.noSafepoint = !anySP
 		sf.noPanic = !anyPanic
 		sf.noRecover = !anyRecover
+		sf.noBareRecover = !anyBareRecover
 		if !dynIfaceOpen && !hasDeleg && len(targets) > 0 {
 			esc := a.pf.Func(targets[0]).Escape()
 			for i := 1; i < len(targets) && esc.Known(); i++ {
@@ -667,6 +672,12 @@ func (a *analyzeState) collectReachableGlobalFuncValSigs(
 					}
 				} else {
 					idx.unknown[fvt.SigKey] = true
+					if !a.isKnownNoBareRecoverUnindexed(fvt.TargetSym) {
+						if idx.externUnknown == nil {
+							idx.externUnknown = make(map[string]bool)
+						}
+						idx.externUnknown[fvt.SigKey] = true
+					}
 				}
 			}
 		}

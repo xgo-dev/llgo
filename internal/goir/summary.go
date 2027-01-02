@@ -26,6 +26,7 @@ type (
 	ImmutableGlobalBinding = summary.ImmutableGlobalBinding
 	GlobalFuncCall         = summary.GlobalFuncCall
 	GlobalIfaceCall        = summary.GlobalIfaceCall
+	NonNilCallArgs         = summary.NonNilCallArgs
 	FuncSummary            = summary.FuncSummary
 	FuncTypeMeta           = summary.FuncTypeMeta
 	MethodFuncSig          = summary.MethodFuncSig

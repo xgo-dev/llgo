@@ -406,6 +406,15 @@ func (m MethodFuncSig) Clone() MethodFuncSig {
 	return m
 }
 
+// NonNilCallArgs records direct call-site argument positions proven locally
+// non-nil across every OpCall to Callee inside a caller, allowing IPA to
+// suppress callee LocalNilPanicParamMask propagation when all nil-checked
+// parameters are guaranteed non-nil at every call site.
+type NonNilCallArgs struct {
+	Callee        string
+	NonNilArgMask uint64
+}
+
 // FuncSummary captures local per-function facts needed by pure-metadata IPA.
 type FuncSummary struct {
 	ReachUses
@@ -443,6 +452,14 @@ type FuncSummary struct {
 	LocalMayPanic                bool                  // Function body can locally initiate a Go panic / runtime unwind
 	LocalMayNilFault             bool                  // Non-runtime, non-defer body may emit an implicit HW nil-check fault
 	LocalRecover                 bool                  // Function body directly executes OpRecover / runtime.gorecover
+	LocalBareRecover             bool                  // Function directly executes OpRecover / gorecover* or pushes a recover-only defer thunk
+	HasDefer                     bool                  // Function body contains OpDeferPush or OpDeferRun
+	DeferOnlyDirectCalls         []string              // Subset of DirectCalls invoked solely via non-recover-thunk OpDeferPush
+	DeferOnlyIndirectSigs        []string              // Subset of IndirectCallSigs invoked solely via OpDeferPush
+	DeferOnlyParamMask           uint64                // Bits of ParamCallMask invoked solely via OpDeferPush
+	DeferOnlyHasIndirectCall     bool                  // True when HasIndirectCall originates solely from OpDeferPush
+	LocalNilPanicParamMask       uint64                // Bit k: function has an unchecked OpNilCheck directly on OpParam(k)
+	NonNilDirectCalls            []NonNilCallArgs      // Direct callees with argument masks proven non-nil at every call site
 	LocalAlloc                   bool                  // Function body directly allocates on the Go heap (distinct from startup RuntimeInit UsesAlloc)
 	HasLoop                      bool                  // Contains a CFG cycle
 	LoopsNoSuspend               bool                  // Every loop in this function is small-bounded or eligible for non-suspending STW+step polling
@@ -521,6 +538,9 @@ func (f FuncSummary) Clone() FuncSummary {
 	}
 	f.GlobalIfaceCalls = slices.Clone(f.GlobalIfaceCalls)
 	f.LoopExitDirectCalls = slices.Clone(f.LoopExitDirectCalls)
+	f.DeferOnlyDirectCalls = slices.Clone(f.DeferOnlyDirectCalls)
+	f.DeferOnlyIndirectSigs = slices.Clone(f.DeferOnlyIndirectSigs)
+	f.NonNilDirectCalls = slices.Clone(f.NonNilDirectCalls)
 	f.Escape = f.Escape.Clone()
 	return f
 }

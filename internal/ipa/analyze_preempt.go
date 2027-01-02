@@ -454,7 +454,10 @@ type closedFuncSigIndex struct {
 	nodeID          map[string]int
 	targets         map[string][]int
 	unknown         map[string]bool
+	externUnknown   map[string]bool
 	makeFuncUnknown map[string]bool
+	makeFuncSigs    map[string]bool
+	methodValSigs   map[string]bool
 	mayPanic        map[string]bool
 }
 
@@ -527,6 +530,12 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 			}
 		} else {
 			idx.unknown[sk] = true
+			if !a.isKnownNoBareRecoverUnindexed(targetSym) {
+				if idx.externUnknown == nil {
+					idx.externUnknown = make(map[string]bool)
+				}
+				idx.externUnknown[sk] = true
+			}
 		}
 	}
 	for _, rec := range reachFuncs {
