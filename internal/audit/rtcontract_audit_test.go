@@ -17,6 +17,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lower"
+	"github.com/xgo-dev/llgo/internal/opt"
 	"github.com/xgo-dev/llgo/internal/rtcontract"
 	"github.com/xgo-dev/llgo/internal/runtime/gc"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
@@ -106,16 +107,14 @@ func compileFullRuntimeForAudit(
 	goTC *toolchain.GoToolchain,
 	spec *target.Spec,
 	gcName string,
-	pruneMProf bool,
 ) (*goir.Package, []*goir.RawSummary) {
 	t.Helper()
 	ov, err := overlay.BuildOverlayMap(overlay.Config{
-		Target:            spec,
-		GOROOT:            goTC.GOROOT,
-		GoMinor:           goTC.Minor,
-		Freestanding:      false,
-		GCProfile:         gcName,
-		DisableMemProfile: pruneMProf,
+		Target:       spec,
+		GOROOT:       goTC.GOROOT,
+		GoMinor:      goTC.Minor,
+		Freestanding: false,
+		GCProfile:    gcName,
 	})
 	if err != nil {
 		t.Fatalf("overlay.BuildOverlayMap: %v", err)
@@ -313,7 +312,7 @@ func TestFormalRuntimeContractAudit(t *testing.T) {
 				if tc.freestanding {
 					goPkg, sums = compileFreestandingRuntimeForAudit(t, goTC, spec, tc.gcName, tc.sched)
 				} else {
-					goPkg, sums = compileFullRuntimeForAudit(t, goTC, spec, tc.gcName, tc.pruneMProf)
+					goPkg, sums = compileFullRuntimeForAudit(t, goTC, spec, tc.gcName)
 				}
 				facts, ierr := ipa.AnalyzeChecked(sums, ipa.PlanOptions{
 					EntryID:             "runtime",
@@ -324,11 +323,26 @@ func TestFormalRuntimeContractAudit(t *testing.T) {
 				if ierr != nil {
 					t.Fatalf("ipa.AnalyzeChecked(%s) failed: %v", tc.name, ierr)
 				}
-				cgu, lerr := lower.Run(goPkg, facts, lower.Options{
+				lowerPkg := goPkg
+				if tc.pruneMProf {
+					if err := goPkg.VerifyAndFreeze(); err != nil {
+						t.Fatalf("goPkg.VerifyAndFreeze(%s): %v", tc.name, err)
+					}
+					var oerr error
+					lowerPkg, oerr = opt.Run(goPkg, facts, opt.Options{
+						Target:            spec,
+						DisableMemProfile: true,
+					})
+					if oerr != nil {
+						t.Fatalf("opt.Run(%s): %v", tc.name, oerr)
+					}
+				}
+				cgu, lerr := lower.Run(lowerPkg, facts, lower.Options{
 					Target:             spec,
 					GoVersion:          fmt.Sprintf("go1.%d", goTC.Minor),
 					GCCaps:             tc.gcProf.Caps(),
 					InlineRuntimeHooks: true,
+					DisableMemProfile:  tc.pruneMProf,
 				})
 				if lerr != nil {
 					t.Fatalf("lower.Run(%s) write-barrier/contract verification failed: %v", tc.name, lerr)

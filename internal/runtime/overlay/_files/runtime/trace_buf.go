@@ -410,25 +410,19 @@ func rtReadTrace() []byte {
 		mp := rtCurrentM()
 		gp := rtCurrentG()
 		rtTraceReaderG = gp
-		if rtCanSuspend() {
-			gopark(waitReasonSema)
-			rtTraceLock.unlock()
-			rtTraceWakeFlushWaiters()
-			frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
-			rtPublishLeafFrame(frame, rtResumeCodePtr(leafTraceReadResume))
-			return nil
-		}
-		var parkSeq uint32
-		directPark := rtMultiM != 0 && rtNeedsDirectMPark(mp, gp)
-		if directPark {
-			parkSeq = rtAtomicLoadSeq32(&gp.mParkFutex)
-		}
+		canSusp := rtCanSuspendOn(mp, gp)
+		rtParkPrepare(gp, waitReasonSema, canSusp)
+		directPark, parkSeq := rtParkPreparePoll(gp, canSusp)
 		rtTraceLock.unlock()
 		rtTraceWakeFlushWaiters()
-		if directPark {
-			rtLockedMParkPoll(mp, gp, parkSeq, false)
-		} else {
-			rtScheduleStep(true)
+		var frame unsafe.Pointer
+		var resumePC uintptr
+		if canSusp {
+			frame = coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
+			resumePC = rtResumeCodePtr(leafTraceReadResume)
+		}
+		if rtParkCurrentPoll(mp, gp, canSusp, frame, resumePC, 0, directPark, parkSeq, false) {
+			return nil
 		}
 	}
 }
@@ -551,26 +545,23 @@ func rtTraceAdvance(stopTrace bool) {
 	}
 	w.next = rtTraceWaitHead
 	rtTraceWaitHead = w
-	w.direct = !rtCanSuspend()
-	if !w.direct {
-		gopark(waitReasonSema)
-		rtTraceLock.unlock()
-		rtAtomicStore32(&rtTraceFlushBusy, 0)
-		if readerG != nil {
-			goready(readerG)
-		}
-		frame := (*leafTraceFlushFrame)(coroPoolAlloc(unsafe.Sizeof(leafTraceFlushFrame{})))
-		frame.w = w
-		rtPublishLeafFrame(unsafe.Pointer(frame), rtResumeCodePtr(leafTraceFlushResume))
-		return
-	}
+	canSusp := rtCanSuspend()
+	w.direct = !canSusp
+	rtParkPrepare(w.g, waitReasonSema, canSusp)
 	rtTraceLock.unlock()
 	rtAtomicStore32(&rtTraceFlushBusy, 0)
 	if readerG != nil {
 		goready(readerG)
 	}
-	rtMainWaitFlag(&w.woken)
-	rtWaitDirectWakeDone(&w.woken, rtDirectWakeDone)
+	var frame unsafe.Pointer
+	var resumePC uintptr
+	if canSusp {
+		f := (*leafTraceFlushFrame)(coroPoolAlloc(unsafe.Sizeof(leafTraceFlushFrame{})))
+		f.w = w
+		frame = unsafe.Pointer(f)
+		resumePC = rtResumeCodePtr(leafTraceFlushResume)
+	}
+	_ = rtParkCurrent(canSusp, frame, resumePC, 0, &w.woken, rtDirectWakeDone)
 }
 
 //go:nosplit

@@ -60,6 +60,8 @@ func (d *Driver) InspectSelectedPackages(
 	defer diskWriter.Close()
 	pool := d.resolveWorkerPool(ctx, cfg.Jobs)
 	ctx = withBuildWorkerPool(ctx, pool)
+	ctx, closeSpill := d.withSessionGoIRSpill(ctx, diskCache)
+	defer closeSpill()
 	sched := d.newSessionScheduler(pool.maxWorkers)
 	trace := newTraceRecorderWithLanes(cfg.DebugTrace != "", sched.maxWorkers)
 	prepared, err := d.prepareFrontendAndIPAWithGraph(ctx, cfg, patterns, nil, diskCache, diskWriter, sched, metrics, trace)

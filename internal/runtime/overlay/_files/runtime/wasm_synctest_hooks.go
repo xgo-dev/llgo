@@ -1,11 +1,11 @@
-//go:build llgo && freestanding && !darwin && !linux && !windows
+//go:build llgo && freestanding && wasm
 
 package runtime
 
 import "unsafe"
 
-// Freestanding stubs for internal/synctest linknames pulled in by stdlib
-// sync/time/syscall (wasip1/wasm, js/wasm and bare-metal embedded).
+// Freestanding Wasm stubs for internal/synctest linknames pulled in by stdlib
+// sync/time/syscall on wasip1/wasm and js/wasm.
 
 //go:linkname wasmSynctestRun internal/synctest.Run
 func wasmSynctestRun(f func()) {

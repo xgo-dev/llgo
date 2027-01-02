@@ -241,8 +241,6 @@ func TestObservedFailuresHaveXFailClassifications(t *testing.T) {
 		{version: "go1.27.0", platform: "wasip1/wasm", tc: testCase{RelPath: "finprofiled.go", Directive: "run"}},
 		{version: "go1.27.0", platform: "js/wasm", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
 		{version: "go1.27.0", platform: "wasip1/wasm", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "windows-msvc/arm64", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
-		{version: "go1.27.0", platform: "windows-msvc/386", tc: testCase{RelPath: "heapsampling.go", Directive: "run"}},
 		{version: "go1.27.0", platform: "darwin/arm64", tc: testCase{RelPath: "fixedbugs/issue20789.go", Directive: "errorcheck"}},
 	}
 	for _, tt := range tests {
@@ -266,10 +264,10 @@ func TestObservedPassesDoNotHaveXFailClassifications(t *testing.T) {
 		"linux/amd64", "linux/arm64", "darwin/arm64", "darwin/amd64",
 		"windows-msvc/amd64", "windows-mingw/amd64", "windows-msvc/arm64", "windows-msvc/386",
 	} {
-		tests = append(tests, passCase{"go1.27.0", platform, testCase{RelPath: "finprofiled.go", Directive: "run"}})
-		if platform != "windows-msvc/arm64" && platform != "windows-msvc/386" {
-			tests = append(tests, passCase{"go1.27.0", platform, testCase{RelPath: "heapsampling.go", Directive: "run"}})
-		}
+		tests = append(tests,
+			passCase{"go1.27.0", platform, testCase{RelPath: "finprofiled.go", Directive: "run"}},
+			passCase{"go1.27.0", platform, testCase{RelPath: "heapsampling.go", Directive: "run"}},
+		)
 	}
 	for _, errCase := range []string{"fixedbugs/issue4776.go", "fixedbugs/issue13266.go", "fixedbugs/bug050.go", "bombad.go", "fixedbugs/issue4405.go"} {
 		tests = append(tests, passCase{"go1.27.0", "darwin/arm64", testCase{RelPath: errCase, Directive: "errorcheck"}})

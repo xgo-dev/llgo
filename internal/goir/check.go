@@ -12,6 +12,10 @@ import (
 //  3. Every defined function passes checkFunc (block kinds, cross-linked edges,
 //     OpParam/OpInitMem/OpPhi/OpSelectN invariants, ssa.VerifySSA, and memCheck).
 func (p *Package) Verify() error {
+	return p.verify(true)
+}
+
+func (p *Package) verify(checkDominance bool) error {
 	if p == nil {
 		return nil
 	}
@@ -76,7 +80,7 @@ func (p *Package) Verify() error {
 	}
 	var domCache ssa.Cache
 	for _, r := range p.funcs {
-		if err := checkFuncWithCache(Func{rec: r}, &domCache); err != nil {
+		if err := checkFuncWithCache(Func{rec: r}, &domCache, checkDominance); err != nil {
 			return err
 		}
 	}
@@ -212,10 +216,10 @@ func isSingleWordPtrKind(k TypeKind) bool {
 // checkFunc validates all GoIR, CFG cross-link, SSA, and linear-memory invariants
 // of f (mirroring cmd/compile/internal/ssa/check.go).
 func checkFunc(f Func) error {
-	return checkFuncWithCache(f, nil)
+	return checkFuncWithCache(f, nil, true)
 }
 
-func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
+func checkFuncWithCache(f Func, domCache *ssa.Cache, checkDominance bool) error {
 	if !f.Valid() {
 		return fmt.Errorf("goir: invalid Func")
 	}
@@ -272,9 +276,45 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 		}
 	}
 
+	for si, sc := range r.scopes {
+		if sc.Parent < 0 || int(sc.Parent) > si {
+			return fmt.Errorf("goir: %s lexical scope %d has invalid parent %d", f.Sym(), si+1, sc.Parent)
+		}
+	}
+	for ii, inl := range r.inlSites {
+		if inl.CallScope < 0 || int(inl.CallScope) > len(r.scopes) {
+			return fmt.Errorf("goir: %s inlSite[%d] CallScope %d out of range [0,%d]", f.Sym(), ii, inl.CallScope, len(r.scopes))
+		}
+		if inl.Parent >= 0 && inl.CallScope != 0 {
+			return fmt.Errorf("goir: %s non-root inlSite[%d] has non-zero CallScope %d", f.Sym(), ii, inl.CallScope)
+		}
+	}
+	for vi, vd := range r.vars {
+		if vd.Scope < 0 || int(vd.Scope) > len(r.scopes) {
+			return fmt.Errorf("goir: %s var[%d] %q scope %d out of range [0,%d]", f.Sym(), vi, vd.Name, vd.Scope, len(r.scopes))
+		}
+		for ui, u := range vd.Updates {
+			if !validVal(u.ValueID) {
+				return fmt.Errorf("goir: %s var[%d] %q update[%d] invalid ValueID %s", f.Sym(), vi, vd.Name, ui, u.ValueID)
+			}
+			if u.AtBlockEnd {
+				if u.AnchorID != ssa.NoValue || uint64(u.AnchorBlk) >= uint64(len(r.blocks)) {
+					return fmt.Errorf("goir: %s var[%d] %q update[%d] invalid block-end anchor (%s, %s)", f.Sym(), vi, vd.Name, ui, u.AnchorID, u.AnchorBlk)
+				}
+			} else if !validVal(u.AnchorID) {
+				return fmt.Errorf("goir: %s var[%d] %q update[%d] invalid AnchorID %s", f.Sym(), vi, vd.Name, ui, u.AnchorID)
+			}
+			if u.Scope < 0 || int(u.Scope) > len(r.scopes) {
+				return fmt.Errorf("goir: %s var[%d] %q update[%d] scope %d out of range [0,%d]", f.Sym(), vi, vd.Name, ui, u.Scope, len(r.scopes))
+			}
+		}
+	}
 	for bi := range r.blocks {
 		b := &r.blocks[bi]
 		bid := ssa.BlockID(bi)
+		if b.termScope < 0 || int(b.termScope) > len(r.scopes) {
+			return fmt.Errorf("goir: %s %s termScope %d out of range [0,%d]", f.Sym(), bid, b.termScope, len(r.scopes))
+		}
 
 		// Verify exact bidirectional Edge cross-links (cmd/compile/internal/ssa/check.go).
 		for i, pe := range b.preds {
@@ -345,6 +385,9 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 				return fmt.Errorf("goir: %s %s contains invalid ValueID %s", f.Sym(), bid, vid)
 			}
 			vd := &r.values[vid]
+			if vd.scope < 0 || int(vd.scope) > len(r.scopes) {
+				return fmt.Errorf("goir: %s %s %s scope %d out of range [0,%d]", f.Sym(), bid, vid, vd.scope, len(r.scopes))
+			}
 			if uint64(vd.argOff)+uint64(vd.argLen) > uint64(len(r.args)) {
 				return fmt.Errorf("goir: %s %s %s operand slice out of range", f.Sym(), bid, vid)
 			}
@@ -453,6 +496,14 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 		}
 	}
 
+	if !checkDominance {
+		blocks, err := ssa.VerifyStructure(f)
+		if err != nil {
+			return err
+		}
+		return memCheck(f, blocks)
+	}
+
 	// Reuse an already-cached DomTree if present, but do NOT eagerly populate
 	// domCache during Package.Verify() so functions never queried by downstream
 	// passes do not retain a permanent *ssa.DomTree on their funcData record.
@@ -471,7 +522,7 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 	if err := dt.VerifySSA(f); err != nil {
 		return err
 	}
-	return memCheck(f, dt)
+	return memCheck(f, dt.RPO())
 }
 
 type memStateKind uint8
@@ -506,12 +557,13 @@ func joinMemState(a, b memState) memState {
 
 // memCheck enforces single-live-memory-state linearity along every reachable CFG
 // path (mirroring cmd/compile/internal/ssa/check.go:memCheck).
-func memCheck(f Func, dt *ssa.DomTree) error {
+// The fixed point needs every reachable block with the entry first, but
+// does not require reverse postorder or a dominator tree.
+func memCheck(f Func, blocks []ssa.BlockID) error {
 	r := f.rec
 	nBlocks := len(r.blocks)
-	rpo := dt.RPO()
 	reachable := make([]bool, nBlocks)
-	for _, b := range rpo {
+	for _, b := range blocks {
 		reachable[b] = true
 	}
 
@@ -520,7 +572,7 @@ func memCheck(f Func, dt *ssa.DomTree) error {
 	seenInitMem := false
 
 	// Pass 1: Structural uniqueness and final locally-defined memory value per block.
-	for _, b := range rpo {
+	for _, b := range blocks {
 		bd := &r.blocks[b]
 		for _, vid := range bd.values {
 			vd := &r.values[vid]
@@ -560,7 +612,7 @@ func memCheck(f Func, dt *ssa.DomTree) error {
 	} else {
 		outMem[0] = memState{kind: memNone}
 	}
-	for _, b := range rpo[1:] {
+	for _, b := range blocks[1:] {
 		if blockMemPhi[b] != ssa.NoValue {
 			inMem[b] = memState{kind: memKnown, val: blockMemPhi[b]}
 			outMem[b] = memState{kind: memKnown, val: localLastMem[b]}
@@ -570,7 +622,7 @@ func memCheck(f Func, dt *ssa.DomTree) error {
 	changed := true
 	for changed {
 		changed = false
-		for _, b := range rpo[1:] {
+		for _, b := range blocks[1:] {
 			if blockMemPhi[b] != ssa.NoValue {
 				continue
 			}
@@ -598,7 +650,7 @@ func memCheck(f Func, dt *ssa.DomTree) error {
 	}
 
 	// Pass 3: Verify every memory-Phi incoming edge and every in-block memory transition.
-	for _, b := range rpo {
+	for _, b := range blocks {
 		bd := &r.blocks[b]
 		if phiID := blockMemPhi[b]; phiID != ssa.NoValue {
 			phiVal := f.Value(phiID)

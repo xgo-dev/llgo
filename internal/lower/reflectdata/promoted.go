@@ -30,8 +30,9 @@ type promotedMethodSpec struct {
 }
 
 type embedCand struct {
-	depth  int
-	method concreteMethod
+	depth     int
+	ambiguous bool
+	method    concreteMethod
 }
 
 type embedNode struct {
@@ -40,6 +41,7 @@ type embedNode struct {
 	hasPtrStep bool // True if any step along path dereferenced an embedded pointer
 	isPtr      bool // True if embedded field itself is unnamed *E
 	isIface    bool // True if embedded field is a non-empty interface
+	ambiguous  bool // True if an ancestor struct was reached via multiple paths at the same depth
 	fieldT     goir.Type
 	elemT      goir.Type
 }
@@ -49,56 +51,77 @@ func (e *emitter) collectEmbedNodes(rootStruct goir.Type) []embedNode {
 		curT       goir.Type
 		path       []embedStep
 		hasPtrStep bool
-		depth      int
+		ambiguous  bool
 	}
-	queue := []bfsItem{{curT: rootStruct, depth: 0}}
-	visited := map[goir.TypeID]bool{rootStruct.ID(): true}
+	level := []bfsItem{{curT: rootStruct}}
+	visitedDepth := map[goir.TypeID]int{rootStruct.ID(): 0}
 	var nodes []embedNode
-	for head := 0; head < len(queue); head++ {
-		item := queue[head]
-		for fi := range item.curT.NumFields() {
-			f := item.curT.Field(fi)
-			if !f.Embedded {
-				continue
+	for depth := 0; len(level) > 0; depth++ {
+		nextDepth := depth + 1
+		var nextLevel []bfsItem
+		var nextIdx map[goir.TypeID]int
+		enqueueNext := func(t goir.Type, path []embedStep, hasPtr, amb bool) {
+			if t.Kind() != goir.TypeStruct {
+				return
 			}
-			ft := item.curT.FieldType(fi)
-			if !ft.Valid() {
-				continue
+			if prevD, seen := visitedDepth[t.ID()]; seen && prevD < nextDepth {
+				return
 			}
-			nextDepth := item.depth + 1
-			if ft.Kind() == goir.TypePointer && ft.Name() == "" {
-				elem := ft.Elem()
-				if !elem.Valid() {
+			if idx, inNext := nextIdx[t.ID()]; inNext {
+				nextLevel[idx].ambiguous = true
+				if hasPtr {
+					nextLevel[idx].hasPtrStep = true
+				}
+				return
+			}
+			if nextIdx == nil {
+				nextIdx = make(map[goir.TypeID]int)
+			}
+			visitedDepth[t.ID()] = nextDepth
+			nextIdx[t.ID()] = len(nextLevel)
+			nextLevel = append(nextLevel, bfsItem{
+				curT: t, path: path, hasPtrStep: hasPtr, ambiguous: amb,
+			})
+		}
+		for _, item := range level {
+			for fi := range item.curT.NumFields() {
+				f := item.curT.Field(fi)
+				if !f.Embedded {
 					continue
 				}
-				nextPath := append(slices.Clone(item.path), embedStep{offset: f.Offset, derefPtr: true})
-				nodes = append(nodes, embedNode{
-					depth: nextDepth, path: nextPath, hasPtrStep: true,
-					isPtr: true, fieldT: ft, elemT: elem,
-				})
-				if elem.Kind() == goir.TypeStruct && !visited[elem.ID()] {
-					visited[elem.ID()] = true
-					queue = append(queue, bfsItem{curT: elem, path: nextPath, hasPtrStep: true, depth: nextDepth})
+				ft := item.curT.FieldType(fi)
+				if !ft.Valid() {
+					continue
 				}
-				continue
-			}
-			nextPath := append(slices.Clone(item.path), embedStep{offset: f.Offset, derefPtr: false})
-			if ft.Kind() == goir.TypeInterface && ft.NumMethods() > 0 {
+				if ft.Kind() == goir.TypePointer && ft.Name() == "" {
+					elem := ft.Elem()
+					if !elem.Valid() {
+						continue
+					}
+					nextPath := append(slices.Clone(item.path), embedStep{offset: f.Offset, derefPtr: true})
+					nodes = append(nodes, embedNode{
+						depth: nextDepth, path: nextPath, hasPtrStep: true,
+						isPtr: true, ambiguous: item.ambiguous, fieldT: ft, elemT: elem,
+					})
+					enqueueNext(elem, nextPath, true, item.ambiguous)
+					continue
+				}
+				nextPath := append(slices.Clone(item.path), embedStep{offset: f.Offset, derefPtr: false})
+				if ft.Kind() == goir.TypeInterface && ft.NumMethods() > 0 {
+					nodes = append(nodes, embedNode{
+						depth: nextDepth, path: nextPath, hasPtrStep: item.hasPtrStep,
+						isIface: true, ambiguous: item.ambiguous, fieldT: ft, elemT: ft,
+					})
+					continue
+				}
 				nodes = append(nodes, embedNode{
 					depth: nextDepth, path: nextPath, hasPtrStep: item.hasPtrStep,
-					isIface: true, fieldT: ft, elemT: ft,
+					ambiguous: item.ambiguous, fieldT: ft, elemT: ft,
 				})
-				continue
-			}
-			nodes = append(nodes, embedNode{
-				depth: nextDepth, path: nextPath, hasPtrStep: item.hasPtrStep,
-				fieldT: ft, elemT: ft,
-			})
-			if ft.Kind() == goir.TypeStruct && !visited[ft.ID()] {
-				visited[ft.ID()] = true
-				queue = append(queue, bfsItem{curT: ft, path: nextPath, hasPtrStep: item.hasPtrStep, depth: nextDepth})
+				enqueueNext(ft, nextPath, item.hasPtrStep, item.ambiguous)
 			}
 		}
+		level = nextLevel
 	}
 	return nodes
 }
@@ -363,7 +386,8 @@ func (e *emitter) promoteStructMethods(
 					spec.targetRecvT = node.fieldT
 				}
 				cands[mk] = append(cands[mk], embedCand{
-					depth: node.depth,
+					depth:     node.depth,
+					ambiguous: node.ambiguous,
 					method: concreteMethod{
 						name: em.name, pkgPath: em.pkgPath, sym: makeSym(em.name, em.pkgPath),
 						sig: em.sig, sigNoRecv: em.sigNoRecv, isValRecv: !ptrRecv, promoted: spec,
@@ -390,7 +414,8 @@ func (e *emitter) promoteStructMethods(
 					path: node.path, isIface: true, ifaceMethodIdx: mi,
 				}
 				cands[mk] = append(cands[mk], embedCand{
-					depth: node.depth,
+					depth:     node.depth,
+					ambiguous: node.ambiguous,
 					method: concreteMethod{
 						name: im.Name, pkgPath: mPkg, sym: makeSym(im.Name, mPkg),
 						sig: im.SigID, sigNoRecv: true, isValRecv: !ptrRecv, promoted: spec,
@@ -448,7 +473,8 @@ func (e *emitter) promoteStructMethods(
 				path: node.path, targetSym: em.sym, targetRecvT: node.fieldT, targetWantPtr: !em.isValRecv,
 			}
 			cands[mk] = append(cands[mk], embedCand{
-				depth: node.depth,
+				depth:     node.depth,
+				ambiguous: node.ambiguous,
 				method: concreteMethod{
 					name: em.name, pkgPath: em.pkgPath, sym: makeSym(em.name, em.pkgPath),
 					sig: em.sig, sigNoRecv: em.sigNoRecv, isValRecv: !ptrRecv, promoted: spec,
@@ -479,7 +505,7 @@ func (e *emitter) promoteStructMethods(
 				winners = append(winners, c)
 			}
 		}
-		if len(winners) != 1 || winners[0].method.sym == "" {
+		if len(winners) != 1 || winners[0].ambiguous || winners[0].method.sym == "" {
 			continue
 		}
 		if fd, ok := fieldDepth[mk]; ok && fd <= minDepth {

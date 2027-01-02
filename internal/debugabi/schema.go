@@ -370,6 +370,7 @@ type FunctionLayout struct {
 	CodeOffset           int    `json:"code_offset"`
 	ClosureSymbolPattern string `json:"closure_symbol_pattern"`
 	BoundSymbolSuffix    string `json:"bound_symbol_suffix"`
+	BoundSymbolPattern   string `json:"bound_symbol_pattern,omitempty"`
 }
 
 // SwissMapLayout describes Go 1.24+ internal/runtime/maps.Map / table / group.

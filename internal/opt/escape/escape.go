@@ -194,18 +194,14 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, ov *p
 		}
 	}
 
-	// Build loop membership table only when fn contains natural loops.
-	loops := fn.Loops()
-	var blockLoops [][]*ssa.Loop
-	if len(loops) > 0 {
-		blockLoops = buildBlockLoops(fn.NumBlocks(), loops)
-	}
+	// Zero-allocation read-only natural loop queries backed by dt's cached table.
+	loopInfo := dt.LoopInfo(fn)
 
 	// Track per-source store destination roots (only needed for loop-carried escape)
 	// and per-root stored/loaded pointers so loading a pointer back out of a
 	// non-escaping local container still propagates escape.
 	var storeAdj [][]ssa.ValueID
-	if len(loops) > 0 {
+	if loopInfo.HasLoops() {
 		storeAdj = make([][]ssa.ValueID, nVals)
 	}
 	storedIntoRoot := make(map[ssa.ValueID][]ssa.ValueID)
@@ -639,13 +635,12 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, ov *p
 	// Pass 2: Loop-carried allocation escape check.
 	// An allocation inside a loop L that flows into a loop-header Phi or is stored
 	// into an object defined outside L cannot safely reuse a single stack slot.
-	if len(loops) > 0 {
+	if loopInfo.HasLoops() {
 		visited = make([]int32, nVals)
 		bfsQueue = make([]ssa.ValueID, 0, 32)
 		for _, allocID := range allocSites {
 			allocBlk := fn.ValueBlock(allocID)
-			enclosing := blockLoops[allocBlk]
-			if len(enclosing) == 0 {
+			if !loopInfo.InLoop(allocBlk) {
 				continue
 			}
 			// Forward BFS along flowsTo from allocID using generation-stamped visited.
@@ -658,25 +653,16 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, ov *p
 				cur := bfsQueue[head]
 				cv := fn.Value(cur)
 				if cv.Op() == goir.OpPhi && !cv.IsMemory() {
-					for _, L := range enclosing {
-						if cv.BlockID() == L.Header {
-							loopEsc = true
-							break
-						}
-					}
-					if loopEsc {
+					phiBlk := cv.BlockID()
+					if loopInfo.IsLoopHeader(phiBlk) && loopInfo.SameOrOuterLoops(allocBlk, phiBlk) {
+						loopEsc = true
 						break
 					}
 				}
 				for _, dstRoot := range storeAdj[cur] {
 					dstBlk := fn.ValueBlock(dstRoot)
-					for _, L := range enclosing {
-						if !L.Contains(dstBlk) {
-							loopEsc = true
-							break
-						}
-					}
-					if loopEsc {
+					if !loopInfo.SameOrOuterLoops(dstBlk, allocBlk) {
+						loopEsc = true
 						break
 					}
 				}
@@ -713,7 +699,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, ov *p
 	// cross-suspend) when only taken in cold/post-suspend branches.
 	if allowSplit {
 		splitEsc := combineBoolSlices(escapes, crossSusp)
-		if splitPlans := planColdEntryAllocSplits(pkg, fn, dt, blockLoops, allocSites, splitEsc, facts, opts); len(splitPlans) > 0 {
+		if splitPlans := planColdEntryAllocSplits(pkg, fn, dt, loopInfo, allocSites, splitEsc, facts, opts); len(splitPlans) > 0 {
 			return nil, splitPlans
 		}
 	}

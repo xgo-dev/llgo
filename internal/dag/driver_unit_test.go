@@ -14,10 +14,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/xgo-dev/llgo/build"
 	"github.com/xgo-dev/llgo/internal/backend"
+	"github.com/xgo-dev/llgo/internal/compiler"
 	"github.com/xgo-dev/llgo/internal/coro"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
@@ -94,6 +96,30 @@ func TestL2EntryConcurrentSnapshots(t *testing.T) {
 	if _, leaked := final["mutated"]; leaked {
 		t.Fatal("mutating asmSigsSnapshot must not mutate underlying l2Entry.asmSigs")
 	}
+}
+
+func TestDriverCloseWaitsForBackgroundCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		d := &Driver{compiler: &compiler.Exec{}}
+		if !d.beginBackgroundWork() {
+			t.Fatal("open driver rejected work")
+		}
+		done := make(chan error, 1)
+		go func() { done <- d.Close() }()
+		synctest.Wait()
+		select {
+		case <-done:
+			t.Fatal("Close returned before cleanup")
+		default:
+		}
+		if _, err := d.emit(t.Context(), nil, "", backend.Options{}); err == nil || !strings.Contains(err.Error(), "driver is closed") {
+			t.Fatalf("new emission during shutdown: %v", err)
+		}
+		d.pending.Done()
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 func TestDriverScheduleTrimCloseRaceStress(t *testing.T) {

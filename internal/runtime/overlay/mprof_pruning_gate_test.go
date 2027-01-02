@@ -2,8 +2,6 @@ package overlay_test
 
 import (
 	"fmt"
-	gotypes "go/types"
-	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -11,62 +9,34 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/xgo-dev/llgo/directive"
 	"github.com/xgo-dev/llgo/internal/backend"
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
 	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/runtime/overlay"
-	"github.com/xgo-dev/llgo/packages"
 	"github.com/xgo-dev/llgo/target"
-	"github.com/xgo-dev/llgo/types"
 )
 
-func TestOverlayDisableMemProfileSelectionAndProtection(t *testing.T) {
-	if !overlay.IsProtectedBuildTag("llgo_mprof_pruned") {
-		t.Fatal("llgo_mprof_pruned must be a protected build tag")
-	}
-
+func TestOverlaySingleCanonicalMemProfileSource(t *testing.T) {
 	for _, spec := range []*target.Spec{
 		{GOOS: "darwin", GOARCH: "arm64"},
 		{GOOS: "linux", GOARCH: "amd64"},
 		{GOOS: "windows", GOARCH: "amd64"},
 	} {
 		t.Run(spec.GOOS+"_"+spec.GOARCH, func(t *testing.T) {
-			baseCfg := overlay.Config{Target: spec, GoMinor: 27}
-			spoofCfg := overlay.Config{Target: spec, GoMinor: 27, BuildTags: []string{"llgo_mprof_pruned"}}
-			prunedCfg := overlay.Config{Target: spec, GoMinor: 27, DisableMemProfile: true}
-
-			basePS, err := overlay.Resolve("runtime", baseCfg)
+			ps, err := overlay.Resolve("runtime", overlay.Config{Target: spec, GoMinor: 27})
 			if err != nil {
-				t.Fatalf("Resolve(base): %v", err)
+				t.Fatalf("Resolve(runtime): %v", err)
 			}
-			spoofPS, err := overlay.Resolve("runtime", spoofCfg)
-			if err != nil {
-				t.Fatalf("Resolve(spoof): %v", err)
+			names := sourceNames(ps)
+			if !slices.Contains(names, "pprof_sampling.go") {
+				t.Fatalf("hosted runtime overlay must include pprof_sampling.go, got %v", names)
 			}
-			prunedPS, err := overlay.Resolve("runtime", prunedCfg)
-			if err != nil {
-				t.Fatalf("Resolve(pruned): %v", err)
+			if !slices.Contains(names, "pprof_trace_signal.go") {
+				t.Fatal("hosted runtime overlay must retain pprof_trace_signal.go (MemProfileRate + API declarations)")
 			}
-
-			if spoofPS.Hash != basePS.Hash || spoofCfg.CacheKey() != baseCfg.CacheKey() {
-				t.Fatal("user BuildTags must not spoof llgo_mprof_pruned")
-			}
-			if prunedPS.Hash == basePS.Hash || prunedCfg.CacheKey() == baseCfg.CacheKey() {
-				t.Fatal("DisableMemProfile must change PackageSet.Hash and Config.CacheKey")
-			}
-
-			baseNames := sourceNames(basePS)
-			prunedNames := sourceNames(prunedPS)
-			if !slices.Contains(baseNames, "pprof_sampling.go") || slices.Contains(baseNames, "pprof_mprof_pruned.go") {
-				t.Fatalf("default overlay expected pprof_sampling.go only, got %v", baseNames)
-			}
-			if !slices.Contains(prunedNames, "pprof_mprof_pruned.go") || slices.Contains(prunedNames, "pprof_sampling.go") {
-				t.Fatalf("pruned overlay expected pprof_mprof_pruned.go only, got %v", prunedNames)
-			}
-			if !slices.Contains(prunedNames, "pprof_trace_signal.go") {
-				t.Fatal("pruned overlay must retain pprof_trace_signal.go (MemProfileRate + API declarations)")
+			if slices.Contains(names, "pprof_mprof_stub.go") {
+				t.Fatalf("hosted runtime overlay must not include freestanding pprof_mprof_stub.go, got %v", names)
 			}
 		})
 	}
@@ -74,98 +44,39 @@ func TestOverlayDisableMemProfileSelectionAndProtection(t *testing.T) {
 	if goroot := runtime.GOROOT(); goroot != "" {
 		spec := hostTarget()
 		rtDir := filepath.Join(goroot, "src", "runtime")
-		prunedMap, err := overlay.BuildOverlayMap(overlay.Config{
-			Target:            spec,
-			GOROOT:            goroot,
-			GoMinor:           27,
-			DisableMemProfile: true,
+		ovMap, err := overlay.BuildOverlayMap(overlay.Config{
+			Target:  spec,
+			GOROOT:  goroot,
+			GoMinor: 27,
 		})
 		if err != nil {
-			t.Fatalf("BuildOverlayMap(pruned): %v", err)
+			t.Fatalf("BuildOverlayMap: %v", err)
 		}
 		sampPath := filepath.Join(rtDir, "llgo_overlay_pprof_sampling.go")
-		prunedPath := filepath.Join(rtDir, "llgo_overlay_pprof_mprof_pruned.go")
-		if len(prunedMap[prunedPath]) == 0 || len(prunedMap[sampPath]) != 0 {
-			t.Fatal("BuildOverlayMap(DisableMemProfile=true) must select pprof_mprof_pruned.go only")
+		if len(ovMap[sampPath]) == 0 {
+			t.Fatal("BuildOverlayMap must always include canonical pprof_sampling.go")
 		}
 	}
 }
 
 func compilePrunedFullRuntimeO2(t *testing.T, spec *target.Spec) (*lir.CGU, string) {
 	t.Helper()
-	goroot := runtime.GOROOT()
-	if goroot == "" {
-		t.Skip("runtime.GOROOT() is empty")
+	// Reuse the EXACT same frozen full runtime GoIR package compiled
+	// once with pprof_sampling.go and prune gcMProf* in midend/lowering.
+	fe := getSharedRuntimeFrontend(t, spec, fullClosedO2Config())
+	if !fe.goPkg.Func("runtime.gcMProfSample").IsDefined() {
+		t.Fatal("shared frozen runtime GoIR missing runtime.gcMProfSample before pruning")
 	}
-	goTC, err := loadSharedGoToolchain(goroot)
-	if err != nil {
-		t.Fatalf("ResolveGo: %v", err)
-	}
-	goVer := fmt.Sprintf("go1.%d", goTC.Minor)
-	ov, err := overlay.BuildOverlayMap(overlay.Config{
-		Target:            spec,
-		GOROOT:            goroot,
-		GoMinor:           goTC.Minor,
-		Freestanding:      false,
-		DisableMemProfile: true,
-	})
-	if err != nil {
-		t.Fatalf("BuildOverlayMap(pruned): %v", err)
-	}
-	g, err := (&packages.Config{Target: spec, GoToolchain: goTC, Overlay: ov}).LoadGraph("runtime")
-	if err != nil {
-		t.Fatalf("LoadGraph(runtime pruned): %v", err)
-	}
-	imp := make(mapImporter, len(g.Nodes))
-	var (
-		rtGoPkg *goir.Package
-		rtSum   *goir.RawSummary
-	)
-	for _, node := range g.TopologicalOrder() {
-		scope := directive.ScopeStdPatch
-		if node.PkgPath == "runtime" {
-			scope = directive.ScopeRuntime
-		}
-		fset, astFiles, fileDirs, perr := parseSourcesWithDirectives(spec, scope, node.GoFiles, func(i int) ([]byte, error) {
-			gf := node.GoFiles[i]
-			if src, ok := ov[gf]; ok {
-				return src, nil
-			}
-			return os.ReadFile(gf)
-		})
-		if perr != nil {
-			t.Fatalf("parse %s: %v", node.PkgPath, perr)
-		}
-		var info *gotypes.Info
-		if node.PkgPath == "runtime" {
-			info = newFullTypesInfo()
-		}
-		tpkg, terr := (&types.Config{Target: spec, Scope: scope, GoVersion: goVer, Importer: imp}).Check(fset, node.PkgPath, astFiles, fileDirs, info)
-		if terr != nil {
-			t.Fatalf("types.Check(%s): %v", node.PkgPath, terr)
-		}
-		imp[node.PkgPath] = tpkg.GoPackage()
-		if node.PkgPath != "runtime" {
-			continue
-		}
-		gp, berr := goir.BuildPackage(goir.BuildConfig{
-			Dirs: fileDirs, GOOS: spec.GOOS, GOARCH: spec.GOARCH,
-			Scope: scope, GoWordSize: spec.WordSize(), PhysAddrSize: spec.PtrSize(),
-		}, tpkg, fset, astFiles, info)
-		if berr != nil {
-			t.Fatalf("goir.BuildPackage(runtime pruned): %v", berr)
-		}
-		if ferr := gp.VerifyAndFreeze(); ferr != nil {
-			t.Fatalf("goir.VerifyAndFreeze(runtime pruned): %v", ferr)
-		}
-		rtGoPkg = gp
-		rtSum = gp.Summary()
-	}
-	fe := &runtimeFrontendArtifact{goPkg: rtGoPkg, rawSummary: rtSum, goVersion: goVer}
-	facts := ipa.Analyze([]*goir.RawSummary{rtSum}, ipa.PlanOptions{EntryID: "runtime"})
-	pipe, err := runRuntimePipelineFromFrontend(spec, fe, facts, fullClosedO2Config(), false)
+	facts := ipa.Analyze([]*goir.RawSummary{fe.rawSummary}, ipa.PlanOptions{EntryID: "runtime"})
+	cfg := fullClosedO2Config()
+	cfg.disableMemProfile = true
+	pipe, err := runRuntimePipelineFromFrontend(spec, fe, facts, cfg, false)
 	if err != nil {
 		t.Fatalf("runRuntimePipelineFromFrontend(pruned): %v", err)
+	}
+	// Verify midend/lowering pruning never mutated the shared frozen GoIR.
+	if !fe.goPkg.Func("runtime.gcMProfSample").IsDefined() {
+		t.Fatal("midend/lowering MemProfile pruning mutated shared frozen runtime GoIR")
 	}
 	out, err := getSharedLLVMBackend(t).CompileCGU(pipe.cgu, backend.Options{
 		Target: spec, OptLevel: backend.OptO2, EmitIR: true,
@@ -235,14 +146,15 @@ func auditPrunedMemProfileAsmFunc(fn *asmFunc) []string {
 }
 
 // TestOverlayMemProfilePrunedZeroOverheadIRAndAsm verifies on darwin/arm64 and
-// linux/amd64 at -O2 that DisableMemProfile=true:
+// linux/amd64 at -O2 that DisableMemProfile=true midend/lowering pruning over the
+// single shared frontend runtime GoIR:
 //  1. Emits ZERO gcMProf* globals in LIR, LLVM -O2 IR, and -O2 ASM;
 //  2. Emits ZERO MemProfileRate or gcMProf* references in gcAllocObject,
-//     gcAllocObjectMultiM, gcAllocObjectSlow, gcAllocSmallRefill,
-//     gcFlushTLABBin, gcAllocLarge, rtGCEndMarkAndSweepImpl, gcCollectImpl,
-//     and rtMExit;
-//  3. Strictly reduces gcAllocObject and gcAllocObjectMultiM instruction count
-//     compared to MemProfile-enabled builds.
+//     gcAllocObjectSlow, gcAllocSmallRefill, gcFlushTLABBin,
+//     gcFlushAndReleaseMCache, gcAllocLarge, rtGCEndMarkAndSweepImpl,
+//     gcCollectImpl, and rtWorkerLoop;
+//  3. Strictly reduces gcAllocObject, gcAllocObjectSlow, and gcFlushTLABBin
+//     instruction count compared to MemProfile-enabled builds.
 func TestOverlayMemProfilePrunedZeroOverheadIRAndAsm(t *testing.T) {
 	t.Parallel()
 	be := getSharedLLVMBackend(t)
@@ -376,22 +288,19 @@ func TestOverlayMemProfilePrunedZeroOverheadIRAndAsm(t *testing.T) {
 		})
 	}
 
-	t.Run("wasm_freestanding_both_modes", func(t *testing.T) {
+	t.Run("wasm_freestanding", func(t *testing.T) {
 		for _, goos := range []string{"wasip1", "js"} {
 			spec := resolveSpec(t, goos, "wasm")
-			for _, disable := range []bool{false, true} {
-				ps, err := overlay.Resolve("runtime", overlay.Config{
-					Target:            spec,
-					GoMinor:           27,
-					DisableMemProfile: disable,
-				})
-				if err != nil {
-					t.Fatalf("Resolve(%s/wasm disable=%v): %v", goos, disable, err)
-				}
-				names := sourceNames(ps)
-				if !slices.Contains(names, "pprof_mprof_stub.go") || slices.Contains(names, "pprof_sampling.go") || slices.Contains(names, "pprof_mprof_pruned.go") {
-					t.Fatalf("%s/wasm disable=%v: expected pprof_mprof_stub.go only, got %v", goos, disable, names)
-				}
+			ps, err := overlay.Resolve("runtime", overlay.Config{
+				Target:  spec,
+				GoMinor: 27,
+			})
+			if err != nil {
+				t.Fatalf("Resolve(%s/wasm): %v", goos, err)
+			}
+			names := sourceNames(ps)
+			if !slices.Contains(names, "pprof_mprof_stub.go") || slices.Contains(names, "pprof_sampling.go") {
+				t.Fatalf("%s/wasm: expected pprof_mprof_stub.go only, got %v", goos, names)
 			}
 		}
 	})

@@ -365,3 +365,206 @@ func TestVerifyDebugValidationEdgesAndClone(t *testing.T) {
 		})
 	}
 }
+
+func TestLexicalScopeAndVarUpdateCodecShardVerify(t *testing.T) {
+	c := lir.NewCGU("example.com/scoped", 8)
+	f1 := c.InternSrcFile("/src/scoped/main.go")
+	i64 := c.AddType(lir.PhysI64, 8, 8)
+	dtI64 := c.AddDebugType(lir.DebugType{
+		Kind: lir.DebugTypeBasic, Name: "int64", SizeBytes: 8, AlignBytes: 8, Encoding: lir.DWATESigned,
+	})
+
+	fn := c.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/scoped.Run",
+		Linkage: lir.LinkExternal,
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64}}, Results: []lir.TypeID{i64}},
+	})
+	b0 := fn.AddBlock()
+	p0 := fn.AddValue(b0, lir.OpParam, i64, 0, "x")
+	c9 := fn.AddValue(b0, lir.OpConstInt, i64, 9, "")
+	sum := fn.AddValue(b0, lir.OpIAdd, i64, 0, "", p0, c9)
+	fn.Value(sum).SetLoc(lir.SrcLoc{FileIdx: f1, Line: 12, Col: 2})
+	fn.Value(sum).SetScope(1)
+	fn.SetBlock(b0, lir.BlockRet, []ssa.ValueID{sum}, nil)
+	fn.Block(b0).SetTermLoc(lir.SrcLoc{FileIdx: f1, Line: 13, Col: 2})
+	fn.Block(b0).SetTermScope(1)
+
+	c.Debug = &lir.DebugInfo{
+		Producer:     "LLGo",
+		UnitName:     c.ID,
+		AddrSize:     8,
+		DWARFVersion: 5,
+		Files:        []string{"/src/scoped/main.go"},
+		Types:        append([]lir.DebugType(nil), c.DebugTypes...),
+		Subprograms: []lir.DebugSubprogram{{
+			Sym: fn.Spec.Sym, Name: fn.Spec.Sym, LinkageName: fn.Spec.Sym,
+			IsDefined: true, Loc: lir.SrcLoc{FileIdx: f1, Line: 10, Col: 1}, Line: 10,
+			Scopes: []lir.DebugLexicalScope{
+				{Parent: 0, Loc: lir.SrcLoc{FileIdx: f1, Line: 11, Col: 2}},
+			},
+			Vars: []lir.DebugVar{
+				{
+					Name: "x", TypeID: i64, DebugType: dtI64, ArgIdx: 1,
+					Loc: lir.SrcLoc{FileIdx: f1, Line: 10, Col: 10}, LocKind: lir.DebugLocValue, ValueID: p0,
+					Updates: []lir.DebugVarUpdate{
+						{ValueID: c9, AnchorID: sum, Before: false, Loc: lir.SrcLoc{FileIdx: f1, Line: 12, Col: 2}, Scope: 1},
+					},
+				},
+			},
+		}},
+	}
+	if err := c.Verify(); err != nil {
+		t.Fatalf("Verify: %v", err)
+	}
+	// Codec round-trip preserves Scopes, Updates, Value.Scope, and Block.TermScope.
+	raw, err := lir.EncodeCGU(c)
+	if err != nil {
+		t.Fatalf("EncodeCGU: %v", err)
+	}
+	dec, err := lir.DecodeCGU(raw)
+	if err != nil {
+		t.Fatalf("DecodeCGU: %v", err)
+	}
+	sp := dec.Debug.Subprograms[0]
+	if len(sp.Scopes) != 1 || len(sp.Vars[0].Updates) != 1 || sp.Vars[0].Updates[0].Scope != 1 {
+		t.Fatalf("decoded debug scopes/updates mismatch: %+v", sp)
+	}
+	if dec.Funcs[0].ValScope(sum) != 1 || dec.Funcs[0].BlockTermScope(b0) != 1 {
+		t.Fatalf("decoded value/block scope lost")
+	}
+
+	// Planned shard hash must match materialized shard ComputeHash bit-for-bit.
+	plan, err := lir.PlanShards(dec, lir.ShardOptions{
+		TargetShardWeight: 1,
+		SoloFuncWeight:    1000,
+		MinFuncsToShard:   1,
+		FixedBuckets:      1,
+	})
+	if err != nil {
+		t.Fatalf("PlanShards: %v", err)
+	}
+	for i := range plan.NumShards() {
+		sc, err := lir.MaterializeShard(plan, i)
+		if err != nil {
+			t.Fatalf("MaterializeShard(%d): %v", i, err)
+		}
+		if got, want := sc.ComputeHash(), plan.ContentHash(i); got != want {
+			t.Fatalf("shard %d hash mismatch: materialized=%x planned=%x", i, got, want)
+		}
+	}
+
+	// CloneMutable deep-clones Scopes and Updates; out-of-range scope fails Verify.
+	mut := dec.CloneMutable()
+	mut.Debug.Subprograms[0].Vars[0].Scope = 9
+	if err := mut.Verify(); err == nil {
+		t.Fatal("expected Verify error for out-of-range DebugVar.Scope")
+	}
+}
+
+func TestEliminateValuesAndBlockEndInlCallScopeCodec(t *testing.T) {
+	c := lir.NewCGU("example.com/elimdbg", 8)
+	f1 := c.InternSrcFile("elimdbg.go")
+	ptrT := c.AddType(lir.PhysPtr, 8, 8)
+	i64 := c.AddType(lir.PhysI64, 8, 8)
+	dtPtr := c.AddDebugType(lir.DebugType{Kind: lir.DebugTypePointer, Name: "*int64", SizeBytes: 8, AlignBytes: 8})
+
+	fn := c.AddFunc(lir.FuncSpec{
+		Sym:     "example.com/elimdbg.Coalesce",
+		Sig:     lir.FuncSig{Params: []lir.ParamSpec{{TypeID: ptrT}}, Results: []lir.TypeID{ptrT}},
+		Linkage: lir.LinkExternal,
+	})
+	b0 := fn.AddBlock()
+	b1 := fn.AddBlock()
+	p0 := fn.AddValue(b0, lir.OpParam, ptrT, 0, "p")
+	packed := fn.AddValue(b0, lir.OpStackAlloc, ptrT, 16, "gc_packed")
+	slotA := fn.AddValue(b0, lir.OpStackAlloc, ptrT, 8, "a")
+	slotB := fn.AddValue(b0, lir.OpStackAlloc, ptrT, 8, "b")
+	fpB := fn.AddValue(b0, lir.OpFieldPtr, ptrT, 8, "", packed)
+	fn.SetBlock(b0, lir.BlockPlain, nil, []ssa.BlockID{b1})
+	fn.SetBlock(b1, lir.BlockRet, []ssa.ValueID{fpB}, nil)
+	_ = i64
+
+	fn.DebugMeta = &lir.FuncDebugMeta{
+		Name: "example.com/elimdbg.Coalesce",
+		Loc:  lir.SrcLoc{FileIdx: f1, Line: 10, Col: 1},
+		Scopes: []lir.DebugLexicalScope{
+			{Parent: 0, Loc: lir.SrcLoc{FileIdx: f1, Line: 11, Col: 2}},
+		},
+		InlSites: []lir.DebugInlSite{
+			{CalleeSym: "example.com/elimdbg.Inl", CallLoc: lir.SrcLoc{FileIdx: f1, Line: 12, Col: 3}, Parent: -1, Line: 12, CallScope: 1},
+		},
+		Vars: []lir.FuncVarMeta{{
+			Name: "p", TypeID: ptrT, DebugType: dtPtr, ArgIdx: 1,
+			Loc: lir.SrcLoc{FileIdx: f1, Line: 10, Col: 14}, LocKind: lir.DebugLocValue, ValueID: p0,
+			Updates: []lir.DebugVarUpdate{
+				{ValueID: slotA, AnchorID: slotA, AnchorBlk: ssa.NoBlock, Loc: lir.SrcLoc{FileIdx: f1, Line: 12, Col: 2}, Scope: 1},
+				{ValueID: slotB, AnchorID: ssa.NoValue, AnchorBlk: b1, AtBlockEnd: true, Loc: lir.SrcLoc{FileIdx: f1, Line: 13, Col: 2}, Scope: 1},
+			},
+		}},
+	}
+
+	// Simulate GC stack-range coalescing removing slotA and slotB via EliminateValues.
+	fn.EliminateValues(map[ssa.ValueID]ssa.ValueID{
+		slotA: packed,
+		slotB: fpB,
+	})
+	ups := fn.DebugMeta.Vars[0].Updates
+	if len(ups) != 2 {
+		t.Fatalf("expected 2 updates after EliminateValues, got %+v", ups)
+	}
+	if ups[0].ValueID != packed || ups[0].AnchorID != packed || ups[0].AtBlockEnd {
+		t.Fatalf("update[0] not remapped to packed slot: %+v", ups[0])
+	}
+	if ups[1].ValueID != fpB || !ups[1].AtBlockEnd || ups[1].AnchorID != ssa.NoValue || ups[1].AnchorBlk != b1 {
+		t.Fatalf("update[1] block-end update corrupted: %+v", ups[1])
+	}
+
+	// Attach finalized DebugInfo and verify codec + shard plan hash round-trip.
+	c.Debug = &lir.DebugInfo{
+		Producer: "LLGo", UnitName: c.ID, AddrSize: 8, DWARFVersion: 5,
+		Files: append([]string(nil), c.SrcFiles...),
+		Types: append([]lir.DebugType(nil), c.DebugTypes...),
+		Subprograms: []lir.DebugSubprogram{{
+			Sym: fn.Spec.Sym, Name: fn.Spec.Sym, LinkageName: fn.Spec.Sym,
+			IsDefined: true, Loc: fn.DebugMeta.Loc, Line: 10,
+			Scopes:   fn.DebugMeta.Scopes,
+			InlSites: fn.DebugMeta.InlSites,
+			Vars: []lir.DebugVar{{
+				Name: "p", TypeID: ptrT, DebugType: dtPtr, ArgIdx: 1,
+				Loc: fn.DebugMeta.Vars[0].Loc, LocKind: lir.DebugLocValue, ValueID: p0,
+				Updates: ups,
+			}},
+		}},
+	}
+	if err := c.Verify(); err != nil {
+		t.Fatalf("Verify after EliminateValues: %v", err)
+	}
+	raw, err := lir.EncodeCGU(c)
+	if err != nil {
+		t.Fatalf("EncodeCGU: %v", err)
+	}
+	dec, err := lir.DecodeCGU(raw)
+	if err != nil {
+		t.Fatalf("DecodeCGU: %v", err)
+	}
+	sp := dec.Debug.Subprograms[0]
+	if len(sp.InlSites) != 1 || sp.InlSites[0].CallScope != 1 {
+		t.Fatalf("decoded InlSites CallScope lost: %+v", sp.InlSites)
+	}
+	if len(sp.Vars[0].Updates) != 2 || !sp.Vars[0].Updates[1].AtBlockEnd || sp.Vars[0].Updates[1].AnchorBlk != b1 {
+		t.Fatalf("decoded AtBlockEnd update lost: %+v", sp.Vars[0].Updates)
+	}
+	plan, err := lir.PlanShards(dec, lir.ShardOptions{
+		TargetShardWeight: 1, SoloFuncWeight: 1000, MinFuncsToShard: 1, FixedBuckets: 1,
+	})
+	if err != nil {
+		t.Fatalf("PlanShards: %v", err)
+	}
+	sc, err := lir.MaterializeShard(plan, 0)
+	if err != nil {
+		t.Fatalf("MaterializeShard: %v", err)
+	}
+	if got, want := sc.ComputeHash(), plan.ContentHash(0); got != want {
+		t.Fatalf("shard hash mismatch: materialized=%x planned=%x", got, want)
+	}
+}

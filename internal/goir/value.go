@@ -22,6 +22,7 @@ type valueData struct {
 	auxType TypeID
 	loc     SrcLoc
 	inlSite int32 // 1-based index into funcData.inlSites (0 = not inlined)
+	scope   int32 // 1-based index into funcData.scopes (0 = function body)
 }
 
 // Value is a value handle to one arena-allocated SSA instruction inside a Func

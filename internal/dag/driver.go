@@ -126,9 +126,9 @@ type Driver struct {
 	gorootImpMu sync.Mutex
 	gorootImps  map[string]*gorootSourceImporter
 
-	trimMu      sync.Mutex
+	closeMu     sync.Mutex
 	trimmedDirs map[string]bool
-	trimWG      sync.WaitGroup
+	pending     sync.WaitGroup
 	evalCache   sync.Map
 
 	metricsMu   sync.Mutex
@@ -245,18 +245,30 @@ func NewDriver(cfg DriverConfig) (*Driver, error) {
 	return d, nil
 }
 
+// beginBackgroundWork prevents a new Add from racing with Close's Wait.
+// Every successful call must be paired with pending.Done.
+func (d *Driver) beginBackgroundWork() bool {
+	d.closeMu.Lock()
+	defer d.closeMu.Unlock()
+	if d.closed.Load() {
+		return false
+	}
+	d.pending.Add(1)
+	return true
+}
+
 func (d *Driver) scheduleTrim(dc *DiskCache) {
 	if d == nil || dc == nil {
 		return
 	}
 	dir := dc.Dir()
-	d.trimMu.Lock()
+	d.closeMu.Lock()
 	if d.closed.Load() || d.trimmedDirs[dir] {
-		d.trimMu.Unlock()
+		d.closeMu.Unlock()
 		return
 	}
 	d.trimmedDirs[dir] = true
-	d.trimMu.Unlock()
+	d.closeMu.Unlock()
 
 	if raw, err := os.ReadFile(filepath.Join(dir, "trim.txt")); err == nil {
 		if sec, perr := strconv.ParseInt(strings.TrimSpace(string(raw)), 10, 64); perr == nil {
@@ -265,27 +277,19 @@ func (d *Driver) scheduleTrim(dc *DiskCache) {
 				return
 			}
 		}
-		d.trimMu.Lock()
-		if d.closed.Load() {
-			d.trimMu.Unlock()
+		if !d.beginBackgroundWork() {
 			return
 		}
-		d.trimWG.Add(1)
-		d.trimMu.Unlock()
 		go func() {
-			defer d.trimWG.Done()
+			defer d.pending.Done()
 			_, _ = dc.Trim()
 		}()
 		return
 	}
-	d.trimMu.Lock()
-	if d.closed.Load() {
-		d.trimMu.Unlock()
+	if !d.beginBackgroundWork() {
 		return
 	}
-	d.trimWG.Add(1)
-	d.trimMu.Unlock()
-	defer d.trimWG.Done()
+	defer d.pending.Done()
 	_, _ = dc.Trim()
 }
 
@@ -303,18 +307,19 @@ func (d *Driver) Test(ctx context.Context, cfg build.Config, patterns ...string)
 	return testrun.Run(ctx, &testRunHost{d: d}, cfg, patterns...)
 }
 
-// Close waits for any in-flight background DiskCache.Trim work and closes the compiler and backend.
+// Close waits for disk cache trims and subprocess emission cleanup before
+// closing the compiler and backend.
 func (d *Driver) Close() error {
 	if d == nil {
 		return nil
 	}
-	d.trimMu.Lock()
+	d.closeMu.Lock()
 	alreadyClosed := d.closed.Swap(true)
-	d.trimMu.Unlock()
+	d.closeMu.Unlock()
 	if alreadyClosed {
 		return nil
 	}
-	d.trimWG.Wait()
+	d.pending.Wait()
 	if d.diskCache != nil {
 		_ = d.diskCache.Close()
 	}
@@ -392,6 +397,8 @@ func (d *Driver) buildWithGraphAndDiag(
 
 	pool := d.resolveWorkerPool(ctx, cfg.Jobs)
 	ctx = withBuildWorkerPool(ctx, pool)
+	ctx, closeSpill := d.withSessionGoIRSpill(ctx, diskCache)
+	defer closeSpill()
 	sched := d.newSessionScheduler(pool.maxWorkers)
 	nativeProbe := d.startNativeToolchainProbe(cfg, diskCache.Dir())
 	sharedTrace, testPkg := traceFromContext(ctx)
@@ -471,6 +478,7 @@ func (d *Driver) buildWithGraphAndDiag(
 		return nil, metrics, rtRes.err
 	}
 	releaseAllL2Pkgs(prepared)
+	closeSpill()
 
 	// Stage 7 Link: pure-Go runtime unit + synthesized LIR entry main (or
 	// llgo.entry.cinit for host-owned/library builds) + L4 LinkKey cache.

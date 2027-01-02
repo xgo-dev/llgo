@@ -8,7 +8,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 5}
+var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 7}
 
 // irTables describes a projection of the package arenas. Cross-package
 // exports keep signatures for all definitions, selected bodies, and the
@@ -121,10 +121,16 @@ func EncodeExportedBodies(pkg *Package, inlineSyms map[string]bool) ([]byte, err
 			for _, vdbg := range rec.vars {
 				visitType(vdbg.TypeID)
 				internFile(vdbg.Loc.FileIdx)
+				for _, u := range vdbg.Updates {
+					internFile(u.Loc.FileIdx)
+				}
 			}
 			for _, inl := range rec.inlSites {
 				internFile(inl.CalleeLoc.FileIdx)
 				internFile(inl.CallLoc.FileIdx)
+			}
+			for _, sc := range rec.scopes {
+				internFile(sc.Loc.FileIdx)
 			}
 		}
 	}
@@ -283,6 +289,15 @@ func encodeIR(enc *bincodec.Encoder, pkg *Package, t irTables) {
 			continue
 		}
 
+		// Lexical block scopes (written before values/blocks so functions
+		// without nested lexical scopes carry zero per-value/block overhead).
+		hasScopes := len(rec.scopes) > 0
+		enc.WriteUvarint(uint64(len(rec.scopes)))
+		for _, sc := range rec.scopes {
+			enc.WriteVarint(int64(sc.Parent))
+			writeLoc(sc.Loc)
+		}
+
 		// Args arena.
 		enc.WriteUvarint(uint64(len(rec.args)))
 		for _, a := range rec.args {
@@ -347,6 +362,9 @@ func encodeIR(enc *bincodec.Encoder, pkg *Package, t irTables) {
 			if mask&(1<<7) != 0 {
 				enc.WriteUvarint(uint64(vd.inlSite))
 			}
+			if hasScopes {
+				enc.WriteUvarint(uint64(vd.scope))
+			}
 		}
 
 		// Blocks arena.
@@ -378,6 +396,9 @@ func encodeIR(enc *bincodec.Encoder, pkg *Package, t irTables) {
 			}
 			writeLoc(b.termLoc)
 			enc.WriteUvarint(uint64(b.termInl))
+			if hasScopes {
+				enc.WriteUvarint(uint64(b.termScope))
+			}
 		}
 
 		// Logical variable debug descriptors and inlined call-site chains.
@@ -387,8 +408,28 @@ func encodeIR(enc *bincodec.Encoder, pkg *Package, t irTables) {
 			enc.WriteUvarint(uint64(typeRemap[vdbg.TypeID]))
 			enc.WriteVarint(int64(vdbg.ArgIdx))
 			writeLoc(vdbg.Loc)
+			enc.WriteUvarint(uint64(vdbg.Scope))
 			enc.WriteUvarint(uint64(vdbg.ValueID))
 			enc.WriteBool(vdbg.IsAddr)
+			enc.WriteUvarint(uint64(len(vdbg.Updates)))
+			for _, u := range vdbg.Updates {
+				enc.WriteUvarint(uint64(u.ValueID))
+				var uflags uint8
+				if u.Before {
+					uflags |= 1 << 0
+				}
+				if u.AtBlockEnd {
+					uflags |= 1 << 1
+				}
+				enc.WriteUint8(uflags)
+				if u.AtBlockEnd {
+					enc.WriteUvarint(uint64(u.AnchorBlk))
+				} else {
+					enc.WriteUvarint(uint64(u.AnchorID))
+				}
+				writeLoc(u.Loc)
+				enc.WriteUvarint(uint64(u.Scope))
+			}
 		}
 		enc.WriteUvarint(uint64(len(rec.inlSites)))
 		for _, inl := range rec.inlSites {
@@ -396,6 +437,7 @@ func encodeIR(enc *bincodec.Encoder, pkg *Package, t irTables) {
 			writeLoc(inl.CalleeLoc)
 			writeLoc(inl.CallLoc)
 			enc.WriteVarint(int64(inl.Parent))
+			enc.WriteUvarint(uint64(inl.CallScope))
 		}
 	}
 }

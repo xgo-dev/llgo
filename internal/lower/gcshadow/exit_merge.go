@@ -655,6 +655,6 @@ func compactFuncGCPopExits(cgu *lir.CGU, preFn *lir.Func, cache *ssa.Cache) *lir
 		postFn.SetValueArgs(pp.postPhi, argBuf...)
 	}
 
-	postFn.DebugMeta = remapFuncDebugMeta(preFn.DebugMeta, valMap)
+	postFn.DebugMeta = remapFuncDebugMeta(preFn.DebugMeta, valMap, newBlk)
 	return postFn
 }

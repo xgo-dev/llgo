@@ -28,7 +28,9 @@ func (fl *funcLowerer) lowerStmt(stmt ast.Stmt) {
 	case *ast.EmptyStmt:
 		return
 	case *ast.BlockStmt:
+		prev := fl.pushScope(s.Lbrace)
 		fl.lowerBlockStmt(s)
+		fl.popScope(prev)
 	case *ast.ExprStmt:
 		fl.lowerExprStmt(s)
 	case *ast.DeclStmt:
@@ -132,12 +134,16 @@ func (fl *funcLowerer) lowerDeclStmt(s *ast.DeclStmt) {
 
 func (fl *funcLowerer) lowerIfStmt(s *ast.IfStmt) {
 	if s.Init != nil {
+		prev := fl.pushScope(s.Pos())
+		defer fl.popScope(prev)
 		fl.lowerStmt(s.Init)
 	}
 	if tv, ok := fl.b.info.Types[s.Cond]; ok && tv.Value != nil && tv.Value.Kind() == constant.Bool {
 		if constant.BoolVal(tv.Value) {
 			if !stmtContainsLabel(s.Else) {
+				prev := fl.pushScope(s.Body.Lbrace)
 				fl.lowerBlockStmt(s.Body)
+				fl.popScope(prev)
 				return
 			}
 		} else {
@@ -161,10 +167,12 @@ func (fl *funcLowerer) lowerIfStmt(s *ast.IfStmt) {
 	}
 
 	fl.curBlk = thenBlk
+	prevThen := fl.pushScope(s.Body.Lbrace)
 	fl.lowerBlockStmt(s.Body)
 	if fl.curBlk >= 0 {
 		fl.termPlain(mergeBlk)
 	}
+	fl.popScope(prevThen)
 
 	if s.Else != nil {
 		fl.curBlk = elseBlk
@@ -187,6 +195,9 @@ func (fl *funcLowerer) lowerBoolCond(e ast.Expr) int {
 }
 
 func (fl *funcLowerer) lowerForStmt(s *ast.ForStmt, label string) {
+	prevFor := fl.pushScope(s.Pos())
+	defer fl.popScope(prevFor)
+
 	perIter := fl.collectForPerIterVars(s)
 	if s.Init != nil {
 		fl.lowerStmt(s.Init)
@@ -218,10 +229,12 @@ func (fl *funcLowerer) lowerForStmt(s *ast.ForStmt, label string) {
 
 	fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: postBlk})
 	fl.curBlk = bodyBlk
+	prevBody := fl.pushScope(s.Body.Lbrace)
 	fl.lowerBlockStmt(s.Body)
 	if fl.curBlk >= 0 {
 		fl.termPlain(postBlk)
 	}
+	fl.popScope(prevBody)
 	fl.cfStack = fl.cfStack[:len(fl.cfStack)-1]
 
 	if hasPost {
@@ -240,6 +253,8 @@ func (fl *funcLowerer) lowerForStmt(s *ast.ForStmt, label string) {
 
 func (fl *funcLowerer) lowerSwitchStmt(s *ast.SwitchStmt, label string) {
 	if s.Init != nil {
+		prev := fl.pushScope(s.Pos())
+		defer fl.popScope(prev)
 		fl.lowerStmt(s.Init)
 	}
 
@@ -267,12 +282,14 @@ func (fl *funcLowerer) lowerSwitchStmt(s *ast.SwitchStmt, label string) {
 		}
 		doneBlk := fl.newBlock()
 		fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: -1})
+		prevCase := fl.pushScope(clauses[0].Pos())
 		for _, stmt := range clauses[0].Body {
 			fl.lowerStmt(stmt)
 		}
 		if fl.curBlk >= 0 {
 			fl.termPlain(doneBlk)
 		}
+		fl.popScope(prevCase)
 		fl.cfStack = fl.cfStack[:len(fl.cfStack)-1]
 		fl.curBlk = doneBlk
 		return
@@ -395,12 +412,14 @@ func (fl *funcLowerer) lowerSwitchBodies(clauses []*ast.CaseClause, bodyBlks []i
 		} else {
 			fl.labels[fallthroughKey] = doneBlk
 		}
+		prevCase := fl.pushScope(cc.Pos())
 		for _, stmt := range cc.Body {
 			fl.lowerStmt(stmt)
 		}
 		if fl.curBlk >= 0 {
 			fl.termPlain(doneBlk)
 		}
+		fl.popScope(prevCase)
 	}
 	fl.cfStack = fl.cfStack[:len(fl.cfStack)-1]
 	fl.curBlk = doneBlk
@@ -408,6 +427,8 @@ func (fl *funcLowerer) lowerSwitchBodies(clauses []*ast.CaseClause, bodyBlks []i
 
 func (fl *funcLowerer) lowerTypeSwitchStmt(s *ast.TypeSwitchStmt, label string) {
 	if s.Init != nil {
+		prev := fl.pushScope(s.Pos())
+		defer fl.popScope(prev)
 		fl.lowerStmt(s.Init)
 	}
 	var ifaceExpr ast.Expr
@@ -490,6 +511,7 @@ func (fl *funcLowerer) lowerTypeSwitchStmt(s *ast.TypeSwitchStmt, label string) 
 	fl.cfStack = append(fl.cfStack, cfTarget{label: label, breakBlk: doneBlk, contBlk: -1})
 	for i, cc := range clauses {
 		fl.curBlk = bodyBlks[i]
+		prevCase := fl.pushScope(cc.Pos())
 		if impObj, ok := fl.b.info.Implicits[cc].(*gotypes.Var); ok && impObj != nil {
 			vt := fl.substType(impObj.Type())
 			tid := fl.b.types.lower(vt)
@@ -511,6 +533,7 @@ func (fl *funcLowerer) lowerTypeSwitchStmt(s *ast.TypeSwitchStmt, label string) 
 		if fl.curBlk >= 0 {
 			fl.termPlain(doneBlk)
 		}
+		fl.popScope(prevCase)
 	}
 	fl.cfStack = fl.cfStack[:len(fl.cfStack)-1]
 	fl.curBlk = doneBlk

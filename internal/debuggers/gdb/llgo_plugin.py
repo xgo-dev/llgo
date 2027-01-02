@@ -771,7 +771,9 @@ class FunctionPrinter:
         sym = _symbol_name(code) or f"0x{code:x}"
         if sym.startswith("__llgo_stub."):
             sym = sym[len("__llgo_stub."):]
-        if sym.endswith(spec["bound_symbol_suffix"]):
+        bound_pattern = spec.get("bound_symbol_pattern")
+        if (sym.endswith(spec["bound_symbol_suffix"]) or
+                (bound_pattern and re.search(bound_pattern, sym))):
             return f"{sym} (bound method)"
         if re.search(spec["closure_symbol_pattern"], sym):
             return f"{sym} (closure)"

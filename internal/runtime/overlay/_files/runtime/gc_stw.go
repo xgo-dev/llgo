@@ -435,13 +435,7 @@ func gcScanOneM(mp *mState) {
 			gcScanCoroFrameChain(t.suspFrame)
 		}
 		if t.curG != nil {
-			gp := (*gcGPrefix)(t.curG)
-			if gp.gcFrame != nil && gp.gcFrame != t.gcFrame {
-				gcScanShadowStack(gp.gcFrame)
-			}
-			if gp.rootFrame != nil {
-				gcScanCoroFrameChain(gp.rootFrame)
-			}
+			rtScanActiveGExecRoots(t.curG, t.gcFrame)
 		}
 		st := int32(rtAtomicLoadRelaxed32((*uint32)(unsafe.Pointer(&mp.cState))))
 		if (st == mCStateGo || st == mCStateSTWParked) && t.closureCtx != nil {

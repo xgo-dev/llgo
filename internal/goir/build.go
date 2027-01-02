@@ -257,7 +257,8 @@ type pkgBuilder struct {
 	extGenericErr    error
 
 	// Synthesized method-expression / method-value / defer helper thunks.
-	thunkEmitted map[string]bool
+	thunkEmitted     map[string]bool
+	loweredEmbedAnon []*gotypes.Struct
 
 	// Local named types declared inside functions (keyed to enclosing function symbol).
 	localTypeGen      int
@@ -442,31 +443,17 @@ func (b *pkgBuilder) build() error {
 	// 6. Drain generic function/method instantiations and any static-literal
 	// method-expression thunks discovered while lowering functions or pkg.init.
 	b.collectTopLevelInstances()
-	for i := 0; ; {
-		if err := b.materializeStaticInitFuncs(); err != nil {
-			return err
-		}
-		if i >= len(b.instQueue) {
-			break
-		}
-		inst := b.instQueue[i]
-		i++
-		if b.pkg.Func(inst.sym).Valid() {
-			continue
-		}
-		if err := b.buildGenericInst(inst); err != nil {
-			return err
-		}
-	}
-	if b.extGenericErr != nil {
-		return b.extGenericErr
+	if err := b.drainInstQueue(0); err != nil {
+		return err
 	}
 
 	// 6.5. Synthesize promoted method wrappers for boxed structs with embedded
-	// fields (and declare promoted targets for package structs), then drain any
-	// remaining forward-declared types queued by lowerFuncSig.
-	b.synthesizeBoxedPromotedMethods()
-	b.types.drainPending()
+	// fields (and declare promoted targets for lowered structs), iterating to
+	// a fixed point so embedded structs and boxing sites discovered while
+	// draining late generic instantiations are also processed.
+	if err := b.finalizePromotedMethods(); err != nil {
+		return err
+	}
 
 	// 6.6. Validate direct //go:nosplit blocking/suspend prohibitions.
 	if err := b.validateDirectNoSplitSuspend(); err != nil {

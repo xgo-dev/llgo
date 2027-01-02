@@ -27,7 +27,7 @@ func findPromotedAllocs(
 	pkg *goir.Package,
 	fn goir.Func,
 	rpo []ssa.BlockID,
-	loops []*ssa.Loop,
+	loopInfo ssa.LoopInfo,
 	sites []siteInfo,
 	sitesByBlock map[ssa.BlockID][]int,
 	rawLive []bitvec.BitVec,
@@ -66,21 +66,29 @@ func findPromotedAllocs(
 		}
 	}
 
-	// Precompute loops that contain at least one suspend site.
-	suspLoopBlocks := make(map[ssa.BlockID]bool)
-	for _, L := range loops {
-		hasSusp := false
-		for _, b := range L.Blocks {
-			if siteBlocks[b] {
-				hasSusp = true
-				break
+	// Precompute loops that contain at least one suspend site in O(|sites| * depth).
+	var suspLoop []bool
+	if loopInfo.HasLoops() {
+		suspLoop = make([]bool, loopInfo.NumLoops())
+		for _, s := range sites {
+			for idx := loopInfo.InnerLoopIndex(s.block); idx >= 0; idx = loopInfo.ParentIndex(idx) {
+				if suspLoop[idx] {
+					break
+				}
+				suspLoop[idx] = true
 			}
 		}
-		if hasSusp {
-			for _, b := range L.Blocks {
-				suspLoopBlocks[b] = true
+	}
+	inSuspLoop := func(bid ssa.BlockID) bool {
+		if len(suspLoop) == 0 {
+			return false
+		}
+		for idx := loopInfo.InnerLoopIndex(bid); idx >= 0; idx = loopInfo.ParentIndex(idx) {
+			if suspLoop[idx] {
+				return true
 			}
 		}
+		return false
 	}
 
 	// Build use-list across all reachable blocks for fast derived-pointer tracing.
@@ -141,7 +149,7 @@ func findPromotedAllocs(
 			// If no suspend site is reachable after this allocation (and it's not
 			// inside a suspending loop), this alloca is strictly post-suspend and
 			// completely safe on the native OS stack!
-			if !canReachSuspendAfter(bid, pos) && !suspLoopBlocks[bid] {
+			if !canReachSuspendAfter(bid, pos) && !inSuspLoop(bid) {
 				continue
 			}
 

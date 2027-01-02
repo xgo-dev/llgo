@@ -49,7 +49,9 @@ func isSwiftSelfReloadEntrySym(sym string) bool {
 			"rtSigHandler",
 			"rtProfSigHandler",
 			"rtDarwinFaultSigHandler",
+			"rtDarwinIllSigHandler",
 			"rtLinuxFaultSigHandler",
+			"rtLinuxIllSigHandler",
 			"rtWinVEHHandler",
 			"rtPanicFault",
 			"rtReflectMakeFuncCall",
@@ -66,7 +68,13 @@ func isSwiftSelfReloadEntrySym(sym string) bool {
 // whose entire transitive call graph never dereferences TLS, so it must pass a
 // stack-allocated dummy buffer rather than calling Darwin _tlv_get_addr.
 func isAsyncSignalSafeNoTLSEntry(sym string) bool {
-	return sym == "runtime.rtSigHandler"
+	switch sym {
+	case "runtime.rtSigHandler",
+		"runtime.rtDarwinIllSigHandler",
+		"runtime.rtLinuxIllSigHandler":
+		return true
+	}
+	return false
 }
 
 // applySwiftSelfTLS runs Stage 6.4e register-pinned TLS lowering over cgu on

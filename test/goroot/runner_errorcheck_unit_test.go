@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -39,6 +40,12 @@ func TestCheckExpectedErrorsWindowsCRLFAndAliasImportDiagnostics(t *testing.T) {
 	impOut := "C:\\work\\import6.go:2:8: invalid import path \"c:/foo\": invalid character ':'\r\n"
 	if err := checkExpectedErrors(impOut, impFile, "import6.go"); err != nil {
 		t.Fatalf("import6 CRLF/Windows errorcheck failed: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		unixBackslashOut := "other\\import6.go:2:8: invalid import path \"c:/foo\": invalid character ':'\n"
+		if err := checkExpectedErrors(unixBackslashOut, impFile, "import6.go"); err == nil {
+			t.Fatalf("literal Unix backslash filename unexpectedly matched import6.go")
+		}
 	}
 
 	aliasFile := filepath.Join(tmp, "alias.go")

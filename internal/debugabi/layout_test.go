@@ -348,13 +348,14 @@ func TestRuntimeLayoutMatchesDevOverlayStructs(t *testing.T) {
 				t.Fatal("failed to typecheck runtime overlay struct declarations")
 			}
 
-			// Verify runtime.g layout (232B on 64-bit, 164B on 32-bit).
+			// Verify runtime.g layout (232B on 64-bit, 164B on 32-bit), including embedded g.coro.
 			gSz, gOffs := structLayout(t, pkg, sizes, "g")
+			_, coroOffs := structLayout(t, pkg, sizes, "gCoroState")
 			assertOffset(t, "goroutine.g_size", tc.gOffs["g_size"], gSz)
+			assertOffset(t, "g.coro.rootFrame", tc.gOffs["root_frame"], gOffs["coro"]+coroOffs["rootFrame"])
+			assertOffset(t, "g.coro.activeFrame", tc.gOffs["active_frame"], gOffs["coro"]+coroOffs["activeFrame"])
 			for schemaKey, fieldName := range map[string]string{
 				"gc_frame":       "gcFrame",
-				"root_frame":     "rootFrame",
-				"active_frame":   "activeFrame",
 				"m":              "m",
 				"goid":           "goid",
 				"fn":             "fn",

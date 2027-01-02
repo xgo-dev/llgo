@@ -357,6 +357,9 @@ func containsUninstantiatedTypeParam(t gotypes.Type, seen map[gotypes.Type]bool)
 			seen = make(map[gotypes.Type]bool)
 		}
 		seen[u] = true
+		if x.TypeParams().Len() > 0 {
+			return true
+		}
 		if p := x.Params(); p != nil {
 			for i := range p.Len() {
 				if containsUninstantiatedTypeParam(p.At(i).Type(), seen) {

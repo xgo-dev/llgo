@@ -1016,15 +1016,20 @@ def _struct_field_names(value: lldb.SBValue) -> Tuple[str, ...]:
         return ()
 
 
-def _matches_type_pattern(value: lldb.SBValue, pattern: str) -> bool:
+def _matching_type_name(value: lldb.SBValue, pattern: str) -> str:
     value_type = _raw_value(value).GetType()
     while value_type and value_type.IsValid():
-        if re.fullmatch(pattern, value_type.GetName() or ""):
-            return True
+        name = value_type.GetName() or ""
+        if re.fullmatch(pattern, name):
+            return name
         if not value_type.IsTypedefType():
-            return False
+            return ""
         value_type = value_type.GetTypedefedType()
-    return False
+    return ""
+
+
+def _matches_type_pattern(value: lldb.SBValue, pattern: str) -> bool:
+    return bool(_matching_type_name(value, pattern))
 
 
 def _runtime_context(
@@ -1388,7 +1393,9 @@ def function_summary(value: lldb.SBValue,
     name = _symbol_name(raw.GetTarget(), code) or f"0x{code:x}"
     if name.startswith("__llgo_stub."):
         name = name[len("__llgo_stub."):]
-    if name.endswith(spec["bound_symbol_suffix"]):
+    bound_pattern = spec.get("bound_symbol_pattern")
+    if (name.endswith(spec["bound_symbol_suffix"]) or
+            (bound_pattern and re.search(bound_pattern, name))):
         return f"{name} (bound method)"
     if re.search(spec["closure_symbol_pattern"], name):
         return f"{name} (closure)"
@@ -1461,6 +1468,45 @@ def _swissmap_groups(
     return hdr, groups
 
 
+def _type_alignment(sb_type: Optional[lldb.SBType], ps: int, depth: int = 0) -> int:
+    if not sb_type or not sb_type.IsValid() or depth > 16:
+        return 1
+    cur = sb_type
+    for _ in range(16):
+        if not cur or not cur.IsValid():
+            return 1
+        if cur.IsTypedefType():
+            nxt = cur.GetTypedefedType()
+            if not nxt or not nxt.IsValid() or nxt.GetName() == cur.GetName():
+                break
+            cur = nxt
+            continue
+        break
+    if cur.IsPointerType():
+        return ps
+    if hasattr(cur, "IsArrayType") and cur.IsArrayType():
+        elem = cur.GetArrayElementType()
+        if elem and elem.IsValid():
+            return _type_alignment(elem, ps, depth + 1)
+    n_fields = cur.GetNumberOfFields()
+    if n_fields > 0:
+        best = 1
+        for idx in range(n_fields):
+            fld = cur.GetFieldAtIndex(idx)
+            if fld and hasattr(fld, "GetType"):
+                ft = fld.GetType()
+                if ft and ft.IsValid():
+                    best = max(best, _type_alignment(ft, ps, depth + 1))
+        return min(ps, best)
+    name = cur.GetName() or ""
+    if name == "complex64":
+        return min(ps, 4)
+    sz = cur.GetByteSize()
+    if sz <= 1:
+        return 1
+    return max(1, min(ps, sz))
+
+
 def _swissmap_slot_layout(key_type: lldb.SBType, elem_type: lldb.SBType,
                           info: LLGoTargetInfo,
                           spec: Dict[str, Any]) -> Dict[str, Any]:
@@ -1473,8 +1519,8 @@ def _swissmap_slot_layout(key_type: lldb.SBType, elem_type: lldb.SBType,
     indirect_elem = elem_size > max_elem
     stored_key_sz = ps if indirect_key else key_size
     stored_elem_sz = ps if indirect_elem else elem_size
-    key_align = ps if indirect_key else max(1, min(ps, stored_key_sz or 1))
-    elem_align = ps if indirect_elem else max(1, min(ps, stored_elem_sz or 1))
+    key_align = ps if indirect_key else _type_alignment(key_type, ps)
+    elem_align = ps if indirect_elem else _type_alignment(elem_type, ps)
     elem_off = _align_up(stored_key_sz, elem_align)
     slot_align = max(key_align, elem_align)
     raw_end = elem_off + stored_elem_sz
@@ -1517,6 +1563,55 @@ def map_summary(value: lldb.SBValue,
     return f"len={hdr['used']}" if hdr is not None else None
 
 
+def _container_descriptor_field_type(
+        sb_type: Optional[lldb.SBType],
+        field_name: str) -> Optional[lldb.SBType]:
+    cur = sb_type
+    for _ in range(16):
+        if not cur or not cur.IsValid():
+            return None
+        if cur.IsTypedefType():
+            nxt = cur.GetTypedefedType()
+            if not nxt or not nxt.IsValid() or nxt.GetName() == cur.GetName():
+                break
+            cur = nxt
+            continue
+        break
+    if not cur or not cur.IsValid() or not cur.IsPointerType():
+        return None
+    pt = cur.GetPointeeType()
+    if not pt or not pt.IsValid() or pt.GetNumberOfFields() == 0:
+        return None
+    for idx in range(pt.GetNumberOfFields()):
+        fld = pt.GetFieldAtIndex(idx)
+        if not fld or fld.GetName() != field_name or not hasattr(fld, "GetType"):
+            continue
+        ft = fld.GetType()
+        if not ft or not ft.IsValid():
+            return None
+        if ft.IsPointerType():
+            elem = ft.GetPointeeType()
+            if elem and elem.IsValid() and elem.GetName() != "void":
+                return elem
+            return None
+        return ft
+    return None
+
+
+def _find_go_type(target: lldb.SBTarget,
+                  type_name: Optional[str]) -> Optional[lldb.SBType]:
+    if not type_name:
+        return None
+    found = target.FindFirstType(type_name)
+    if found and found.IsValid():
+        return found
+    if type_name.startswith("*"):
+        inner = _find_go_type(target, type_name[1:].strip())
+        if inner and inner.IsValid():
+            return inner.GetPointerType()
+    return None
+
+
 def _map_entries(value: lldb.SBValue, info: LLGoTargetInfo,
                  layout: Dict[str, Any],
                  max_entries: int) -> Optional[List[lldb.SBValue]]:
@@ -1526,12 +1621,19 @@ def _map_entries(value: lldb.SBValue, info: LLGoTargetInfo,
     address = _value_as_int(raw)
     if not address:
         return []
-    key_name, elem_name = _parse_map_type_name(_canonical_type_name(raw))
-    if not key_name or not elem_name:
-        return None
     target = raw.GetTarget()
-    key_type = target.FindFirstType(key_name)
-    elem_type = target.FindFirstType(elem_name)
+    key_type = _container_descriptor_field_type(raw.GetType(), "key")
+    elem_type = _container_descriptor_field_type(raw.GetType(), "elem")
+    if (not key_type or not key_type.IsValid() or
+            not elem_type or not elem_type.IsValid()):
+        map_type_name = _matching_type_name(raw, layout["map"]["type_pattern"])
+        key_name, elem_name = _parse_map_type_name(map_type_name)
+        if not key_name or not elem_name:
+            return None
+        if not key_type or not key_type.IsValid():
+            key_type = _find_go_type(target, key_name)
+        if not elem_type or not elem_type.IsValid():
+            elem_type = _find_go_type(target, elem_name)
     if (not key_type or not key_type.IsValid() or
             not elem_type or not elem_type.IsValid()):
         return None
@@ -1616,8 +1718,11 @@ def _channel_fields(value: lldb.SBValue, info: LLGoTargetInfo,
             (cap > 0 and (recv_idx < 0 or recv_idx >= cap)) or
             (qcount > 0 and elem_size > 0 and buf == 0)):
         return None
-    elem_name = _parse_chan_elem_name(_canonical_type_name(raw))
-    elem_type = raw.GetTarget().FindFirstType(elem_name) if elem_name else None
+    elem_type = _container_descriptor_field_type(raw.GetType(), "elem")
+    if not elem_type or not elem_type.IsValid():
+        chan_type_name = _matching_type_name(raw, spec["type_pattern"])
+        elem_name = _parse_chan_elem_name(chan_type_name)
+        elem_type = _find_go_type(raw.GetTarget(), elem_name) if elem_name else None
     return LLGoChannelValue(
         length=qcount,
         capacity=cap,
@@ -2046,7 +2151,9 @@ TYPE_NAME_MAPPING: Dict[str, str] = {
 TYPE_NAMES_BY_LENGTH = sorted(TYPE_NAME_MAPPING, key=len, reverse=True)
 
 
-def map_type_name(type_name: str) -> str:
+def map_type_name(type_name: Optional[str]) -> str:
+    if not type_name:
+        return ""
     if type_name.endswith("*"):
         base_type = type_name[:-1].strip()
         return f"*{map_type_name(base_type)}"

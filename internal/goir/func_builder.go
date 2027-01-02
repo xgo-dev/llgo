@@ -109,6 +109,7 @@ func (f *FuncBuilder) ResetCFG() {
 	f.rec.retSlots = nil
 	f.rec.vars = nil
 	f.rec.inlSites = nil
+	f.rec.scopes = nil
 }
 
 // AddBlock appends a new basic block to f and returns its BlockID.

@@ -223,10 +223,139 @@ func rtWasmFinishReflectCallReturn(
 	}
 }
 
+type rtWasmReflectCallCoroFrame struct {
+	hdr       coroFrameHeader
+	stackArgs unsafe.Pointer
+	retOut    unsafe.Pointer
+	tmpRetOut unsafe.Pointer
+	retBytes  uintptr
+}
+
+// rtWasmMultiResultSize computes the canonical Go struct payload size used by
+// coroutine *retOut buffers (matching goir.MultiResultLayout byte-for-byte).
+//
+//go:nosplit
+func rtWasmMultiResultSize(ft *rtABIFuncType) uintptr {
+	nIn, nOut := rtWasmFuncCounts(ft)
+	if nOut == 0 {
+		return 0
+	}
+	base := rtWasmFuncParamBase(ft)
+	if nOut == 1 {
+		rt := rtWasmFuncParamAt(base, nIn)
+		if rt == nil {
+			return 0
+		}
+		return rt.size
+	}
+	var off uintptr
+	var maxAlign uintptr = 1
+	for i := 0; i < nOut; i++ {
+		rt := rtWasmFuncParamAt(base, nIn+i)
+		if rt == nil {
+			continue
+		}
+		al := uintptr(rt.align)
+		if al < 1 {
+			al = 1
+		}
+		if al > maxAlign {
+			maxAlign = al
+		}
+		off = rtWasmAlignUp(off, al) + rt.size
+		if i == nOut-1 && rt.size == 0 && off > 0 {
+			off++
+		}
+	}
+	return rtWasmAlignUp(off, maxAlign)
+}
+
+// rtWasmReflectCallResume drives a suspended compiled callee invoked through
+// runtime.reflectcall to completion, delivering its Go result tuple into
+// stackArgs+stackRetOffset and signalling callerRetOut=true so reflectcall
+// skips synchronous sret/rawRet unpacking.
+//
+//go:noinline
+//go:nosplit
+func rtWasmReflectCallResume(tls, frame, callerRetOut unsafe.Pointer) int32 {
+	if frame == nil {
+		return coroDone
+	}
+	cf := (*rtWasmReflectCallCoroFrame)(frame)
+	child := cf.hdr.child
+	if child != nil {
+		childHdr := (*coroFrameHeader)(child)
+		dst := cf.tmpRetOut
+		if dst == nil {
+			dst = cf.retOut
+		}
+		status := rtCallResume(childHdr.resume, tls, child, dst)
+		if status != coroDone {
+			return coroSuspended
+		}
+		// Holder-Unlinks-Before-Free invariant.
+		cf.hdr.child = nil
+		coroFreeFrame(child)
+	}
+	if cf.retOut != nil && cf.retBytes > 0 {
+		if cf.tmpRetOut != nil {
+			rtGCWriteBarrierRange(cf.retOut, cf.tmpRetOut, cf.retBytes)
+		} else if rtAtomicLoadRelaxed32(&gcPhase) == gcPhaseMark {
+			gcWriteBarrierRange(cf.retOut, cf.retBytes)
+		}
+	}
+	cf.stackArgs = nil
+	cf.retOut = nil
+	cf.tmpRetOut = nil
+	if callerRetOut != nil {
+		*(*bool)(callerRetOut) = true
+	}
+	return coroDone
+}
+
+// rtWasmReflectCallInvoke dispatches a compiled Wasm reflectcall invoker and,
+// when the callee suspends, wraps its coroutine frame so resumption delivers Go
+// return values directly into stackArgs+stackRetOffset.
+//
+//go:noinline
+//go:nosplit
+func rtWasmReflectCallInvoke(
+	rcAddr, codePtr, fn, rawArgs, rawRet, stackArgs unsafe.Pointer,
+	stackArgsSize, stackRetOffset uint32,
+	ftyp *rtABIFuncType,
+) bool {
+	rtWasmCallInvoker4(rcAddr, codePtr, fn, rawArgs, rawRet)
+	if gTLS.suspFrame != nil {
+		cf := (*rtWasmReflectCallCoroFrame)(coroPoolAlloc(unsafe.Sizeof(rtWasmReflectCallCoroFrame{})))
+		if cf != nil {
+			var retOut, tmpRetOut unsafe.Pointer
+			var retBytes uintptr
+			if stackArgs != nil && stackArgsSize > stackRetOffset {
+				retOut = unsafe.Add(stackArgs, uintptr(stackRetOffset))
+				retBytes = uintptr(stackArgsSize - stackRetOffset)
+				if need := rtWasmMultiResultSize(ftyp); need > retBytes {
+					tmpRetOut = rtAllocZeroed(need)
+				}
+			}
+			cf.hdr.child = gTLS.suspFrame
+			cf.hdr.resume = rtResumeCodePtr(rtWasmReflectCallResume)
+			cf.hdr.state = 0
+			cf.hdr.flags = cframeFlagCFrame
+			cf.stackArgs = stackArgs
+			cf.retOut = retOut
+			cf.tmpRetOut = tmpRetOut
+			cf.retBytes = retBytes
+			gTLS.suspFrame = unsafe.Pointer(cf)
+		}
+		return true
+	}
+	return false
+}
+
 // reflectcall implements runtime.reflectcall on WebAssembly targets for
 // unmodified GOROOT reflect.Value.Call / Method.Call / reflect.callMethod.
 func reflectcall(stackArgsType *rtABIType, fn, stackArgs unsafe.Pointer, stackArgsSize, stackRetOffset, frameSize uint32, regArgs unsafe.Pointer) {
-	_, _ = stackArgsSize, frameSize
+	_ = frameSize
 	if fn == nil {
 		rtWasmPanicReflectCallNil()
 		return
@@ -293,11 +422,16 @@ func reflectcall(stackArgsType *rtABIType, fn, stackArgs unsafe.Pointer, stackAr
 	sretBuf := rtWasmPackReflectCallArgs(ftyp, isMethod, explicitSRet, hiddenSRet, stackArgs, rawBuf)
 
 	prevCtx := gTLS.closureCtx
-	rtWasmCallInvoker4(rcAddr, codePtr, fn, unsafe.Pointer(&rawBuf[0]), unsafe.Pointer(&rawBuf[64]))
+	suspended := rtWasmReflectCallInvoke(
+		rcAddr, codePtr, fn, unsafe.Pointer(&rawBuf[0]), unsafe.Pointer(&rawBuf[64]),
+		stackArgs, stackArgsSize, stackRetOffset, ftyp,
+	)
 	gTLS.closureCtx = prevCtx
 	keepAlive(stackArgs)
 	keepAlive(unsafe.Pointer(rawBuf))
 
-	rtWasmFinishReflectCallReturn(ftyp, sretBuf, explicitSRet, hiddenSRet, retChar, rawBuf, stackArgs, stackRetOffset)
+	if !suspended {
+		rtWasmFinishReflectCallReturn(ftyp, sretBuf, explicitSRet, hiddenSRet, retChar, rawBuf, stackArgs, stackRetOffset)
+	}
 	keepAlive(sretBuf)
 }

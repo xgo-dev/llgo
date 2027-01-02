@@ -456,19 +456,14 @@ func (fl *funcLowerer) computeElidedNilChecks(rpo []ssa.BlockID) (map[ssa.ValueI
 		!fl.pl.cCallbackTargets[fl.goFn.Sym()] &&
 		((!fl.hasDefer && !fl.ownsDStackFrame) || fl.canUseFaultB1ImplicitNil(rpo))
 
-	var inLoop []bool
+	var loopInfoReady bool
+	var loopInfo ssa.LoopInfo
 	isInLoop := func(b ssa.BlockID) bool {
-		if inLoop == nil {
-			inLoop = make([]bool, nBlks)
-			for _, lp := range dt.Loops(fn) {
-				for _, lb := range lp.Blocks {
-					if int(lb) < nBlks {
-						inLoop[lb] = true
-					}
-				}
-			}
+		if !loopInfoReady {
+			loopInfoReady = true
+			loopInfo = dt.LoopInfo(fn)
 		}
-		return int(b) < len(inLoop) && inLoop[b]
+		return loopInfo.InLoop(b)
 	}
 
 	var dfs func(bid ssa.BlockID)

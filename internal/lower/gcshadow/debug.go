@@ -12,6 +12,9 @@ func copyValDebugID(dstFn *lir.Func, dstID ssa.ValueID, src *lir.Value) {
 	if src.InlSite != 0 {
 		dstFn.SetValueInlSite(dstID, src.InlSite)
 	}
+	if src.Scope != 0 {
+		dstFn.SetValueScope(dstID, src.Scope)
+	}
 }
 
 func copyBlockDebug(dst, src *lir.Block) {
@@ -21,9 +24,12 @@ func copyBlockDebug(dst, src *lir.Block) {
 	if ti := src.TermInlSite(); ti != 0 {
 		dst.SetTermInlSite(ti)
 	}
+	if ts := src.TermScope(); ts != 0 {
+		dst.SetTermScope(ts)
+	}
 }
 
-func remapFuncDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.FuncDebugMeta {
+func remapFuncDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID, blkMap []ssa.BlockID) *lir.FuncDebugMeta {
 	if src == nil {
 		return nil
 	}
@@ -33,11 +39,20 @@ func remapFuncDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.FuncD
 		IsGlue:       src.IsGlue,
 		RetDebugType: src.RetDebugType,
 	}
+	if len(src.Scopes) > 0 {
+		dst.Scopes = append([]lir.DebugLexicalScope(nil), src.Scopes...)
+	}
 	lookup := func(id ssa.ValueID) ssa.ValueID {
 		if id == ssa.NoValue || int(id) >= len(valMap) {
 			return ssa.NoValue
 		}
 		return valMap[id]
+	}
+	lookupBlk := func(bid ssa.BlockID) ssa.BlockID {
+		if bid == ssa.NoBlock || int(bid) >= len(blkMap) {
+			return ssa.NoBlock
+		}
+		return blkMap[bid]
 	}
 	if len(src.Vars) > 0 {
 		dst.Vars = make([]lir.FuncVarMeta, 0, len(src.Vars))
@@ -54,6 +69,34 @@ func remapFuncDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.FuncD
 				if cp.ValueID == ssa.NoValue {
 					continue
 				}
+			}
+			if len(vm.Updates) > 0 {
+				ups := make([]lir.DebugVarUpdate, 0, len(vm.Updates))
+				for _, u := range vm.Updates {
+					mv := lookup(u.ValueID)
+					if mv == ssa.NoValue {
+						continue
+					}
+					u.ValueID = mv
+					if u.AtBlockEnd {
+						mb := lookupBlk(u.AnchorBlk)
+						if mb == ssa.NoBlock {
+							continue
+						}
+						u.AnchorID = ssa.NoValue
+						u.AnchorBlk = mb
+					} else {
+						ma := lookup(u.AnchorID)
+						if ma == ssa.NoValue {
+							continue
+						}
+						u.AnchorID = ma
+					}
+					ups = append(ups, u)
+				}
+				cp.Updates = ups
+			} else {
+				cp.Updates = nil
 			}
 			dst.Vars = append(dst.Vars, cp)
 		}

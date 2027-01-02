@@ -30,6 +30,27 @@ type InlSite struct {
 	CalleeLoc SrcLoc // Declaration location of the inlined callee
 	CallLoc   SrcLoc // Call-site location in caller (or parent inlined frame)
 	Parent    int32  // -1 for direct call in enclosing func, else 0-based index into funcData.inlSites
+	CallScope int32  // 0 = function body (or non-root); >0 = 1-based caller lexical scope when Parent < 0
+}
+
+// LexicalScope records one nested lexical block inside a function, forming a
+// parent chain up to the enclosing function body (Parent == 0 => DISubprogram).
+type LexicalScope struct {
+	Parent int32  // 0 = function body; >0 = 1-based index into funcData.scopes
+	Loc    SrcLoc // Opening source location of this lexical block
+}
+
+// VarUpdate records a promoted variable reassignment or Phi merge point after
+// Stage 2 Mem2Reg so Stage 7 can update -O0 debug homes or emit -O2
+// llvm.dbg.value without disabling Mem2Reg or keeping dead stores.
+type VarUpdate struct {
+	ValueID    ssa.ValueID // Assigned or merged SSA ValueID
+	AnchorID   ssa.ValueID // Instruction where update takes effect (ssa.NoValue when AtBlockEnd)
+	AnchorBlk  ssa.BlockID // Block where update takes effect before terminator when AtBlockEnd
+	Before     bool        // True to emit before AnchorID, false to emit after AnchorID
+	AtBlockEnd bool        // True to emit right before AnchorBlk's terminator
+	Loc        SrcLoc      // Source location of the assignment/merge (zero for synthetic merges)
+	Scope      int32       // 0 = function body; >0 = 1-based index into funcData.scopes
 }
 
 // VarDebug preserves logical Go parameter and local variable identities across
@@ -40,8 +61,22 @@ type VarDebug struct {
 	TypeID  TypeID
 	ArgIdx  int32       // 1-based logical user source parameter index (0 for locals)
 	Loc     SrcLoc      // Declaration source location
+	Scope   int32       // 0 = function body; >0 = 1-based index into funcData.scopes
 	ValueID ssa.ValueID // Bound GoIR SSA value (OpParam/SSA value, or ptr when IsAddr)
 	IsAddr  bool        // True when ValueID holds the memory address of the variable
+	Updates []VarUpdate // Optional promoted reassignments / Phi merges
+}
+
+func cloneVarDebugs(vars []VarDebug) []VarDebug {
+	if len(vars) == 0 {
+		return nil
+	}
+	out := make([]VarDebug, len(vars))
+	for i, vd := range vars {
+		vd.Updates = slices.Clone(vd.Updates)
+		out[i] = vd
+	}
+	return out
 }
 
 // NumSrcFiles returns the number of source filenames interned in p.
@@ -107,7 +142,13 @@ func (f Func) NumVars() int {
 	return len(f.rec.vars)
 }
 
-func (f Func) Var(i int) VarDebug { return f.rec.vars[i] }
+func (f Func) Var(i int) VarDebug {
+	vd := f.rec.vars[i]
+	if len(vd.Updates) > 0 {
+		vd.Updates = slices.Clone(vd.Updates)
+	}
+	return vd
+}
 
 func (f Func) NumInlSites() int {
 	if f.rec == nil {
@@ -118,6 +159,15 @@ func (f Func) NumInlSites() int {
 
 func (f Func) InlSite(i int) InlSite { return f.rec.inlSites[i] }
 
+func (f Func) NumScopes() int {
+	if f.rec == nil {
+		return 0
+	}
+	return len(f.rec.scopes)
+}
+
+func (f Func) Scope(i int) LexicalScope { return f.rec.scopes[i] }
+
 func (f Func) ResolveLoc(loc SrcLoc) (file string, line, col uint32) {
 	if f.rec == nil || f.rec.pkg == nil {
 		return "", 0, 0
@@ -125,24 +175,89 @@ func (f Func) ResolveLoc(loc SrcLoc) (file string, line, col uint32) {
 	return f.rec.pkg.ResolveLoc(loc)
 }
 
+// RemapVarUpdateSimple builds a VarUpdate remapper for CFG passes that have
+// simple 1:1 value and block maps without a CFGRewriter.
+func RemapVarUpdateSimple(
+	lookupVal func(ssa.ValueID) ssa.ValueID,
+	lookupBlk func(ssa.BlockID) ssa.BlockID,
+) func(VarUpdate) (VarUpdate, bool) {
+	return func(u VarUpdate) (VarUpdate, bool) {
+		mv := ssa.NoValue
+		if u.ValueID != ssa.NoValue {
+			mv = lookupVal(u.ValueID)
+		}
+		if mv == ssa.NoValue {
+			return VarUpdate{}, false
+		}
+		u.ValueID = mv
+		if u.AtBlockEnd {
+			if lookupBlk == nil {
+				return VarUpdate{}, false
+			}
+			mb := lookupBlk(u.AnchorBlk)
+			if mb == ssa.NoBlock {
+				return VarUpdate{}, false
+			}
+			u.AnchorID = ssa.NoValue
+			u.AnchorBlk = mb
+			u.Before = false
+			return u, true
+		}
+		ma := ssa.NoValue
+		if u.AnchorID != ssa.NoValue {
+			ma = lookupVal(u.AnchorID)
+		}
+		if ma == ssa.NoValue {
+			return VarUpdate{}, false
+		}
+		u.AnchorID = ma
+		return u, true
+	}
+}
+
 // RemapVars copies f's logical VarDebug metadata onto dst by translating each
 // ValueID through lookup (dropping any local whose ValueID did not survive,
 // while preserving parameter entries with ValueID == NoValue if needed).
 func (f Func) RemapVars(dst *FuncBuilder, lookup func(ssa.ValueID) ssa.ValueID) {
+	f.RemapVarsWith(dst, lookup, nil)
+}
+
+// RemapVarsWith copies f's logical VarDebug metadata onto dst, translating
+// primary variable ValueIDs through lookupVal and optional VarUpdate entries
+// through remapUpdate (nil falls back to RemapVarUpdateSimple(lookupVal, nil)).
+func (f Func) RemapVarsWith(
+	dst *FuncBuilder,
+	lookupVal func(ssa.ValueID) ssa.ValueID,
+	remapUpdate func(VarUpdate) (VarUpdate, bool),
+) {
 	if f.rec == nil || len(f.rec.vars) == 0 {
 		return
+	}
+	if remapUpdate == nil {
+		remapUpdate = RemapVarUpdateSimple(lookupVal, nil)
 	}
 	out := make([]VarDebug, 0, len(f.rec.vars))
 	for _, vd := range f.rec.vars {
 		mapped := ssa.NoValue
 		if vd.ValueID != ssa.NoValue {
-			mapped = lookup(vd.ValueID)
+			mapped = lookupVal(vd.ValueID)
 		}
 		if mapped == ssa.NoValue && vd.ArgIdx == 0 {
 			continue
 		}
 		cp := vd
 		cp.ValueID = mapped
+		if len(vd.Updates) > 0 {
+			ups := make([]VarUpdate, 0, len(vd.Updates))
+			for _, u := range vd.Updates {
+				if nu, ok := remapUpdate(u); ok {
+					ups = append(ups, nu)
+				}
+			}
+			cp.Updates = ups
+		} else {
+			cp.Updates = nil
+		}
 		out = append(out, cp)
 	}
 	if len(out) > 0 {
@@ -160,6 +275,15 @@ func (f Func) CopyInlSites(dst *FuncBuilder) {
 	dst.rec.inlSites = slices.Clone(f.rec.inlSites)
 }
 
+// CopyScopes copies f's lexical block scope table onto dst.
+func (f Func) CopyScopes(dst *FuncBuilder) {
+	if f.rec == nil || len(f.rec.scopes) == 0 {
+		return
+	}
+	dst.requireOpen()
+	dst.rec.scopes = slices.Clone(f.rec.scopes)
+}
+
 func (f *FuncBuilder) SetLoc(loc SrcLoc) {
 	f.requireOpen()
 	f.rec.loc = loc
@@ -167,7 +291,12 @@ func (f *FuncBuilder) SetLoc(loc SrcLoc) {
 
 func (f *FuncBuilder) SetVars(vars []VarDebug) {
 	f.requireOpen()
-	f.rec.vars = slices.Clone(vars)
+	f.rec.vars = cloneVarDebugs(vars)
+}
+
+func (f *FuncBuilder) SetScopes(scopes []LexicalScope) {
+	f.requireOpen()
+	f.rec.scopes = slices.Clone(scopes)
 }
 
 // AddInlSite appends an inlining call-site entry to f and returns its 1-based
@@ -201,12 +330,23 @@ func (v Value) InlSite() int32 {
 	return v.rec().inlSite
 }
 
+func (v Value) Scope() int32 {
+	if !v.Valid() {
+		return 0
+	}
+	return v.rec().scope
+}
+
 func (v Value) SetLoc(loc SrcLoc) {
 	v.builder().rec.values[v.id].loc = loc
 }
 
 func (v Value) SetInlSite(site int32) {
 	v.builder().rec.values[v.id].inlSite = site
+}
+
+func (v Value) SetScope(scope int32) {
+	v.builder().rec.values[v.id].scope = scope
 }
 
 func (b Block) TermLoc() SrcLoc {
@@ -223,12 +363,23 @@ func (b Block) TermInlSite() int32 {
 	return b.rec().termInl
 }
 
+func (b Block) TermScope() int32 {
+	if !b.Valid() {
+		return 0
+	}
+	return b.rec().termScope
+}
+
 func (b Block) SetTermLoc(loc SrcLoc) {
 	b.builder().rec.blocks[b.id].termLoc = loc
 }
 
 func (b Block) SetTermInlSite(site int32) {
 	b.builder().rec.blocks[b.id].termInl = site
+}
+
+func (b Block) SetTermScope(scope int32) {
+	b.builder().rec.blocks[b.id].termScope = scope
 }
 
 func (b *pkgBuilder) resolvePos(pos token.Pos) SrcLoc {

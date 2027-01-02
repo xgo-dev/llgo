@@ -112,15 +112,23 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugS
 		sp.Line = dm.Loc.Line
 		sp.RetDebugType = dm.RetDebugType
 		if len(dm.InlSites) > 0 {
-			for i := range dm.InlSites {
-				if dm.InlSites[i].Line == 0 && dm.InlSites[i].CallLoc.Line != 0 {
-					dm.InlSites[i].Line = dm.InlSites[i].CallLoc.Line
+			sites := make([]lir.DebugInlSite, len(dm.InlSites))
+			for i, inl := range dm.InlSites {
+				if inl.Line == 0 && inl.CallLoc.Line != 0 {
+					inl.Line = inl.CallLoc.Line
 				}
+				if lineTablesOnly || inl.Parent >= 0 || inl.CallScope < 0 || int(inl.CallScope) > len(dm.Scopes) {
+					inl.CallScope = 0
+				}
+				sites[i] = inl
 			}
-			sp.InlSites = dm.InlSites
+			sp.InlSites = sites
 		}
 		if lineTablesOnly {
 			return sp
+		}
+		if len(dm.Scopes) > 0 {
+			sp.Scopes = slices.Clone(dm.Scopes)
 		}
 		for _, vm := range dm.Vars {
 			if vm.Name == "" || !cgu.ValidTypeID(vm.TypeID) {
@@ -146,15 +154,41 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugS
 			default:
 				continue
 			}
+			scope := vm.Scope
+			if scope < 0 || int(scope) > len(sp.Scopes) {
+				scope = 0
+			}
+			var updates []lir.DebugVarUpdate
+			if len(vm.Updates) > 0 && vm.LocKind == lir.DebugLocValue {
+				updates = make([]lir.DebugVarUpdate, 0, len(vm.Updates))
+				for _, u := range vm.Updates {
+					if u.ValueID == lir.NoValue || uint64(u.ValueID) >= uint64(fn.NumValues()) {
+						continue
+					}
+					if u.AtBlockEnd {
+						if u.AnchorID != lir.NoValue || uint64(u.AnchorBlk) >= uint64(fn.NumBlocks()) {
+							continue
+						}
+					} else if u.AnchorID == lir.NoValue || uint64(u.AnchorID) >= uint64(fn.NumValues()) {
+						continue
+					}
+					if u.Scope < 0 || int(u.Scope) > len(sp.Scopes) {
+						u.Scope = 0
+					}
+					updates = append(updates, u)
+				}
+			}
 			sp.Vars = append(sp.Vars, lir.DebugVar{
 				Name:      vm.Name,
 				TypeID:    vm.TypeID,
 				DebugType: vm.DebugType,
 				ArgIdx:    vm.ArgIdx,
 				Loc:       vm.Loc,
+				Scope:     scope,
 				LocKind:   vm.LocKind,
 				ValueID:   vm.ValueID,
 				Offset:    vm.Offset,
+				Updates:   updates,
 			})
 		}
 		if usesCoroFrame {

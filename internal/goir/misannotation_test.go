@@ -297,6 +297,10 @@ func TestMisannotationDirectNoSplitSuspend(t *testing.T) {
 			name: "runtime_uncontracted_nosplit_publish", pkg: "runtime", scope: directive.ScopeRuntime,
 			src: "package runtime\n//go:nosplit\nfunc rtPublishLeafFrame(f, pc uintptr) { _, _ = f, pc }\n//go:nosplit\nfunc uncontractedHelper(x uintptr) { rtPublishLeafFrame(x, 0) }\n",
 		},
+		{
+			name: "runtime_uncontracted_nosplit_parkcurrent", pkg: "runtime", scope: directive.ScopeRuntime,
+			src: "package runtime\n//go:nosplit\nfunc rtParkCurrent(canSusp bool) bool { return canSusp }\n//go:nosplit\nfunc uncontractedParkHelper() { _ = rtParkCurrent(true) }\n",
+		},
 	}
 
 	for _, tc := range cases {

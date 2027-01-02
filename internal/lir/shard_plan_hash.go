@@ -99,10 +99,16 @@ func (s *shardHashScratch) remapFuncDebugLocs(f *Func) {
 		for vi := range f.DebugMeta.Vars {
 			s.dbg.mapFile(f.DebugMeta.Vars[vi].Loc.FileIdx)
 			s.dbg.mapDebugType(f.DebugMeta.Vars[vi].DebugType)
+			for ui := range f.DebugMeta.Vars[vi].Updates {
+				s.dbg.mapFile(f.DebugMeta.Vars[vi].Updates[ui].Loc.FileIdx)
+			}
 		}
 		for ii := range f.DebugMeta.InlSites {
 			s.dbg.mapFile(f.DebugMeta.InlSites[ii].CalleeLoc.FileIdx)
 			s.dbg.mapFile(f.DebugMeta.InlSites[ii].CallLoc.FileIdx)
+		}
+		for si := range f.DebugMeta.Scopes {
+			s.dbg.mapFile(f.DebugMeta.Scopes[si].Loc.FileIdx)
 		}
 	}
 }
@@ -152,11 +158,17 @@ func hashPlannedShard(src *CGU, entry *ShardPlanEntry, promotedSym map[string]bo
 				s.types.remap(dv.TypeID)
 				s.dbg.mapDebugType(dv.DebugType)
 				s.dbg.mapFile(dv.Loc.FileIdx)
+				for ui := range dv.Updates {
+					s.dbg.mapFile(dv.Updates[ui].Loc.FileIdx)
+				}
 			}
 			for i := range sp.InlSites {
 				inl := &sp.InlSites[i]
 				s.dbg.mapFile(inl.CalleeLoc.FileIdx)
 				s.dbg.mapFile(inl.CallLoc.FileIdx)
+			}
+			for i := range sp.Scopes {
+				s.dbg.mapFile(sp.Scopes[i].Loc.FileIdx)
 			}
 		}
 		for _, fi := range entry.funcIndices {

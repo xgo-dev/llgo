@@ -186,7 +186,9 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.runqPut", "runtime.pRunqPut", "runtime.pRunqGet", "runtime.pRunqSteal",
 		"runtime.pRunqPutSlow", "runtime.goready", "runtime.goreadyNoWake", "runtime.goreadyPair",
 		"runtime.rtWakeP", "runtime.rtWakePN", "runtime.rtWakeMainM",
-		"runtime.rtWakeDirectParkedG", "runtime.rtCommitParkedG", "runtime.netpollInit", "runtime.netpollOpen",
+		"runtime.rtWakeDirectParkedG", "runtime.rtCommitParkedG",
+		"runtime.rtParkPrepare", "runtime.rtParkPreparePoll",
+		"runtime.netpollInit", "runtime.netpollOpen",
 		"runtime.netpollClose", "runtime.rtTimerNotifySched",
 	}
 	for _, sym := range color1 {
@@ -210,7 +212,9 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 	// --- Color 2: Engine / STW / Scheduler Switch Boundaries ---
 	color2 := []string{
 		"runtime.gcStopTheWorld", "runtime.gcStartTheWorld", "runtime.gcSTWPark",
-		"runtime.gcScanOneM", "runtime.gcScanOneG", "runtime.gcScanAllRoots",
+		"runtime.gcScanOneM", "runtime.rtScanGRoots", "runtime.rtScanActiveGExecRoots",
+		"runtime.rtScanActiveGAuxRoots", "runtime.rtScanGCoroRoots", "runtime.gcScanAllRoots",
+		"runtime.rtTraceGStack", "runtime.rtTraceGCoroFrames", "runtime.rtGHasSavedAncestors",
 		"runtime.gcCollect", "runtime.gcCollectImpl",
 		"runtime.rtStepG", "runtime.rtStepGRunInitial", "runtime.rtStepGResume", "runtime.rtRunCoroChain",
 		"runtime.rtCallResume", "runtime.rtScheduleStep", "runtime.rtScheduleStepOnce",
@@ -223,6 +227,7 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.exitsyscallSlow", "runtime.rtSysmonRetakeOne", "runtime.rtSysmonLoop",
 		"runtime.rtReacquirePFromSyscall", "runtime.rtAcquirePForForeignPin", "runtime.rtEnsurePForGo",
 		"runtime.rtPublishIdleAfterSTWSave", "runtime.rtTryYieldPForWaiter", "runtime.rtLockedMParkWaitFlag",
+		"runtime.rtParkWaitFlagDirect", "runtime.rtParkPollDirect", "runtime.rtParkYieldDirect",
 	}
 	for _, sym := range color2 {
 		fn := out.cgu.Func(sym)
@@ -249,6 +254,8 @@ func auditFiveColorsPipeline(t *testing.T, label string, out runtimePipelineOutp
 		"runtime.chansend", "runtime.chanrecv", "runtime.chanrecvGo",
 		"runtime.selectgo", "runtime.rtSemaAcquire", "runtime.rtNotifyWait",
 		"runtime.rtPollWait", "runtime.Gosched", "runtime.rtSleepNs",
+		"runtime.rtParkCurrent", "runtime.rtParkCurrentPoll",
+		"runtime.rtParkCurrentForever", "runtime.rtParkCurrentYield",
 		"runtime.coroswitch", "runtime.preemptCheck",
 	}
 	if fullRuntime {
@@ -327,6 +334,7 @@ func auditColor1And2ASTBoundaries(t *testing.T, label string, idx *rtASTIndex) {
 		"coroAllocFrame", "coroFreeFrame", "coroPoolAlloc", "coroPoolFree",
 		"runqPut", "pRunqPut", "pRunqGet", "pRunqSteal", "pRunqPutSlow",
 		"goready", "goreadyNoWake", "goreadyPair", "rtWakeP", "rtWakePN", "rtWakeMainM", "rtWakeDirectParkedG", "rtCommitParkedG",
+		"rtParkPrepare", "rtParkPreparePoll",
 		"netpollInit", "netpollOpen", "netpollClose", "rtTimerNotifySched",
 	}
 	for _, name := range color1Names {

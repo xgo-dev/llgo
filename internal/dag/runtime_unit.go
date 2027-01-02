@@ -502,14 +502,18 @@ func (d *Driver) effectiveOverlayMap(spec *target.Spec, goTC *toolchain.GoToolch
 }
 
 func (d *Driver) effectiveOverlayMapWithRuntime(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, user map[string][]byte) (map[string][]byte, [32]byte, error) {
-	return d.effectiveOverlayMapWithMemProfile(spec, goTC, gcProf, sched, sanitizer, buildTags, false, user)
+	files, idx, err := d.effectiveOverlayWithIndex(spec, goTC, gcProf, sched, sanitizer, buildTags, user)
+	if err != nil {
+		return nil, [32]byte{}, err
+	}
+	return files, idx.Digest(), nil
 }
 
-func (d *Driver) effectiveOverlayWithIndex(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, disableMemProfile bool, user map[string][]byte) (map[string][]byte, *overlayIndex, error) {
+func (d *Driver) effectiveOverlayWithIndex(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, user map[string][]byte) (map[string][]byte, *overlayIndex, error) {
 	var base cachedOverlay
 	if goTC != nil && goTC.GOROOT != "" && spec != nil {
 		var err error
-		base, err = d.cachedRuntimeOverlayWithMemProfile(spec, goTC, gcProf, sched, sanitizer, buildTags, disableMemProfile)
+		base, err = d.cachedRuntimeOverlay(spec, goTC, gcProf, sched, sanitizer, buildTags)
 		if err != nil {
 			return nil, nil, fmt.Errorf("dag: build runtime overlay map: %w", err)
 		}
@@ -525,24 +529,11 @@ func (d *Driver) effectiveOverlayWithIndex(spec *target.Spec, goTC *toolchain.Go
 	return idx.files, idx, nil
 }
 
-func (d *Driver) effectiveOverlayMapWithMemProfile(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, disableMemProfile bool, user map[string][]byte) (map[string][]byte, [32]byte, error) {
-	files, idx, err := d.effectiveOverlayWithIndex(spec, goTC, gcProf, sched, sanitizer, buildTags, disableMemProfile, user)
-	if err != nil {
-		return nil, [32]byte{}, err
-	}
-	return files, idx.Digest(), nil
-}
-
 func (d *Driver) cachedRuntimeOverlay(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string) (cachedOverlay, error) {
-	return d.cachedRuntimeOverlayWithMemProfile(spec, goTC, gcProf, sched, sanitizer, buildTags, false)
-}
-
-func (d *Driver) cachedRuntimeOverlayWithMemProfile(spec *target.Spec, goTC *toolchain.GoToolchain, gcProf, sched string, sanitizer bool, buildTags []string, disableMemProfile bool) (cachedOverlay, error) {
 	ovCfg, err := buildOverlayConfig(spec, goTC, gcProf, sched, sanitizer, false, buildTags)
 	if err != nil {
 		return cachedOverlay{}, err
 	}
-	ovCfg.DisableMemProfile = disableMemProfile
 	key := ovCfg.CacheKey()
 	d.overlayMu.Lock()
 	if m, ok := d.overlayMaps[key]; ok {

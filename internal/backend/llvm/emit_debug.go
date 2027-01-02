@@ -41,14 +41,23 @@ type funcDebugState struct {
 	inlScopeIDs       []int // 0-based into sp.InlSites -> distinct !DISubprogram
 	inlFileIDs        []int // 0-based into sp.InlSites -> !DIFile of inlined subprogram
 	inlCallLocIDs     []int // 0-based into sp.InlSites -> !DILocation for call site
+	scopeMD           []int // 0 => spID, 1..N => !DILexicalBlock
+	scopeFileID       []int // 0 => fileID, 1..N => !DIFile
+	scopeLine0Loc     []int // 0 => line0LocID, 1..N => !DILocation(line: 0, scope: !scopeMD[s])
 	varMD             []int // 0-based into sp.Vars -> !DILocalVariable
 	varsByVal         map[int][]int
 	paramHomes        map[int]*paramHome // OpParam ValueID -> authoritative -O0 home
 	localHomes        map[int]*localHome // non-param ValueID -> -O0 stack home for dbg.declare
+	varHomes          []*localHome       // 0-based into sp.Vars -> per-var -O0 home for vars with Updates
+	addrHomes         map[int]string     // non-hoisted DebugLocAddr ValueID -> -O0 ptr home for DW_OP_deref
 	skipCABIParamLoad map[int]bool       // LIR param idx -> skip eager %cabi.param.<idx> prologue load
 	dbgAllocas        []dbgAlloca
 	phiParamReloads   map[int][]int     // pred block idx -> sorted homed OpParam ValueIDs
 	phiReloadName     map[uint64]string // (pred<<32)|paramID -> reloaded SSA name
+	updatesBefore     map[int][]anchoredDebugUpdate
+	updatesAfter      map[int][]anchoredDebugUpdate
+	updatesBlockEnd   map[int][]anchoredDebugUpdate
+	invokeAfter       map[int][]anchoredDebugUpdate
 }
 
 func funcHasValidLoc(fn *lir.Func) bool {
@@ -143,6 +152,7 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 		varsByVal:         make(map[int][]int, len(sp.Vars)),
 		paramHomes:        make(map[int]*paramHome),
 		localHomes:        make(map[int]*localHome),
+		addrHomes:         make(map[int]string),
 		skipCABIParamLoad: make(map[int]bool),
 	}
 
@@ -153,16 +163,18 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 		fds.inlScopeIDs = make([]int, len(sp.InlSites))
 		fds.inlFileIDs = make([]int, len(sp.InlSites))
 		fds.inlCallLocIDs = make([]int, len(sp.InlSites))
-		if !e.lineTableOnly {
-			for i := range sp.InlSites {
-				e.ensureInlSite(fds, i, 0)
-			}
-		}
 	}
 
 	if e.lineTableOnly {
 		fs.dbg = fds
 		return nil
+	}
+
+	e.prepareLexicalScopes(fds)
+	if len(sp.InlSites) > 0 {
+		for i := range sp.InlSites {
+			e.ensureInlSite(fds, i, 0)
+		}
 	}
 
 	// Check which ArgIdx params already have an explicit DebugLocAddr (address-taken GoIR alloca).
@@ -200,19 +212,7 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 			vLine = line
 		}
 		vType := e.mdTypeForVar(dv)
-		var md string
-		if dv.ArgIdx > 0 {
-			md = fmt.Sprintf(
-				`!DILocalVariable(name: "%s", arg: %d, scope: !%d, file: !%d, line: %d, type: !%d)`,
-				escapeLLVMString(dv.Name), dv.ArgIdx, spID, vFile, vLine, vType,
-			)
-		} else {
-			md = fmt.Sprintf(
-				`!DILocalVariable(name: "%s", scope: !%d, file: !%d, line: %d, type: !%d)`,
-				escapeLLVMString(dv.Name), spID, vFile, vLine, vType,
-			)
-		}
-		fds.varMD[i] = ds.addMD(md)
+		fds.varMD[i] = e.emitDbgVarMeta(dv.Name, dv.ArgIdx, fds.scopeMDFor(dv.Scope), vFile, vLine, vType)
 		if dv.ValueID != lir.NoValue && (dv.LocKind == lir.DebugLocAddr || dv.LocKind == lir.DebugLocValue) {
 			fds.varsByVal[int(dv.ValueID)] = append(fds.varsByVal[int(dv.ValueID)], i)
 		}
@@ -228,6 +228,9 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 		if err := e.setupO0LocalHomes(fs, fds); err != nil {
 			return err
 		}
+	}
+	if err := e.prepareAnchoredDebugUpdates(fs, fds); err != nil {
+		return err
 	}
 
 	fs.dbg = fds
@@ -317,19 +320,37 @@ func (e *emitter) emitDebugPrologue(fs *funcState) error {
 		if varMD == 0 {
 			continue
 		}
+		declLoc := fds.scopeLine0LocFor(dv.Scope)
 		switch dv.LocKind {
 		case lir.DebugLocCoroFrame:
 			if coroFramePtr != "" {
 				expr := fmt.Sprintf("!DIExpression(DW_OP_plus_uconst, %d, DW_OP_deref)", dv.Offset)
-				e.emitDbgValue("ptr", coroFramePtr, varMD, expr, locID)
+				e.emitDbgValue("ptr", coroFramePtr, varMD, expr, declLoc)
 			}
 
 		case lir.DebugLocAddr:
-			if dv.ValueID != lir.NoValue && int(dv.ValueID) < len(fs.valKind) && fs.isHoistedAllocaVal(dv.ValueID) {
-				e.emitDbgDeclare(e.valExprString(fs, dv.ValueID), varMD, "!DIExpression()", locID)
+			if dv.ValueID == lir.NoValue || int(dv.ValueID) >= fs.fn.NumValues() {
+				continue
+			}
+			if int(dv.ValueID) < len(fs.valKind) && fs.isHoistedAllocaVal(dv.ValueID) {
+				e.emitDbgDeclare(e.valExprString(fs, dv.ValueID), varMD, "!DIExpression()", declLoc)
+			} else if isO0 {
+				if slot := fds.addrHomes[int(dv.ValueID)]; slot != "" {
+					if fs.fn.ValOp(dv.ValueID) == lir.OpParam && !emittedStore[slot] {
+						emittedStore[slot] = true
+						e.emitDebugStore("ptr", e.valExprString(fs, dv.ValueID), slot, e.rt.addrSize, locID)
+					}
+					e.emitDbgDeclare(slot, varMD, "!DIExpression(DW_OP_deref)", declLoc)
+				}
+			} else if fs.fn.ValOp(dv.ValueID) == lir.OpParam {
+				e.emitDbgValue("ptr", e.valExprString(fs, dv.ValueID), varMD, "!DIExpression(DW_OP_deref)", declLoc)
 			}
 
 		case lir.DebugLocValue:
+			if isO0 && fds.varHomes != nil && fds.varHomes[i] != nil {
+				e.emitVarHomePrologue(fs, i, dv, varMD, declLoc)
+				continue
+			}
 			if dv.ValueID == lir.NoValue {
 				continue
 			}
@@ -342,11 +363,11 @@ func (e *emitter) emitDebugPrologue(fs *funcState) error {
 			if lv.Op == lir.OpParam {
 				if isO0 {
 					if h := fds.paramHomes[vid]; h != nil {
-						e.emitDbgDeclare(h.slot, varMD, h.exprStr, locID)
+						e.emitDbgDeclare(h.slot, varMD, h.exprStr, declLoc)
 						continue
 					}
 				}
-				if err := e.emitOptimizedParamDebugValue(fs, dv, &lv, varMD, locID); err != nil {
+				if err := e.emitOptimizedParamDebugValue(fs, dv, &lv, varMD, declLoc); err != nil {
 					return err
 				}
 			} else if isO0 && fds.localHomes[vid] != nil {
@@ -355,14 +376,14 @@ func (e *emitter) emitDebugPrologue(fs *funcState) error {
 					emittedStore[h.slot] = true
 					e.emitDebugStore(h.tyStr, e.valExprString(fs, dv.ValueID), h.slot, h.align, locID)
 				}
-				e.emitDbgDeclare(h.slot, varMD, "!DIExpression()", locID)
+				e.emitDbgDeclare(h.slot, varMD, "!DIExpression()", declLoc)
 			} else if fs.isSkipEmitVal(dv.ValueID) && e.cgu.Type(lv.TypeID).Kind() != lir.PhysVoid {
 				// Inline constant local variable.
 				tyStr, err := e.llvmType(lv.TypeID)
 				if err != nil {
 					return err
 				}
-				e.emitDbgValue(tyStr, e.valExprString(fs, dv.ValueID), varMD, "!DIExpression()", locID)
+				e.emitDbgValue(tyStr, e.valExprString(fs, dv.ValueID), varMD, "!DIExpression()", declLoc)
 			}
 		}
 	}
@@ -507,7 +528,13 @@ func (e *emitter) emitPostDefDebug(fs *funcState, v *lir.Value) error {
 		return nil
 	}
 	varIdxs := fs.dbg.varsByVal[int(v.ID)]
-	if len(varIdxs) == 0 {
+	var localH *localHome
+	var addrSlot string
+	if e.opts.OptLevel == backend.OptO0 {
+		localH = fs.dbg.localHomes[int(v.ID)]
+		addrSlot = fs.dbg.addrHomes[int(v.ID)]
+	}
+	if len(varIdxs) == 0 && localH == nil && addrSlot == "" {
 		return nil
 	}
 	var locID int
@@ -516,11 +543,17 @@ func (e *emitter) emitPostDefDebug(fs *funcState, v *lir.Value) error {
 	} else {
 		locID = e.debugLocForValue(fs, v)
 	}
-	var localH *localHome
-	if e.opts.OptLevel == backend.OptO0 {
-		localH = fs.dbg.localHomes[int(v.ID)]
+	if len(varIdxs) == 0 {
+		// Coroutine resume merge OpPhi refreshing an existing -O0 debug home.
+		if addrSlot != "" && !fs.isHoistedAllocaVal(v.ID) {
+			e.emitDebugStore("ptr", e.valExprString(fs, v.ID), addrSlot, e.rt.addrSize, locID)
+		} else if localH != nil && v.Op != lir.OpParam && e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid {
+			e.emitDebugStore(localH.tyStr, e.valExprString(fs, v.ID), localH.slot, localH.align, locID)
+		}
+		return nil
 	}
 	storedLocal := false
+	storedAddr := false
 	for _, vi := range varIdxs {
 		varMD := fs.dbg.varMD[vi]
 		if varMD == 0 {
@@ -530,10 +563,24 @@ func (e *emitter) emitPostDefDebug(fs *funcState, v *lir.Value) error {
 		switch dv.LocKind {
 		case lir.DebugLocAddr:
 			if !fs.isHoistedAllocaVal(v.ID) {
-				e.emitDbgDeclare(e.valExprString(fs, v.ID), varMD, "!DIExpression()", locID)
+				if addrSlot != "" {
+					if !storedAddr {
+						storedAddr = true
+						e.emitDebugStore("ptr", e.valExprString(fs, v.ID), addrSlot, e.rt.addrSize, locID)
+					}
+					continue
+				}
+				e.emitDbgValue("ptr", e.valExprString(fs, v.ID), varMD, "!DIExpression(DW_OP_deref)", locID)
 			}
 		case lir.DebugLocValue:
 			if v.Op != lir.OpParam && e.cgu.Type(v.TypeID).Kind() != lir.PhysVoid {
+				if e.opts.OptLevel == backend.OptO0 && fs.dbg.varHomes != nil && fs.dbg.varHomes[vi] != nil {
+					if !fs.dbg.hasUpdateAfterVal(vi, v.ID) {
+						vh := fs.dbg.varHomes[vi]
+						e.emitDebugStore(vh.tyStr, e.valExprString(fs, v.ID), vh.slot, vh.align, locID)
+					}
+					continue
+				}
 				if localH != nil {
 					if !storedLocal {
 						storedLocal = true

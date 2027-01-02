@@ -422,7 +422,7 @@ func (p *gcRootsASTProgram) ensureShadeFlow() error {
 
 	// 2. Fixed-point parameter-to-shade propagation (gcShadeRangeWords,
 	//    gcScanMaskWords, gcScanShadowStack, gcScanCoroFrameChain, gcScanOneM,
-	//    gcScanOneG, ehScanPanicPtr, pclnShadeStr, gcScanDStackFrames, etc.).
+	//    rtScanGRoots, ehScanPanicPtr, pclnShadeStr, gcScanDStackFrames, etc.).
 	for range 12 {
 		changed := false
 		for _, name := range fnNames {

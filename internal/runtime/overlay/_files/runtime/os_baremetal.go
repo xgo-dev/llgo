@@ -17,6 +17,8 @@ import "unsafe"
 //   - llgo_baremetal_abort(code)
 //   - llgo_baremetal_nanotime() -> int64
 //   - llgo_baremetal_sleep_ns(ns)
+//   - llgo_baremetal_critical_enter() -> uintptr (disable interrupts / return saved state)
+//   - llgo_baremetal_critical_exit(state) (restore interrupt state)
 
 //go:linkname bmHeapStart C.__heap_start
 //llgointernal:weak
@@ -32,12 +34,13 @@ type bmFreeBlock struct {
 }
 
 var (
-	bmHeapBase   uintptr
-	bmHeapCur    uintptr
-	bmHeapLimit  uintptr
-	bmHeapInited bool
-	bmFreeHead   uintptr
-	bmRandState  uint64 = 0x9e3779b97f4a7c15
+	bmHeapBase         uintptr
+	bmHeapCur          uintptr
+	bmHeapLimit        uintptr
+	bmHeapInited       bool
+	bmFreeHead         uintptr
+	bmDefaultClockUsed uint32
+	bmRandState        uint64 = 0x9e3779b97f4a7c15
 	// Bare-metal wall clock anchor. When bmWallSet is true,
 	// osWalltimeNs returns bmWallBase + the current monotonic reading;
 	// otherwise it keeps the historical epoch-less monotonic fallback.
@@ -80,7 +83,35 @@ func bmSysrandFatal() {
 //go:noinline
 //go:nosplit
 func bmNanotimeHook() int64 {
+	rtAtomicStore32(&bmDefaultClockUsed, 1)
 	return 0
+}
+
+// bmHasBoardClock reports whether the board overrode llgo_baremetal_nanotime
+// with a real monotonic clock instead of falling back to the weak zero stub.
+//
+//go:nosplit
+func bmHasBoardClock() bool {
+	_ = osNanotime()
+	return rtAtomicLoad32(&bmDefaultClockUsed) == 0
+}
+
+//go:linkname bmCriticalEnter C.llgo_baremetal_critical_enter
+//llgointernal:weak
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func bmCriticalEnter() uintptr {
+	return 0
+}
+
+//go:linkname bmCriticalExit C.llgo_baremetal_critical_exit
+//llgointernal:weak
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+func bmCriticalExit(state uintptr) {
+	_ = state
 }
 
 //go:linkname bmSleepNsHook C.llgo_baremetal_sleep_ns

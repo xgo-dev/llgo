@@ -161,8 +161,9 @@ func cloneFuncDataForRoot(src *funcData, dstPkg *Package) *funcData {
 		wasmImportName: src.wasmImportName,
 		wasmExportName: src.wasmExportName,
 		loc:            src.loc,
-		vars:           slices.Clone(src.vars),
+		vars:           cloneVarDebugs(src.vars),
 		inlSites:       slices.Clone(src.inlSites),
+		scopes:         slices.Clone(src.scopes),
 		retSlots:       slices.Clone(src.retSlots),
 		blocks:         make([]blockData, len(src.blocks)),
 		values:         cpValues,
@@ -173,15 +174,16 @@ func cloneFuncDataForRoot(src *funcData, dstPkg *Package) *funcData {
 	for i := range src.blocks {
 		b := &src.blocks[i]
 		cp.blocks[i] = blockData{
-			id:       b.id,
-			preds:    slices.Clone(b.preds),
-			succs:    slices.Clone(b.succs),
-			values:   slices.Clone(b.values),
-			kind:     b.kind,
-			controls: slices.Clone(b.controls),
-			swCases:  slices.Clone(b.swCases),
-			termLoc:  b.termLoc,
-			termInl:  b.termInl,
+			id:        b.id,
+			preds:     slices.Clone(b.preds),
+			succs:     slices.Clone(b.succs),
+			values:    slices.Clone(b.values),
+			kind:      b.kind,
+			controls:  slices.Clone(b.controls),
+			swCases:   slices.Clone(b.swCases),
+			termLoc:   b.termLoc,
+			termInl:   b.termInl,
+			termScope: b.termScope,
 		}
 	}
 	return cp

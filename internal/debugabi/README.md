@@ -47,5 +47,6 @@ for native targets and the WebAssembly `llgo.debugger` custom section.
   `runtime.rtSched.mainG` (when `mainInited != 0`) and the dense pointer table
   `runtime.rtAllGPtr[0:runtime.rtAllGLen]` (backed initially by
   `runtime.rtAllGBoot`). Suspended goroutines expose a stackless coroutine
-  frame chain starting at `g.rootFrame` (`runtime.coroFrameHeader`: `child`,
-  `resume`, `state`, `flags`).
+  frame chain starting at `g.coro.rootFrame` (serialized in `schema_v1.json`
+  under the unchanged `root_frame` key at offset `+8` on 64-bit / `+4` on
+  32-bit; `runtime.coroFrameHeader`: `child`, `resume`, `state`, `flags`).

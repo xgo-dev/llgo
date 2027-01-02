@@ -44,7 +44,7 @@ func planColdEntryAllocSplits(
 	pkg *goir.Package,
 	fn goir.Func,
 	dt *ssa.DomTree,
-	blockLoops [][]*ssa.Loop,
+	loopInfo ssa.LoopInfo,
 	allocSites []ssa.ValueID,
 	escapes []bool,
 	facts *ipa.ProgramFacts,
@@ -125,7 +125,7 @@ func planColdEntryAllocSplits(
 	usedPtrs := make(map[ssa.ValueID]bool, len(cands))
 	for _, c := range cands {
 		plan, ok := buildSingleAllocSplitPlan(
-			pkg, fn, dt, rpo, reachable, blockLoops, useIdx.Users, useIdx.UsedInCtrl, useIdx.ValPos, origInMem,
+			pkg, fn, dt, rpo, reachable, loopInfo, useIdx.Users, useIdx.UsedInCtrl, useIdx.ValPos, origInMem,
 			c.allocID, c.allocBlk, useIdx.ValPos[c.allocID], c.ptrID, c.memOutID, c.elemTID, c.ptrTID, facts, opts,
 		)
 		if !ok {
@@ -282,7 +282,7 @@ func buildSingleAllocSplitPlan(
 	dt *ssa.DomTree,
 	rpo []ssa.BlockID,
 	reachable []bool,
-	blockLoops [][]*ssa.Loop,
+	loopInfo ssa.LoopInfo,
 	users [][]ssa.ValueID,
 	usedInCtrl []bool,
 	valPos []int,
@@ -375,7 +375,7 @@ func buildSingleAllocSplitPlan(
 			// at the end of a dominating loop preheader). Never hoist a cold
 			// Mode-2 site into a hotter dominating Mode-1 block!
 			for cur := auBlk; cur != allocBlk && cur != ssa.NoBlock && dt.Dominates(allocBlk, cur); cur = dt.IDom(cur) {
-				if !sameOrOuterLoops(blockLoops, allocBlk, cur) {
+				if !loopInfo.SameOrOuterLoops(allocBlk, cur) {
 					continue
 				}
 				bestW := ssa.NoValue
@@ -439,7 +439,7 @@ func buildSingleAllocSplitPlan(
 
 			for i, s := range sites {
 				rIdx := i + 1
-				if s.blk == allocBlk || !dt.Dominates(allocBlk, s.blk) || !sameOrOuterLoops(blockLoops, allocBlk, s.blk) {
+				if s.blk == allocBlk || !dt.Dominates(allocBlk, s.blk) || !loopInfo.SameOrOuterLoops(allocBlk, s.blk) {
 					return allocSplitPlan{}, false
 				}
 				if s.atEnd {
@@ -552,7 +552,7 @@ func buildSingleAllocSplitPlan(
 				}
 				if !regionCanExitToSSA(pkg, fn, facts, opts, ptrID, rIdx, s.blk, s.pos, inRegionEntry, valPos, users, usedInCtrl, readOnlyCell) {
 					parent := dt.IDom(s.blk)
-					hoistSite, ok := findHoistedMatSite(fn, dt, allocBlk, parent, blockLoops, writesByBlk, origInMem, reachable)
+					hoistSite, ok := findHoistedMatSite(fn, dt, allocBlk, parent, loopInfo, writesByBlk, origInMem, reachable)
 					if !ok {
 						return allocSplitPlan{}, false
 					}
