@@ -18,6 +18,19 @@ const (
 //   - Phi arity, non-memory-arg constraint, and per-predecessor dominance;
 //   - Data-operand, memory-token (ValueMem), and block-control dominance.
 func (d *DomTree) VerifySSA(f FuncView) error {
+	if d == nil && f.NumBlocks() != 0 {
+		return fmt.Errorf("ssa: missing DomTree")
+	}
+	return verifySSA(f, d)
+}
+
+// VerifyStructure checks the CFG and value placement without computing
+// dominance. Compiler replies use this when full verification is disabled.
+func VerifyStructure(f FuncView) error {
+	return verifySSA(f, nil)
+}
+
+func verifySSA(f FuncView, d *DomTree) error {
 	nBlocks := f.NumBlocks()
 	if nBlocks == 0 {
 		return nil
@@ -26,7 +39,7 @@ func (d *DomTree) VerifySSA(f FuncView) error {
 	if uint64(entry) >= uint64(nBlocks) {
 		return fmt.Errorf("ssa: entry block %s out of range [0, %d)", entry, nBlocks)
 	}
-	if d == nil || len(d.rpoIndex) != nBlocks {
+	if d != nil && len(d.rpoIndex) != nBlocks {
 		return fmt.Errorf("ssa: DomTree block count mismatch (%d vs %d)", len(d.rpoIndex), nBlocks)
 	}
 	if np := f.BlockView(entry).NumPreds(); np != 0 {
@@ -135,14 +148,33 @@ func (d *DomTree) VerifySSA(f FuncView) error {
 			}
 			return nil
 		}
-		if !d.Dominates(db, useBlk) {
+		if d != nil && !d.Dominates(db, useBlk) {
 			return formatVerifyDefErr("does not dominate", defVal, db, useBlk, useVal, useKind, useIdx)
 		}
 		return nil
 	}
 
-	// 3. Verify SSA dominance across every reachable block.
-	for _, b := range d.rpo {
+	// 3. Check all reachable uses, including placement and Phi shape.
+	// Without a dominator tree, a single graph walk suffices to find
+	// exactly the same reachable blocks, in no particular order.
+	var blocks []BlockID
+	if d != nil {
+		blocks = d.rpo
+	} else {
+		seen := make([]bool, nBlocks)
+		seen[entry] = true
+		blocks = append(make([]BlockID, 0, nBlocks), entry)
+		for next := 0; next < len(blocks); next++ {
+			bv := f.BlockView(blocks[next])
+			for i := range bv.NumSuccs() {
+				if s := bv.Succ(i); !seen[s] {
+					seen[s] = true
+					blocks = append(blocks, s)
+				}
+			}
+		}
+	}
+	for _, b := range blocks {
 		bv := f.BlockView(b)
 		nInst := bv.NumValues()
 		for pos := range nInst {
@@ -169,7 +201,7 @@ func (d *DomTree) VerifySSA(f FuncView) error {
 						return fmt.Errorf("ssa: Phi %s in %s pred[%d]=%s references unplaced %s", v, b, k, pred, arg)
 					}
 					db := BlockID(loc >> 32)
-					if d.rpoIndex[pred] >= 0 && !d.Dominates(db, pred) {
+					if d != nil && d.rpoIndex[pred] >= 0 && !d.Dominates(db, pred) {
 						return fmt.Errorf("ssa: Phi %s in %s pred[%d]=%s uses %s from %s which does not dominate %s",
 							v, b, k, pred, arg, db, pred)
 					}

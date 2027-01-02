@@ -12,6 +12,10 @@ import (
 //  3. Every defined function passes checkFunc (block kinds, cross-linked edges,
 //     OpParam/OpInitMem/OpPhi/OpSelectN invariants, ssa.VerifySSA, and memCheck).
 func (p *Package) Verify() error {
+	return p.verify(true)
+}
+
+func (p *Package) verify(checkDominance bool) error {
 	if p == nil {
 		return nil
 	}
@@ -76,7 +80,7 @@ func (p *Package) Verify() error {
 	}
 	var domCache ssa.Cache
 	for _, r := range p.funcs {
-		if err := checkFuncWithCache(Func{rec: r}, &domCache); err != nil {
+		if err := checkFuncWithCache(Func{rec: r}, &domCache, checkDominance); err != nil {
 			return err
 		}
 	}
@@ -212,10 +216,10 @@ func isSingleWordPtrKind(k TypeKind) bool {
 // checkFunc validates all GoIR, CFG cross-link, SSA, and linear-memory invariants
 // of f (mirroring cmd/compile/internal/ssa/check.go).
 func checkFunc(f Func) error {
-	return checkFuncWithCache(f, nil)
+	return checkFuncWithCache(f, nil, true)
 }
 
-func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
+func checkFuncWithCache(f Func, domCache *ssa.Cache, checkDominance bool) error {
 	if !f.Valid() {
 		return fmt.Errorf("goir: invalid Func")
 	}
@@ -451,6 +455,10 @@ func checkFuncWithCache(f Func, domCache *ssa.Cache) error {
 				}
 			}
 		}
+	}
+
+	if !checkDominance {
+		return ssa.VerifyStructure(f)
 	}
 
 	// Reuse an already-cached DomTree if present, but do NOT eagerly populate

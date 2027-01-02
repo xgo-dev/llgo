@@ -300,6 +300,9 @@ func TestVerifySSACFGEdgeMultisetAndDefErrors(t *testing.T) {
 			{id: 2, preds: []BlockID{1}},
 		},
 	}
+	if err := VerifyStructure(badEdge); err == nil {
+		t.Fatal("structural verifier accepted badEdge")
+	}
 	if err := BuildDomTree(badEdge).VerifySSA(badEdge); err == nil {
 		t.Fatal("expected CFG edge multiset mismatch error")
 	}
@@ -310,6 +313,9 @@ func TestVerifySSACFGEdgeMultisetAndDefErrors(t *testing.T) {
 			{id: 0, values: []ValueID{1}, controls: []ValueID{99}},
 		},
 		vals: []testVal{{}, {blk: 0}},
+	}
+	if err := VerifyStructure(badCtrl); err == nil {
+		t.Fatal("structural verifier accepted badCtrl")
 	}
 	if err := BuildDomTree(badCtrl).VerifySSA(badCtrl); err == nil {
 		t.Fatal("expected invalid control ValueID error")
@@ -322,6 +328,9 @@ func TestVerifySSACFGEdgeMultisetAndDefErrors(t *testing.T) {
 		},
 		vals: []testVal{{}, {blk: 0, mem: 2}, {blk: 0}},
 	}
+	if err := VerifyStructure(badMem); err == nil {
+		t.Fatal("structural verifier accepted badMem")
+	}
 	if err := BuildDomTree(badMem).VerifySSA(badMem); err == nil {
 		t.Fatal("expected unplaced mem ValueID error")
 	}
@@ -332,6 +341,9 @@ func TestVerifySSACFGEdgeMultisetAndDefErrors(t *testing.T) {
 			{id: 0, values: []ValueID{1, 2}},
 		},
 		vals: []testVal{{}, {blk: 0, args: []ValueID{2}}, {blk: 0}},
+	}
+	if err := VerifyStructure(useBeforeDef); err == nil {
+		t.Fatal("structural verifier accepted useBeforeDef")
 	}
 	if err := BuildDomTree(useBeforeDef).VerifySSA(useBeforeDef); err == nil {
 		t.Fatal("expected use-before-def error")

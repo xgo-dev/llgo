@@ -16,6 +16,10 @@ import (
 //     as first non-Phi of unwind target, and ssa.DomTree.VerifySSA;
 //   - Optional DWARF debug metadata attached to c.Debug (verifyDebug).
 func (c *CGU) Verify() error {
+	return c.verify(true)
+}
+
+func (c *CGU) verify(checkDominance bool) error {
 	verifyCGUCount.Add(1)
 	if err := c.verifyTypes(); err != nil {
 		return err
@@ -94,7 +98,7 @@ func (c *CGU) Verify() error {
 			return fmt.Errorf("lir: duplicate func symbol %q", f.Spec.Sym)
 		}
 		seenFuncs[f.Spec.Sym] = f
-		if err := checkFuncWithCache(f, &domCache); err != nil {
+		if err := checkFuncWithCache(f, &domCache, checkDominance); err != nil {
 			return err
 		}
 	}
@@ -279,10 +283,10 @@ func checkFuncSig(c *CGU, ctx string, sig FuncSig) error {
 }
 
 func checkFunc(f *Func) error {
-	return checkFuncWithCache(f, nil)
+	return checkFuncWithCache(f, nil, true)
 }
 
-func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
+func checkFuncWithCache(f *Func, domCache *ssa.Cache, checkDominance bool) error {
 	verifyFuncCount.Add(1)
 	if f == nil {
 		return fmt.Errorf("lir: nil Func")
@@ -552,6 +556,10 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache) error {
 		} else if firstNonPhi == OpLandingPad {
 			return fmt.Errorf("lir: %s %s has OpLandingPad without any BlockInvoke unwind predecessor", f.Spec.Sym, bid)
 		}
+	}
+
+	if !checkDominance {
+		return ssa.VerifyStructure(f)
 	}
 
 	var dt *ssa.DomTree

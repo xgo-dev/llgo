@@ -205,6 +205,17 @@ func encodePackage(p *Package) ([]byte, error) {
 // DecodePackage restores and verifies an entire frozen Stage 2 package. No
 // returned string, global initializer or embed payload aliases data.
 func DecodePackage(data []byte) (*Package, error) {
+	return decodePackage(data, true)
+}
+
+// DecodePackageFromCompiler is only for replies from the driver's own executable.
+// Keep the full structural checks but follow the in-process verification
+// policy for dominance checks. Use DecodePackage for all other inputs.
+func DecodePackageFromCompiler(data []byte) (*Package, error) {
+	return decodePackage(data, VerifyEnabled())
+}
+
+func decodePackage(data []byte, checkDominance bool) (*Package, error) {
 	if len(data) < len(packageIRMagic)+sha256.Size || !bytes.HasPrefix(data, packageIRMagic[:]) {
 		return nil, errors.New("goir: invalid package snapshot header or version")
 	}
@@ -227,9 +238,7 @@ func DecodePackage(data []byte) (*Package, error) {
 	if err := d.ExpectEOF(); err != nil {
 		return nil, err
 	}
-	// Always verify externally supplied snapshots even when the optional
-	// checks between in-memory compiler passes are disabled.
-	if err := p.Verify(); err != nil {
+	if err := p.verify(checkDominance); err != nil {
 		return nil, fmt.Errorf("goir: package snapshot: %w", err)
 	}
 	p.frozen.Store(true)
