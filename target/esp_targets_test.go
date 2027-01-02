@@ -104,3 +104,18 @@ func TestESPTargetsBringUpMatrix(t *testing.T) {
 		t.Errorf("esp32c3-flash-basic flash-size/detail = %d/%q, want 4/4", c3Basic.FlashSize, c3Basic.FormatDetail())
 	}
 }
+
+// The S3 stackless runtime nests synchronous C->Go callback steps when
+// concurrent goroutines block in lwIP. Keep the S3 linker layouts at the 32K
+// stack budget validated against concurrent stdlib net/http clients.
+func TestESPS3StackBudgetForNestedCallbacks(t *testing.T) {
+	for _, script := range []string{"esp32s3.memory.ld", "esp32s3-psram-flash.memory.ld"} {
+		body, err := os.ReadFile(filepath.Join("..", "targets", script))
+		if err != nil {
+			t.Fatalf("read %s: %v", script, err)
+		}
+		if !strings.Contains(string(body), "STACK_SIZE = 32K;") {
+			t.Errorf("%s does not set STACK_SIZE = 32K", script)
+		}
+	}
+}

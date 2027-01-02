@@ -24,7 +24,11 @@ IROM_LEN = 0x800000;            /* 8 MiB flash image window */
 DROM_START = 0x3C000000;
 DROM_LEN = 0x1000000;           /* 16 MiB data window (upper half is PSRAM) */
 
-STACK_SIZE = 16K;
+/* The stackless Go scheduler runs synchronous C->Go callback steps on the
+ * current machine stack while a goroutine is blocked inside lwIP. Concurrent
+ * sockets nest those steps; 16K overflowed with 4-8 concurrent stdlib net/http
+ * requests, while 32K handles the validated 8-client workload. */
+STACK_SIZE = 32K;
 HEAP_END = 0x3FCEB710;          /* SOC_ROM_STACK_START: top of ROM-reserved RAM */
 
 MEMORY
