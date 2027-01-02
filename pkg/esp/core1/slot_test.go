@@ -6,7 +6,9 @@
 package core1
 
 import (
+	"os"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -294,5 +296,47 @@ func TestRunnerClearsStaleWakeBeforeParking(t *testing.T) {
 	want := []string{"disable", "clear", "wait", "clear", "enable"}
 	if !slices.Equal(h.log, want) {
 		t.Fatalf("park sequence = %v, want %v", h.log, want)
+	}
+}
+
+// TestS31Core1ParksInC guards the GC shadow-frame invariant: the S31 core-1
+// runner must park in C and keep its Go entries free of a parked shadow
+// frame.  A Go runner loop parked in WFI left its gTLS.gcFrame frame in core
+// 0's chain and made a later GC walk into a reused core-0 stack slot.
+func TestS31Core1ParksInC(t *testing.T) {
+	cSrc, err := os.ReadFile("core1_esp32s31.c")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goSrc, err := os.ReadFile("core1_esp32s31.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := string(cSrc)
+	for _, want := range []string{
+		`call llgo_core1_loop`,
+		`llgoCore1Pending`,
+		`llgoCore1RunOnce`,
+		`llgoCore1Ack`,
+	} {
+		if !strings.Contains(c, want) {
+			t.Errorf("core1_esp32s31.c missing %q; core-1 must park in C", want)
+		}
+	}
+	if strings.Contains(c, `call llgoCore1Main`) {
+		t.Error("core1_esp32s31.c still calls the old Go runner loop")
+	}
+	g := string(goSrc)
+	if strings.Contains(g, `//export llgoCore1Main`) {
+		t.Error("core1_esp32s31.go still exports the Go runner loop")
+	}
+	for _, want := range []string{
+		`//export llgoCore1Pending`,
+		`//export llgoCore1RunOnce`,
+		`//export llgoCore1Ack`,
+	} {
+		if !strings.Contains(g, want) {
+			t.Errorf("core1_esp32s31.go missing %q", want)
+		}
 	}
 }

@@ -58,16 +58,6 @@ func cWFI()
 // compiler cannot hoist the runner's poll loop or reorder the handover.
 var jobSlot = newSlot(cLoad32, cStore32, cFence)
 
-// core1Runner is the runner's idle loop: it runs a posted job when one is
-// waiting and otherwise parks core 1 in WFI until the poster's IPI wakes it.
-var core1Runner = runner{
-	slot:      jobSlot,
-	disable:   cIntrOff,
-	clearWake: cClearWake,
-	enable:    cIntrOn,
-	wait:      cWFI,
-}
-
 // waitSpins bounds how long a poster polls for completion before giving up:
 // the belt-and-braces wedge detector the wakenet work slot carried (seconds
 // at 320 MHz). A timeout leaves the job in flight and the slot busy.
@@ -202,14 +192,41 @@ func core1Ensure() int32 {
 	return -1
 }
 
-// llgoCore1Main is the Go runner loop core 1 calls after its entry has set up
-// gp, the PMA window, the stack, the FPU state, the trap vector and
-// interrupts. It runs forever: one runner step per parked wakeup or posted
-// job.
+// llgoCore1Pending and llgoCore1RunOnce are the only Go entries the C core-1
+// loop calls.  The loop itself parks in C (WFI) so core 1 does not leave a
+// compiler-emitted Go shadow frame in the shared gTLS.gcFrame chain while it
+// is idle.  llgoCore1Pending is a leaf with no live pointers; llgoCore1RunOnce
+// runs a posted job and returns before the next idle park.
 //
-//export llgoCore1Main
-func core1Loop() {
-	for {
-		core1Runner.step()
+//export llgoCore1Pending
+func core1Pending() int32 {
+	if rawIdle() {
+		return 0
 	}
+	return 1
+}
+
+//export llgoCore1RunOnce
+func core1RunOnce() {
+	done := cLoad32(&jobSlot.done)
+	if cLoad32(&jobSlot.seq) == done {
+		return
+	}
+	cFence()
+	fn := jobSlot.job
+	if fn != nil {
+		fn()
+	}
+}
+
+// llgoCore1Ack advances done after llgoCore1RunOnce has returned and its Go
+// shadow frame has been popped.  The C loop calls it only after the job frame
+// is gone, so core 0 cannot observe completion while core 1 still has a frame
+// on the shared TLS chain.
+//
+//export llgoCore1Ack
+func core1Ack() {
+	cFence()
+	done := cLoad32(&jobSlot.done)
+	cStore32(&jobSlot.done, done+1)
 }

@@ -44,12 +44,8 @@
 
 #define CORE1_STACK_SIZE (16u << 10)
 
-/* The Go runner loop (//export llgoCore1Main in core1_esp32s31.go). */
-/* A weak reference: a build that imports core1 on a chip without the
- * core-1 Go runner (the S31 C file compiles on the RISC-V C3 too, the
- * C collector ignores the build tag) must not fail to link; nothing
- * calls the entry there. */
-extern void llgoCore1Main(void) __attribute__((weak));
+/* C core-1 runner loop, implemented below after the park primitives. */
+void llgo_core1_loop(void);
 /* Trap-vector setup, called from the entry before interrupts are enabled. */
 void llgo_core1_trap_init(void);
 
@@ -85,7 +81,7 @@ __asm__(
     /* Interrupts stay enabled on this core: the BT/BLE controller's wakeups
      * land as CLIC lines on core 1 and must preempt the runner loop. */
     "  csrsi mstatus, 8\n"
-    "  call llgoCore1Main\n"
+    "  call llgo_core1_loop\n"
     "1: j 1b\n"
     ".size llgo_core1_entry, . - llgo_core1_entry\n"
     ".previous\n");
@@ -295,6 +291,33 @@ void llgo_core1_trap_init(void)
     ctl |= (1u << 8);  /* IE */
     REG32(CORE1_CLIC_LINE_CTRL(CORE1_IPI_CLIC_LINE)) = ctl;
     __asm__ volatile("fence iorw, iorw" ::: "memory");
+}
+
+/* Core-1 runner loop.  The park step stays in C: a Go runner loop would keep
+ * its shadow frame on gTLS.gcFrame while WFI-parked, splicing core-1 frames
+ * into core 0's GC chain.  Pending/run-once are exported Go leaf entries. */
+extern int32_t llgoCore1Pending(void);
+extern void llgoCore1RunOnce(void);
+extern void llgoCore1Ack(void);
+
+void llgo_core1_loop(void)
+{
+    for (;;) {
+        if (llgoCore1Pending()) {
+            llgoCore1RunOnce();
+            llgoCore1Ack();
+            continue;
+        }
+        llgo_core1_intr_off();
+        llgo_core1_clear_wake();
+        if (llgoCore1Pending()) {
+            llgo_core1_intr_on();
+            continue;
+        }
+        llgo_core1_wfi();
+        llgo_core1_clear_wake();
+        llgo_core1_intr_on();
+    }
 }
 
 #endif /* defined(__riscv) */
