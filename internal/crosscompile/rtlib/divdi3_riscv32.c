@@ -41,9 +41,16 @@ typedef uint64_t u64;
 typedef int64_t i64;
 
 /* Count leading zeros without the Zbb clz instruction (RV32IMC). De Bruijn
- * multiplication, same table method libgcc uses on this target. */
+ * multiplication, same table method libgcc uses on this target. Xtensa has a
+ * native NSAU instruction, so avoid the table lookup and its literal loads in
+ * the normalized-division hot path. */
 static inline __attribute__((always_inline)) u32 llgo_clz32(u32 x)
 {
+#if defined(__XTENSA__)
+    u32 r;
+    __asm__("nsau %0, %1" : "=r"(r) : "r"(x));
+    return r;
+#else
     static const unsigned char tab[32] = {
         31, 22, 30, 21, 18, 10, 29, 2, 20, 17, 15, 13, 9, 6, 28, 1,
         23, 19, 11, 3, 16, 14, 7, 24, 12, 4, 8, 25, 5, 26, 27, 0,
@@ -54,6 +61,7 @@ static inline __attribute__((always_inline)) u32 llgo_clz32(u32 x)
     x |= x >> 8;
     x |= x >> 16;
     return (u32)tab[(x * 0x07C4ACDDu) >> 27];
+#endif
 }
 
 /* Next Knuth base-2^16 quotient digit for dividing by the normalized
