@@ -65,7 +65,7 @@ func preemptCheck() {
 			rtPreemptInitTrampoline()
 			pc = uintptr(rtAtomicLoad64(&rtPreemptYieldResumePC))
 		}
-		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc)
+		rtParkCurrentYield(nil, nil, true, coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc)
 	}
 }
 

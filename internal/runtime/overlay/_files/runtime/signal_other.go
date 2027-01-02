@@ -18,9 +18,7 @@ var rtSigOtherBusy uint32
 //go:nosplit
 func rtSignalWaitUntilIdle() {
 	if rtAtomicLoadRelaxed32(&rtSigOtherBusy) != 0 && rtCanSuspend() {
-		gopark(waitReasonSema)
-		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
-		rtPublishLeafFrame(frame, rtResumeCodePtr(leafSignalRecvResume))
+		rtParkCurrentForever(waitReasonSema, rtResumeCodePtr(leafSignalRecvResume))
 	}
 }
 
@@ -39,12 +37,6 @@ func rtSignalSigpipe() {}
 
 //go:nosplit
 func rtSignalRecv() uint32 {
-	if rtCanSuspend() {
-		gopark(waitReasonSema)
-		frame := coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{}))
-		rtPublishLeafFrame(frame, rtResumeCodePtr(leafSignalRecvResume))
-		return 0
-	}
-	rtBlockForeverDeadlock()
+	rtParkCurrentForever(waitReasonSema, rtResumeCodePtr(leafSignalRecvResume))
 	return 0
 }

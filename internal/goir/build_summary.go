@@ -298,7 +298,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 		return fs
 	}
 
-	if p.PkgPath() == "runtime" && f.Sym() == "runtime.rtPublishLeafFrame" {
+	if p.PkgPath() == "runtime" && rtcontract.IsRuntimeLeafParkBoundary(f.Sym()) {
 		fs.LocalSuspend = true
 	}
 
@@ -356,7 +356,7 @@ func summarizeFunc(p *Package, f Func, maxInlineCost int32, boxedMethods, intern
 						paramCallEdges = append(paramCallEdges, edge)
 					}
 					summary.RecordReflectTypeCapRef(sym, name, &fs)
-					if name == "runtime.rtPublishLeafFrame" {
+					if rtcontract.IsRuntimeLeafParkBoundary(name) {
 						fs.LocalSuspend = true
 					}
 					if name == "runtime.gorecover" || name == "runtime.gorecoverDefer" || name == "runtime.ehRecoverDirect" {

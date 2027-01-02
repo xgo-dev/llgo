@@ -145,10 +145,7 @@ func selectTryCaseNoPanic(c *rtSelectCase, mp *mState) (done, closedPanic, ok bo
 
 //go:noinline
 //go:nosplit
-func selectMainWait(gp *g, mp *mState, st *selectWaitState) (int, bool) {
-	_ = gp
-	rtMainWaitFlag(&st.done)
-	rtWaitDirectWakeDone(&st.done, rtDirectWakeDone)
+func selectFinishDirectWait(mp *mState, st *selectWaitState) (int, bool) {
 	winner := (*sudog)(rtAtomicLoadPtr(&st.winner))
 	rtAtomicStoreRelaxedPtrWB(&st.winner, nil)
 	chosen, recvOK, wasClosed := -1, false, false
@@ -167,19 +164,10 @@ func selectMainWait(gp *g, mp *mState, st *selectWaitState) (int, bool) {
 //go:noinline
 //go:nosplit
 func selectParkForever() (int, bool) {
-	if rtCanSuspend() {
-		gopark(waitReasonSelect)
-		if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
-			rtSynctestChanBlock(nil, rtCurrentG(), nil)
-		}
-		pc := rtGetLeafChanNilResumePC()
-		rtPublishLeafFrame(coroPoolAlloc(unsafe.Sizeof(coroFrameHeader{})), pc)
-		return -1, false
-	}
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestChanBlock(nil, rtCurrentG(), nil)
 	}
-	rtBlockForeverDeadlock()
+	rtParkCurrentForever(waitReasonSelect, rtGetLeafChanNilResumePC())
 	return -1, false
 }
 
@@ -608,33 +596,19 @@ func selectgoLarge(cas0 unsafe.Pointer, ncases int) (int, bool) {
 			sg.ch.recvq.enqueue(sg)
 		}
 	}
-	if canSusp {
-		goparkOnG(gp, waitReasonSelect)
-		selectUnlockOrderM(locksPtr, nLocks, mp)
-		selectReleaseScratch(scratchPtr, scratchCap, mp)
-		if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
-			rtSynctestSelectBlock(cas0, ncases, gp, &st.done)
-		}
-		var frameRaw unsafe.Pointer
-		if !gp.hasFlag(gFlagInlineLeaf) {
-			frameRaw = initInlineSelectLeaf(gp, st)
-		} else {
-			frame := (*leafSelectFrame)(coroPoolAlloc(unsafe.Sizeof(leafSelectFrame{})))
-			frame.st = st
-			frameRaw = unsafe.Pointer(frame)
-		}
-		pc := rtLoadPC(&rtLeafSelectResumePC)
-		if pc == 0 {
-			pc = rtResumeCodePtr(leafSelectResume)
-			rtStorePC(&rtLeafSelectResumePC, pc)
-		}
-		rtPublishLeafFrame(frameRaw, pc)
-		return -1, false
-	}
+	rtParkPrepare(gp, waitReasonSelect, canSusp)
 	selectUnlockOrderM(locksPtr, nLocks, mp)
 	selectReleaseScratch(scratchPtr, scratchCap, mp)
 	if rtAtomicLoadRelaxed32(&rtSynctestActive) != 0 {
 		rtSynctestSelectBlock(cas0, ncases, gp, &st.done)
 	}
-	return selectMainWait(gp, mp, st)
+	var frameRaw unsafe.Pointer
+	var resumePC uintptr
+	if canSusp {
+		frameRaw, resumePC = selectBuildLeafFrame(gp, st)
+	}
+	if rtParkCurrent(canSusp, frameRaw, resumePC, 0, &st.done, rtDirectWakeDone) {
+		return -1, false
+	}
+	return selectFinishDirectWait(mp, st)
 }
