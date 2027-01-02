@@ -32,9 +32,9 @@ func (e *Exec) CompilePackage(ctx context.Context, req *CompileRequest) (*Compil
 		reqKind string
 		onMsg   func(*frame, io.Writer) error
 	)
-	if req.depLookup != nil {
+	if req.depLookup != nil || len(req.DepExports) != 0 {
 		cp := *req
-		cp.LazyDepPaths = req.depPaths
+		cp.LazyDepPaths, cp.DepExports = req.wireExports()
 		cp.depPaths, cp.depLookup, cp.depFileLookup = nil, nil, nil
 		if req.depFileLookup != nil && len(req.depPaths) > 0 {
 			var files map[string]ExportFileRef
@@ -71,7 +71,7 @@ func (e *Exec) CompilePackage(ctx context.Context, req *CompileRequest) (*Compil
 		}
 		out.Snapshot = reply.Package
 	} else if !req.ExportOnly {
-		pkg, err := goir.DecodePackage(reply.Package)
+		pkg, err := e.decodePackageReply(reply.Package)
 		reply.Package = nil
 		if err != nil {
 			return nil, err
@@ -84,6 +84,39 @@ func (e *Exec) CompilePackage(ctx context.Context, req *CompileRequest) (*Compil
 	return out, nil
 }
 
+// wireExports advertises the same dependency set as the local importer.
+// The driver usually supplies only sorted lazy paths. Explicit packagefiles
+// and generated CGo imports can add or shadow entries in that set.
+func (r *CompileRequest) wireExports() (paths []string, inline map[string][]byte) {
+	// Keep small explicit sets in the initial frame. A separate request
+	// and reply for each small dependency can cost more than the data.
+	budget := streamCopyBufSize
+	for _, data := range r.DepExports {
+		budget -= len(data)
+		if budget < 0 {
+			break
+		}
+	}
+	if budget >= 0 {
+		return r.depPaths, r.DepExports
+	}
+	paths = slices.Grow(slices.Clip(r.depPaths), len(r.DepExports))
+	for path, data := range r.DepExports {
+		// An empty RPC response means "missing". Keep an explicitly empty
+		// blob inline so both modes diagnose malformed input identically.
+		if len(data) == 0 {
+			if inline == nil {
+				inline = make(map[string][]byte)
+			}
+			inline[path] = data
+			continue
+		}
+		paths = append(paths, path)
+	}
+	slices.Sort(paths)
+	return slices.Compact(paths), inline
+}
+
 // Only the dependency L1 exports actually consulted by type checking cross the
 // pipe. A child cannot ask for a package outside the caller's dependency graph.
 func (r *CompileRequest) respondExport(msg *frame, enc io.Writer) error {
@@ -91,10 +124,13 @@ func (r *CompileRequest) respondExport(msg *frame, enc io.Writer) error {
 	if err := msg.decode(&path); err != nil {
 		return err
 	}
-	if r == nil || r.depLookup == nil {
+	if r == nil || !r.HasDepExport(path) {
 		return fmt.Errorf("compiler: unexpected export request for %q", path)
 	}
-	if _, ok := slices.BinarySearch(r.depPaths, path); !ok {
+	if data, ok := r.DepExports[path]; ok {
+		return send(enc, "export.result", data)
+	}
+	if r.depLookup == nil {
 		return fmt.Errorf("compiler: unexpected export request for %q", path)
 	}
 	data, ok := r.depLookup(path)

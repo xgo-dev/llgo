@@ -132,7 +132,7 @@ func (e *Exec) GenerateCode(ctx context.Context, req *CodegenRequest) (*CodegenR
 	if err := e.exchange(ctx, "lower", in, &reply, req.Bodies); err != nil {
 		return nil, err
 	}
-	cgu, err := lir.DecodeCGU(reply.CGU)
+	cgu, err := e.decodeCGUReply(reply.CGU)
 	reply.CGU = nil
 	if err != nil {
 		return nil, err

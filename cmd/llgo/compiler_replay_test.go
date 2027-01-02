@@ -12,17 +12,8 @@ import (
 )
 
 func TestCompilerReplayWithoutSource(t *testing.T) {
-	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		t.Skip("native CLI link test requires a Unix host")
-	}
-	if _, err := exec.LookPath("clang"); err != nil {
-		t.Skip("clang not available on PATH")
-	}
+	llgo := compilerTestBinary(t)
 	dir := t.TempDir()
-	llgo := filepath.Join(dir, "llgo")
-	if out, err := exec.CommandContext(t.Context(), "go", "build", "-o", llgo, ".").CombinedOutput(); err != nil {
-		t.Fatalf("build llgo: %v\n%s", err, out)
-	}
 	src := filepath.Join(dir, "src")
 	cache := filepath.Join(dir, "cache")
 	if err := os.MkdirAll(filepath.Join(src, "lib"), 0755); err != nil {
@@ -62,7 +53,8 @@ func main() { println(probe(7), lib.Double(21)) }
 		t.Helper()
 		cmd := exec.CommandContext(t.Context(), llgo, args...)
 		cmd.Dir = cwd
-		cmd.Env = append(os.Environ(), "GOWORK=off", "LLGO_CACHE="+cache, "TMPDIR="+dir)
+		// Keep WORK on the same volume for os.Rename. Windows uses TMP or TEMP.
+		cmd.Env = append(os.Environ(), "LLGO_CACHE="+cache, "TMPDIR="+dir, "TMP="+dir, "TEMP="+dir)
 		out, err := cmd.CombinedOutput()
 		if (err != nil) != (wantErr != "") || !strings.Contains(string(out), wantErr) {
 			t.Fatalf("llgo %v: %v\n%s", args, err, out)
@@ -70,16 +62,11 @@ func main() { println(probe(7), lib.Double(21)) }
 		return string(out)
 	}
 
-	log := run(t, src, "", "build", "-compiler-mode=exec", "-O2", "-g", "-x", "-work", "-o", filepath.Join(dir, "app"), ".")
+	log := run(t, src, "", "build", "-compiler-mode=exec", "-O2", "-g", "-x", "-work", "-o", filepath.Join(dir, hostExecutableName("app")), ".")
 	if !strings.Contains(log, "llgo tool compile -replay") {
 		t.Fatalf("missing replay command in %q", log)
 	}
-	var work string
-	for line := range strings.Lines(log) {
-		if suffix, ok := strings.CutPrefix(line, "WORK="); ok {
-			work = strings.TrimSpace(suffix)
-		}
-	}
+	work := extractWorkDir(log)
 	if work == "" {
 		t.Fatal("missing WORK directory")
 	}

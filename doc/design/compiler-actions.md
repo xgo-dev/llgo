@@ -40,8 +40,13 @@ compiler children, in which case the metrics omit the child counters.
 The installed CLI invokes its own `llgo tool compile -action` entry point so
 that the tool versions match. The standalone `llgo-compile -action`
 speaks the same private protocol. Frames carry a version and checksum.
-The driver serves requests for imported bodies on demand. A child failure
-fails the action, with no switch to another mode.
+The worker requests imported bodies and package exports on demand. It can
+read immutable cached exports directly. For explicit packagefiles the
+driver still reads and validates the input files before compilation. It
+sends small export sets inline to avoid extra round trips. For larger sets
+it sends package names first and supplies the bytes as the type checker
+needs them, including dependencies referenced by imported types.
+A child failure fails the action, with no switch to another mode.
 
 ## Compiling one package
 
