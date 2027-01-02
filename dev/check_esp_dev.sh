@@ -468,6 +468,14 @@ if [[ "$quick" != 1 ]]; then
 				fail=1
 			fi
 		done
+		log="$tmp/build-esp-http-dev.log"
+		if (cd "$root/_demo/esp-http-dev" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32c3-flash-basic -o "$tmp/esp-http-dev.elf" .) >"$log" 2>&1; then
+			echo "PASS build esp-http-dev (esp32c3-flash-basic)"
+		else
+			echo "FAIL build esp-http-dev (esp32c3-flash-basic)"
+			tail -n 20 "$log" | sed 's/^/  /'
+			fail=1
+		fi
 		for apsta in 0 1; do
 			label="esp-softap-c3"
 			args=()

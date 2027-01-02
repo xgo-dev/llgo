@@ -35,36 +35,86 @@ type Timeval struct {
 type Errno uintptr
 
 const (
-	EPERM        Errno = 1
-	ENOENT       Errno = 2
-	EINTR        Errno = 4
-	EIO          Errno = 5
-	EAGAIN       Errno = 11
-	ENOMEM       Errno = 12
-	EACCES       Errno = 13
-	EBADF        Errno = 9
-	EBUSY        Errno = 16
-	EEXIST       Errno = 17
-	ENOTDIR      Errno = 20
-	EISDIR       Errno = 21
-	EINVAL       Errno = 22
-	ENFILE       Errno = 23
-	EMFILE       Errno = 24
-	ENOTTY       Errno = 25
-	ESPIPE       Errno = 29
-	EROFS        Errno = 30
-	EPIPE        Errno = 32
-	ERANGE       Errno = 34
-	ENAMETOOLONG Errno = 36
-	ENOSYS       Errno = 38
-	ENOTEMPTY    Errno = 39
-	ELOOP        Errno = 40
-	ESRCH        Errno = 3
-	ENOTSUP      Errno = 95
-	EOPNOTSUPP   Errno = 95
-	ETIMEDOUT    Errno = 110
-	EWOULDBLOCK  Errno = EAGAIN
-	EWINDOWS     Errno = 10000
+	EPERM           Errno = 1
+	ENOENT          Errno = 2
+	EINTR           Errno = 4
+	EIO             Errno = 5
+	EAGAIN          Errno = 11
+	ENOMEM          Errno = 12
+	EACCES          Errno = 13
+	EBADF           Errno = 9
+	EBUSY           Errno = 16
+	EEXIST          Errno = 17
+	ENOTDIR         Errno = 20
+	EISDIR          Errno = 21
+	EINVAL          Errno = 22
+	ENFILE          Errno = 23
+	EMFILE          Errno = 24
+	ENOTTY          Errno = 25
+	ESPIPE          Errno = 29
+	EROFS           Errno = 30
+	EPIPE           Errno = 32
+	ERANGE          Errno = 34
+	ENAMETOOLONG    Errno = 36
+	ENOSYS          Errno = 38
+	ENOTEMPTY       Errno = 39
+	ELOOP           Errno = 40
+	ESRCH           Errno = 3
+	ENOTSUP         Errno = 95
+	EOPNOTSUPP      Errno = 95
+	ETIMEDOUT       Errno = 110
+	EWOULDBLOCK     Errno = EAGAIN
+	EWINDOWS        Errno = 10000
+	ECONNRESET      Errno = 104
+	ENOBUFS         Errno = 105
+	ESHUTDOWN       Errno = 108
+	ECONNREFUSED    Errno = 111
+	EADDRINUSE      Errno = 112
+	ECONNABORTED    Errno = 113
+	ENETUNREACH     Errno = 114
+	EHOSTUNREACH    Errno = 118
+	EINPROGRESS     Errno = 119
+	EALREADY        Errno = 120
+	EISCONN         Errno = 127
+	ENOTCONN        Errno = 128
+	EPROTONOSUPPORT Errno = 93
+	EAFNOSUPPORT    Errno = 97
+	EADDRNOTAVAIL   Errno = 99
+)
+
+type Sockaddr interface{ sockaddr() }
+type SockaddrInet4 struct {
+	Port int
+	Addr [4]byte
+}
+
+func (sa *SockaddrInet4) sockaddr() {}
+
+type SockaddrInet6 struct {
+	Port   int
+	Addr   [16]byte
+	ZoneId uint32
+}
+
+func (sa *SockaddrInet6) sockaddr() {}
+
+type SockaddrUnix struct{ Name string }
+
+func (sa *SockaddrUnix) sockaddr() {}
+
+const (
+	AF_UNIX        = 1
+	AF_INET        = 2
+	AF_INET6       = 10
+	SOCK_STREAM    = 1
+	SOCK_DGRAM     = 2
+	SOCK_RAW       = 3
+	SOCK_SEQPACKET = 5
+	SHUT_RD        = 0
+	SHUT_WR        = 1
+	SHUT_RDWR      = 2
+	IPPROTO_TCP    = 6
+	IPPROTO_UDP    = 17
 )
 
 var errnoStrings = map[Errno]string{

@@ -237,7 +237,13 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 		e.out.WriteString(tls)
 		e.out.WriteByte(' ')
 	}
-	if g.Const {
+	section := g.Section
+	constant := g.Const
+	if e.espDromGlobal(g) {
+		section = espDromDataSection
+		constant = true
+	}
+	if constant {
 		if g.UnnamedAddr || isUnnamedAddrConstGlobal(g.Sym) {
 			e.out.WriteString("unnamed_addr constant ")
 		} else {
@@ -255,9 +261,9 @@ func (e *emitter) emitGlobal(g *lir.Global) error {
 		return err
 	}
 
-	if g.Section != "" {
+	if section != "" {
 		e.out.WriteString(", section \"")
-		e.out.WriteString(escapeLLVMString(g.Section))
+		e.out.WriteString(escapeLLVMString(section))
 		e.out.WriteByte('"')
 	}
 	if e.rt.isCOFF && needsCOFFComdat(g.Linkage) {

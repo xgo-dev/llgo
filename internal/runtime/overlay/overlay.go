@@ -65,6 +65,25 @@ var platformOverlays = []platformOverlay{
 		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
 	},
 	{
+		ImportPath: "crypto/tls",
+		Delete:     []string{"alert.go", "auth.go", "cache.go", "cipher_suites.go", "common_string.go", "common.go", "conn.go", "defaults_boring.go", "defaults_fips140.go", "defaults.go", "ech.go", "generate_cert.go", "handshake_client_tls13.go", "handshake_client.go", "handshake_messages.go", "handshake_server_tls13.go", "handshake_server.go", "key_agreement.go", "key_schedule.go", "policy.go", "prf.go", "quic.go", "ticket.go", "tls.go"},
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+	},
+	{
+		ImportPath: "crypto/x509",
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+	},
+	{
+		ImportPath: "path/filepath",
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+	},
+	{
+		// GOOS=none has no socket port; net_baremetal.go replaces GOROOT's
+		// unix socket layer with the lwIP glue.
+		ImportPath: "net",
+		Applies:    func(spec *target.Spec) bool { return spec.IsBareMetal() },
+	},
+	{
 		// GOOS=none has no syscall port; syscall_baremetal.go supplies the
 		// types, errno table and process/file stubs os and time need.
 		ImportPath: "syscall",
@@ -208,7 +227,7 @@ func platformOverlayFor(pkgPath string) (platformOverlay, bool) {
 	return platformOverlay{}, false
 }
 
-//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go _files/internal/runtime/maps/*.go _files/internal/strconv/*.go _files/syscall/*.go _files/internal/filepathlite/*.go _files/time/*.go _files/internal/poll/*.go _files/os/*.go _files/encoding/binary/*.go _files/crypto/internal/sysrand/*.go _files/crypto/internal/entropy/v1.0.0/*.go _files/math/big/*.go
+//go:embed _files/runtime/*.go _files/plugin/*.go _files/runtime_cgo/*.go _files/internal/goos/*.go _files/internal/goarch/*.go _files/internal/cpu/*.go _files/internal/runtime/atomic/*.go _files/internal/bytealg/*.go _files/internal/runtime/maps/*.go _files/internal/strconv/*.go _files/syscall/*.go _files/net/*.go _files/path/filepath/*.go _files/crypto/x509/*.go _files/crypto/tls/*.go _files/internal/filepathlite/*.go _files/time/*.go _files/internal/poll/*.go _files/os/*.go _files/encoding/binary/*.go _files/crypto/internal/sysrand/*.go _files/crypto/internal/entropy/v1.0.0/*.go _files/math/big/*.go
 var embeddedFS embed.FS
 
 // IsOverlaid reports whether pkgPath is one of the three overlaid stdlib packages.

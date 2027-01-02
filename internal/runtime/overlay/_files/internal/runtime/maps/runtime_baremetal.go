@@ -39,10 +39,5 @@ func newarray(typ *abi.Type, n int) unsafe.Pointer
 //go:linkname newobject
 func newobject(typ *abi.Type) unsafe.Pointer
 
-// Pushed from runtime in order to use runtime.plainError
-//
-//go:linkname errNilAssign
-var errNilAssign error
-
 //go:linkname zeroVal runtime.zeroVal
 var zeroVal [abi.ZeroValSize]byte
