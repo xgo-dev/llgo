@@ -20,7 +20,7 @@ llgo build -force-esp-clang -target=esp32c3-flash-basic -tags nethttpomithttp2,w
 # ESP32-S3 with 8 MiB PSRAM (ROM-direct image at 0x0)
 llgo build -force-esp-clang -target=esp32s3-psram -tags nethttpomithttp2 -obin -o app-s3.bin .
 
-# ESP32-S31 (32 KiB stack, IDF bootloader app at 0x20000; DROM moves
+# ESP32-S31 (16 KiB stack, IDF bootloader app at 0x20000; DROM moves
 # allow-listed read-only tables to flash)
 llgo build -force-esp-clang -target=esp32s31-f-flash -tags creds_local,nethttpomithttp2 -obin -o app-s31.bin .
 ```
