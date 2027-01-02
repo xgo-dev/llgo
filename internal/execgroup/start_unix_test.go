@@ -1,6 +1,6 @@
 //go:build unix
 
-package llvm
+package execgroup
 
 import (
 	"context"
@@ -12,9 +12,9 @@ import (
 	"time"
 )
 
-func TestConfigureCompileAsmProcUnix(t *testing.T) {
+func TestCancelProcessGroupUnix(t *testing.T) {
 	cmd := exec.CommandContext(t.Context(), "true")
-	configureCompileAsmProc(cmd)
+	ConfigureTool(cmd)
 	if cmd.SysProcAttr == nil || !cmd.SysProcAttr.Setpgid {
 		t.Fatalf("expected Unix process-group SysProcAttr{Setpgid: true}, got %+v", cmd.SysProcAttr)
 	}
@@ -37,15 +37,16 @@ func TestConfigureCompileAsmProcUnix(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	pgCmd := exec.CommandContext(ctx, "sh", "-c", "sleep 60 & echo ready; wait")
-	configureCompileAsmProc(pgCmd)
 	pgCmd.WaitDelay = 6 * time.Second
 	stdout, err := pgCmd.StdoutPipe()
 	if err != nil {
 		t.Fatalf("StdoutPipe: %v", err)
 	}
-	if err := pgCmd.Start(); err != nil {
+	release, err := StartWorker(pgCmd)
+	if err != nil {
 		t.Fatalf("Start: %v", err)
 	}
+	defer release()
 	var ready [6]byte
 	if _, err := io.ReadFull(stdout, ready[:]); err != nil {
 		t.Fatalf("reading ready marker: %v", err)

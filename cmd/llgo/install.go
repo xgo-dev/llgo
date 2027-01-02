@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -158,7 +157,8 @@ func runInstall(preWorkDir string, args []string, stderr io.Writer) int {
 		}
 	}
 
-	ctx := context.Background()
+	ctx, stop := fl.compilerMode.buildContext()
+	defer stop()
 	if len(nonMain) > 0 {
 		nonMainGraph := &packages.Graph{
 			Roots: nonMain,
