@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import signal
 from typing import List
 
 import lldb
@@ -138,6 +139,44 @@ def set_panic_breakpoints(target: lldb.SBTarget) -> List[lldb.SBBreakpoint]:
     return [breakpoint]
 
 
+def is_memory_access_fault(thread: lldb.SBThread) -> bool:
+    reason = thread.GetStopReason()
+    desc = thread.GetStopDescription(256) or ""
+    if reason == lldb.eStopReasonException:
+        return "EXC_BAD_ACCESS" in desc or "EXCEPTION_ACCESS_VIOLATION" in desc
+    if reason == lldb.eStopReasonSignal:
+        sig = thread.GetStopReasonDataAtIndex(0)
+        fault_sigs = {
+            getattr(signal, name)
+            for name in ("SIGSEGV", "SIGBUS")
+            if hasattr(signal, name)
+        }
+        return sig in fault_sigs or "SIGSEGV" in desc or "SIGBUS" in desc
+    return False
+
+
+def require_faulting_frame(
+    process: lldb.SBProcess,
+    function_suffix: str,
+    source_name: str,
+    source_line: int,
+) -> None:
+    for frame in frames(process):
+        source, line = frame_location(frame)
+        if (
+            frame_name(frame).endswith(function_suffix)
+            and source == source_name
+            and line == source_line
+        ):
+            return
+        if not frame.IsInlined():
+            break
+    raise AcceptanceError(
+        f"fault did not stop directly in {function_suffix} at {source_name}:{source_line}:\n"
+        f"{describe_process(process)}"
+    )
+
+
 def check_go_panic(
     executable: str,
     cwd: str,
@@ -151,15 +190,11 @@ def check_go_panic(
         set_panic_breakpoints(target)
         process = launch(target, scenario, cwd)
         thread = process.GetSelectedThread()
-        reason = thread.GetStopReason()
         # Hardware nil-pointer dereferences trap directly at the faulting Go
         # instruction before the runtime signal handler transfers to the fault
         # panic path.
-        if scenario == "invalid-memory" and reason in (
-            lldb.eStopReasonException,
-            lldb.eStopReasonSignal,
-        ):
-            find_frame(process, function, "main.go", line)
+        if scenario == "invalid-memory" and is_memory_access_fault(thread):
+            require_faulting_frame(process, function, "main.go", line)
             return
         # Under -O2/LTO, LLVM may inline runtime helper prologues at the entry
         # PC of the panic entry; scan leading inline frames to locate the

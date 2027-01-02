@@ -303,7 +303,17 @@ if [[ -n "$PYTHON_BIN" ]]; then
   SUMMARY_ROWS+=("| test/sizebuild/runtest.py (emscripten) | 32/64-bit | ${SEC}s |")
   echo "==> [compat-targets] test/sizebuild emscripten passed (${SEC}s)"
 
-  if command -v wasmtime >/dev/null 2>&1 || command -v wasmer >/dev/null 2>&1; then
+  HAS_WASI_RUNNER=0
+  if [[ -n "${WASMTIME:-}" ]]; then
+    HAS_WASI_RUNNER=1
+  elif command -v wasmtime >/dev/null 2>&1; then
+    HAS_WASI_RUNNER=1
+  elif [[ -n "${WASMER:-}" ]] && command -v "$WASMER" >/dev/null 2>&1; then
+    HAS_WASI_RUNNER=1
+  elif command -v wasmer >/dev/null 2>&1; then
+    HAS_WASI_RUNNER=1
+  fi
+  if [[ "$HAS_WASI_RUNNER" -eq 1 ]]; then
     T0="$(date +%s)"
     echo "==> [compat-targets] 9b. test/sizebuild/runtest.py --target wasi"
     "$PYTHON_BIN" "$REPO_ROOT/test/sizebuild/runtest.py" \
@@ -314,7 +324,7 @@ if [[ -n "$PYTHON_BIN" ]]; then
     SUMMARY_ROWS+=("| test/sizebuild/runtest.py (wasi) | -Oz/-Os/LTO + probes | ${SEC}s |")
     echo "==> [compat-targets] test/sizebuild wasi passed (${SEC}s)"
   else
-    echo "==> [compat-targets] 9b. SKIP test/sizebuild/runtest.py --target wasi (wasmtime/wasmer not found)"
+    echo "==> [compat-targets] 9b. SKIP test/sizebuild/runtest.py --target wasi (no wasmtime/wasmer runner configured)"
   fi
 fi
 
