@@ -176,8 +176,8 @@ func DefaultPasses() []Pass {
 		{
 			Name:     "reflect-hooks",
 			Required: true,
-			Fn: func(work *goir.Package, _ *ipa.ProgramFacts, opts Options) error {
-				return runReflectHooks(work, opts)
+			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
+				return runReflectHooks(work, facts, opts)
 			},
 		},
 	}
