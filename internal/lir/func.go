@@ -405,8 +405,27 @@ func (f *Func) EliminateValues(repl map[ssa.ValueID]ssa.ValueID) {
 	}
 	if f.DebugMeta != nil {
 		for i := range f.DebugMeta.Vars {
-			if nid, ok := repl[f.DebugMeta.Vars[i].ValueID]; ok {
-				f.DebugMeta.Vars[i].ValueID = nid
+			vm := &f.DebugMeta.Vars[i]
+			if nid, ok := repl[vm.ValueID]; ok {
+				vm.ValueID = nid
+			}
+			if len(vm.Updates) > 0 {
+				kept := vm.Updates[:0]
+				for _, u := range vm.Updates {
+					if nid, ok := repl[u.ValueID]; ok {
+						u.ValueID = nid
+					}
+					if !u.AtBlockEnd {
+						if nid, ok := repl[u.AnchorID]; ok {
+							u.AnchorID = nid
+						}
+					}
+					if u.ValueID == ssa.NoValue || (!u.AtBlockEnd && u.AnchorID == ssa.NoValue) {
+						continue
+					}
+					kept = append(kept, u)
+				}
+				vm.Updates = kept
 			}
 		}
 		for i := range f.DebugMeta.InlSites {

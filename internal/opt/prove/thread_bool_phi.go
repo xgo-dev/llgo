@@ -703,7 +703,13 @@ func threadShortCircuitBoolPhisPass(pkg *goir.Package, fn goir.Func, dt *ssa.Dom
 	}
 
 	fn.RemapResultSlots(fb, lookupVal)
-	fn.RemapVars(fb, lookupVal)
+	lookupBlk := func(b ssa.BlockID) ssa.BlockID {
+		if int(b) < 0 || int(b) >= len(oldToNew) {
+			return ssa.NoBlock
+		}
+		return oldToNew[b]
+	}
+	fn.RemapVarsWith(fb, lookupVal, goir.RemapVarUpdateSimple(lookupVal, lookupBlk))
 	pkg.ReplaceFunc(fb)
 	return pkg.Func(fn.Sym()), true
 }

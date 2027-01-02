@@ -10,7 +10,7 @@ import (
 
 // This format is private to the compiler tools. Bump the version whenever
 // the record layout or an enum changes, including newly added values.
-const cguHeader = "LLGOLIR\x0b"
+const cguHeader = "LLGOLIR\x0c"
 
 var errInvalidCGU = errors.New("lir: invalid CGU encoding")
 
@@ -460,11 +460,13 @@ func (w *cguCodec) variable(v *DebugVar) {
 	number(w, &v.LocKind)
 	number(w, &v.ValueID)
 	number(w, &v.Offset)
-	for i := range reserve(w, &v.Updates, 7) {
+	for i := range reserve(w, &v.Updates, 9) {
 		u := &v.Updates[i]
 		number(w, &u.ValueID)
 		number(w, &u.AnchorID)
+		number(w, &u.AnchorBlk)
 		w.flag(&u.Before)
+		w.flag(&u.AtBlockEnd)
 		w.loc(&u.Loc)
 		number(w, &u.Scope)
 	}
@@ -479,7 +481,7 @@ func (w *cguCodec) scopes(scopes *[]DebugLexicalScope) {
 }
 
 func (w *cguCodec) inlSites(sites *[]DebugInlSite) {
-	for i := range reserve(w, sites, 10) {
+	for i := range reserve(w, sites, 11) {
 		s := &(*sites)[i]
 		w.string(&s.CalleeSym)
 		w.loc(&s.CalleeLoc)
@@ -487,6 +489,7 @@ func (w *cguCodec) inlSites(sites *[]DebugInlSite) {
 		number(w, &s.Parent)
 		number(w, &s.CallVal)
 		number(w, &s.Line)
+		number(w, &s.CallScope)
 	}
 }
 

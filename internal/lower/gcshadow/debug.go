@@ -29,7 +29,7 @@ func copyBlockDebug(dst, src *lir.Block) {
 	}
 }
 
-func remapFuncDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.FuncDebugMeta {
+func remapFuncDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID, blkMap []ssa.BlockID) *lir.FuncDebugMeta {
 	if src == nil {
 		return nil
 	}
@@ -47,6 +47,12 @@ func remapFuncDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.FuncD
 			return ssa.NoValue
 		}
 		return valMap[id]
+	}
+	lookupBlk := func(bid ssa.BlockID) ssa.BlockID {
+		if bid == ssa.NoBlock || int(bid) >= len(blkMap) {
+			return ssa.NoBlock
+		}
+		return blkMap[bid]
 	}
 	if len(src.Vars) > 0 {
 		dst.Vars = make([]lir.FuncVarMeta, 0, len(src.Vars))
@@ -68,12 +74,24 @@ func remapFuncDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.FuncD
 				ups := make([]lir.DebugVarUpdate, 0, len(vm.Updates))
 				for _, u := range vm.Updates {
 					mv := lookup(u.ValueID)
-					ma := lookup(u.AnchorID)
-					if mv == ssa.NoValue || ma == ssa.NoValue {
+					if mv == ssa.NoValue {
 						continue
 					}
 					u.ValueID = mv
-					u.AnchorID = ma
+					if u.AtBlockEnd {
+						mb := lookupBlk(u.AnchorBlk)
+						if mb == ssa.NoBlock {
+							continue
+						}
+						u.AnchorID = ssa.NoValue
+						u.AnchorBlk = mb
+					} else {
+						ma := lookup(u.AnchorID)
+						if ma == ssa.NoValue {
+							continue
+						}
+						u.AnchorID = ma
+					}
 					ups = append(ups, u)
 				}
 				cp.Updates = ups

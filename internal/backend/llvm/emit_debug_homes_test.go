@@ -330,3 +330,128 @@ func TestLexicalBlockAndReassignedParamDebugHomes(t *testing.T) {
 		t.Fatalf("DebugInfo=false leaked debug metadata or homes:\n%s", irNoDbg)
 	}
 }
+
+func TestDebugPhiLine0BlockEndHoistedAllocaAndInlCallScope(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	cgu := lir.NewCGU("example.com/dbgfixes", 8)
+	fIdx := cgu.InternSrcFile("/src/dbgfixes/main.go")
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
+	i64T := cgu.AddType(lir.PhysI64, 8, 8)
+	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+	dtPtr := cgu.AddDebugType(lir.DebugType{Kind: lir.DebugTypePointer, Name: "*int64", SizeBytes: 8, AlignBytes: 8})
+	dtI64 := cgu.AddDebugType(lir.DebugType{Kind: lir.DebugTypeBasic, Name: "int64", SizeBytes: 8, AlignBytes: 8, Encoding: lir.DWATESigned})
+
+	fn := cgu.AddFunc(lir.FuncSpec{
+		Sym: "example.com/dbgfixes.F",
+		Sig: lir.FuncSig{
+			Params:  []lir.ParamSpec{{TypeID: i1T}, {TypeID: ptrT}, {TypeID: ptrT}},
+			Results: []lir.TypeID{i64T},
+		},
+		Linkage: lir.LinkExternal,
+	})
+	b0 := fn.AddBlock()
+	bThen := fn.AddBlock()
+	bJoin := fn.AddBlock()
+	pFlag := fn.AddValue(b0, lir.OpParam, i1T, 0, "flag")
+	pIn := fn.AddValue(b0, lir.OpParam, ptrT, 1, "p")
+	qIn := fn.AddValue(b0, lir.OpParam, ptrT, 2, "q")
+	allocNew := fn.AddValue(b0, lir.OpStackAlloc, ptrT, 8, "new_int")
+	fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{pFlag}, []ssa.BlockID{bThen, bJoin})
+	fn.Block(b0).SetTermLoc(lir.SrcLoc{FileIdx: fIdx, Line: 12, Col: 2})
+
+	// Empty taken branch block bThen: only a block-end update `p = q`.
+	fn.SetBlock(bThen, lir.BlockPlain, nil, []ssa.BlockID{bJoin})
+	fn.Block(bThen).SetTermLoc(lir.SrcLoc{FileIdx: fIdx, Line: 13, Col: 3})
+	fn.Block(bThen).SetTermScope(1)
+
+	// Join block bJoin: synthetic phi merge + an inlined instruction inside scope 1.
+	c1 := fn.AddValue(b0, lir.OpConstInt, i64T, 1, "")
+	c2 := fn.AddValue(b0, lir.OpConstInt, i64T, 2, "")
+	phiV := fn.AddValue(bJoin, lir.OpPhi, i64T, 0, "", c1, c2)
+	inlAdd := fn.AddValue(bJoin, lir.OpIAdd, i64T, 0, "", phiV, c1)
+	fn.SetValueLoc(inlAdd, lir.SrcLoc{FileIdx: fIdx, Line: 4, Col: 9})
+	fn.SetValueInlSite(inlAdd, 1)
+	fn.SetBlock(bJoin, lir.BlockRet, []ssa.ValueID{inlAdd}, nil)
+	fn.Block(bJoin).SetTermLoc(lir.SrcLoc{FileIdx: fIdx, Line: 16, Col: 2})
+
+	cgu.Debug = &lir.DebugInfo{
+		Producer: "LLGo", UnitName: cgu.ID, AddrSize: 8, DWARFVersion: 5,
+		Files: append([]string(nil), cgu.SrcFiles...),
+		Types: append([]lir.DebugType(nil), cgu.DebugTypes...),
+		Subprograms: []lir.DebugSubprogram{{
+			Sym: fn.Spec.Sym, Name: fn.Spec.Sym, LinkageName: fn.Spec.Sym,
+			IsDefined: true, Loc: lir.SrcLoc{FileIdx: fIdx, Line: 10, Col: 1}, Line: 10,
+			Scopes: []lir.DebugLexicalScope{
+				{Parent: 0, Loc: lir.SrcLoc{FileIdx: fIdx, Line: 12, Col: 11}},
+			},
+			InlSites: []lir.DebugInlSite{
+				{
+					CalleeSym: "example.com/dbgfixes.Helper",
+					CalleeLoc: lir.SrcLoc{FileIdx: fIdx, Line: 3, Col: 1},
+					CallLoc:   lir.SrcLoc{FileIdx: fIdx, Line: 15, Col: 8},
+					Parent:    -1,
+					Line:      15,
+					CallScope: 1,
+				},
+			},
+			Vars: []lir.DebugVar{
+				{
+					Name: "p", TypeID: ptrT, DebugType: dtPtr, ArgIdx: 2,
+					Loc: lir.SrcLoc{FileIdx: fIdx, Line: 10, Col: 18}, LocKind: lir.DebugLocValue, ValueID: pIn,
+					Updates: []lir.DebugVarUpdate{
+						// Hoisted OpStackAlloc anchor (`p = new(int)`).
+						{ValueID: allocNew, AnchorID: allocNew, AnchorBlk: ssa.NoBlock, Loc: lir.SrcLoc{FileIdx: fIdx, Line: 11, Col: 2}},
+						// Empty-branch terminator anchor (`if flag { p = q }`).
+						{ValueID: qIn, AnchorID: ssa.NoValue, AnchorBlk: bThen, AtBlockEnd: true, Loc: lir.SrcLoc{FileIdx: fIdx, Line: 13, Col: 3}, Scope: 1},
+					},
+				},
+				{
+					Name: "v", TypeID: i64T, DebugType: dtI64, ArgIdx: 0,
+					Loc: lir.SrcLoc{FileIdx: fIdx, Line: 12, Col: 13}, Scope: 1, LocKind: lir.DebugLocValue, ValueID: c1,
+					Updates: []lir.DebugVarUpdate{
+						// Synthetic phi merge: line 0, preserving lexical scope 1.
+						{ValueID: phiV, AnchorID: phiV, AnchorBlk: ssa.NoBlock, Loc: lir.SrcLoc{}, Scope: 1},
+					},
+				},
+			},
+		}},
+	}
+
+	irO0, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO0, DebugInfo: true})
+	if err != nil {
+		t.Fatalf("EmitIR(-O0 -g): %v", err)
+	}
+	// 1. Hoisted OpStackAlloc update must emit store of %v4 into %dbg.v.0.
+	if !strings.Contains(irO0, "store ptr %v4, ptr %dbg.v.0, align 8") {
+		t.Fatalf("-O0 -g missing hoisted OpStackAlloc debug update store:\n%s", irO0)
+	}
+	// 2. Empty branch b1 must emit store of q (%p2) into %dbg.v.0 before `br label %b2`.
+	b1Idx := strings.Index(irO0, "b1:\n")
+	b2Idx := strings.Index(irO0, "b2:\n")
+	if b1Idx < 0 || b2Idx <= b1Idx || !strings.Contains(irO0[b1Idx:b2Idx], "store ptr %p2, ptr %dbg.v.0, align 8") {
+		t.Fatalf("-O0 -g missing block-end update inside b1:\n%s", irO0)
+	}
+	// 3. Synthetic phi update must attach a line: 0 DILocation scoped to !DILexicalBlock.
+	lexLine := ""
+	for _, ln := range strings.Split(irO0, "\n") {
+		if strings.Contains(ln, "distinct !DILexicalBlock(") {
+			lexLine = strings.TrimSpace(strings.Split(ln, "=")[0])
+			break
+		}
+	}
+	if lexLine == "" {
+		t.Fatalf("missing !DILexicalBlock in IR:\n%s", irO0)
+	}
+	wantLine0Lex := fmt.Sprintf("!DILocation(line: 0, scope: %s)", lexLine)
+	if !strings.Contains(irO0, wantLine0Lex) {
+		t.Fatalf("-O0 -g missing line-0 lexical-scoped location %q for synthetic phi:\n%s", wantLine0Lex, irO0)
+	}
+	// 4. Root inline call site (line 15, col 8) must use !DILexicalBlock as its scope.
+	wantInlCallLoc := fmt.Sprintf("!DILocation(line: 15, column: 8, scope: %s)", lexLine)
+	if !strings.Contains(irO0, wantInlCallLoc) {
+		t.Fatalf("-O0 -g root inline call site not scoped to caller lexical block %q:\n%s", wantInlCallLoc, irO0)
+	}
+}

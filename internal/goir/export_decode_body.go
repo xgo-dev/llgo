@@ -236,23 +236,43 @@ func decodeFuncDebug(
 				updates = make([]VarUpdate, nUp)
 				for ui := range nUp {
 					uvid := d.ReadUvarint()
-					uaid := d.ReadUvarint()
-					ubef := d.ReadBool()
+					uflags := d.ReadUint8()
+					if d.Err() == nil && uflags&^0x3 != 0 {
+						d.Failf("var update flags %#x invalid", uflags)
+					}
+					ubef := uflags&(1<<0) != 0
+					uatEnd := uflags&(1<<1) != 0
+					uanc := d.ReadUvarint()
 					uloc := readSrcLoc(d, maxFile)
 					usc := d.ReadUvarint()
-					if d.Err() == nil && (uvid >= uint64(len(rec.values)) || uaid >= uint64(len(rec.values)) || usc > nScopes) {
-						d.Failf("var update (%d,%d,%d) out of range", uvid, uaid, usc)
+					if d.Err() == nil {
+						if uvid >= uint64(len(rec.values)) || usc > nScopes {
+							d.Failf("var update (%d,%d) out of range", uvid, usc)
+						} else if uatEnd {
+							if uanc >= uint64(len(rec.blocks)) {
+								d.Failf("var update block %d out of range", uanc)
+							}
+						} else if uanc >= uint64(len(rec.values)) {
+							d.Failf("var update anchor %d out of range", uanc)
+						}
 					}
 					if d.Err() != nil {
 						return d.Err()
 					}
-					updates[ui] = VarUpdate{
-						ValueID:  ssa.ValueID(uvid),
-						AnchorID: ssa.ValueID(uaid),
-						Before:   ubef,
-						Loc:      uloc,
-						Scope:    int32(usc),
+					up := VarUpdate{
+						ValueID:    ssa.ValueID(uvid),
+						Before:     ubef,
+						AtBlockEnd: uatEnd,
+						Loc:        uloc,
+						Scope:      int32(usc),
 					}
+					if uatEnd {
+						up.AnchorBlk = ssa.BlockID(uanc)
+					} else {
+						up.AnchorID = ssa.ValueID(uanc)
+						up.AnchorBlk = ssa.NoBlock
+					}
+					updates[ui] = up
 				}
 			}
 			if d.Err() != nil {
@@ -273,15 +293,19 @@ func decodeFuncDebug(
 	if d.Err() != nil {
 		return d.Err()
 	}
-	if nInl := d.ReadCount(1<<16, 4); nInl > 0 {
+	if nInl := d.ReadCount(1<<16, 5); nInl > 0 {
 		rec.inlSites = make([]InlSite, nInl)
 		for i := range nInl {
 			csym := d.ReadString(0)
 			calleeLoc := readSrcLoc(d, maxFile)
 			callLoc := readSrcLoc(d, maxFile)
 			parent := d.ReadVarint()
+			callScope := d.ReadUvarint()
 			if d.Err() == nil && (parent < -1 || parent >= int64(nInl)) {
 				d.Failf("inlSite parent %d out of range", parent)
+			}
+			if d.Err() == nil && (callScope > nScopes || (parent >= 0 && callScope != 0)) {
+				d.Failf("inlSite callScope %d out of range", callScope)
 			}
 			if d.Err() != nil {
 				return d.Err()
@@ -291,6 +315,7 @@ func decodeFuncDebug(
 				CalleeLoc: calleeLoc,
 				CallLoc:   callLoc,
 				Parent:    int32(parent),
+				CallScope: int32(callScope),
 			}
 		}
 	}

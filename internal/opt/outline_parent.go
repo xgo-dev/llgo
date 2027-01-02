@@ -287,8 +287,14 @@ func rewriteParentWithOutlines(
 		}
 		return valMap[id]
 	}
+	lookupBlk := func(b ssa.BlockID) ssa.BlockID {
+		if int(b) < 0 || int(b) >= len(oldToNew) {
+			return ssa.NoBlock
+		}
+		return oldToNew[b]
+	}
 	fn.RemapResultSlots(fb, lookup)
-	fn.RemapVars(fb, lookup)
+	fn.RemapVarsWith(fb, lookup, goir.RemapVarUpdateSimple(lookup, lookupBlk))
 	work.ReplaceFunc(fb)
 }
 

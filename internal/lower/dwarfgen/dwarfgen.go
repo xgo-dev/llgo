@@ -112,12 +112,17 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugS
 		sp.Line = dm.Loc.Line
 		sp.RetDebugType = dm.RetDebugType
 		if len(dm.InlSites) > 0 {
-			for i := range dm.InlSites {
-				if dm.InlSites[i].Line == 0 && dm.InlSites[i].CallLoc.Line != 0 {
-					dm.InlSites[i].Line = dm.InlSites[i].CallLoc.Line
+			sites := make([]lir.DebugInlSite, len(dm.InlSites))
+			for i, inl := range dm.InlSites {
+				if inl.Line == 0 && inl.CallLoc.Line != 0 {
+					inl.Line = inl.CallLoc.Line
 				}
+				if lineTablesOnly || inl.Parent >= 0 || inl.CallScope < 0 || int(inl.CallScope) > len(dm.Scopes) {
+					inl.CallScope = 0
+				}
+				sites[i] = inl
 			}
-			sp.InlSites = dm.InlSites
+			sp.InlSites = sites
 		}
 		if lineTablesOnly {
 			return sp
@@ -160,7 +165,11 @@ func buildSubprogram(cgu *lir.CGU, fn *lir.Func, lineTablesOnly bool) lir.DebugS
 					if u.ValueID == lir.NoValue || uint64(u.ValueID) >= uint64(fn.NumValues()) {
 						continue
 					}
-					if u.AnchorID == lir.NoValue || uint64(u.AnchorID) >= uint64(fn.NumValues()) {
+					if u.AtBlockEnd {
+						if u.AnchorID != lir.NoValue || uint64(u.AnchorBlk) >= uint64(fn.NumBlocks()) {
+							continue
+						}
+					} else if u.AnchorID == lir.NoValue || uint64(u.AnchorID) >= uint64(fn.NumValues()) {
 						continue
 					}
 					if u.Scope < 0 || int(u.Scope) > len(sp.Scopes) {

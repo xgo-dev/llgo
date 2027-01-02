@@ -204,6 +204,8 @@ func rewriteFuncReturnFlagEH(
 		}
 		newBlk[bi] = postFn.AddBlock()
 	}
+	exitBlk := make([]ssa.BlockID, nBlocks)
+	copy(exitBlk, newBlk)
 
 	dt := preFn.DomTree()
 	rpo := dt.RPO()
@@ -698,6 +700,7 @@ func rewriteFuncReturnFlagEH(
 			postFn.SetBlock(curBlk, ob.Kind(), ctrlBuf, succBuf, caseBuf...)
 			copyRetFlagBlockDebug(postFn.Block(curBlk), ob)
 		}
+		exitBlk[origBID] = curBlk
 	}
 
 	if pureDStack.active {
@@ -734,6 +737,6 @@ func rewriteFuncReturnFlagEH(
 		postFn.SetValueArgs(pp.postPhi, argBuf...)
 	}
 
-	postFn.DebugMeta = remapRetFlagDebugMeta(preFn.DebugMeta, valMap)
+	postFn.DebugMeta = remapRetFlagDebugMeta(preFn.DebugMeta, valMap, exitBlk)
 	return postFn, usedGTLS, usedGlobalDepth
 }

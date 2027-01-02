@@ -55,8 +55,9 @@ type CFGRewriter struct {
 	rpo        []ssa.BlockID
 	copyScopes bool
 
-	inRPO    []bool
-	oldToNew []ssa.BlockID
+	inRPO     []bool
+	oldToNew  []ssa.BlockID
+	oldToExit []ssa.BlockID
 
 	valMap   []ssa.ValueID
 	tupleMap map[ssa.ValueID][]ssa.ValueID
@@ -135,6 +136,7 @@ func NewCFGRewriterWithBlocks(fb *FuncBuilder, srcFn Func, rpo []ssa.BlockID, ol
 		copyScopes:  fb.Sym() == srcFn.Sym() && len(srcFn.rec.scopes) > 0 && len(fb.rec.scopes) == len(srcFn.rec.scopes),
 		inRPO:       inRPO,
 		oldToNew:    oldToNew,
+		oldToExit:   slices.Clone(oldToNew),
 		valMap:      make([]ssa.ValueID, srcFn.NumValues()),
 		wiredPreds:  make([][]WiredPredEdge, nOld),
 		emittedPhis: make([][]ssa.ValueID, nOld),
@@ -323,10 +325,10 @@ func (r *CFGRewriter) EmitPhisWith(oldBid ssa.BlockID, opts PhiEmitOpts) (memOld
 			if site := v.InlSite(); site != 0 {
 				r.fb.Value(newPhi).SetInlSite(site)
 			}
-			if r.copyScopes && v.InlSite() == 0 {
-				if sc := v.Scope(); sc != 0 {
-					r.fb.Value(newPhi).SetScope(sc)
-				}
+		}
+		if r.copyScopes && v.InlSite() == 0 {
+			if sc := v.Scope(); sc != 0 {
+				r.fb.Value(newPhi).SetScope(sc)
 			}
 		}
 		r.valMap[v.ID()] = newPhi
@@ -446,7 +448,11 @@ func (r *CFGRewriter) CloneValueWith(
 // type/symbol remapping and tuple-with-trailing-mem expansion. Returns either
 // (newID, nil, nil) or (NoValue, tupleElems, nil) when expanded into SelectNs.
 func (r *CFGRewriter) CloneValueMapped(dstBlk ssa.BlockID, v Value, opts ValueCloneOpts) (ssa.ValueID, []ssa.ValueID, error) {
+	copyScope := r.copyScopes && !opts.CrossPkg && v.InlSite() == 0 && v.Scope() != 0
 	if id, handled, err := r.cloneLeafOp(dstBlk, v, opts.MapType); handled {
+		if err == nil && copyScope && v.Op() == OpConstString {
+			r.fb.Value(id).SetScope(v.Scope())
+		}
 		return id, nil, err
 	}
 	mapType := func(t Type) (TypeID, error) {
@@ -516,6 +522,9 @@ func (r *CFGRewriter) CloneValueMapped(dstBlk ssa.BlockID, v Value, opts ValueCl
 			if fl := v.Flags(); fl != 0 {
 				r.fb.Value(nextMem).SetFlags(fl)
 			}
+			if copyScope {
+				r.fb.Value(nextMem).SetScope(v.Scope())
+			}
 			if opts.OnCloned != nil {
 				opts.OnCloned(v, nextMem, nil)
 			}
@@ -526,6 +535,13 @@ func (r *CFGRewriter) CloneValueMapped(dstBlk ssa.BlockID, v Value, opts ValueCl
 			r.fb.Value(opID).SetFlags(fl)
 		}
 		elems := append(res, nextMem)
+		if copyScope {
+			sc := v.Scope()
+			r.fb.Value(opID).SetScope(sc)
+			for _, eid := range elems {
+				r.fb.Value(eid).SetScope(sc)
+			}
+		}
 		if opts.OnCloned != nil {
 			opts.OnCloned(v, opID, elems)
 		}
@@ -543,6 +559,9 @@ func (r *CFGRewriter) CloneValueMapped(dstBlk ssa.BlockID, v Value, opts ValueCl
 	nv := r.fb.Block(dstBlk).AddOp(v.Op(), tid, memArg, v.AuxInt(), auxSym, auxType, r.argsBuf...)
 	if fl := v.Flags(); fl != 0 {
 		nv.SetFlags(fl)
+	}
+	if copyScope {
+		nv.SetScope(v.Scope())
 	}
 	if opts.OnCloned != nil {
 		opts.OnCloned(v, nv.ID(), nil)
@@ -622,6 +641,7 @@ func (r *CFGRewriter) WireTerminatorWith(oldBid, exitBlk ssa.BlockID, opts TermW
 			spec.NewEdgePhis[si] = slices.Clone(r.incomingsBuf)
 		}
 	}
+	r.oldToExit[oldBid] = exitBlk
 	r.fb.SetBlock(exitBlk, spec)
 	if !opts.SkipTermLoc {
 		r.fb.SetBlockLoc(exitBlk, ob.TermLoc(), ob.TermInlSite())
@@ -646,6 +666,7 @@ func (r *CFGRewriter) WireFoldedEdge(oldBid, exitBlk ssa.BlockID, chosenSuccSlot
 	if len(r.incomingsBuf) > 0 {
 		spec.NewEdgePhis = map[int][]PhiIncoming{0: slices.Clone(r.incomingsBuf)}
 	}
+	r.oldToExit[oldBid] = exitBlk
 	r.fb.SetBlock(exitBlk, spec)
 	r.fb.SetBlockLoc(exitBlk, ob.TermLoc(), ob.TermInlSite())
 	if r.copyScopes && ob.TermInlSite() == 0 {
@@ -675,44 +696,4 @@ func (r *CFGRewriter) AppendEdgePhis(
 		dst = append(dst, PhiIncoming{Phi: newPhi, Value: mapped})
 	}
 	return dst
-}
-
-// RemapValueStrict translates an original ValueID for result-slot and VarDebug
-// remapping. Returning ssa.NoValue is permitted only for NoValue, unreachable
-// blocks, or values accepted by allowMissing; missing live values panic.
-func (r *CFGRewriter) RemapValueStrict(id ssa.ValueID, allowMissing func(ssa.ValueID) bool, panicPrefix string) ssa.ValueID {
-	if id == ssa.NoValue {
-		return ssa.NoValue
-	}
-	if mapped := r.Lookup(id); mapped != ssa.NoValue {
-		return mapped
-	}
-	if allowMissing != nil && allowMissing(id) {
-		return ssa.NoValue
-	}
-	if ov := r.srcFn.Value(id); ov.Valid() && !r.Reachable(ov.BlockID()) {
-		return ssa.NoValue
-	}
-	panic(fmt.Sprintf("%s: missing value remap for live value v%d in %s", panicPrefix, id, r.srcFn.Sym()))
-}
-
-// RemapMeta remaps ResultSlots and VarDebug entries from Src onto Builder.
-// When panicPrefix is non-empty, missing live values panic via RemapValueStrict.
-func (r *CFGRewriter) RemapMeta(allowMissing func(ssa.ValueID) bool, panicPrefix string) {
-	var lookup func(ssa.ValueID) ssa.ValueID
-	if panicPrefix != "" {
-		lookup = func(id ssa.ValueID) ssa.ValueID {
-			return r.RemapValueStrict(id, allowMissing, panicPrefix)
-		}
-	} else {
-		lookup = r.Lookup
-	}
-	r.srcFn.RemapResultSlots(r.fb, lookup)
-	r.srcFn.RemapVars(r.fb, lookup)
-}
-
-// Finish remaps ResultSlots and VarDebug entries and commits Builder into pkg.
-func (r *CFGRewriter) Finish(pkg *Package, allowMissing func(ssa.ValueID) bool, panicPrefix string) {
-	r.RemapMeta(allowMissing, panicPrefix)
-	pkg.ReplaceFunc(r.fb)
 }

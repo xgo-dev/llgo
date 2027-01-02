@@ -30,6 +30,7 @@ type InlSite struct {
 	CalleeLoc SrcLoc // Declaration location of the inlined callee
 	CallLoc   SrcLoc // Call-site location in caller (or parent inlined frame)
 	Parent    int32  // -1 for direct call in enclosing func, else 0-based index into funcData.inlSites
+	CallScope int32  // 0 = function body (or non-root); >0 = 1-based caller lexical scope when Parent < 0
 }
 
 // LexicalScope records one nested lexical block inside a function, forming a
@@ -43,11 +44,13 @@ type LexicalScope struct {
 // Stage 2 Mem2Reg so Stage 7 can update -O0 debug homes or emit -O2
 // llvm.dbg.value without disabling Mem2Reg or keeping dead stores.
 type VarUpdate struct {
-	ValueID  ssa.ValueID // Assigned or merged SSA ValueID
-	AnchorID ssa.ValueID // Instruction in the block where the update takes effect
-	Before   bool        // True to emit before AnchorID, false to emit after AnchorID
-	Loc      SrcLoc      // Source location of the assignment/merge
-	Scope    int32       // 0 = function body; >0 = 1-based index into funcData.scopes
+	ValueID    ssa.ValueID // Assigned or merged SSA ValueID
+	AnchorID   ssa.ValueID // Instruction where update takes effect (ssa.NoValue when AtBlockEnd)
+	AnchorBlk  ssa.BlockID // Block where update takes effect before terminator when AtBlockEnd
+	Before     bool        // True to emit before AnchorID, false to emit after AnchorID
+	AtBlockEnd bool        // True to emit right before AnchorBlk's terminator
+	Loc        SrcLoc      // Source location of the assignment/merge (zero for synthetic merges)
+	Scope      int32       // 0 = function body; >0 = 1-based index into funcData.scopes
 }
 
 // VarDebug preserves logical Go parameter and local variable identities across
@@ -139,7 +142,13 @@ func (f Func) NumVars() int {
 	return len(f.rec.vars)
 }
 
-func (f Func) Var(i int) VarDebug { return f.rec.vars[i] }
+func (f Func) Var(i int) VarDebug {
+	vd := f.rec.vars[i]
+	if len(vd.Updates) > 0 {
+		vd.Updates = slices.Clone(vd.Updates)
+	}
+	return vd
+}
 
 func (f Func) NumInlSites() int {
 	if f.rec == nil {
@@ -166,18 +175,72 @@ func (f Func) ResolveLoc(loc SrcLoc) (file string, line, col uint32) {
 	return f.rec.pkg.ResolveLoc(loc)
 }
 
+// RemapVarUpdateSimple builds a VarUpdate remapper for CFG passes that have
+// simple 1:1 value and block maps without a CFGRewriter.
+func RemapVarUpdateSimple(
+	lookupVal func(ssa.ValueID) ssa.ValueID,
+	lookupBlk func(ssa.BlockID) ssa.BlockID,
+) func(VarUpdate) (VarUpdate, bool) {
+	return func(u VarUpdate) (VarUpdate, bool) {
+		mv := ssa.NoValue
+		if u.ValueID != ssa.NoValue {
+			mv = lookupVal(u.ValueID)
+		}
+		if mv == ssa.NoValue {
+			return VarUpdate{}, false
+		}
+		u.ValueID = mv
+		if u.AtBlockEnd {
+			if lookupBlk == nil {
+				return VarUpdate{}, false
+			}
+			mb := lookupBlk(u.AnchorBlk)
+			if mb == ssa.NoBlock {
+				return VarUpdate{}, false
+			}
+			u.AnchorID = ssa.NoValue
+			u.AnchorBlk = mb
+			u.Before = false
+			return u, true
+		}
+		ma := ssa.NoValue
+		if u.AnchorID != ssa.NoValue {
+			ma = lookupVal(u.AnchorID)
+		}
+		if ma == ssa.NoValue {
+			return VarUpdate{}, false
+		}
+		u.AnchorID = ma
+		return u, true
+	}
+}
+
 // RemapVars copies f's logical VarDebug metadata onto dst by translating each
 // ValueID through lookup (dropping any local whose ValueID did not survive,
 // while preserving parameter entries with ValueID == NoValue if needed).
 func (f Func) RemapVars(dst *FuncBuilder, lookup func(ssa.ValueID) ssa.ValueID) {
+	f.RemapVarsWith(dst, lookup, nil)
+}
+
+// RemapVarsWith copies f's logical VarDebug metadata onto dst, translating
+// primary variable ValueIDs through lookupVal and optional VarUpdate entries
+// through remapUpdate (nil falls back to RemapVarUpdateSimple(lookupVal, nil)).
+func (f Func) RemapVarsWith(
+	dst *FuncBuilder,
+	lookupVal func(ssa.ValueID) ssa.ValueID,
+	remapUpdate func(VarUpdate) (VarUpdate, bool),
+) {
 	if f.rec == nil || len(f.rec.vars) == 0 {
 		return
+	}
+	if remapUpdate == nil {
+		remapUpdate = RemapVarUpdateSimple(lookupVal, nil)
 	}
 	out := make([]VarDebug, 0, len(f.rec.vars))
 	for _, vd := range f.rec.vars {
 		mapped := ssa.NoValue
 		if vd.ValueID != ssa.NoValue {
-			mapped = lookup(vd.ValueID)
+			mapped = lookupVal(vd.ValueID)
 		}
 		if mapped == ssa.NoValue && vd.ArgIdx == 0 {
 			continue
@@ -187,21 +250,9 @@ func (f Func) RemapVars(dst *FuncBuilder, lookup func(ssa.ValueID) ssa.ValueID) 
 		if len(vd.Updates) > 0 {
 			ups := make([]VarUpdate, 0, len(vd.Updates))
 			for _, u := range vd.Updates {
-				mv := ssa.NoValue
-				if u.ValueID != ssa.NoValue {
-					mv = lookup(u.ValueID)
+				if nu, ok := remapUpdate(u); ok {
+					ups = append(ups, nu)
 				}
-				ma := ssa.NoValue
-				if u.AnchorID != ssa.NoValue {
-					ma = lookup(u.AnchorID)
-				}
-				if mv == ssa.NoValue || ma == ssa.NoValue {
-					continue
-				}
-				ucp := u
-				ucp.ValueID = mv
-				ucp.AnchorID = ma
-				ups = append(ups, ucp)
 			}
 			cp.Updates = ups
 		} else {

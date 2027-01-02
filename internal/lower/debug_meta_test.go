@@ -552,3 +552,99 @@ func ScopeAndLoop(n int) int {
 		}
 	}
 }
+
+func TestLowerEmptyBlockHoistedAllocAndGCStackPackingUpdates(t *testing.T) {
+	spec, err := target.Resolve("darwin", "arm64", "")
+	if err != nil {
+		t.Fatalf("target.Resolve: %v", err)
+	}
+	const src = `package packdbg
+
+type Box struct {
+	Ptr *int
+	Val int
+}
+
+//go:noinline
+func safepoint() {}
+
+func CoalesceAndBranches(flag bool, x *int, q *Box) int {
+	a := Box{Ptr: x, Val: 1}
+	b := Box{Ptr: x, Val: 2}
+	p := &a
+	safepoint()
+	p = &b
+	res := a.Val + b.Val + p.Val
+	if flag {
+		p = q
+	}
+	return res
+}
+`
+	pkg := buildGoIRFromSourceForLower(t, "example.com/packdbg", src, spec)
+	cgu, err := lower.Run(pkg, nil, lower.Options{
+		Target:    spec,
+		GCCaps:    gc.ProfilePrecise.Caps(),
+		DebugInfo: true,
+	})
+	if err != nil {
+		t.Fatalf("lower.Run: %v", err)
+	}
+	if err := cgu.Verify(); err != nil {
+		t.Fatalf("cgu.Verify: %v", err)
+	}
+	var sp *lir.DebugSubprogram
+	for i := range cgu.Debug.Subprograms {
+		if cgu.Debug.Subprograms[i].Sym == "example.com/packdbg.CoalesceAndBranches" {
+			sp = &cgu.Debug.Subprograms[i]
+			break
+		}
+	}
+	if sp == nil {
+		t.Fatal("missing CoalesceAndBranches subprogram")
+	}
+	var pVar *lir.DebugVar
+	for i := range sp.Vars {
+		if sp.Vars[i].Name == "p" {
+			pVar = &sp.Vars[i]
+			break
+		}
+	}
+	if pVar == nil {
+		t.Fatalf("missing var p in %+v", sp.Vars)
+	}
+	// Verify GC stack-range coalescing (EliminateValues path, no defer) actually packed a & b,
+	// and that p retained both the remapped &b update and the empty-branch `if flag { p = q }` update.
+	var fn *lir.Func
+	for _, f := range cgu.Funcs {
+		if f.Spec.Sym == sp.Sym {
+			fn = f
+			break
+		}
+	}
+	var sawPacked bool
+	for vid := ssa.ValueID(1); int(vid) < fn.NumValues(); vid++ {
+		if fn.ValOp(vid) == lir.OpStackAlloc && fn.ValAuxSym(vid) == "gc_packed_ranges" {
+			sawPacked = true
+			break
+		}
+	}
+	if !sawPacked {
+		t.Fatalf("expected GC stack-range packing (gc_packed_ranges) in %s", sp.Sym)
+	}
+	var sawBlockEnd bool
+	for _, u := range pVar.Updates {
+		if fn.ValOp(u.ValueID) == lir.OpInvalid {
+			t.Fatalf("update ValueID %s points to invalidated slot after EliminateValues: %+v", u.ValueID, u)
+		}
+		if !u.AtBlockEnd && fn.ValOp(u.AnchorID) == lir.OpInvalid {
+			t.Fatalf("update AnchorID %s points to invalidated slot after EliminateValues: %+v", u.AnchorID, u)
+		}
+		if u.AtBlockEnd {
+			sawBlockEnd = true
+		}
+	}
+	if len(pVar.Updates) < 2 || !sawBlockEnd {
+		t.Fatalf("expected >=2 updates including AtBlockEnd on p after GC packing, got %+v", pVar.Updates)
+	}
+}

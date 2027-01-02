@@ -56,6 +56,7 @@ type funcDebugState struct {
 	phiReloadName     map[uint64]string // (pred<<32)|paramID -> reloaded SSA name
 	updatesBefore     map[int][]anchoredDebugUpdate
 	updatesAfter      map[int][]anchoredDebugUpdate
+	updatesBlockEnd   map[int][]anchoredDebugUpdate
 	invokeAfter       map[int][]anchoredDebugUpdate
 }
 
@@ -162,11 +163,6 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 		fds.inlScopeIDs = make([]int, len(sp.InlSites))
 		fds.inlFileIDs = make([]int, len(sp.InlSites))
 		fds.inlCallLocIDs = make([]int, len(sp.InlSites))
-		if !e.lineTableOnly {
-			for i := range sp.InlSites {
-				e.ensureInlSite(fds, i, 0)
-			}
-		}
 	}
 
 	if e.lineTableOnly {
@@ -175,6 +171,11 @@ func (e *emitter) prepareFuncDebug(fs *funcState) error {
 	}
 
 	e.prepareLexicalScopes(fds)
+	if len(sp.InlSites) > 0 {
+		for i := range sp.InlSites {
+			e.ensureInlSite(fds, i, 0)
+		}
+	}
 
 	// Check which ArgIdx params already have an explicit DebugLocAddr (address-taken GoIR alloca).
 	addrTakenArg := make(map[int32]bool)

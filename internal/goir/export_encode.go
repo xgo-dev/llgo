@@ -8,7 +8,7 @@ import (
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
-var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 6}
+var exportIRMagic = [8]byte{'L', 'L', 'G', 'O', 'X', 'I', 'R', 7}
 
 // irTables describes a projection of the package arenas. Cross-package
 // exports keep signatures for all definitions, selected bodies, and the
@@ -414,8 +414,19 @@ func encodeIR(enc *bincodec.Encoder, pkg *Package, t irTables) {
 			enc.WriteUvarint(uint64(len(vdbg.Updates)))
 			for _, u := range vdbg.Updates {
 				enc.WriteUvarint(uint64(u.ValueID))
-				enc.WriteUvarint(uint64(u.AnchorID))
-				enc.WriteBool(u.Before)
+				var uflags uint8
+				if u.Before {
+					uflags |= 1 << 0
+				}
+				if u.AtBlockEnd {
+					uflags |= 1 << 1
+				}
+				enc.WriteUint8(uflags)
+				if u.AtBlockEnd {
+					enc.WriteUvarint(uint64(u.AnchorBlk))
+				} else {
+					enc.WriteUvarint(uint64(u.AnchorID))
+				}
 				writeLoc(u.Loc)
 				enc.WriteUvarint(uint64(u.Scope))
 			}
@@ -426,6 +437,7 @@ func encodeIR(enc *bincodec.Encoder, pkg *Package, t irTables) {
 			writeLoc(inl.CalleeLoc)
 			writeLoc(inl.CallLoc)
 			enc.WriteVarint(int64(inl.Parent))
+			enc.WriteUvarint(uint64(inl.CallScope))
 		}
 	}
 }

@@ -428,10 +428,18 @@ func lowerSingleBodyFunc(
 	// ResultSlots are unneeded and would violate GoIR's entry-block b0
 	// requirement for allocations inside entrySeg.
 	origPhiSeg := make(map[ssa.BlockID]int)
+	origExitSegIdx := make(map[ssa.BlockID]int)
+	origExitBlk := make(map[ssa.BlockID]ssa.BlockID)
 	for _, nid := range g.rpoNodes {
 		n := g.nodes[nid]
-		if n.kind == rnSeg && n.segIdx == 0 {
-			origPhiSeg[n.origB] = nid
+		if n.kind == rnSeg {
+			if n.segIdx == 0 {
+				origPhiSeg[n.origB] = nid
+			}
+			if prev, ok := origExitSegIdx[n.origB]; !ok || n.segIdx >= prev {
+				origExitSegIdx[n.origB] = n.segIdx
+				origExitBlk[n.origB] = n.fbBlock
+			}
 		}
 	}
 	remap := func(id ssa.ValueID) ssa.ValueID {
@@ -449,7 +457,13 @@ func lowerSingleBodyFunc(
 		}
 		return ssa.NoValue
 	}
-	fn.RemapVars(fb, remap)
+	lookupBlk := func(b ssa.BlockID) ssa.BlockID {
+		if nb, ok := origExitBlk[b]; ok {
+			return nb
+		}
+		return ssa.NoBlock
+	}
+	fn.RemapVarsWith(fb, remap, goir.RemapVarUpdateSimple(remap, lookupBlk))
 	work.ReplaceFunc(fb)
 
 	return buildSingleBodyResumeTrampoline(work, fn, plan, h)

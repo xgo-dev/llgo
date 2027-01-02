@@ -40,7 +40,7 @@ func (fl *funcLowerer) recordMem2RegPhiUpdate(sid, phiID int) {
 		slotID: sid,
 		valID:  phiID,
 		phiID:  phiID,
-		pos:    s.declPos,
+		pos:    token.NoPos, // Synthetic merge: line-0 avoids mapping joins/headers onto decl lines.
 		scope:  s.scope,
 	})
 }
@@ -85,10 +85,12 @@ func (fl *funcLowerer) resolveMem2RegUpdates(resolve func(int) int) {
 }
 
 type resolvedStoreAnchor struct {
-	anchorID ssa.ValueID
-	before   bool
-	inEntry  bool
-	hasPrev  bool
+	anchorID   ssa.ValueID
+	blockID    ssa.BlockID
+	before     bool
+	atBlockEnd bool
+	inEntry    bool
+	hasPrev    bool
 }
 
 func (fl *funcLowerer) isDebugAnchorVal(vid int, valMap []ssa.ValueID) bool {
@@ -177,6 +179,14 @@ func (fl *funcLowerer) resolveStoreAnchors(valMap []ssa.ValueID) map[int]resolve
 					inEntry:  bi == 0,
 					hasPrev:  false,
 				}
+			} else {
+				out[vid] = resolvedStoreAnchor{
+					anchorID:   ssa.NoValue,
+					blockID:    ssa.BlockID(bi),
+					atBlockEnd: true,
+					inEntry:    bi == 0,
+					hasPrev:    false,
+				}
 			}
 		}
 	}
@@ -214,11 +224,12 @@ func (fl *funcLowerer) buildSlotVarUpdates(
 		if ev.phiID != 0 {
 			cands = append(cands, candUpdate{
 				u: VarUpdate{
-					ValueID:  mappedVal,
-					AnchorID: mappedVal,
-					Before:   false,
-					Loc:      fl.b.resolvePos(ev.pos),
-					Scope:    ev.scope,
+					ValueID:   mappedVal,
+					AnchorID:  mappedVal,
+					AnchorBlk: ssa.NoBlock,
+					Before:    false,
+					Loc:       fl.b.resolvePos(ev.pos),
+					Scope:     ev.scope,
 				},
 				isPhi: true,
 			})
@@ -226,16 +237,22 @@ func (fl *funcLowerer) buildSlotVarUpdates(
 			continue
 		}
 		anc, ok := anchors[ev.storeID]
-		if !ok || anc.anchorID == ssa.NoValue {
+		if !ok || (!anc.atBlockEnd && anc.anchorID == ssa.NoValue) {
 			continue
+		}
+		ancBlk := ssa.NoBlock
+		if anc.atBlockEnd {
+			ancBlk = anc.blockID
 		}
 		cands = append(cands, candUpdate{
 			u: VarUpdate{
-				ValueID:  mappedVal,
-				AnchorID: anc.anchorID,
-				Before:   anc.before,
-				Loc:      fl.b.resolvePos(ev.pos),
-				Scope:    ev.scope,
+				ValueID:    mappedVal,
+				AnchorID:   anc.anchorID,
+				AnchorBlk:  ancBlk,
+				Before:     anc.before,
+				AtBlockEnd: anc.atBlockEnd,
+				Loc:        fl.b.resolvePos(ev.pos),
+				Scope:      ev.scope,
 			},
 			inEnt0: anc.inEntry && !anc.hasPrev,
 		})

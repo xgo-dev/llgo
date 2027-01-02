@@ -350,3 +350,94 @@ func TestCFGRewriterCrossFuncSpliceDoesNotCopyScopes(t *testing.T) {
 		}
 	}
 }
+
+func TestCFGRewriterRemapsTupleAndDroppedVarUpdateAnchors(t *testing.T) {
+	pkg := goir.NewPackage("example.com/anchor", 8, 8)
+	fidx := pkg.InternSrcFile("anchor.go")
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	boolT := pkg.AddBasicType(goir.TypeBool)
+	sig := pkg.AddFuncType([]goir.TypeID{boolT, i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	calleeSig := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+	calleeSym := pkg.InternSymbol("example.com/anchor.Callee")
+	pkg.AddFunc(pkg.NewFuncBuilder("example.com/anchor.Callee", calleeSig))
+
+	fb := pkg.NewFuncBuilder("example.com/anchor.Caller", sig)
+	b0 := fb.NewBlock()
+	bThen := fb.NewBlock()
+	bJoin := fb.NewBlock()
+	m0 := fb.InitMem()
+	flag := fb.Param(0)
+	x := fb.Param(1)
+	callRes, callMem := b0.AddCall(m0, calleeSym, []goir.TypeID{i64}, x)
+	callOpID := fb.Value(callRes[0].ID()).ArgID(0)
+	deadAdd := b0.AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, x, callRes[0].ID())
+	b0.Set(goir.If(flag, bThen.BlockID(), bJoin.BlockID()))
+
+	bThen.Set(goir.Plain(bJoin.BlockID()))
+	bJoin.Set(goir.Ret(callRes[0].ID()))
+	fb.SetVars([]goir.VarDebug{{
+		Name:    "x",
+		TypeID:  i64,
+		ArgIdx:  2,
+		ValueID: x,
+		Updates: []goir.VarUpdate{
+			// Anchored to tuple-producing OpCall (expanded via MapTuple, like devirtualize).
+			{ValueID: callRes[0].ID(), AnchorID: callOpID, AnchorBlk: ssa.NoBlock, Loc: goir.SrcLoc{FileIdx: fidx, Line: 10, Col: 2}},
+			// Anchored to an instruction dropped by the rewrite pass.
+			{ValueID: callRes[0].ID(), AnchorID: deadAdd.ID(), AnchorBlk: ssa.NoBlock, Loc: goir.SrcLoc{FileIdx: fidx, Line: 11, Col: 2}},
+			// Anchored to the end of an empty branch block.
+			{ValueID: callRes[0].ID(), AnchorID: ssa.NoValue, AnchorBlk: bThen.BlockID(), AtBlockEnd: true, Loc: goir.SrcLoc{FileIdx: fidx, Line: 12, Col: 2}},
+		},
+	}})
+	_ = callMem
+	pkg.AddFunc(fb)
+	pkg.Freeze()
+
+	work := pkg.Derive()
+	fn := work.Func("example.com/anchor.Caller")
+	rw := goir.NewCFGRewriter(work, fn, nil)
+	for _, oldBid := range rw.RPO() {
+		ob := fn.Block(oldBid)
+		curBlk := rw.BeginBlock(oldBid)
+		for vi := range ob.NumValues() {
+			v := ob.Value(vi)
+			if v.Op() == goir.OpPhi {
+				continue
+			}
+			if elem, ok := rw.ResolveSelectN(v); ok {
+				rw.MapValue(v.ID(), elem)
+				continue
+			}
+			if v.ID() == callOpID {
+				res, nextMem := curBlk.AddCall(rw.Lookup(v.MemoryArg()), calleeSym, []goir.TypeID{i64}, rw.Lookup(v.ArgID(0)))
+				rw.MapTuple(v.ID(), []ssa.ValueID{res[0].ID(), nextMem.ID()})
+				continue
+			}
+			if v.ID() == deadAdd.ID() {
+				// Intentionally drop deadAdd without adding it to allowMissing.
+				continue
+			}
+			rw.CloneValue(curBlk.BlockID(), v)
+		}
+		rw.WireTerminator(oldBid, curBlk.BlockID())
+	}
+	// Strict mode must NOT panic on tuple-expanded or dropped debug anchor IDs.
+	rw.Finish(work, nil, "devirtualize")
+	if err := work.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze after tuple/dropped anchor rewrite failed: %v", err)
+	}
+	rebuilt := work.Func("example.com/anchor.Caller")
+	if rebuilt.NumVars() != 1 || len(rebuilt.Var(0).Updates) != 3 {
+		t.Fatalf("expected all 3 updates preserved across rewrite, got %+v", rebuilt.Var(0).Updates)
+	}
+	ups := rebuilt.Var(0).Updates
+	if ups[0].AtBlockEnd || ups[0].AnchorID == ssa.NoValue {
+		t.Fatalf("tuple-expanded anchor update lost: %+v", ups[0])
+	}
+	if ups[1].AtBlockEnd || ups[1].AnchorID == ssa.NoValue {
+		t.Fatalf("dropped anchor update was not relocated to surviving neighbor: %+v", ups[1])
+	}
+	if !ups[2].AtBlockEnd || ups[2].AnchorID != ssa.NoValue || ups[2].AnchorBlk != rw.ExitBlock(bThen.BlockID()) {
+		t.Fatalf("block-end anchor update mismatch: %+v (want blk=%v)", ups[2], rw.ExitBlock(bThen.BlockID()))
+	}
+}

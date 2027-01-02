@@ -387,10 +387,10 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 	for vi := 0; vi < nBVals; vi++ {
 		vid := fn.BlockValueID(bid, vi)
 		op := fn.ValOp(vid)
-		if op == lir.OpPhi || fs.isHoistedAllocaVal(vid) {
+		if op == lir.OpPhi {
 			continue
 		}
-		if fs.isSkipEmitVal(vid) || fs.isInvokeCtrlVal(vid) {
+		if fs.isHoistedAllocaVal(vid) || fs.isSkipEmitVal(vid) || fs.isInvokeCtrlVal(vid) {
 			if err := e.emitBlockSkippedValDebug(fs, vid, fs.isInvokeCtrlVal(vid)); err != nil {
 				return err
 			}
@@ -446,6 +446,9 @@ func (e *emitter) emitBlock(fs *funcState, bi int, bid lir.BlockID) error {
 
 	// 4. Emit block terminator unless already terminated (e.g. OpResume).
 	if !terminated {
+		if err := e.emitBlockEndDebug(fs, bi); err != nil {
+			return err
+		}
 		termLoc := -1
 		if fs.dbg != nil {
 			termLoc = e.debugLocForBlock(fs, fn.Block(bid))

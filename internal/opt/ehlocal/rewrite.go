@@ -662,11 +662,16 @@ type inlDebugCtx struct {
 
 func newInlDebugCtx(fb *goir.FuncBuilder, callee goir.Func, callVal goir.Value) *inlDebugCtx {
 	parent := callVal.InlSite() - 1
+	var callScope int32
+	if parent < 0 {
+		callScope = callVal.Scope()
+	}
 	root := fb.AddInlSite(goir.InlSite{
 		CalleeSym: callee.Sym(),
 		CalleeLoc: callee.Loc(),
 		CallLoc:   callVal.Loc(),
 		Parent:    parent,
+		CallScope: callScope,
 	})
 	for i := range callee.NumInlSites() {
 		ns := callee.InlSite(i)

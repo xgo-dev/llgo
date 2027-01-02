@@ -122,9 +122,6 @@ func (e *emitter) prepareAnchoredDebugUpdates(fs *funcState, fds *funcDebugState
 			if u.ValueID == lir.NoValue || int(u.ValueID) >= fn.NumValues() {
 				continue
 			}
-			if u.AnchorID == lir.NoValue || int(u.AnchorID) >= fn.NumValues() {
-				continue
-			}
 			if e.cgu.Type(fn.ValTypeID(u.ValueID)).Kind() == lir.PhysVoid {
 				continue
 			}
@@ -139,6 +136,19 @@ func (e *emitter) prepareAnchoredDebugUpdates(fs *funcState, fds *funcDebugState
 				valID:  u.ValueID,
 				loc:    u.Loc,
 				scope:  u.Scope,
+			}
+			if u.AtBlockEnd {
+				if int(u.AnchorBlk) < 0 || int(u.AnchorBlk) >= fn.NumBlocks() {
+					continue
+				}
+				if fds.updatesBlockEnd == nil {
+					fds.updatesBlockEnd = make(map[int][]anchoredDebugUpdate)
+				}
+				fds.updatesBlockEnd[int(u.AnchorBlk)] = append(fds.updatesBlockEnd[int(u.AnchorBlk)], item)
+				continue
+			}
+			if u.AnchorID == lir.NoValue || int(u.AnchorID) >= fn.NumValues() {
+				continue
 			}
 			if u.Before {
 				if fds.updatesBefore == nil {
@@ -263,10 +273,24 @@ func (e *emitter) emitBlockSkippedValDebug(fs *funcState, vid lir.ValueID, isInv
 	if err := e.emitBlockBeforeValDebug(fs, vid); err != nil {
 		return err
 	}
+	if !isInvoke && fs.isHoistedAllocaVal(vid) {
+		var curVal lir.Value
+		fs.fn.FillValue(vid, &curVal)
+		if err := e.emitPostDefDebug(fs, &curVal); err != nil {
+			return err
+		}
+	}
 	if !isInvoke && fs.dbg.updatesAfter != nil {
 		return e.emitAnchoredUpdateList(fs, fs.dbg.updatesAfter[int(vid)])
 	}
 	return nil
+}
+
+func (e *emitter) emitBlockEndDebug(fs *funcState, bi int) error {
+	if fs.dbg == nil || fs.dbg.updatesBlockEnd == nil {
+		return nil
+	}
+	return e.emitAnchoredUpdateList(fs, fs.dbg.updatesBlockEnd[bi])
 }
 
 func (e *emitter) emitBlockAfterValDebug(fs *funcState, v *lir.Value) error {

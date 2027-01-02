@@ -117,30 +117,62 @@ func (fl *funcLowerer) setBlockDebug(gb goir.Block) {
 	}
 }
 
-func (fl *funcLowerer) resolveUpdateAnchorLIR(u goir.VarUpdate) ssa.ValueID {
+func (fl *funcLowerer) recordBlockExit(bid ssa.BlockID) {
+	if !fl.pl.opts.DebugInfo || fl.pl.opts.LineTablesOnly {
+		return
+	}
+	if fl.exitBlk == nil {
+		fl.exitBlk = make([]ssa.BlockID, fl.goFn.NumBlocks())
+		for i := range fl.exitBlk {
+			fl.exitBlk[i] = ssa.NoBlock
+		}
+	}
+	if int(bid) >= 0 && int(bid) < len(fl.exitBlk) {
+		fl.exitBlk[bid] = fl.curBlk
+	}
+}
+
+func (fl *funcLowerer) resolveUpdateAnchorLIR(u goir.VarUpdate) (ssa.ValueID, ssa.BlockID, bool) {
 	aid := int(u.AnchorID)
-	if u.Before {
-		if aid > 0 && aid < len(fl.goValFirstLIR) && fl.goValFirstLIR[aid] != ssa.NoValue {
-			return fl.goValFirstLIR[aid]
+	goVal := fl.goFn.Value(u.AnchorID)
+	lookupSpan := func(id int) ssa.ValueID {
+		if u.Before {
+			if id > 0 && id < len(fl.goValFirstLIR) && fl.goValFirstLIR[id] != ssa.NoValue {
+				return fl.goValFirstLIR[id]
+			}
+			return ssa.NoValue
 		}
-		if mapped, ok := fl.valMap[u.AnchorID]; ok {
-			return mapped
-		}
-		return ssa.NoValue
-	}
-	if u.AnchorID == u.ValueID && fl.goFn.Value(u.AnchorID).Op() == goir.OpPhi {
-		if mapped, ok := fl.valMap[u.AnchorID]; ok {
-			return mapped
+		if id > 0 && id < len(fl.goValLastLIR) && fl.goValLastLIR[id] != ssa.NoValue {
+			return fl.goValLastLIR[id]
 		}
 		return ssa.NoValue
 	}
-	if aid > 0 && aid < len(fl.goValLastLIR) && fl.goValLastLIR[aid] != ssa.NoValue {
-		return fl.goValLastLIR[aid]
+	if !u.Before && u.AnchorID == u.ValueID && goVal.Op() == goir.OpPhi {
+		if mapped, ok := fl.valMap[u.AnchorID]; ok {
+			return mapped, ssa.NoBlock, false
+		}
+		return ssa.NoValue, ssa.NoBlock, false
 	}
-	if mapped, ok := fl.valMap[u.AnchorID]; ok {
-		return mapped
+	if lid := lookupSpan(aid); lid != ssa.NoValue {
+		return lid, ssa.NoBlock, false
 	}
-	return ssa.NoValue
+	if goVal.Op() == goir.OpSelectN && goVal.NumArgs() == 1 {
+		if lid := lookupSpan(int(goVal.ArgID(0))); lid != ssa.NoValue {
+			return lid, ssa.NoBlock, false
+		}
+	}
+	if mapped, ok := fl.valMap[u.AnchorID]; ok && mapped != ssa.NoValue {
+		// If a pre-allocated slot in b0 represents an OpAlloc/OpSelectN from a
+		// non-entry GoIR block, anchor at that block's exit instead of hoisting
+		// a conditional debug update unconditionally into entry b0.
+		if origBlk := goVal.BlockID(); origBlk != 0 && fl.lirFn.ValOp(mapped) == lir.OpStackAlloc && fl.lirFn.ValueBlock(mapped) == 0 {
+			if int(origBlk) < len(fl.exitBlk) && fl.exitBlk[origBlk] != ssa.NoBlock {
+				return ssa.NoValue, fl.exitBlk[origBlk], true
+			}
+		}
+		return mapped, ssa.NoBlock, false
+	}
+	return ssa.NoValue, ssa.NoBlock, false
 }
 
 func (fl *funcLowerer) populateFuncDebugMeta() {
@@ -161,12 +193,17 @@ func (fl *funcLowerer) populateFuncDebugMeta() {
 		for i := range nInl {
 			s := goFn.InlSite(i)
 			callLoc := fl.pl.mapLoc(s.CallLoc)
+			var callScope int32
+			if !fl.pl.opts.LineTablesOnly && s.Parent < 0 && s.CallScope > 0 && int(s.CallScope) <= goFn.NumScopes() {
+				callScope = s.CallScope
+			}
 			dm.InlSites[i] = lir.DebugInlSite{
 				CalleeSym: s.CalleeSym,
 				CalleeLoc: fl.pl.mapLoc(s.CalleeLoc),
 				CallLoc:   callLoc,
 				Parent:    s.Parent,
 				Line:      callLoc.Line,
+				CallScope: callScope,
 			}
 		}
 	}
@@ -190,6 +227,22 @@ func (fl *funcLowerer) populateFuncDebugMeta() {
 
 	var domTree *ssa.DomTree
 	var valPosInBlk []int
+	dominatesBlock := func(valID ssa.ValueID, targetBlk ssa.BlockID) bool {
+		if valID == ssa.NoValue || targetBlk == ssa.NoBlock {
+			return false
+		}
+		if isAlwaysDominatingLIRVal(fl.lirFn.ValOp(valID)) {
+			return true
+		}
+		vBlk := fl.lirFn.ValueBlock(valID)
+		if vBlk == targetBlk {
+			return true
+		}
+		if domTree == nil {
+			domTree = fl.lirFn.DomTree()
+		}
+		return domTree.Dominates(vBlk, targetBlk)
+	}
 	dominatesAnchor := func(valID, ancID ssa.ValueID, before bool) bool {
 		if valID == ssa.NoValue || ancID == ssa.NoValue {
 			return false
@@ -271,7 +324,42 @@ func (fl *funcLowerer) populateFuncDebugMeta() {
 					if !ok || mv == ssa.NoValue || fl.lirFn.ValType(mv).Kind() == lir.PhysVoid {
 						continue
 					}
-					ma := fl.resolveUpdateAnchorLIR(u)
+					if u.AtBlockEnd {
+						var lirBlk ssa.BlockID = ssa.NoBlock
+						if int(u.AnchorBlk) >= 0 && int(u.AnchorBlk) < len(fl.exitBlk) {
+							lirBlk = fl.exitBlk[u.AnchorBlk]
+						}
+						if lirBlk == ssa.NoBlock && int(u.AnchorBlk) >= 0 && int(u.AnchorBlk) < len(fl.entryBlk) {
+							lirBlk = fl.entryBlk[u.AnchorBlk]
+						}
+						if lirBlk == ssa.NoBlock || !dominatesBlock(mv, lirBlk) {
+							continue
+						}
+						updates = append(updates, lir.DebugVarUpdate{
+							ValueID:    mv,
+							AnchorID:   ssa.NoValue,
+							AnchorBlk:  lirBlk,
+							AtBlockEnd: true,
+							Loc:        fl.pl.mapLoc(u.Loc),
+							Scope:      u.Scope,
+						})
+						continue
+					}
+					ma, mBlk, mAtEnd := fl.resolveUpdateAnchorLIR(u)
+					if mAtEnd {
+						if mBlk == ssa.NoBlock || !dominatesBlock(mv, mBlk) {
+							continue
+						}
+						updates = append(updates, lir.DebugVarUpdate{
+							ValueID:    mv,
+							AnchorID:   ssa.NoValue,
+							AnchorBlk:  mBlk,
+							AtBlockEnd: true,
+							Loc:        fl.pl.mapLoc(u.Loc),
+							Scope:      u.Scope,
+						})
+						continue
+					}
 					if ma == ssa.NoValue {
 						continue
 					}
@@ -279,11 +367,12 @@ func (fl *funcLowerer) populateFuncDebugMeta() {
 						continue
 					}
 					updates = append(updates, lir.DebugVarUpdate{
-						ValueID:  mv,
-						AnchorID: ma,
-						Before:   u.Before,
-						Loc:      fl.pl.mapLoc(u.Loc),
-						Scope:    u.Scope,
+						ValueID:   mv,
+						AnchorID:  ma,
+						AnchorBlk: ssa.NoBlock,
+						Before:    u.Before,
+						Loc:       fl.pl.mapLoc(u.Loc),
+						Scope:     u.Scope,
 					})
 				}
 			}
@@ -426,7 +515,7 @@ func copyRetFlagBlockDebug(dst, src *lir.Block) {
 	}
 }
 
-func remapRetFlagDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.FuncDebugMeta {
+func remapRetFlagDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID, blkMap []ssa.BlockID) *lir.FuncDebugMeta {
 	if src == nil {
 		return nil
 	}
@@ -445,6 +534,12 @@ func remapRetFlagDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.Fu
 		}
 		return valMap[id]
 	}
+	lookupBlk := func(bid ssa.BlockID) ssa.BlockID {
+		if bid == ssa.NoBlock || int(bid) >= len(blkMap) {
+			return ssa.NoBlock
+		}
+		return blkMap[bid]
+	}
 	if len(src.Vars) > 0 {
 		dst.Vars = make([]lir.FuncVarMeta, 0, len(src.Vars))
 		for _, vm := range src.Vars {
@@ -459,12 +554,24 @@ func remapRetFlagDebugMeta(src *lir.FuncDebugMeta, valMap []ssa.ValueID) *lir.Fu
 				ups := make([]lir.DebugVarUpdate, 0, len(vm.Updates))
 				for _, u := range vm.Updates {
 					mv := lookup(u.ValueID)
-					ma := lookup(u.AnchorID)
-					if mv == ssa.NoValue || ma == ssa.NoValue {
+					if mv == ssa.NoValue {
 						continue
 					}
 					u.ValueID = mv
-					u.AnchorID = ma
+					if u.AtBlockEnd {
+						mb := lookupBlk(u.AnchorBlk)
+						if mb == ssa.NoBlock {
+							continue
+						}
+						u.AnchorID = ssa.NoValue
+						u.AnchorBlk = mb
+					} else {
+						ma := lookup(u.AnchorID)
+						if ma == ssa.NoValue {
+							continue
+						}
+						u.AnchorID = ma
+					}
 					ups = append(ups, u)
 				}
 				cp.Updates = ups
@@ -501,8 +608,10 @@ func rewriteLIRDebugMetaValues(meta *lir.FuncDebugMeta, repl map[ssa.ValueID]ssa
 			if nid, ok := repl[u.ValueID]; ok {
 				u.ValueID = nid
 			}
-			if nid, ok := repl[u.AnchorID]; ok {
-				u.AnchorID = nid
+			if !u.AtBlockEnd {
+				if nid, ok := repl[u.AnchorID]; ok {
+					u.AnchorID = nid
+				}
 			}
 		}
 	}

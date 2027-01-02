@@ -189,3 +189,101 @@ func TestInlinePreservesLocationsAndInlSiteAcrossExportCodec(t *testing.T) {
 		t.Fatalf("expected 2 nested InlSites with Parents [-1, 0], got count=%d", entry.NumInlSites())
 	}
 }
+
+func TestInlinePreservesCallerLexicalScopesAndCallScope(t *testing.T) {
+	// Callee has its own lexical scope (must NOT leak into caller).
+	pkg := goir.NewPackage("example.com/scinl", 8, 8)
+	fidx := pkg.InternSrcFile("/src/scinl/scinl.go")
+	i64 := pkg.AddBasicType(goir.TypeInt64)
+	sig := pkg.AddFuncType([]goir.TypeID{i64}, []goir.TypeID{i64}, directive.CallConvGo, false)
+
+	cfb := pkg.NewFuncBuilder("example.com/scinl.Helper", sig)
+	cfb.SetLoc(goir.SrcLoc{FileIdx: fidx, Line: 5, Col: 1})
+	cfb.SetScopes([]goir.LexicalScope{{Parent: 0, Loc: goir.SrcLoc{FileIdx: fidx, Line: 6, Col: 2}}})
+	cb := cfb.AddBlock()
+	cp0 := cfb.Param(0)
+	cc1 := cfb.AddConstInt(cb, i64, 1)
+	cAdd := cfb.Block(cb).AddOp(goir.OpAdd, i64, ssa.NoValue, 0, 0, 0, cp0, cc1)
+	cAdd.SetLoc(goir.SrcLoc{FileIdx: fidx, Line: 6, Col: 9})
+	cAdd.SetScope(1)
+	cfb.SetBlock(cb, goir.Ret(cAdd.ID()))
+	callee := pkg.AddFunc(cfb)
+
+	// Caller has a lexical scope 1 containing both an unchanged caller instruction
+	// (OpMul) and a direct call to Helper.
+	symH := pkg.AddSymbol("example.com/scinl.Helper")
+	pfb := pkg.NewFuncBuilder("example.com/scinl.Caller", sig)
+	pfb.SetLoc(goir.SrcLoc{FileIdx: fidx, Line: 10, Col: 1})
+	pfb.SetScopes([]goir.LexicalScope{{Parent: 0, Loc: goir.SrcLoc{FileIdx: fidx, Line: 11, Col: 2}}})
+	pb := pfb.AddBlock()
+	pmem := pfb.InitMem()
+	pp0 := pfb.Param(0)
+	pc2 := pfb.AddConstInt(pb, i64, 2)
+	mul := pfb.Block(pb).AddOp(goir.OpMul, i64, ssa.NoValue, 0, 0, 0, pp0, pc2)
+	mul.SetLoc(goir.SrcLoc{FileIdx: fidx, Line: 12, Col: 7})
+	mul.SetScope(1)
+	res, _ := pfb.AddCall(pb, pmem, symH, []goir.TypeID{i64}, mul.ID())
+	callOp := pfb.Value(res[0]).Arg(0)
+	callOp.SetLoc(goir.SrcLoc{FileIdx: fidx, Line: 13, Col: 9})
+	callOp.SetScope(1)
+	pfb.SetBlock(pb, goir.Ret(res[0]))
+	pfb.SetBlockLoc(pb, goir.SrcLoc{FileIdx: fidx, Line: 13, Col: 2}, 0)
+	pfb.Block(pb).SetTermScope(1)
+	pfb.SetVars([]goir.VarDebug{{
+		Name:    "x",
+		TypeID:  i64,
+		Loc:     goir.SrcLoc{FileIdx: fidx, Line: 12, Col: 3},
+		Scope:   1,
+		ValueID: mul.ID(),
+	}})
+	pkg.AddFunc(pfb)
+	pkg.Freeze()
+
+	var salt [32]byte
+	facts := ipa.NewFactsFromSummaries([]*goir.RawSummary{{
+		PkgPath: "example.com/scinl",
+		Funcs: []goir.FuncSummary{
+			{Sym: "example.com/scinl.Caller", DirectCalls: []string{"example.com/scinl.Helper"}},
+			{Sym: "example.com/scinl.Helper", InlineCandidate: true, InlineBodyHash: goir.FuncBodyHash(callee)},
+		},
+	}}, salt)
+
+	work := pkg.Derive()
+	if err := inline.Run(work, facts, inline.Options{}); err != nil {
+		t.Fatalf("inline.Run: %v", err)
+	}
+	if err := work.VerifyAndFreeze(); err != nil {
+		t.Fatalf("VerifyAndFreeze: %v", err)
+	}
+
+	got := work.Func("example.com/scinl.Caller")
+	if got.NumInlSites() != 1 {
+		t.Fatalf("expected 1 InlSite, got %d", got.NumInlSites())
+	}
+	site := got.InlSite(0)
+	if site.Parent != -1 || site.CallScope != 1 {
+		t.Fatalf("root InlSite = %+v, want Parent=-1 CallScope=1", site)
+	}
+	var sawScopedMul, sawInlinedAdd bool
+	for bi := range got.NumBlocks() {
+		blk := got.Block(ssa.BlockID(bi))
+		for vi := range blk.NumValues() {
+			v := blk.Value(vi)
+			switch v.Op() {
+			case goir.OpMul:
+				if v.Scope() != 1 || v.InlSite() != 0 {
+					t.Fatalf("caller OpMul lost lexical scope: scope=%d inlSite=%d", v.Scope(), v.InlSite())
+				}
+				sawScopedMul = true
+			case goir.OpAdd:
+				if v.InlSite() != 1 || v.Scope() != 0 {
+					t.Fatalf("inlined OpAdd should have InlSite=1 Scope=0, got InlSite=%d Scope=%d", v.InlSite(), v.Scope())
+				}
+				sawInlinedAdd = true
+			}
+		}
+	}
+	if !sawScopedMul || !sawInlinedAdd {
+		t.Fatalf("missing expected ops: sawScopedMul=%v sawInlinedAdd=%v", sawScopedMul, sawInlinedAdd)
+	}
+}

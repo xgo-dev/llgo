@@ -227,7 +227,8 @@ type funcLowerer struct {
 
 	// Block & value mapping
 	entryBlk      []ssa.BlockID
-	lirPredOrder  [][]int // lirPredOrder[toGB][p] = GoIR pred index in toGB.preds
+	exitBlk       []ssa.BlockID // Lazy per-GoIR-block exit LIR block (full debug only)
+	lirPredOrder  [][]int       // lirPredOrder[toGB][p] = GoIR pred index in toGB.preds
 	curBlk        ssa.BlockID
 	valMap        map[ssa.ValueID]ssa.ValueID
 	goValFirstLIR []ssa.ValueID // Lazy per-GoIR-value first emitted LIR ValueID (full debug only)
@@ -498,6 +499,7 @@ func (fl *funcLowerer) run() error {
 				fl.ensureLocalSafepointsMarked(beforeVals)
 			}
 		}
+		fl.recordBlockExit(bid)
 		if err := fl.lowerTerminator(gb); err != nil {
 			return err
 		}

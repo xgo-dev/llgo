@@ -458,3 +458,96 @@ func ScopesAndUpdates(branch int) int {
 	}
 	checkFunc("decoded", dec.Func("example.com/scopedbg.ScopesAndUpdates"))
 }
+
+func TestSyntheticPhiLineZeroEmptyBlockAnchorAndVarImmutability(t *testing.T) {
+	const src = `package phianchor
+
+func EmptyBranchAndPhi(flag bool, p, q *int) int {
+	out := 0
+	if flag {
+		p = q
+	}
+	if flag {
+		v := 1
+		if p != nil {
+			v = 2
+		} else {
+			v = 3
+		}
+		out = v
+	}
+	return out
+}
+`
+	pkg := buildGoIRFromSource(t, "example.com/phianchor", src)
+	check := func(label string, fn goir.Func) {
+		var pVar, vVar goir.VarDebug
+		var hasP, hasV bool
+		for i := range fn.NumVars() {
+			vd := fn.Var(i)
+			switch vd.Name {
+			case "p":
+				pVar, hasP = vd, true
+			case "v":
+				vVar, hasV = vd, true
+			}
+		}
+		if !hasP || !hasV {
+			t.Fatalf("%s: missing vars p=%v v=%v", label, hasP, hasV)
+		}
+		// Empty-branch assignment `if flag { p = q }` must anchor to block end rather than being dropped.
+		sawBlockEnd := false
+		for _, u := range pVar.Updates {
+			if u.AtBlockEnd && u.AnchorID == ssa.NoValue && uint64(u.AnchorBlk) < uint64(fn.NumBlocks()) {
+				sawBlockEnd = true
+			}
+		}
+		if !sawBlockEnd {
+			t.Fatalf("%s: expected AtBlockEnd update for empty branch assignment `p = q`, got %+v", label, pVar.Updates)
+		}
+		// Synthetic Mem2Reg Phi merge for `v` must use line-zero Loc while preserving lexical Scope > 0.
+		sawPhi := false
+		for _, u := range vVar.Updates {
+			if fn.Value(u.ValueID).Op() == goir.OpPhi {
+				sawPhi = true
+				if u.Loc.IsValid() || u.Loc.Line != 0 {
+					t.Fatalf("%s: synthetic Phi update must use line-zero location, got %+v", label, u.Loc)
+				}
+				if u.Scope == 0 || u.Scope != vVar.Scope {
+					t.Fatalf("%s: synthetic Phi update lost lexical scope: got %d, want %d", label, u.Scope, vVar.Scope)
+				}
+			}
+		}
+		if !sawPhi {
+			t.Fatalf("%s: expected synthetic OpPhi update for v, got %+v", label, vVar.Updates)
+		}
+	}
+
+	fn := pkg.Func("example.com/phianchor.EmptyBranchAndPhi")
+	check("direct", fn)
+
+	// Immutability: mutating Updates returned by Func.Var must not mutate registered Func state.
+	for i := range fn.NumVars() {
+		vd := fn.Var(i)
+		if len(vd.Updates) == 0 {
+			continue
+		}
+		origScope := vd.Updates[0].Scope
+		vd.Updates[0].Scope = 999
+		if got := fn.Var(i).Updates[0].Scope; got != origScope {
+			t.Fatalf("Func.Var(%d).Updates aliased internal slice: mutated to %d, want %d", i, got, origScope)
+		}
+		break
+	}
+
+	// Codec round-trip must preserve AtBlockEnd updates and line-zero Phi updates.
+	raw, err := goir.EncodeExportedBodies(pkg, map[string]bool{"example.com/phianchor.EmptyBranchAndPhi": true})
+	if err != nil {
+		t.Fatalf("EncodeExportedBodies: %v", err)
+	}
+	dec, err := goir.DecodeExportedBodies(raw)
+	if err != nil {
+		t.Fatalf("DecodeExportedBodies: %v", err)
+	}
+	check("decoded", dec.Func("example.com/phianchor.EmptyBranchAndPhi"))
+}

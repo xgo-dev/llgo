@@ -132,6 +132,9 @@ func (e *emitter) ensureInlSite(fds *funcDebugState, idx, depth int) int {
 		inlinedAt = e.ensureInlSite(fds, pIdx, depth+1)
 		scope = fds.inlScopeIDs[pIdx]
 		baseFile = fds.inlFileIDs[pIdx]
+	} else if inl.CallScope > 0 && !e.lineTableOnly {
+		scope = fds.scopeMDFor(inl.CallScope)
+		baseFile = fds.scopeFileIDFor(inl.CallScope)
 	}
 	scope = ds.internFileScope(scope, inl.CallLoc.FileIdx, baseFile)
 	locID := ds.internLoc(callLine, inl.CallLoc.Col, scope, inlinedAt)

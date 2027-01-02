@@ -87,11 +87,13 @@ type DebugLexicalScope struct {
 // DebugVarUpdate records a promoted variable reassignment or Phi merge point
 // so Stage 7 can update -O0 stack homes or emit -O2 llvm.dbg.value.
 type DebugVarUpdate struct {
-	ValueID  ssa.ValueID
-	AnchorID ssa.ValueID
-	Before   bool
-	Loc      SrcLoc
-	Scope    int32 // 0 = subprogram body; >0 = 1-based index into Scopes
+	ValueID    ssa.ValueID
+	AnchorID   ssa.ValueID // Valid when !AtBlockEnd (ssa.NoValue when AtBlockEnd)
+	AnchorBlk  ssa.BlockID // Valid when AtBlockEnd (emit right before AnchorBlk terminator)
+	Before     bool
+	AtBlockEnd bool
+	Loc        SrcLoc
+	Scope      int32 // 0 = subprogram body; >0 = 1-based index into Scopes
 }
 
 // DebugVar describes one parameter, local variable, or coroutine-frame slot
@@ -118,6 +120,7 @@ type DebugInlSite struct {
 	Parent    int32       // -1 for direct call in enclosing func, else 0-based index into InlSites
 	CallVal   ssa.ValueID // Optional call instruction ValueID if present
 	Line      uint32      // Convenience 1-based call-site line (mirrors CallLoc.Line)
+	CallScope int32       // 0 = subprogram body (or non-root); >0 = 1-based lexical scope when Parent < 0
 }
 
 // DebugSubprogram holds DWARF subprogram metadata for one lir.Func.
@@ -332,7 +335,11 @@ func (c *CGU) verifyDebug(funcBySym map[string]*Func) error {
 				if u.ValueID == ssa.NoValue || uint64(u.ValueID) >= uint64(fn.NumValues()) {
 					return fmt.Errorf("lir: debug subprogram %q var %q update[%d] invalid ValueID %s", sp.Sym, dv.Name, ui, u.ValueID)
 				}
-				if u.AnchorID == ssa.NoValue || uint64(u.AnchorID) >= uint64(fn.NumValues()) {
+				if u.AtBlockEnd {
+					if u.AnchorID != ssa.NoValue || uint64(u.AnchorBlk) >= uint64(fn.NumBlocks()) {
+						return fmt.Errorf("lir: debug subprogram %q var %q update[%d] invalid block-end anchor (%s,%s)", sp.Sym, dv.Name, ui, u.AnchorID, u.AnchorBlk)
+					}
+				} else if u.AnchorID == ssa.NoValue || uint64(u.AnchorID) >= uint64(fn.NumValues()) {
 					return fmt.Errorf("lir: debug subprogram %q var %q update[%d] invalid AnchorID %s", sp.Sym, dv.Name, ui, u.AnchorID)
 				}
 				if u.Loc.FileIdx > maxFile {
@@ -385,6 +392,12 @@ func (c *CGU) verifyDebug(funcBySym map[string]*Func) error {
 			}
 			if inl.CallVal != ssa.NoValue && (fn.NumBlocks() == 0 || uint64(inl.CallVal) >= uint64(fn.NumValues())) {
 				return fmt.Errorf("lir: debug subprogram %q inlSite[%d] references invalid CallVal %s", sp.Sym, ii, inl.CallVal)
+			}
+			if inl.CallScope < 0 || int(inl.CallScope) > len(sp.Scopes) {
+				return fmt.Errorf("lir: debug subprogram %q inlSite[%d] CallScope %d out of range [0,%d]", sp.Sym, ii, inl.CallScope, len(sp.Scopes))
+			}
+			if inl.Parent >= 0 && inl.CallScope != 0 {
+				return fmt.Errorf("lir: debug subprogram %q non-root inlSite[%d] has non-zero CallScope %d", sp.Sym, ii, inl.CallScope)
 			}
 		}
 		for bi := range fn.NumBlocks() {

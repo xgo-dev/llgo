@@ -83,7 +83,7 @@ func (b *bufferedHasher) writeStr(s string) {
 // cguHashDomainTag versions the canonical CGU digest wire format.
 // Both (*CGU).ComputeHash and hashPlannedShard stream through cguHasher below,
 // guaranteeing bit-for-bit identical digests without duplicated wire encoders.
-const cguHashDomainTag = "llgo-lir-cgu-v9\x00"
+const cguHashDomainTag = "llgo-lir-cgu-v10\x00"
 
 var cguHashDomainTagBytes = []byte(cguHashDomainTag)
 
@@ -400,7 +400,9 @@ func (h *cguHasher) writeDebugSubprogram(sp *DebugSubprogram) {
 			u := &dv.Updates[ui]
 			bh.writeU64(uint64(u.ValueID))
 			bh.writeU64(uint64(u.AnchorID))
+			bh.writeU64(uint64(u.AnchorBlk))
 			bh.writeBool(u.Before)
+			bh.writeBool(u.AtBlockEnd)
 			h.writeLoc(u.Loc)
 			bh.writeU64(uint64(u.Scope))
 		}
@@ -414,6 +416,7 @@ func (h *cguHasher) writeDebugSubprogram(sp *DebugSubprogram) {
 		bh.writeU64(uint64(inl.Parent))
 		bh.writeU64(uint64(inl.CallVal))
 		bh.writeU64(uint64(inl.Line))
+		bh.writeU64(uint64(inl.CallScope))
 	}
 	bh.writeU64(uint64(len(sp.Scopes)))
 	for i := range sp.Scopes {
