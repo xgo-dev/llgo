@@ -19,9 +19,38 @@ type rtReflectSigCacheEntry struct {
 }
 
 var (
-	rtReflectSigCacheLock rtMutex
-	rtReflectSigCache     [rtReflectSigCacheSize]rtReflectSigCacheEntry
+	rtReflectSigCacheLock       rtMutex
+	rtReflectSigCache           [rtReflectSigCacheSize]rtReflectSigCacheEntry
+	rtReflectSigStringFallbacks uint64
+	rtReflectSigSlowLayoutHits  uint64
 )
+
+// rtReadReflectSigStats reports diagnostic counters for runtime.reflectcall
+// signature resolution:
+//   - stringFallbacks: times rtParseReflectSig missed the {ftyp, isMethod}
+//     registry and fell back to string parsing.
+//   - slowLayoutHits: times rtReflectSigLookupSlow resolved {ftyp, isMethod}
+//     from rtReflectLayoutMap after missing the 256-entry fast cache.
+//   - fastCacheEntries: occupied slots in the 256-entry fast cache.
+//
+//go:nosplit
+func rtReadReflectSigStats(stringFallbacks, slowLayoutHits, fastCacheEntries *uint64) {
+	if stringFallbacks != nil {
+		*stringFallbacks = rtAtomicLoad64(&rtReflectSigStringFallbacks)
+	}
+	if slowLayoutHits != nil {
+		*slowLayoutHits = rtAtomicLoad64(&rtReflectSigSlowLayoutHits)
+	}
+	if fastCacheEntries != nil {
+		var n uint64
+		for i := 0; i < rtReflectSigCacheSize; i++ {
+			if rtAtomicLoadPtr(&rtReflectSigCache[i].key) != nil {
+				n++
+			}
+		}
+		*fastCacheEntries = n
+	}
+}
 
 //go:nosplit
 func rtReflectIsDirectRegType(t *rtABIType, requireFullWord bool) bool {
@@ -59,15 +88,18 @@ func rtReflectComputeDirectRegOnly(info *rtReflectSigInfo) bool {
 	return true
 }
 
-// rtReflectSigCacheStore eagerly inserts (frametype, ftyp) into the lock-free
+func rtReflectSigInfoFromLayout(ent rtReflectLayoutEntry) rtReflectSigInfo {
+	info := rtReflectPopulateFromFuncType(ent.ftyp, ent.isMethod)
+	info.directRegOnly = rtReflectComputeDirectRegOnly(&info)
+	return info
+}
+
+// rtReflectSigCacheStore eagerly inserts (frametype, ent) into the lock-free
 // rtReflectSigCache so subsequent reflect.funcLayout hits and the very first
 // runtime.reflectcall avoid rtReflectLayoutMu and map lookups.
-func rtReflectSigCacheStore(key unsafe.Pointer, ft *rtABIFuncType) {
+func rtReflectSigCacheStore(key unsafe.Pointer, ent rtReflectLayoutEntry) {
 	rtSetOptionalHook(&gcHookScanReflectRoots, rtFuncVal0Ptr(gcScanReflectSigCacheImpl))
-	s := rtTypeName((*rtABIType)(key))
-	isMethod := rtStrHasPrefix(s, "methodargs(")
-	info := rtReflectPopulateFromFuncType(ft, isMethod)
-	info.directRegOnly = rtReflectComputeDirectRegOnly(&info)
+	info := rtReflectSigInfoFromLayout(ent)
 	h := ((uintptr(key) >> 4) * 2654435761) & (rtReflectSigCacheSize - 1)
 	rtReflectSigCacheLock.lock()
 	for probe := uintptr(0); probe < 8; probe++ {
@@ -89,8 +121,14 @@ func rtReflectSigCacheStore(key unsafe.Pointer, ft *rtABIFuncType) {
 //go:noinline
 func rtReflectSigLookupSlow(key unsafe.Pointer, stackArgsType *_type) rtReflectSigInfo {
 	rtSetOptionalHook(&gcHookScanReflectRoots, rtFuncVal0Ptr(gcScanReflectSigCacheImpl))
-	info := rtParseReflectSig(stackArgsType)
-	info.directRegOnly = rtReflectComputeDirectRegOnly(&info)
+	var info rtReflectSigInfo
+	if ent, ok := rtLookupReflectFuncLayout(stackArgsType); ok {
+		rtAtomicXadd64(&rtReflectSigSlowLayoutHits, 1)
+		info = rtReflectSigInfoFromLayout(ent)
+	} else {
+		info = rtParseReflectSig(stackArgsType)
+		info.directRegOnly = rtReflectComputeDirectRegOnly(&info)
+	}
 	h := ((uintptr(key) >> 4) * 2654435761) & (rtReflectSigCacheSize - 1)
 	rtReflectSigCacheLock.lock()
 	for probe := uintptr(0); probe < 8; probe++ {

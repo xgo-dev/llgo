@@ -10,9 +10,14 @@ import (
 // Exact reflect.funcLayout descriptor registry and native //llgo:cdecl /
 // //llgo:stdcall C ABI validation for runtime.reflectcall.
 
+type rtReflectLayoutEntry struct {
+	ftyp     *rtABIFuncType
+	isMethod bool
+}
+
 var (
 	rtReflectLayoutMu  rtMutex
-	rtReflectLayoutMap map[uintptr]*rtABIFuncType
+	rtReflectLayoutMap map[uintptr]rtReflectLayoutEntry
 )
 
 // rtReflectFuncConvMismatch reports whether two abi.Type pointers are both
@@ -34,14 +39,17 @@ func rtReflectFuncConvMismatch(t, v unsafe.Pointer) bool {
 }
 
 // rtRecordReflectFuncLayout associates a reflect.funcLayout frametype pointer
-// with its exact *abi.FuncType descriptor so runtime.reflectcall never relies
-// on ambiguous display-name lookups across packages.
+// with its exact {ftyp, isMethod} descriptor (with isMethod derived directly
+// from rcvr != nil). The registry is the exact primary resolution path for
+// runtime.reflectcall; rtParseReflectSig remains only as a string-parsing
+// fallback on registry misses.
 // Hot reflect.funcLayout cache hits check the lock-free rtReflectSigCache
 // before taking rtReflectLayoutMu or writing rtReflectLayoutMap.
-func rtRecordReflectFuncLayout(frametype, ftyp unsafe.Pointer) {
+func rtRecordReflectFuncLayout(frametype, ftyp, rcvr unsafe.Pointer) {
 	if frametype == nil || ftyp == nil {
 		return
 	}
+	isMethod := rcvr != nil
 	h := ((uintptr(frametype) >> 4) * 2654435761) & (rtReflectSigCacheSize - 1)
 	for probe := uintptr(0); probe < 8; probe++ {
 		e := &rtReflectSigCache[(h+probe)&(rtReflectSigCacheSize-1)]
@@ -52,7 +60,7 @@ func rtRecordReflectFuncLayout(frametype, ftyp unsafe.Pointer) {
 			k = rtAtomicLoadPtr(&e.key)
 		}
 		if k == frametype {
-			if unsafe.Pointer(e.info.ftyp) == ftyp {
+			if unsafe.Pointer(e.info.ftyp) == ftyp && e.info.isMethod == isMethod {
 				return
 			}
 			break
@@ -61,35 +69,42 @@ func rtRecordReflectFuncLayout(frametype, ftyp unsafe.Pointer) {
 			break
 		}
 	}
-	rtRecordReflectFuncLayoutSlow(frametype, ftyp)
+	rtRecordReflectFuncLayoutSlow(frametype, ftyp, isMethod)
 }
 
 //go:noinline
-func rtRecordReflectFuncLayoutSlow(frametype, ftyp unsafe.Pointer) {
-	ft := (*rtABIFuncType)(ftyp)
+func rtRecordReflectFuncLayoutSlow(frametype, ftyp unsafe.Pointer, isMethod bool) {
+	ent := rtReflectLayoutEntry{
+		ftyp:     (*rtABIFuncType)(ftyp),
+		isMethod: isMethod,
+	}
 	rtReflectLayoutMu.lock()
 	if rtReflectLayoutMap == nil {
-		rtReflectLayoutMap = make(map[uintptr]*rtABIFuncType)
+		rtReflectLayoutMap = make(map[uintptr]rtReflectLayoutEntry)
 	}
 	key := uintptr(frametype)
-	if rtReflectLayoutMap[key] != ft {
-		rtReflectLayoutMap[key] = ft
+	if rtReflectLayoutMap[key] != ent {
+		rtReflectLayoutMap[key] = ent
 	}
 	rtReflectLayoutMu.unlock()
-	rtReflectSigCacheStore(frametype, ft)
+	rtReflectSigCacheStore(frametype, ent)
 }
 
-func rtLookupReflectFuncLayout(frametype *_type) *rtABIFuncType {
+func rtLookupReflectFuncLayout(frametype *_type) (rtReflectLayoutEntry, bool) {
 	if frametype == nil {
-		return nil
+		return rtReflectLayoutEntry{}, false
 	}
 	rtReflectLayoutMu.lock()
-	var ft *rtABIFuncType
+	var ent rtReflectLayoutEntry
+	var ok bool
 	if rtReflectLayoutMap != nil {
-		ft = rtReflectLayoutMap[uintptr(unsafe.Pointer(frametype))]
+		ent, ok = rtReflectLayoutMap[uintptr(unsafe.Pointer(frametype))]
 	}
 	rtReflectLayoutMu.unlock()
-	return ft
+	if !ok || ent.ftyp == nil {
+		return rtReflectLayoutEntry{}, false
+	}
+	return ent, true
 }
 
 func rtReflectPopulateFromFuncType(ftyp *rtABIFuncType, isMethod bool) rtReflectSigInfo {
