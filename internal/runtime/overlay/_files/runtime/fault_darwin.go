@@ -8,6 +8,7 @@ import "unsafe"
 // zero-allocation dladdr symbol lookup for direct-defer recover().
 
 const (
+	darwinSIGILL            int32  = 4
 	darwinSIGBUS            int32  = 10
 	darwinSIGSEGV           int32  = 11
 	darwinSASiginfo         int32  = 0x40
@@ -25,9 +26,10 @@ type darwinFaultSigactionT struct {
 }
 
 var (
-	rtFaultInstalled uint32
-	rtFaultPrevSEGV  darwinFaultSigactionT
-	rtFaultPrevBUS   darwinFaultSigactionT
+	rtFaultInstalled  uint32
+	rtSigillInstalled uint32
+	rtFaultPrevSEGV   darwinFaultSigactionT
+	rtFaultPrevBUS    darwinFaultSigactionT
 )
 
 //go:noescape
@@ -44,6 +46,20 @@ func darwinFaultPthreadSigmask(how int32, set, oset *uint32) int32
 //go:linkname darwinFaultRaise C.raise
 func darwinFaultRaise(sig int32) int32
 
+//go:noescape
+//llgo:nonblocking
+//go:linkname darwinFaultPipe C.pipe
+func darwinFaultPipe(fds unsafe.Pointer) int32
+
+//go:noescape
+//llgo:nonblocking
+//go:linkname darwinFaultRead C.read
+func darwinFaultRead(fd int32, buf unsafe.Pointer, n uintptr) int
+
+//llgo:nonblocking
+//go:linkname darwinFaultClose C.close
+func darwinFaultClose(fd int32) int32
+
 //go:nosplit
 func rtFaultSigHandlerCodePtr() uintptr {
 	fn := rtDarwinFaultSigHandler
@@ -52,6 +68,50 @@ func rtFaultSigHandlerCodePtr() uintptr {
 		return 0
 	}
 	return *(*uintptr)(fv)
+}
+
+//go:nosplit
+func rtDarwinIllSigHandlerCodePtr() uintptr {
+	fn := rtDarwinIllSigHandler
+	fv := *(*unsafe.Pointer)(unsafe.Pointer(&fn))
+	if fv == nil {
+		return 0
+	}
+	return *(*uintptr)(fv)
+}
+
+// rtFaultSafeRead copies up to n (<= 16) bytes from pc into dst through a
+// temporary kernel pipe so unreadable or execute-only mappings fail cleanly
+// with EFAULT instead of triggering a nested SIGSEGV.
+//
+//go:nosplit
+//go:nowritebarrierrec
+//go:norace
+func rtFaultSafeRead(pc uintptr, dst unsafe.Pointer, n uintptr) uintptr {
+	if pc == 0 || dst == nil || n == 0 || n > 16 {
+		return 0
+	}
+	var fds uint64
+	if darwinFaultPipe(printNoEscape(unsafe.Pointer(&fds))) != 0 {
+		return 0
+	}
+	fd0 := int32(fds)
+	fd1 := int32(fds >> 32)
+	w := osWriteFD(uintptr(fd1), unsafe.Pointer(pc), int32(n))
+	var got uintptr
+	if w > 0 {
+		want := uintptr(w)
+		for steps := 0; got < want && steps < 16; steps++ {
+			r := darwinFaultRead(fd0, unsafe.Add(dst, got), want-got)
+			if r <= 0 {
+				break
+			}
+			got += uintptr(r)
+		}
+	}
+	_ = darwinFaultClose(fd0)
+	_ = darwinFaultClose(fd1)
+	return got
 }
 
 // rtDarwinIsSyncFault reports whether info describes a synchronous hardware
@@ -108,6 +168,26 @@ func rtDarwinChainOldHandler(sig int32, info, uctx unsafe.Pointer, prev *darwinF
 }
 
 //go:nosplit
+//go:nowritebarrierrec
+//go:norace
+func rtDarwinFaultPC(uctx unsafe.Pointer) uintptr {
+	if uctx == nil {
+		return 0
+	}
+	mctx := *(*unsafe.Pointer)(unsafe.Add(uctx, 48))
+	if mctx == nil {
+		return 0
+	}
+	if GOARCH == "arm64" {
+		return uintptr(*(*uint64)(unsafe.Add(mctx, 272)))
+	}
+	if GOARCH == "amd64" {
+		return uintptr(*(*uint64)(unsafe.Add(mctx, 144)))
+	}
+	return 0
+}
+
+//go:nosplit
 //go:norace
 func rtDarwinFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
 	if sig == darwinSIGBUS {
@@ -115,6 +195,36 @@ func rtDarwinFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
 	} else {
 		rtDarwinChainOldHandler(sig, info, uctx, &rtFaultPrevSEGV)
 	}
+}
+
+// rtDarwinIllSigHandler handles SIGILL without referencing gTLS so dyld
+// _tlv_get_addr is never invoked before dumping instruction bytes. Installed
+// only when SIGILL had SIG_DFL disposition at startup.
+//
+//go:noinline
+//go:nosplit
+//go:nowritebarrierrec
+//go:norace
+func rtDarwinIllSigHandler(sig int32, info, uctx unsafe.Pointer) {
+	if sig != darwinSIGILL {
+		return
+	}
+	if rtDarwinIsSyncFault(info) {
+		rtFaultDumpSigill(rtDarwinFaultPC(uctx))
+		osRawExit(2)
+		return
+	}
+	rtAtomicStore32(&rtSigillInstalled, rtFaultStateUninstalled)
+	var dfl darwinFaultSigactionT
+	if darwinFaultSigaction(sig, &dfl, nil) != 0 {
+		osRawExit(128 + sig)
+		return
+	}
+	if sig >= 1 && sig <= 32 {
+		mask := uint32(1) << uint(sig-1)
+		_ = darwinFaultPthreadSigmask(darwinFaultSigUnblock, &mask, nil)
+	}
+	_ = darwinFaultRaise(sig)
 }
 
 //go:nosplit
@@ -139,12 +249,7 @@ func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		faultAddr = uintptr(*(*uint64)(mctx))
 		hasAddr = true
 	}
-	var faultPC uintptr
-	if GOARCH == "arm64" {
-		faultPC = uintptr(*(*uint64)(unsafe.Add(mctx, 272)))
-	} else if GOARCH == "amd64" {
-		faultPC = uintptr(*(*uint64)(unsafe.Add(mctx, 144)))
-	}
+	faultPC := rtDarwinFaultPC(uctx)
 	if !rtFaultShouldRecover(rtDarwinIsSyncFault(info), hasAddr, faultAddr, faultPC) {
 		rtDarwinFallbackFatal(sig, info, uctx)
 		return
@@ -186,35 +291,74 @@ func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 	rtDarwinFallbackFatal(sig, info, uctx)
 }
 
+// rtSigillInstall installs the diagnostic SIGILL handler independently of
+// SIGSEGV/SIGBUS recovery and leaves any inherited SIG_IGN or preinstalled C
+// handler untouched.
+//
+//go:noinline
 //go:nosplit
-func rtFaultInstall() {
+func rtSigillInstall() {
 	if GOARCH != "arm64" && GOARCH != "amd64" {
 		return
 	}
-	if rtAtomicLoad32(&rtFaultInstalled) == rtFaultStateInstalled {
+	if rtAtomicLoad32(&rtSigillInstalled) == rtFaultStateInstalled {
 		return
 	}
-	handler := rtFaultSigHandlerCodePtr()
+	handler := rtDarwinIllSigHandlerCodePtr()
 	if handler == 0 {
 		return
 	}
-	if !rtAtomicCas32(&rtFaultInstalled, rtFaultStateUninstalled, rtFaultStateInstalling) {
+	if !rtAtomicCas32(&rtSigillInstalled, rtFaultStateUninstalled, rtFaultStateInstalling) {
+		return
+	}
+	var cur darwinFaultSigactionT
+	if darwinFaultSigaction(darwinSIGILL, nil, &cur) != 0 {
+		rtAtomicStore32(&rtSigillInstalled, rtFaultStateUninstalled)
+		return
+	}
+	if cur.handler != 0 {
+		// Preserve inherited SIG_IGN or any preinstalled custom handler untouched.
+		rtAtomicStore32(&rtSigillInstalled, rtFaultStateInstalled)
 		return
 	}
 	act := darwinFaultSigactionT{
 		handler: handler,
 		flags:   darwinSASiginfo,
 	}
-	if darwinFaultSigaction(darwinSIGSEGV, &act, &rtFaultPrevSEGV) != 0 {
-		rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
+	var prev darwinFaultSigactionT
+	if darwinFaultSigaction(darwinSIGILL, &act, &prev) != 0 {
+		rtAtomicStore32(&rtSigillInstalled, rtFaultStateUninstalled)
 		return
 	}
-	if darwinFaultSigaction(darwinSIGBUS, &act, &rtFaultPrevBUS) != 0 {
-		_ = darwinFaultSigaction(darwinSIGSEGV, &rtFaultPrevSEGV, nil)
-		rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
+	if prev.handler != 0 && prev.handler != handler {
+		_ = darwinFaultSigaction(darwinSIGILL, &prev, nil)
+	}
+	rtAtomicStore32(&rtSigillInstalled, rtFaultStateInstalled)
+}
+
+//go:nosplit
+func rtFaultInstall() {
+	if GOARCH != "arm64" && GOARCH != "amd64" {
 		return
 	}
-	rtAtomicStore32(&rtFaultInstalled, rtFaultStateInstalled)
+	if rtAtomicLoad32(&rtFaultInstalled) != rtFaultStateInstalled {
+		handler := rtFaultSigHandlerCodePtr()
+		if handler != 0 && rtAtomicCas32(&rtFaultInstalled, rtFaultStateUninstalled, rtFaultStateInstalling) {
+			act := darwinFaultSigactionT{
+				handler: handler,
+				flags:   darwinSASiginfo,
+			}
+			if darwinFaultSigaction(darwinSIGSEGV, &act, &rtFaultPrevSEGV) != 0 {
+				rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
+			} else if darwinFaultSigaction(darwinSIGBUS, &act, &rtFaultPrevBUS) != 0 {
+				_ = darwinFaultSigaction(darwinSIGSEGV, &rtFaultPrevSEGV, nil)
+				rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
+			} else {
+				rtAtomicStore32(&rtFaultInstalled, rtFaultStateInstalled)
+			}
+		}
+	}
+	rtSigillInstall()
 }
 
 func init() {

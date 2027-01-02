@@ -95,19 +95,6 @@ xfails:
     case: syntax/topexpr.go
     reason: "stdlib go/parser's declStart synchronization map omits token.FUNC, so after line 9 advance(declStart) skips past func main(), line 14 (x++), func init(), and line 19 to EOF"
 
-  - platform: linux/amd64
-    directive: buildrundir
-    case: fixedbugs/issue37513.go
-    reason: "amd64 SIGILL crash output does not yet print gc-format \"instruction bytes:\" hex dump"
-  - platform: darwin/amd64
-    directive: buildrundir
-    case: fixedbugs/issue37513.go
-    reason: "amd64 SIGILL crash output does not yet print gc-format \"instruction bytes:\" hex dump"
-  - platform: linux/386
-    directive: buildrundir
-    case: fixedbugs/issue37513.go
-    reason: "386 SIGILL crash output does not yet print gc-format \"instruction bytes:\" hex dump"
-
   - platform: js/wasm
     directive: run
     case: finprofiled.go
@@ -124,11 +111,3 @@ xfails:
     directive: run
     case: heapsampling.go
     reason: freestanding wasm runtime excludes non-freestanding runtime.MemProfile APIs
-  - platform: windows/arm64
-    directive: run
-    case: heapsampling.go
-    reason: Windows ARM64 runtime does not yet implement symbolized MemProfile stack backtraces
-  - platform: windows/386
-    directive: run
-    case: heapsampling.go
-    reason: Windows 386 runtime does not yet implement symbolized MemProfile stack backtraces
