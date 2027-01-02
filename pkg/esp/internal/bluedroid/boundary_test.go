@@ -48,7 +48,9 @@ var commonExternalSymbols = map[string]bool{
 	"__getreent":                true,
 	"__osal_arena_end":          true, // linker-defined SRAM arena window
 	"__osal_arena_start":        true, // linker-defined SRAM arena window
-	"__real_phy_change_channel": true,
+	"__real_esp_vhci_host_register_callback": true,
+	"__real_esp_vhci_host_send_packet":       true,
+	"__real_phy_change_channel":              true,
 	"__sinit":                   true,
 	"_fstat_r":                  true,
 	"_impure_ptr":               true,

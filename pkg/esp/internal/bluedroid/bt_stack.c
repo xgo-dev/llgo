@@ -489,6 +489,73 @@ int esp_unregister_shutdown_handler(shutdown_handler_t fn) {
  * are the OSI-table entries into osal_arena_malloc). */
 #include <stdlib.h>
 #include <string.h>
+
+/* S31 controller workaround: an IO Capability Request Reply (0x042b) that
+ * reaches the controller after a Change Connection Packet Type command
+ * (0x040f) is accepted but never produces the User Confirmation Request,
+ * leaving the link to time out after 30 s. The two commands are queued by
+ * different Bluedroid paths and can race (observed when the remote-features
+ * page arrives before the IO capability request). Hold 0x040f while an SSP
+ * exchange is active (0x31/0x32 until 0x36/0x06/0x05) and flush it when the
+ * exchange finishes. */
+typedef struct {
+    void (*notify_host_send_available)(void);
+    int (*notify_host_recv)(uint8_t *data, uint16_t len);
+} llgo_vhci_cb_t;
+static llgo_vhci_cb_t s_vhci_cb;
+static int (*s_vhci_recv)(uint8_t *, uint16_t);
+static void (*s_vhci_avail)(void);
+static volatile int s_ssp_active;
+typedef struct { uint8_t data[64]; uint16_t len; } llgo_deferred_pkt_t;
+static llgo_deferred_pkt_t s_deferred_pkt[4];
+static volatile int s_deferred_count;
+extern void __real_esp_vhci_host_send_packet(uint8_t *data, uint16_t len);
+static void llgo_flush_deferred(void) {
+    int n = s_deferred_count;
+    s_deferred_count = 0;
+    for (int i = 0; i < n; i++) {
+        __real_esp_vhci_host_send_packet(s_deferred_pkt[i].data, s_deferred_pkt[i].len);
+    }
+}
+static int llgo_vhci_recv(uint8_t *data, uint16_t len) {
+    if (data && len >= 2 && data[0] == 4) {
+        if (data[1] == 0x31 || data[1] == 0x32) {
+            s_ssp_active = 1;
+        } else if (data[1] == 0x36 || data[1] == 0x06 || data[1] == 0x05) {
+            s_ssp_active = 0;
+        }
+    }
+    int ret = s_vhci_recv ? s_vhci_recv(data, len) : 0;
+    if (data && len >= 2 && data[0] == 4 &&
+        (data[1] == 0x36 || data[1] == 0x06 || data[1] == 0x05)) {
+        llgo_flush_deferred();
+    }
+    return ret;
+}
+static void llgo_vhci_avail(void) {
+    if (s_vhci_avail) s_vhci_avail();
+}
+extern int __real_esp_vhci_host_register_callback(const void *cb);
+int __wrap_esp_vhci_host_register_callback(const llgo_vhci_cb_t *cb) {
+    s_vhci_recv = cb ? cb->notify_host_recv : 0;
+    s_vhci_avail = cb ? cb->notify_host_send_available : 0;
+    s_vhci_cb.notify_host_send_available = llgo_vhci_avail;
+    s_vhci_cb.notify_host_recv = llgo_vhci_recv;
+    return __real_esp_vhci_host_register_callback(&s_vhci_cb);
+}
+void __wrap_esp_vhci_host_send_packet(uint8_t *data, uint16_t len) {
+    if (data && len >= 3 && data[0] == 1) {
+        unsigned op = (unsigned)data[1] | ((unsigned)data[2] << 8);
+        if (op == 0x040f && s_ssp_active && s_deferred_count < 4 &&
+            len <= sizeof(s_deferred_pkt[0].data)) {
+            llgo_deferred_pkt_t *d = &s_deferred_pkt[s_deferred_count++];
+            for (unsigned i = 0; i < len; i++) d->data[i] = data[i];
+            d->len = len;
+            return;
+        }
+    }
+    __real_esp_vhci_host_send_packet(data, len);
+}
 extern void *llgo_osal_malloc(size_t size);
 extern void *llgo_osal_wifi_calloc(size_t n, size_t size);
 extern void llgo_osal_free(void *p);

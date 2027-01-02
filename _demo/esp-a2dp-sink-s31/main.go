@@ -30,6 +30,10 @@ func main() {
 		println("FAIL SetName:", err.Error())
 		return
 	}
+	if err := bt.SetDiscoverable(true); err != nil {
+		println("FAIL SetDiscoverable:", err.Error())
+		return
+	}
 	// Bluedroid requires AVRCP to initialize before A2DP.
 	if err := avrc.Enable(); err != nil {
 		println("FAIL avrc.Enable:", err.Error())
@@ -39,11 +43,11 @@ func main() {
 		println("FAIL a2dpsink.Enable:", err.Error())
 		return
 	}
-	// Profile init can clear the controller scan mode; re-assert
-	// discoverability after both profiles are up so inquiry/page scan stay on.
+	// Profile initialization clears the controller scan mode; re-arm
+	// discoverability after it so peers can page us for pairing/connect.
 	time.Sleep(time.Second)
 	if err := bt.SetDiscoverable(true); err != nil {
-		println("FAIL SetDiscoverable:", err.Error())
+		println("FAIL re-discoverable after profiles:", err.Error())
 		return
 	}
 	println("a2dp: READY name =", name, "waiting for a source")
@@ -115,6 +119,13 @@ func handleEvent(ev bt.Event) {
 		println("a2dp: EVT avrc play status=", int(ev.Aux))
 	case bt.EvOverflow:
 		println("a2dp: EVT overflow ctrl=", int(ev.Status), "data=", int(ev.Aux))
+	case bt.EvACLDisconnect:
+		// Pairing bond setup disconnects the ACL; re-arm page/inquiry scan
+		// so the peer can reconnect immediately without a board reset.
+		println("a2dp: EVT acl disconnect reason=", int(ev.Aux))
+		if err := bt.SetDiscoverable(true); err != nil {
+			println("FAIL re-discoverable:", err.Error())
+		}
 	}
 }
 

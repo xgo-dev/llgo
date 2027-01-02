@@ -204,9 +204,11 @@ BaseType_t xQueueGenericSend(QueueHandle_t q, const void *item,
         return llgo_osal_isr_ring_put((uint32_t)(uintptr_t)q, (void *)item, 0) ? pdTRUE : pdFALSE;
     }
     if (pos == queueSEND_TO_FRONT) {
-        return xQueueSendToFront(q, item, ticks);
+        return llgo_osal_queue_send_to_front((uintptr_t)q, (uintptr_t)item,
+                                             (uint32_t)ticks) ? pdTRUE : pdFALSE;
     }
-    return xQueueSendToBack(q, item, ticks);
+    return llgo_osal_queue_send((uintptr_t)q, (uintptr_t)item,
+                                (uint32_t)ticks) ? pdTRUE : pdFALSE;
 }
 
 QueueHandle_t xQueueCreateCountingSemaphore(UBaseType_t max,
@@ -588,13 +590,13 @@ void vQueueDelete(QueueHandle_t q) {
     }
 }
 BaseType_t xQueueSend(QueueHandle_t q, const void *item, TickType_t ticks) {
-    return llgo_osal_queue_send((uintptr_t)q, (uintptr_t)item, (uint32_t)ticks);
+    return xQueueGenericSend(q, item, ticks, queueSEND_TO_BACK);
 }
 BaseType_t xQueueSendToFront(QueueHandle_t q, const void *item, TickType_t ticks) {
-    return llgo_osal_queue_send_to_front((uintptr_t)q, (uintptr_t)item, (uint32_t)ticks);
+    return xQueueGenericSend(q, item, ticks, queueSEND_TO_FRONT);
 }
 BaseType_t xQueueSendToBack(QueueHandle_t q, const void *item, TickType_t ticks) {
-    return llgo_osal_queue_send((uintptr_t)q, (uintptr_t)item, (uint32_t)ticks);
+    return xQueueGenericSend(q, item, ticks, queueSEND_TO_BACK);
 }
 BaseType_t xQueueReceive(QueueHandle_t q, void *out, TickType_t ticks) {
     /* CPU1 consumers (the controller's event/command pumps) receive
