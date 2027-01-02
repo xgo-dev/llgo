@@ -187,6 +187,10 @@ var cExcluded = []cExclusion{
 		reason: "C3 light-sleep clock switch: XTAL park, BBPLL setup and ROM regi2c writes on fixed SoC MMIO/ROM addresses; no host path",
 	},
 	{
+		path:   "pkg/esp/sleep/sleep_s31.c",
+		reason: "S31 cache-safe PSRAM bus clock switch: IRAM naked entry, SRAM scratch stack, RISC-V CSR masking and ROM cache stub table calls on fixed SoC addresses; the divider/threshold logic is host-tested in sleep_mspi_test.go, no host path for the frozen-cache asm",
+	},
+	{
 		path:   "pkg/esp/internal/flash/flash_esp32c3.c",
 		reason: "IRAM-resident flash driver calling ROM spiflash/cache primitives at fixed addresses with RISC-V CSR interrupt masking; no host path",
 	},

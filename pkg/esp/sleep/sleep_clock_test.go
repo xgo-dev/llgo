@@ -41,6 +41,7 @@ func testClockTree(updateAddr uintptr) clockTree {
 		divAddr:    [4]uintptr{regCPUDiv, regMemDiv, regSysDiv, regAPBDiv},
 		updateAddr: updateAddr,
 		pollLimit:  4,
+		parkMHz:    40,
 	}
 }
 
@@ -134,11 +135,13 @@ func (r *orderedRegs) write(addr uintptr, v uint32) {
 type fakeMspi struct {
 	log    *[]string
 	slowed bool
+	cpuMHz uint32
 }
 
-func (m *fakeMspi) enterLowSpeed(reg regAccess) {
+func (m *fakeMspi) enterLowSpeed(reg regAccess, cpuMHz uint32) {
 	*m.log = append(*m.log, "mspi-enter")
 	m.slowed = true
+	m.cpuMHz = cpuMHz
 }
 
 func (m *fakeMspi) exitLowSpeed(reg regAccess) {
@@ -174,6 +177,9 @@ func TestClockTreeMspiSyncOrder(t *testing.T) {
 	sel, div := tree.saveAndPark(reg)
 	if !m.slowed {
 		t.Fatal("saveAndPark did not run the MSPI low-speed sync")
+	}
+	if m.cpuMHz != tree.parkMHz {
+		t.Fatalf("sync target CPU = %d MHz, want the park frequency %d", m.cpuMHz, tree.parkMHz)
 	}
 	// The sync entry is the first event, followed by the park's five tree
 	// writes (select + four dividers) and its update pulse.

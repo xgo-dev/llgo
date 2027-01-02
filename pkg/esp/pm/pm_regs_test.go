@@ -44,6 +44,20 @@ func (r *fakePMRegs) write(addr uintptr, v uint32) {
 	r.words[addr] = v
 }
 
+// Read32/Write32/SetPsramBusClock implement the exported pmReg window the
+// MSPI speed-mode sync drives (the same interface as sleep.MspiReg).
+func (r *fakePMRegs) Read32(addr uintptr) uint32     { return r.read(addr) }
+func (r *fakePMRegs) Write32(addr uintptr, v uint32) { r.write(addr, v) }
+
+// SetPsramBusClock records the paired PSRAM controller bus clock write in
+// the write order, the way the bare-metal binding does it in one cache-safe
+// step.
+func (r *fakePMRegs) SetPsramBusClock(mspi0, mspi1 uint32) {
+	r.writes = append(r.writes, psramMspi0ClkAddr, psramMspi1ClkAddr)
+	r.words[psramMspi0ClkAddr] = mspi0
+	r.words[psramMspi1ClkAddr] = mspi1
+}
+
 func (r *fakePMRegs) wrote(addr uintptr) bool {
 	for _, a := range r.writes {
 		if a == addr {
@@ -313,5 +327,152 @@ func TestS31AccountIdleSleep(t *testing.T) {
 	}
 	if stats.LightSleepMs != 1005 {
 		t.Errorf("light sleep ms = %d, want 1005", stats.LightSleepMs)
+	}
+}
+
+// The S31 PSRAM clock registers the MSPI speed-mode sync reads and writes
+// (pkg/esp/sleep/sleep_mspi_esp32s31.go): PSRAM_CTRL0 in HP_SYS_CLKRST, the
+// two PSRAM controller bus clock words, and the MPLL divider register.
+const (
+	psramCtrl0Addr    = uintptr(0x20587000 + 0x68)
+	psramMspi0ClkAddr = uintptr(0x20502050)
+	psramMspi1ClkAddr = uintptr(0x20503014)
+	mpllDivAddr       = uintptr(0x20701054)
+)
+
+// loadPsram200 puts the fake window into the 200 MHz PSRAM clock state the
+// S31 bring-up leaves: MPLL 400 MHz (fb 19), core divider 1, bus divider 2,
+// core clock enabled, both controller words at the divider-2 encoding.
+func loadPsram200(r *fakePMRegs) {
+	r.words[psramCtrl0Addr] = 1<<5 | 1<<8 // sel = MPLL, core clock on, core div 1
+	r.words[mpllDivAddr] = 19 << 3        // MPLL = 40*(19+1)/2 = 400 MHz
+	bits := uint32(1)<<16 | 1             // divider 2: n=1, h=0
+	r.words[psramMspi0ClkAddr] = bits
+	r.words[psramMspi1ClkAddr] = bits
+}
+
+// writeIndex returns the position of the first write to addr in the recorded
+// write order, or -1.
+func (r *fakePMRegs) writeIndex(addr uintptr) int {
+	for i, a := range r.writes {
+		if a == addr {
+			return i
+		}
+	}
+	return -1
+}
+
+// TestProgramCPUFreqMspiSync pins the PSRAM speed-mode sync around the CPU
+// frequency switch: the bus clock is lowered to 20 MHz before a switch to a
+// frequency below the AXI constraint threshold and restored to 200 MHz after
+// a switch that supports it, in the same order as IDF's do_switch.
+func TestProgramCPUFreqMspiSync(t *testing.T) {
+	r := newFakePMRegs()
+	loadCPLL(r)
+	loadPsram200(r)
+
+	if rc := programCPUFreq(r, Freq80MHz, nil); rc != 0 {
+		t.Fatalf("programCPUFreq(80) = %#x", rc)
+	}
+	low := uint32(19)<<16 | uint32(9)<<8 | 19 // divider 20 -> 20 MHz
+	if r.words[psramMspi0ClkAddr] != low || r.words[psramMspi1ClkAddr] != low {
+		t.Fatalf("80 MHz: PSRAM bus clock = %#x/%#x, want %#x",
+			r.words[psramMspi0ClkAddr], r.words[psramMspi1ClkAddr], low)
+	}
+	// The slow-down runs before the CPU dividers are written, and the
+	// restore does not run for a target that stays below the threshold.
+	if i, j := r.writeIndex(psramMspi0ClkAddr), r.writeIndex(regCPUFreqCtrl0); i < 0 || j < 0 || i > j {
+		t.Fatalf("PSRAM slow-down at write %d, CPU divider at %d: want the sync before the switch", i, j)
+	}
+	if n := len(r.writes); r.writes[n-1] != regRootClkCtrl0 {
+		t.Fatalf("80 MHz: last write = %#x, want the update register", r.writes[n-1])
+	}
+
+	// Switching up: the CPU dividers are committed first, then the PSRAM
+	// bus clock goes back to the configured 200 MHz divider.
+	r = newFakePMRegs()
+	loadCPLL(r)
+	loadPsram200(r)
+	r.words[psramCtrl0Addr] = 0 // skip the sync on the way down
+	if rc := programCPUFreq(r, Freq80MHz, nil); rc != 0 {
+		t.Fatalf("programCPUFreq(80) = %#x", rc)
+	}
+	r.words[psramCtrl0Addr] = 1<<5 | 1<<8
+	r.words[psramMspi0ClkAddr] = low
+	r.words[psramMspi1ClkAddr] = low
+	r.writes = nil
+	if rc := programCPUFreq(r, Freq320MHz, nil); rc != 0 {
+		t.Fatalf("programCPUFreq(320) = %#x", rc)
+	}
+	high := uint32(1)<<16 | 1 // divider 2 -> 200 MHz
+	if r.words[psramMspi0ClkAddr] != high || r.words[psramMspi1ClkAddr] != high {
+		t.Fatalf("320 MHz: PSRAM bus clock = %#x/%#x, want %#x",
+			r.words[psramMspi0ClkAddr], r.words[psramMspi1ClkAddr], high)
+	}
+	if i, j := r.writeIndex(psramMspi0ClkAddr), r.writeIndex(regRootClkCtrl0); i < 0 || j < 0 || i < j {
+		t.Fatalf("PSRAM restore at write %d, update at %d: want the restore after the switch", i, j)
+	}
+}
+
+// TestProgramCPUFreqMspiSyncBoundary pins the frequencies that keep the
+// 200 MHz PSRAM bus: 160 MHz (160*4 >= 200*3) and 320 MHz write no bus
+// clock word, and a 53 MHz target lowers it like 80 MHz does.
+func TestProgramCPUFreqMspiSyncBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		mhz int
+		low bool
+	}{
+		{Freq160MHz, false},
+		{Freq320MHz, false},
+		{Freq53MHz, true},
+	} {
+		r := newFakePMRegs()
+		loadCPLL(r)
+		loadPsram200(r)
+		if rc := programCPUFreq(r, tc.mhz, nil); rc != 0 {
+			t.Fatalf("programCPUFreq(%d) = %#x", tc.mhz, rc)
+		}
+		wrote := r.writeIndex(psramMspi0ClkAddr) >= 0
+		if wrote != tc.low {
+			t.Errorf("%d MHz: PSRAM bus clock write = %v, want %v", tc.mhz, wrote, tc.low)
+		}
+	}
+}
+
+// TestProgramCPUFreqMspiSyncRefused pins that a switch refused before any
+// register write (non-CPLL root) leaves the PSRAM bus clock alone.
+func TestProgramCPUFreqMspiSyncRefused(t *testing.T) {
+	r := newFakePMRegs()
+	loadCPLL(r)
+	loadPsram200(r)
+	r.words[regSocClkSel] = 0 // XTAL root: errNotCPLL
+	high := uint32(1)<<16 | 1
+	if rc := programCPUFreq(r, Freq80MHz, nil); rc != errNotCPLL {
+		t.Fatalf("rc = %#x, want errNotCPLL", rc)
+	}
+	if r.words[psramMspi0ClkAddr] != high || r.writeIndex(psramMspi0ClkAddr) >= 0 {
+		t.Fatalf("refused switch touched the PSRAM bus clock: %#x writes=%v",
+			r.words[psramMspi0ClkAddr], r.writes)
+	}
+}
+
+// TestProgramCPUFreqMspiSyncTimeout pins the timeout path: the PSRAM bus
+// clock stays at the safe low speed the sync chose for the target, since the
+// CPU stayed at the old frequency, and the ROM update is not called.
+func TestProgramCPUFreqMspiSyncTimeout(t *testing.T) {
+	r := newFakePMRegs()
+	loadCPLL(r)
+	loadPsram200(r)
+	r.updateStuck = true
+	var updated []uint32
+	if rc := programCPUFreq(r, Freq80MHz, func(v uint32) { updated = append(updated, v) }); rc != errBusUpdateTimeout {
+		t.Fatalf("rc = %#x, want errBusUpdateTimeout", rc)
+	}
+	low := uint32(19)<<16 | uint32(9)<<8 | 19
+	if r.words[psramMspi0ClkAddr] != low {
+		t.Fatalf("timeout: PSRAM bus clock = %#x, want the low-speed %#x", r.words[psramMspi0ClkAddr], low)
+	}
+	if len(updated) != 0 {
+		t.Fatalf("timed out switch called the ROM hook: %v", updated)
 	}
 }

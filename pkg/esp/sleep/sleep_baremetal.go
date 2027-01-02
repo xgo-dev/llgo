@@ -79,10 +79,12 @@
 // puts the configured speed back after the tree is committed:
 // sleep_mspi_esp32s31.go owns that half of the IDF
 // esp_clk_utils_mspi_speed_mode_sync_before/after_cpu_freq_switching pair.
-// The current board's PSRAM bring-up runs the bus at 20 MHz, below the
-// threshold for the parked 40 MHz XTAL, so no rewrite is needed today. The
-// parked window only touches PMU/HP_SYS_CLKRST registers (and the PSRAM bus
-// clock words when the sync lowers the PSRAM speed).
+// The PSRAM bring-up runs the bus at 200 MHz, above the threshold for the
+// parked 40 MHz XTAL, so the sync rewrites the two PSRAM controller bus
+// clock words through sleep_s31.c, which freezes the external-memory cache
+// around the write (IDF mspi_timing_change_speed_mode_cache_safe) and runs
+// from SRAM with a scratch stack. The rest of the parked window only
+// touches PMU/HP_SYS_CLKRST registers.
 //
 // # Console output
 //
@@ -194,11 +196,17 @@ func (h *s31Hw) clkTree() clockTree {
 		},
 		updateAddr: slHpSysClkrstBase + slHpSysClkrstUpdateOff,
 		pollLimit:  slClkUpdatePollLimit,
-		mspi:       &s31MspiState,
+		mspi:       s31MspiSpeed{},
+		parkMHz:    slPsramXtalMHz,
 	}
 }
 
-var s31MspiState s31MspiSpeed
+//go:linkname s31PsramSetBusClock C.llgo_sleep_s31_psram_set_bus_clock
+func s31PsramSetBusClock(mspi0, mspi1 uint32)
+
+// setPsramBusClock rewrites both PSRAM controller bus clock words through
+// the cache-safe helper in sleep_s31.c (psramBusClockSetter).
+func (h *s31Hw) setPsramBusClock(mspi0, mspi1 uint32) { s31PsramSetBusClock(mspi0, mspi1) }
 
 func (h *s31Hw) parkCpuClock() (uint32, [4]uint32) { return h.clkTree().saveAndPark(h) }
 

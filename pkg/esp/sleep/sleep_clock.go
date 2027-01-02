@@ -12,11 +12,15 @@ type regAccess interface {
 // run on both sides of the switch (IDF's
 // esp_clk_utils_mspi_speed_mode_sync_before_cpu_freq_switching and its
 // ..._after counterpart). The PSRAM bus clock is constrained by the AXI
-// clock, so a PSRAM clock that is too fast for the parked CPU clock is
-// lowered before the CPU moves to the XTAL and restored once the saved tree
-// is committed again. A nil sync leaves the MSPI timing alone.
+// clock, so a PSRAM clock that is too fast for the target CPU clock is
+// lowered before the CPU moves there and restored once the saved tree is
+// committed again. A nil sync leaves the MSPI timing alone.
 type mspiSpeedSync interface {
-	enterLowSpeed(reg regAccess)
+	// enterLowSpeed lowers the PSRAM bus clock when the CPU is about to
+	// switch to cpuMHz and the AXI clock constraint requires it.
+	enterLowSpeed(reg regAccess, cpuMHz uint32)
+	// exitLowSpeed restores the configured PSRAM bus clock when the CPU
+	// clock the tree now runs at allows it.
 	exitLowSpeed(reg regAccess)
 }
 
@@ -31,6 +35,9 @@ type clockTree struct {
 	// mspi is the MSPI speed-mode sync run around the switch; nil on
 	// targets whose sleep backend has no PSRAM speed mode to sync.
 	mspi mspiSpeedSync
+	// parkMHz is the CPU frequency the park switches the tree to (the XTAL
+	// rate): the MSPI sync lowers the PSRAM bus clock relative to it.
+	parkMHz uint32
 }
 
 // saveAndPark records the tree state and parks the tree on the XTAL source
@@ -42,7 +49,7 @@ type clockTree struct {
 // changes) and is undone by restore after the tree is back.
 func (t clockTree) saveAndPark(reg regAccess) (sel uint32, div [4]uint32) {
 	if t.mspi != nil {
-		t.mspi.enterLowSpeed(reg)
+		t.mspi.enterLowSpeed(reg, t.parkMHz)
 	}
 	sel = reg.read(t.selAddr)
 	for i := range t.divAddr {

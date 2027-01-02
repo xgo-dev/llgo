@@ -1,26 +1,33 @@
 //go:build esp32s31
 
-// The S31 MSPI speed-mode sync the CPU clock park runs around the light-sleep
-// XTAL switch (mspiSpeedSync in sleep_clock.go), mirroring IDF's
+// The S31 MSPI speed-mode sync the CPU clock switch runs on both sides of
+// the switch (mspiSpeedSync in sleep_clock.go), mirroring IDF's
 // esp_clk_utils_mspi_speed_mode_sync_{before,after}_cpu_freq_switching
-// (components/esp_hw_support/clk_utils.c) for the bare-metal PSRAM setup.
+// (components/esp_hw_support/clk_utils.c).
 //
 // On the S31 the PSRAM bus clock is constrained by the AXI clock: IDF's
-// BELOW_FREQ_THRESHOLD for the target is freq*4 < CONFIG_SPIRAM_SPEED*3, so a
-// PSRAM bus clock above 4/3 of the CPU clock has to be lowered to the 20 MHz
-// low-speed value before the CPU switches to the 40 MHz XTAL and restored
-// after the CPU clock tree is back. The bare-metal PSRAM bring-up
-// (targets/device/esp/esp32s31-psram.c) runs the bus at 20 MHz, below the
-// 53.3 MHz threshold for the parked XTAL, so on this board the sync finds
-// nothing to change; it still runs the check and rewrite so raising the
-// PSRAM speed cannot silently break light sleep. Like esp-hal's
-// psram::low_speed, only the bus clock divider of the two PSRAM controllers
-// changes: the latency/dummy settings count cycles and stay valid. IDF and
-// esp-hal rewrite the bus clock registers with the cache frozen and the code
-// in RAM; this backend writes them with the cache live, because the only
-// configuration in use (20 MHz) never passes the threshold and the rewrite
-// path is a guard for a future higher-speed PSRAM setup, not a path the
-// board exercises today.
+// BELOW_FREQ_THRESHOLD for the target is cpuMHz*4 < psramMHz*3, so a PSRAM
+// bus clock above 4/3 of the CPU clock has to be lowered to the 20 MHz
+// low-speed value before the CPU switches down (the 40 MHz XTAL light-sleep
+// park, or a DFS step to 80/53 MHz) and restored once the CPU clock tree is
+// back on a frequency that supports it.
+//
+// The configured speed is the bring-up's PSRAM_BUS_MHZ in
+// targets/device/esp/esp32s31-psram.c (200 MHz on the MPLL 400 MHz source).
+// Like IDF's mspi_timing_config_set_psram_clock, the sync derives the bus
+// dividers from the PSRAM source clock and this configured rate, and reads
+// the running divider back from the controller clock word, so it keeps no
+// state between the switch down and up: the light-sleep park and the CPU
+// frequency switch can interleave freely. Only the bus clock divider of the
+// two PSRAM controllers changes: the latency/dummy settings count cycles and
+// stay valid at the low-speed rate.
+//
+// The two bus clock words are rewritten as one step through
+// psramBusClockSetter: the bare-metal binding runs the write with the
+// external-memory cache frozen (sleep_s31.c, IDF
+// mspi_timing_change_speed_mode_cache_safe), host fakes just write both
+// words. Writing the pair in one frozen window keeps the cache from issuing
+// a transaction while the two controllers disagree about the speed.
 //
 // Register facts (IDF v6.1.1):
 //
@@ -34,6 +41,9 @@
 //	esp_hal_clock/esp32s31/include/hal/clk_tree_ll.h  PLL dividers:
 //	    MPLL = XTAL*(mspi_fb_div+1)/2, LP_AONCLKRST MSPI_DIV +0x54 [7:3]
 //	    CPLL = XTAL*cpll_fb_div/cpll_ref_div, LP_AONCLKRST CPLL_DIV +0x4c
+//	soc/esp32s31/register/soc/hp_sys_clkrst_struct.h  CPU clock tree:
+//	    soc_clk_sel +0x00 [1:0] (0 XTAL, 1 CPLL), cpu_freq_ctrl0 +0x04
+//	    div_num [7:0] (divider-1), fractional fields [13:8]
 package sleep
 
 const (
@@ -58,6 +68,11 @@ const (
 
 	slPsramXtalMHz     = 40 /* SOC_XTAL_FREQ_40M */
 	slPsramLowSpeedMHz = 20 /* mspi_timing_get_psram_low_speed_freq_mhz */
+
+	// slPsramConfiguredMHz is the PSRAM bus clock the bring-up programs:
+	// PSRAM_BUS_MHZ in targets/device/esp/esp32s31-psram.c. The sync
+	// restores this rate once the CPU clock is back above the threshold.
+	slPsramConfiguredMHz = 200
 
 	slMspiBitDivMask uint32 = 0xff // the low count field [7:0] holds divider-1
 )
@@ -125,49 +140,137 @@ func psramBelowFreqThreshold(cpuMHz, psramMHz uint32) bool {
 	return cpuMHz*4 < psramMHz*3
 }
 
-// s31MspiSpeed is the S31 register binding of mspiSpeedSync. It keeps the two
-// bus clock words it replaced so exitLowSpeed puts the configured speed back.
-type s31MspiSpeed struct {
-	saved  [2]uint32
-	slowed bool
+// s31CpuClockMHz reads the CPU frequency the HP_SYS_CLKRST tree is running
+// at: the root source rate (XTAL 40 MHz or the CPLL read back from its
+// dividers) divided by the integer CPU divider in cpu_freq_ctrl0. It returns
+// 0 when the tree selects a source the sync does not decode or the divider
+// register carries a fractional part.
+func s31CpuClockMHz(reg regAccess) uint32 {
+	var srcMHz uint32
+	switch reg.read(slHpSysClkrstBase) & slSocClkSelMask {
+	case 0:
+		srcMHz = slPsramXtalMHz
+	case 1:
+		srcMHz = psramSourceMHz(reg, 2) // CPLL
+	default:
+		return 0
+	}
+	if srcMHz == 0 {
+		return 0
+	}
+	div := reg.read(slHpSysClkrstBase + slHpSysClkrstCPUDivOff)
+	if div&^0xff != 0 {
+		return 0 // fractional divider fields: not a table rate
+	}
+	return srcMHz / ((div & 0xff) + 1)
 }
 
-// enterLowSpeed lowers the PSRAM bus clock to 20 MHz when the configured
-// speed is above the threshold for the parked XTAL CPU clock.
-func (m *s31MspiSpeed) enterLowSpeed(reg regAccess) {
-	m.slowed = false
+// psramBusClockSetter is implemented by register windows that rewrite both
+// PSRAM controller bus clock words as one cache-safe operation: the
+// bare-metal binding freezes the external-memory cache around the write
+// (sleep_s31.c). Windows without it get two plain writes.
+type psramBusClockSetter interface {
+	setPsramBusClock(mspi0, mspi1 uint32)
+}
+
+// writePsramBusClock writes the two PSRAM controller bus clock words.
+func writePsramBusClock(reg regAccess, mspi0, mspi1 uint32) {
+	if w, ok := reg.(psramBusClockSetter); ok {
+		w.setPsramBusClock(mspi0, mspi1)
+		return
+	}
+	reg.write(slPsramMspi0ClkAddr, mspi0)
+	reg.write(slPsramMspi1ClkAddr, mspi1)
+}
+
+// psramBusClockState decodes the PSRAM clock state from PSRAM_CTRL0 and the
+// running bus clock word: the source rate, the core clock divider and the
+// current bus clock in MHz. ok is false when the PSRAM clock is gated or the
+// source/divider cannot be decoded.
+func psramBusClockState(reg regAccess) (srcMHz, coreDiv, curMHz uint32, ok bool) {
 	ctrl := reg.read(slHpSysClkrstBase + slPsramCtrl0Off)
 	if ctrl&slPsramCoreClkEn == 0 {
-		// The PSRAM clock is gated: there is no bus clock to slow down.
-		return
+		return 0, 0, 0, false
 	}
 	sel := (ctrl >> slPsramClkSrcSh) & slPsramClkSrcMsk
-	srcMHz := psramSourceMHz(reg, sel)
+	srcMHz = psramSourceMHz(reg, sel)
 	if srcMHz == 0 {
-		return
+		return 0, 0, 0, false
 	}
-	coreDiv := ((ctrl >> slPsramCoreDivSh) & slPsramCoreDivMsk) + 1
-	bus0 := reg.read(slPsramMspi0ClkAddr)
-	bus1 := reg.read(slPsramMspi1ClkAddr)
-	if !psramBelowFreqThreshold(slPsramXtalMHz, psramBusMHz(srcMHz, coreDiv, psramBusDiv(bus0))) {
-		return
+	coreDiv = ((ctrl >> slPsramCoreDivSh) & slPsramCoreDivMsk) + 1
+	curMHz = psramBusMHz(srcMHz, coreDiv, psramBusDiv(reg.read(slPsramMspi0ClkAddr)))
+	if curMHz == 0 {
+		return 0, 0, 0, false
 	}
-	// The threshold check guarantees srcMHz/coreDiv > 53 MHz, so the
-	// 20 MHz divider is always >= 2.
-	lowDiv := srcMHz / coreDiv / slPsramLowSpeedMHz
-	m.saved = [2]uint32{bus0, bus1}
-	bits := psramBusClockBits(lowDiv)
-	reg.write(slPsramMspi0ClkAddr, bits)
-	reg.write(slPsramMspi1ClkAddr, bits)
-	m.slowed = true
+	return srcMHz, coreDiv, curMHz, true
 }
 
-// exitLowSpeed restores the bus clock words enterLowSpeed replaced.
-func (m *s31MspiSpeed) exitLowSpeed(reg regAccess) {
-	if !m.slowed {
+// s31MspiSpeed is the S31 binding of mspiSpeedSync: enterLowSpeed lowers the
+// PSRAM bus clock before the CPU switches to cpuMHz when the target is below
+// the AXI constraint threshold; exitLowSpeed restores the configured speed
+// once the CPU clock tree is back on a frequency that supports it.
+type s31MspiSpeed struct{}
+
+func (s31MspiSpeed) enterLowSpeed(reg regAccess, cpuMHz uint32) {
+	srcMHz, coreDiv, curMHz, ok := psramBusClockState(reg)
+	if !ok || !psramBelowFreqThreshold(cpuMHz, curMHz) {
 		return
 	}
-	reg.write(slPsramMspi0ClkAddr, m.saved[0])
-	reg.write(slPsramMspi1ClkAddr, m.saved[1])
-	m.slowed = false
+	lowDiv := srcMHz / coreDiv / slPsramLowSpeedMHz
+	if lowDiv == 0 {
+		return
+	}
+	bits := psramBusClockBits(lowDiv)
+	writePsramBusClock(reg, bits, bits)
+}
+
+func (s31MspiSpeed) exitLowSpeed(reg regAccess) {
+	srcMHz, coreDiv, curMHz, ok := psramBusClockState(reg)
+	if !ok {
+		return
+	}
+	cpuMHz := s31CpuClockMHz(reg)
+	if cpuMHz == 0 || psramBelowFreqThreshold(cpuMHz, slPsramConfiguredMHz) {
+		return
+	}
+	if curMHz == slPsramConfiguredMHz {
+		return // already at the configured speed
+	}
+	highDiv := srcMHz / coreDiv / slPsramConfiguredMHz
+	if highDiv == 0 {
+		return
+	}
+	bits := psramBusClockBits(highDiv)
+	writePsramBusClock(reg, bits, bits)
+}
+
+// MspiReg is the register window the S31 PSRAM speed-mode sync drives from
+// pkg/esp/pm's CPU frequency switch: the same HP_SYS_CLKRST, PSRAM_CTRL0 and
+// LP_AONCLKRST registers the sleep backend reads, plus the paired bus clock
+// write the bare-metal binding runs with the caches frozen.
+type MspiReg interface {
+	Read32(addr uintptr) uint32
+	Write32(addr uintptr, v uint32)
+	SetPsramBusClock(mspi0, mspi1 uint32)
+}
+
+// mspiRegAdapter binds an exported MspiReg to the package's regAccess.
+type mspiRegAdapter struct{ r MspiReg }
+
+func (a mspiRegAdapter) read(addr uintptr) uint32       { return a.r.Read32(addr) }
+func (a mspiRegAdapter) write(addr uintptr, v uint32)   { a.r.Write32(addr, v) }
+func (a mspiRegAdapter) setPsramBusClock(b0, b1 uint32) { a.r.SetPsramBusClock(b0, b1) }
+
+// MspiSpeedBeforeCPUFreq lowers the PSRAM bus clock before the CPU switches
+// to targetMHz when the target is below the AXI constraint threshold (IDF
+// esp_clk_utils_mspi_speed_mode_sync_before_cpu_freq_switching).
+func MspiSpeedBeforeCPUFreq(reg MspiReg, targetMHz int) {
+	s31MspiSpeed{}.enterLowSpeed(mspiRegAdapter{reg}, uint32(targetMHz))
+}
+
+// MspiSpeedAfterCPUFreq restores the configured PSRAM bus clock after the
+// CPU clock tree has switched, when the running CPU frequency allows it
+// (IDF esp_clk_utils_mspi_speed_mode_sync_after_cpu_freq_switching).
+func MspiSpeedAfterCPUFreq(reg MspiReg) {
+	s31MspiSpeed{}.exitLowSpeed(mspiRegAdapter{reg})
 }

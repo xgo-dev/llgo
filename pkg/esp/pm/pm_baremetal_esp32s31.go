@@ -31,8 +31,17 @@ type s31Regs struct{}
 
 var s31RegState s31Regs
 
-func (r *s31Regs) read(addr uintptr) uint32     { return mmio.Read32(addr) }
-func (r *s31Regs) write(addr uintptr, v uint32) { mmio.Write32(addr, v) }
+func (r *s31Regs) Read32(addr uintptr) uint32     { return mmio.Read32(addr) }
+func (r *s31Regs) Write32(addr uintptr, v uint32) { mmio.Write32(addr, v) }
+
+// psramSetBusClock is the cache-safe paired PSRAM bus clock write shared
+// with the sleep backend (pkg/esp/sleep/sleep_s31.c): it freezes the
+// external-memory cache around the two controller clock words.
+//
+//go:linkname psramSetBusClock C.llgo_sleep_s31_psram_set_bus_clock
+func psramSetBusClock(mspi0, mspi1 uint32)
+
+func (r *s31Regs) SetPsramBusClock(mspi0, mspi1 uint32) { psramSetBusClock(mspi0, mspi1) }
 
 // hwSetCPUFreq programs the CPLL dividers for mhz and tells the ROM and the
 // runtime clock the new core rate (programCPUFreq in pm_regs_esp32s31.go;

@@ -11,10 +11,15 @@
 // clk_ll_bus_update). The divider table lives in clock.go.
 package pm
 
-// pmReg is the register window the S31 backend drives.
+import "github.com/xgo-dev/llgo/pkg/esp/sleep"
+
+// pmReg is the register window the S31 backend drives. The exported methods
+// match sleep.MspiReg so the same window can be handed to the PSRAM
+// speed-mode sync around the CPU frequency switch.
 type pmReg interface {
-	read(addr uintptr) uint32
-	write(addr uintptr, v uint32)
+	Read32(addr uintptr) uint32
+	Write32(addr uintptr, v uint32)
+	SetPsramBusClock(mspi0, mspi1 uint32)
 }
 
 // HP_SYS_CLKRST (soc/esp32s31/register/soc/hp_sys_clkrst_struct.h):
@@ -65,7 +70,7 @@ const (
 // cpllMHz reads the CPLL frequency in MHz back from LP_AONCLKRST. It returns
 // 0 when the ref divider reads 0, which fails the 320 MHz precondition.
 func cpllMHz(reg pmReg) int {
-	v := reg.read(regCPLLDiv)
+	v := reg.Read32(regCPLLDiv)
 	ref := (v >> cpllRefDivShift) & cpllRefDivMask
 	if ref == 0 {
 		return 0
@@ -77,32 +82,46 @@ func cpllMHz(reg pmReg) int {
 // programCPUFreq programs the CPLL dividers for mhz, commits them through
 // soc_clk_update and calls romUpdate (when non-nil) with the new core rate.
 // It returns 0 on success or one of the package's hardware codes.
+//
+// The PSRAM speed-mode sync runs around the switch the way IDF's pm_impl.c
+// do_switch does: before the CPU clock changes the sync lowers the PSRAM bus
+// clock when the target frequency is below the AXI constraint threshold, and
+// after the new dividers latched it restores the configured speed when the
+// target allows it. A request refused before any register write leaves the
+// PSRAM alone; a soc_clk_update timeout leaves it at the safe speed the
+// sync chose for the target, since the CPU stayed at the old frequency.
 func programCPUFreq(reg pmReg, mhz int, romUpdate func(uint32)) int32 {
 	divs, ok := dividerFor(mhz)
 	if !ok {
 		return errInvalidFreq
 	}
-	if reg.read(regSocClkSel)&socClkSelMask != socClkSelCPLL {
+	if reg.Read32(regSocClkSel)&socClkSelMask != socClkSelCPLL {
 		return errNotCPLL
 	}
 	if cpllMHz(reg) != cpllRequiredMHz {
 		return errCPLLNot320
 	}
 
+	sleep.MspiSpeedBeforeCPUFreq(reg, mhz)
+
 	// Program all four dividers first: the clock tree latches them together
 	// on the soc_clk_update write below, so the core never sees a mixture.
-	reg.write(regCPUFreqCtrl0,
-		(reg.read(regCPUFreqCtrl0)&^freqCtrlDivMask)|dividerField(divs.cpu))
-	reg.write(regMemFreqCtrl0,
-		(reg.read(regMemFreqCtrl0)&^memCtrlDivMask)|memDividerField(divs.mem))
-	reg.write(regSysFreqCtrl0,
-		(reg.read(regSysFreqCtrl0)&^freqCtrlDivMask)|dividerField(divs.sys))
-	reg.write(regAPBFreqCtrl0,
-		(reg.read(regAPBFreqCtrl0)&^freqCtrlDivMask)|dividerField(divs.apb))
+	reg.Write32(regCPUFreqCtrl0,
+		(reg.Read32(regCPUFreqCtrl0)&^freqCtrlDivMask)|dividerField(divs.cpu))
+	reg.Write32(regMemFreqCtrl0,
+		(reg.Read32(regMemFreqCtrl0)&^memCtrlDivMask)|memDividerField(divs.mem))
+	reg.Write32(regSysFreqCtrl0,
+		(reg.Read32(regSysFreqCtrl0)&^freqCtrlDivMask)|dividerField(divs.sys))
+	reg.Write32(regAPBFreqCtrl0,
+		(reg.Read32(regAPBFreqCtrl0)&^freqCtrlDivMask)|dividerField(divs.apb))
 
-	reg.write(regRootClkCtrl0, 1) // reg_soc_clk_update
+	reg.Write32(regRootClkCtrl0, 1) // reg_soc_clk_update
 	for i := 0; i < busUpdatePollLimit; i++ {
-		if reg.read(regRootClkCtrl0)&1 == 0 {
+		if reg.Read32(regRootClkCtrl0)&1 == 0 {
+			// IDF do_switch: restore the PSRAM speed mode after the CPU
+			// clock switch completed, then tell the ROM and the runtime the
+			// new core rate.
+			sleep.MspiSpeedAfterCPUFreq(reg)
 			// Keep the ROM ticks-per-us variable behind ets_delay_us in step
 			// with the core (the boot clock switch calls the same entry).
 			if romUpdate != nil {
