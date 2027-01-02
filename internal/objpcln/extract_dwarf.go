@@ -21,8 +21,9 @@ type cguFuncMeta struct {
 	flags  uint32
 }
 
-// stripOutlineSuffix strips a compiler-synthesized "$outline#<digits>" or
-// ".init$p<digits>" suffix, returning the parent symbol and true when matched.
+// stripOutlineSuffix strips a compiler-synthesized "$outline#<digits>",
+// ".init$p<digits>", or ".init$v<digits>" suffix, returning the parent symbol
+// and true when matched.
 func stripOutlineSuffix(s string) (string, bool) {
 	if idx := strings.LastIndex(s, "$outline#"); idx > 0 {
 		rest := s[idx+len("$outline#"):]
@@ -30,10 +31,12 @@ func stripOutlineSuffix(s string) (string, bool) {
 			return s[:idx], true
 		}
 	}
-	if idx := strings.LastIndex(s, ".init$p"); idx > 0 {
-		rest := s[idx+len(".init$p"):]
-		if isAllASCIIDigits(rest) {
-			return s[:idx+len(".init")], true
+	for _, marker := range []string{".init$p", ".init$v"} {
+		if idx := strings.LastIndex(s, marker); idx > 0 {
+			rest := s[idx+len(marker):]
+			if isAllASCIIDigits(rest) {
+				return s[:idx+len(".init")], true
+			}
 		}
 	}
 	return s, false

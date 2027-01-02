@@ -52,10 +52,11 @@ func buildRichRawSummary() *RawSummary {
 			},
 			InitStmts: []InitStmtSummary{
 				{
-					ReachUses: ReachUses{UsesTypeLinks: true, RuntimeInit: UsesAlloc},
-					Pure:      true,
-					Defines:   []string{"example.com/pkg.tbl"},
-					Refs:      []string{repeatedSym},
+					ReachUses:   ReachUses{UsesTypeLinks: true, RuntimeInit: UsesAlloc},
+					Pure:        true,
+					InitFuncSym: "example.com/pkg.init$v0",
+					Defines:     []string{"example.com/pkg.tbl"},
+					Refs:        []string{repeatedSym},
 				},
 				{
 					ReachUses: ReachUses{RuntimeInit: UsesPanic},
@@ -352,6 +353,9 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	if got := reflect.TypeOf(LocalEscape{}).NumField(); got != 12 {
 		t.Fatalf("LocalEscape field count changed (%d != 12); update codec.go", got)
 	}
+	if got := reflect.TypeOf(InitStmtSummary{}).NumField(); got != 5 {
+		t.Fatalf("InitStmtSummary field count changed (%d != 5); update codec.go", got)
+	}
 }
 
 func TestRawSummaryBinaryRoundTripAndDeterminism(t *testing.T) {
@@ -387,6 +391,11 @@ func TestRawSummaryBinaryRoundTripAndDeterminism(t *testing.T) {
 	}
 	if decoded.Digest() != orig.Digest() {
 		t.Fatalf("round-trip Digest mismatch: got %x want %x", decoded.Digest(), orig.Digest())
+	}
+	mut := orig.Clone()
+	mut.Reach.InitStmts[0].InitFuncSym = "example.com/pkg.init$v9"
+	if mut.Digest() == orig.Digest() {
+		t.Fatal("Digest must depend on InitStmtSummary.InitFuncSym")
 	}
 
 	// Re-encoding decoded must yield identical bytes.

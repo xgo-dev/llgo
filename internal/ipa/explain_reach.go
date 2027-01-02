@@ -237,6 +237,9 @@ func (a *analyzeState) expandReachFunc(rp *reachProvenance, cur, sym string) {
 	}
 	fs := rec.fs
 	for _, callee := range fs.DirectCalls {
+		if a.isPrunedPureInitCall(rec.pkgPath, sym, callee) {
+			continue
+		}
 		a.visitReachSym(rp, cur, rec.pkgPath, callee, "calls")
 	}
 	for _, ref := range fs.DataRefs {

@@ -21,20 +21,36 @@ func isBoxingMakeIface(v goir.Value) bool {
 	return !goir.IsStaticBoxedConcreteMakeIface(v)
 }
 
+func isPureInitHelperSym(pkgPath, sym string) bool {
+	if pkgPath == "" {
+		return false
+	}
+	rest, ok := strings.CutPrefix(sym, pkgPath+".init$v")
+	if !ok || len(rest) == 0 {
+		return false
+	}
+	for i := range len(rest) {
+		if rest[i] < '0' || rest[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // isInitCaller reports whether sym is a non-runtime package initialization
-// function (pkg.init, pkg.init#N, pkg.init.*). Cold init sites do not inline
-// non-tiny callees even when singleUsePrivate is true.
+// function (pkg.init, pkg.init#N, pkg.init.*, pkg.init$pN, pkg.init$vN).
+// Cold init sites do not inline non-tiny callees even when singleUsePrivate is true.
 func isInitCaller(pkgPath, sym string) bool {
 	if pkgPath == "" || pkgPath == "runtime" ||
 		strings.HasPrefix(pkgPath, "internal/runtime/") ||
 		strings.HasPrefix(pkgPath, "runtime/internal/") {
 		return false
 	}
-	if sym == pkgPath+".init" {
+	if sym == pkgPath+".init" || isPureInitHelperSym(pkgPath, sym) {
 		return true
 	}
 	if rest, ok := strings.CutPrefix(sym, pkgPath+".init"); ok && len(rest) > 0 {
-		return rest[0] == '#' || rest[0] == '.'
+		return rest[0] == '#' || rest[0] == '.' || strings.HasPrefix(rest, "$p")
 	}
 	return false
 }

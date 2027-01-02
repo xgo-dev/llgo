@@ -395,6 +395,9 @@ func computeOutlineDerivedFacts(
 		if facts == nil {
 			return true
 		}
+		if facts.IsPrunedInitHelperCall(pkg.PkgPath(), sym) {
+			return false
+		}
 		return facts.Func(sym).MaySuspend()
 	}
 	lookupMaySP := func(sym string) bool {
@@ -408,6 +411,9 @@ func computeOutlineDerivedFacts(
 		}
 		if facts == nil {
 			return true
+		}
+		if facts.IsPrunedInitHelperCall(pkg.PkgPath(), sym) {
+			return false
 		}
 		ff := facts.Func(sym)
 		return !ff.Reachable() || ff.MaySafepoint()

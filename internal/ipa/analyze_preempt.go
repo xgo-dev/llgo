@@ -396,6 +396,9 @@ func (a *analyzeState) hasActiveGoSpawn() bool {
 				}
 			}
 			for _, callee := range fs.DirectCalls {
+				if a.isPrunedPureInitCall(rec.pkgPath, sym, callee) {
+					continue
+				}
 				if housekeeping && (callee == "runtime.SetFinalizer" ||
 					callee == "runtime.gcAddCleanup" ||
 					strings.HasPrefix(callee, "runtime.AddCleanup[")) {

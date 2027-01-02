@@ -451,7 +451,10 @@ func isUnexportedPkgGlobal(pkgPath, sym string) bool {
 }
 
 func isPkgInitSym(pkgPath, sym string) bool {
-	return sym == pkgPath+".init" || strings.HasPrefix(sym, pkgPath+".init#") || strings.HasPrefix(sym, pkgPath+".init$p")
+	return sym == pkgPath+".init" ||
+		strings.HasPrefix(sym, pkgPath+".init#") ||
+		strings.HasPrefix(sym, pkgPath+".init$p") ||
+		isPureInitHelperSym(pkgPath, sym)
 }
 
 // refinePkgParamAndFactories runs package-level structural closure-factory and

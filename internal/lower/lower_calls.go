@@ -186,6 +186,9 @@ func (fl *funcLowerer) emitGoCall(v goir.Value, sym string, op lir.Op, calleeVal
 
 func (fl *funcLowerer) lowerCall(v goir.Value) error {
 	sym := v.SymName()
+	if fl.pl.facts.IsPrunedInitHelperCall(fl.pl.pkg.PkgPath(), sym) {
+		return nil
+	}
 	if sym == "internal/abi.NoEscape" && v.NumArgs() == 1 {
 		fl.bindSingleOrTuple(v, fl.getVal(v.ArgID(0)))
 		return nil

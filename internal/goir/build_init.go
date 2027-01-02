@@ -68,6 +68,34 @@ func (b *pkgBuilder) buildPkgInit() error {
 			if err := prepareChunk(); err != nil {
 				return err
 			}
+			if v.Name() != "_" && stmtSum.Pure {
+				helperSym := fmt.Sprintf("%s.init$v%d", b.pkg.PkgPath(), stmtIdx)
+				var pos token.Pos
+				if initItem.Rhs != nil {
+					pos = initItem.Rhs.Pos()
+				}
+				hfl := newFuncLowerer(b, helperSym, sig, sigID, b.basePkgPolicy()|PolicySkipCrossInl, nil, nil)
+				hfl.allowPkgVarRead = allowPkgVarRead
+				hfl.isTopLevelPkgInit = true
+				hfl.funcPos = pos
+				val := hfl.lowerExprAs(initItem.Rhs, v.Type())
+				hfl.isTopLevelPkgInit = false
+				hfl.allowPkgVarRead = false
+				gPtr := hfl.emitGlobalAddr(v)
+				hfl.emitStore(gPtr, val, pos)
+				hfl.termRet()
+				if err := hfl.finish(); err != nil {
+					return err
+				}
+				if !curFL.funcPos.IsValid() && pos.IsValid() {
+					curFL.funcPos = pos
+				}
+				curFL.emitDirectCall(helperSym, nil, nil, pos)
+				b.initStmts[stmtIdx].InitFuncSym = helperSym
+				b.initStmts[stmtIdx].Refs = []string{helperSym}
+				chunkStmts++
+				continue
+			}
 			if !b.isPureInitExpr(initItem.Rhs) {
 				allowPkgVarRead = false
 			}

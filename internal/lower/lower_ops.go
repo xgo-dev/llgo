@@ -249,9 +249,9 @@ func (fl *funcLowerer) lowerValue(v goir.Value) error {
 		return nil
 
 	case goir.OpStore:
-		// Preserve Stage 6 staticdata `-ldflags -X` string overrides when lowering
-		// synthesized pkg.init: skip constant string re-initializations of overridden globals.
-		if len(fl.pl.opts.StringOverrides) > 0 && fl.goFn.Sym() == fl.pl.pkg.PkgPath()+".init" {
+		// Preserve staticdata `-ldflags -X` string overrides when lowering
+		// synthesized package-var init code: skip constant string re-writes.
+		if len(fl.pl.opts.StringOverrides) > 0 && isPkgVarInitFuncSym(fl.pl.pkg.PkgPath(), fl.goFn.Sym()) {
 			dstGo := v.Arg(0)
 			srcGo := v.Arg(1)
 			if dstGo.Op() == goir.OpGlobalAddr && srcGo.Op() == goir.OpConstString {

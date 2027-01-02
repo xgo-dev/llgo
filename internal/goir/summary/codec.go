@@ -13,7 +13,7 @@ var (
 	errCorruptSummary    = errors.New("goir: corrupt serialized RawSummary")
 )
 
-const rawSummaryCodecVersion uint32 = 23
+const rawSummaryCodecVersion uint32 = 24
 
 func packReachUses(u ReachUses, extraBit bool) uint64 {
 	return bincodec.PackBits(
@@ -291,6 +291,7 @@ func (w *sumWriter) reachSummary(r *ReachSummary) {
 		st := &r.InitStmts[i]
 		w.WriteUvarint(packReachUses(st.ReachUses, st.Pure))
 		w.WriteUint8(uint8(st.RuntimeInit))
+		w.WriteInternedString(st.InitFuncSym)
 		w.WriteInternedStrings(st.Defines)
 		w.WriteInternedStrings(st.Refs)
 	}
@@ -538,15 +539,16 @@ func (r *sumReader) reachSummary() *ReachSummary {
 		}
 	}
 	out.GlobalBoxedTypes = r.ReadInternedStringSliceMap()
-	if nStmts := r.ReadCountMin(4); r.Err() == nil && nStmts > 0 {
+	if nStmts := r.ReadCountMin(5); r.Err() == nil && nStmts > 0 {
 		out.InitStmts = make([]InitStmtSummary, nStmts)
 		for i := range nStmts {
 			sru, pure := r.readReachUses()
 			out.InitStmts[i] = InitStmtSummary{
-				ReachUses: sru,
-				Pure:      pure,
-				Defines:   r.ReadInternedStrings(),
-				Refs:      r.ReadInternedStrings(),
+				ReachUses:   sru,
+				Pure:        pure,
+				InitFuncSym: r.ReadInternedString(),
+				Defines:     r.ReadInternedStrings(),
+				Refs:        r.ReadInternedStrings(),
 			}
 			if r.Err() != nil {
 				return nil

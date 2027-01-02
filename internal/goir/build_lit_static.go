@@ -150,6 +150,11 @@ func (b *pkgBuilder) isTrivialNoPanicBlankInit(expr ast.Expr) bool {
 		}
 		return false
 	case *ast.CompositeLit:
+		if tv, ok := b.info.Types[x]; ok && tv.Type != nil {
+			if mt, isMap := gotypes.Unalias(tv.Type).Underlying().(*gotypes.Map); isMap && typeContainsInterface(mt.Key(), nil) {
+				return false
+			}
+		}
 		for _, elt := range x.Elts {
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
 				if !b.isTrivialNoPanicBlankInit(kv.Value) {
@@ -163,6 +168,9 @@ func (b *pkgBuilder) isTrivialNoPanicBlankInit(expr ast.Expr) bool {
 	case *ast.CallExpr:
 		if len(x.Args) == 1 {
 			if tv, ok := b.info.Types[x.Fun]; ok && tv.IsType() {
+				if b.isPanickingConversion(tv.Type, x.Args[0]) {
+					return false
+				}
 				return b.isTrivialNoPanicBlankInit(x.Args[0])
 			}
 		}
