@@ -11,6 +11,7 @@ import (
 
 	"github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/osal"
 	"github.com/xgo-dev/llgo/pkg/esp/internal/vendortask"
+	"github.com/xgo-dev/llgo/pkg/esp/pm"
 )
 
 const (
@@ -115,9 +116,20 @@ func targetPumpSched() {
 // Gosched: sleeping parks this goroutine so the baremetal scheduler can
 // reach its WFI idle wait between pumps, while the chunk bound keeps the
 // kick response under ~0.5 ms.
+//
+// While automatic light sleep is enabled the pump uses a longer bound: a
+// pending 0.5 ms timer keeps the scheduler's earliest deadline below the
+// runtime's 2 ms light-sleep threshold, so the idle park would never sleep.
+// The 4 ms slice lets the idle park enter light sleep and still bounds the
+// kick/ISR response.
 func waitSchedKick() {
-	const kickPollUs = 500
-	deadline := timeUsNow() + schedTickerMs*1000
+	kickPollUs := uint64(500)
+	tickerUs := uint64(schedTickerMs * 1000)
+	if pm.GetStats().LightSleep {
+		kickPollUs = 4000
+		tickerUs = 10000
+	}
+	deadline := timeUsNow() + tickerUs
 	for {
 		if cTakeKick() != 0 {
 			return

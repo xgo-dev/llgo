@@ -22,3 +22,23 @@ func preInitHost() int32 {
 func initHost() int32 {
 	return cStartHost()
 }
+
+// Controller sleep (BTDM sleep mode 1, main XTAL LP clock): the NimBLE
+// controller sleeps between BLE events and the host side of the handshake in
+// pkg/esp/internal/nimble owns the wake-up timer and the NoLightSleep lock.
+func sleepControllerEnabled() bool { return true }
+
+//go:linkname cStartSleepTimer github.com/xgo-dev/llgo/pkg/esp/internal/nimble.StartSleepTimer
+func cStartSleepTimer()
+
+//go:linkname cStopSleepTimer github.com/xgo-dev/llgo/pkg/esp/internal/nimble.StopSleepTimer
+func cStopSleepTimer()
+
+//go:linkname cSetSleepHooks github.com/xgo-dev/llgo/pkg/esp/internal/nimble.SetSleepLockHooks
+func cSetSleepHooks(acquire, release func())
+
+func startSleepTimer() { cStartSleepTimer() }
+func stopSleepTimer()  { cStopSleepTimer() }
+func setSleepHooks(acquire, release func()) {
+	cSetSleepHooks(acquire, release)
+}

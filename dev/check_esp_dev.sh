@@ -365,6 +365,14 @@ if [[ "$quick" != 1 ]]; then
 				fail=1
 			fi
 		done
+		log="$tmp/build-esp-ble-pm-s3.log"
+		if (cd "$root/_demo/esp-ble-pm-s3" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target=esp32s3 -o "$tmp/esp-ble-pm-s3.elf" .) >"$log" 2>&1; then
+			echo "PASS build esp-ble-pm-s3 (esp32s3)"
+		else
+			echo "FAIL build esp-ble-pm-s3 (esp32s3)"
+			tail -n 20 "$log" | sed 's/^/  /'
+			fail=1
+		fi
 		for target in esp32s3 esp32s3-psram; do
 			log="$tmp/build-esp-wifi-ble-s3-$target.log"
 			if (cd "$root/_demo/esp-wifi-ble-s3" && env LLGO_ROOT="$root" "$llgo_bin" build -force-esp-clang -target="$target" -goroutine-stack-size 8192 -o "$tmp/esp-wifi-ble-s3-$target.elf" .) >"$log" 2>&1; then

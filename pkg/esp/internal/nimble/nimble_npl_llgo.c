@@ -22,6 +22,19 @@ extern bool espradio_is_from_isr(void);
 extern uint64_t espradio_time_us_now(void);
 extern void espradio_task_yield_go(void);
 extern void *llgo_current_task(void);
+extern volatile int llgo_nimble_sleep_poll;
+extern void espradio_task_delay(uint32_t ticks);
+
+/* Wait step for the blocking NPL primitives: with controller sleep enabled
+ * park the vendor task for a 4 ms slice so the scheduler can enter light
+ * sleep between BLE events; otherwise yield cooperatively as before. */
+static void npl_wait_slice(void) {
+    if (llgo_nimble_sleep_poll) {
+        espradio_task_delay(4u * 16000u); /* 4 ms on the 16 MHz tick base */
+        return;
+    }
+    espradio_task_yield_go();
+}
 
 static volatile uint32_t s_crit_nest;
 static struct ble_npl_callout *s_callouts;
@@ -79,7 +92,7 @@ void ble_npl_time_delay(ble_npl_time_t ticks) {
     uint64_t end = espradio_time_us_now() + (uint64_t)ticks * 10000ULL;
     while (espradio_time_us_now() < end) {
         ble_npl_callout_poll();
-        espradio_task_yield_go();
+        npl_wait_slice();
     }
 }
 
@@ -185,7 +198,7 @@ struct ble_npl_event *ble_npl_eventq_get(struct ble_npl_eventq *evq, ble_npl_tim
         if (tmo != BLE_NPL_TIME_FOREVER && (ble_npl_time_t)(ble_npl_time_get() - start) >= tmo) {
             return NULL;
         }
-        espradio_task_yield_go();
+        npl_wait_slice();
     }
 }
 
@@ -228,7 +241,7 @@ ble_npl_error_t ble_npl_mutex_pend(struct ble_npl_mutex *mu, ble_npl_time_t time
         if (timeout != BLE_NPL_TIME_FOREVER && (ble_npl_time_t)(ble_npl_time_get() - start) >= timeout) {
             return BLE_NPL_TIMEOUT;
         }
-        espradio_task_yield_go();
+        npl_wait_slice();
     }
 }
 
@@ -274,7 +287,7 @@ ble_npl_error_t ble_npl_sem_pend(struct ble_npl_sem *sem, ble_npl_time_t timeout
         if (timeout != BLE_NPL_TIME_FOREVER && (ble_npl_time_t)(ble_npl_time_get() - start) >= timeout) {
             return BLE_NPL_TIMEOUT;
         }
-        espradio_task_yield_go();
+        npl_wait_slice();
     }
 }
 

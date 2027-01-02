@@ -34,3 +34,13 @@ func preInitHost() int32 {
 func initHost() int32 {
 	return cInitHost()
 }
+
+// S31 BLE runs on Bluedroid, whose controller blob is built with controller
+// sleep compiled out (UC_BT_CTRL_SLEEP_ENABLE=0), so the NoLightSleep lock
+// stays held for the lifetime of the stack.
+func sleepControllerEnabled() bool { return false }
+func startSleepTimer()             {}
+func stopSleepTimer()              {}
+func setSleepHooks(acquire, release func()) {
+	_, _ = acquire, release
+}

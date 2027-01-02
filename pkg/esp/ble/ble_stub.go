@@ -15,6 +15,17 @@ import (
 // be mistaken for a real code.
 const errUnsupported = 0x7F00
 
+// sleepControllerEnabled reports whether the target's NimBLE controller
+// sleeps between BLE events (true on the C3/S3 bare-metal builds). Host tests
+// override it to exercise the controller-sleep lock policy.
+var sleepControllerEnabled = func() bool { return false }
+
+// startSleepTimer / stopSleepTimer / setSleepHooks drive the controller
+// sleep handshake in pkg/esp/internal/nimble; the host stub has no controller.
+var startSleepTimer = func() {}
+var stopSleepTimer = func() {}
+var setSleepHooks = func(acquire, release func()) {}
+
 var preInitHost = func() int32 { return 0 }
 var initHost = func() int32 { return errUnsupported }
 var deinitHost = func() int32 { return errUnsupported }

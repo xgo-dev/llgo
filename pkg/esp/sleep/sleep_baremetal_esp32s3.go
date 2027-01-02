@@ -395,9 +395,16 @@ func s3SleepInitLight() {
 	s3SetField(slS3RtcCntlBase+slS3Timer2Off, slS3UlpcpTouchStartWaitSh,
 		slS3UlpcpTouchStartWaitMsk>>slS3UlpcpTouchStartWaitSh, slS3UlpcpTouchStartWaitInSleep)
 
-	// The crystal is powered down by the state machine and its clock gated.
-	mmio.Clear32(slS3RtcCntlBase+slS3Options0Off, slS3Options0XtlForcePu)
-	mmio.Clear32(slS3RtcCntlBase+slS3ClkConfOff, slS3ClkConfXtalNoGating)
+	// The crystal is powered down by the state machine and its clock gated,
+	// unless the BLE controller's main-XTAL sleep clock is in use: then the
+	// crystal must keep running through the light sleep.
+	if s3LightKeepXtal(bleArmed) {
+		mmio.Set32(slS3RtcCntlBase+slS3Options0Off, slS3Options0XtlForcePu)
+		mmio.Set32(slS3RtcCntlBase+slS3ClkConfOff, slS3ClkConfXtalNoGating)
+	} else {
+		mmio.Clear32(slS3RtcCntlBase+slS3Options0Off, slS3Options0XtlForcePu)
+		mmio.Clear32(slS3RtcCntlBase+slS3ClkConfOff, slS3ClkConfXtalNoGating)
+	}
 }
 
 // s3SleepLowInitDeep programs the state-machine waits for a deep sleep:

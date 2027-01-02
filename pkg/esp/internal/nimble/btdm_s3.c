@@ -43,6 +43,7 @@ extern uint32_t espradio_wifi_isr_installed(void);
 extern void espradio_bt_sched_start(void);
 extern uint64_t espradio_time_us_now(void);
 extern void espradio_task_yield_go(void);
+static void bt_wait_park(void);
 extern int32_t espradio_task_create_pinned_to_core(void *task_func, const char *name,
     uint32_t stack_depth, void *param, uint32_t prio, void *task_handle, uint32_t core_id);
 extern void espradio_task_delete(void *task_handle);
@@ -71,6 +72,8 @@ extern int btdm_controller_init(esp_bt_controller_config_t *config_opts);
 extern void btdm_controller_deinit(void);
 extern int btdm_controller_enable(esp_bt_mode_t mode);
 extern void btdm_controller_disable(void);
+extern void btdm_controller_enable_sleep(bool enable);
+extern int btdm_controller_get_sleep_mode(void);
 extern uint8_t btdm_controller_get_mode(void);
 extern const char *btdm_controller_get_compile_version(void);
 extern bool btdm_lpclk_select_src(uint32_t sel);
@@ -289,7 +292,7 @@ static int bt_sem_take(void *h, uint32_t block_time_ms) {
         if (espradio_is_from_isr() || s_bt_intr_nest > 0u) {
             return 0;
         }
-        espradio_task_yield_go();
+        bt_wait_park();
     }
 }
 
@@ -346,7 +349,7 @@ static int bt_mutex_lock(void *h) {
         }
         espradio_c3_int_restore(s);
         if (espradio_is_from_isr() || s_bt_intr_nest > 0u) return 0;
-        espradio_task_yield_go();
+        bt_wait_park();
     }
 }
 
@@ -456,7 +459,7 @@ static int bt_queue_send(void *h, void *item, uint32_t block_time_ms) {
         if (bt_queue_send_isr(q, item, NULL)) return 1;
         if (block_time_ms == 0u || (espradio_time_us_now() - start) >= limit) return 0;
         if (espradio_is_from_isr() || s_bt_intr_nest > 0u) return 0;
-        espradio_task_yield_go();
+        bt_wait_park();
     }
 }
 
@@ -470,7 +473,7 @@ static int bt_queue_recv(void *h, void *item, uint32_t block_time_ms) {
         if (bt_queue_recv_isr(q, item, NULL)) return 1;
         if (block_time_ms == 0u || (espradio_time_us_now() - start) >= limit) return 0;
         if (espradio_is_from_isr() || s_bt_intr_nest > 0u) return 0;
-        espradio_task_yield_go();
+        bt_wait_park();
     }
 }
 
@@ -566,10 +569,47 @@ static uint32_t bt_lpcycles_2_hus(uint32_t cycles, uint32_t *error_corr) {
     return cycles * 2u;
 }
 static uint32_t bt_hus_2_lpcycles(uint32_t hus) { return hus >> 1; }
-static bool bt_sleep_check_duration(int32_t *slot_cnt) { (void)slot_cnt; return false; }
-static void bt_sleep_enter_p1(uint32_t lpcycles) { (void)lpcycles; }
-static void bt_sleep_enter_p2(void) {}
-static void bt_sleep_exit_p3(void) {}
+/* ---- controller sleep (BTDM sleep mode 1, main XTAL LP clock) ---- */
+#define BTDM_MIN_SLEEP_DURATION  24
+#define BTDM_MODEM_WAKE_UP_DELAY 8
+
+extern void llgo_nimble_sleep_phase1(uint32_t lpcycles);
+extern void llgo_nimble_sleep_phase2(void);
+extern void llgo_nimble_sleep_phase3(void);
+extern void btdm_wakeup_request(void);
+extern uint8_t btdm_sleep_clock_sync(void);
+extern void espradio_task_delay(uint32_t ticks);
+
+/* llgo_nimble_sleep_poll is set by the Go sleep bridge while controller
+ * sleep is enabled: the OSI blocking waits then park the vendor task for a
+ * 4 ms slice instead of yield-spinning, so the scheduler can reach its
+ * light-sleep idle wait. */
+volatile int llgo_nimble_sleep_poll;
+void llgo_nimble_set_sleep_poll(int on) { llgo_nimble_sleep_poll = on; }
+
+static void bt_wait_park(void) {
+    if (llgo_nimble_sleep_poll) {
+        espradio_task_delay(4u * 16000u); /* 4 ms on the 16 MHz tick base */
+        return;
+    }
+    espradio_task_yield_go();
+}
+
+static bool bt_sleep_check_duration(int32_t *slot_cnt) {
+    if (slot_cnt == NULL || *slot_cnt < BTDM_MIN_SLEEP_DURATION) {
+        return false;
+    }
+    *slot_cnt -= BTDM_MODEM_WAKE_UP_DELAY;
+    return true;
+}
+static void bt_sleep_enter_p1(uint32_t lpcycles) { llgo_nimble_sleep_phase1(lpcycles); }
+static void bt_sleep_enter_p2(void) { llgo_nimble_sleep_phase2(); }
+static void bt_sleep_exit_p3(void) { llgo_nimble_sleep_phase3(); }
+
+/* C helpers called from the Go sleep bridge (sleep_llgo.go). */
+void llgo_nimble_bt_phy_disable(void) { esp_phy_disable(PHY_MODEM_BT); }
+void llgo_nimble_bt_phy_enable(void) { esp_phy_enable(PHY_MODEM_BT); }
+void llgo_nimble_bt_sleep_clock_sync(void) { while (btdm_sleep_clock_sync()) {} }
 static void bt_coex_wifi_sleep_set(bool sleep) { (void)sleep; }
 static void bt_hw_power_down(void) {}
 static void bt_hw_power_up(void) {}
@@ -748,8 +788,17 @@ esp_err_t esp_bt_controller_enable(esp_bt_mode_t mode) {
      * esp_bt_controller_init drives the controller ISR. */
     espradio_c3_enable_global_mie();
 
+    /* Low-power mode: enable BTDM sleep mode 1 when the controller config asks
+     * for it (cfg.sleep_mode == ESP_BT_SLEEP_MODE_1), as IDF does in
+     * esp_bt_controller_enable. The OSI sleep callbacks then drive the host
+     * handshake in btdm_s3.c/btdm_c3.c. */
+    if (btdm_controller_get_sleep_mode() == ESP_BT_SLEEP_MODE_1) {
+        btdm_controller_enable_sleep(true);
+    }
+
     if (btdm_controller_enable(mode) != 0) {
         printf("btdm: btdm_controller_enable failed\n"); fflush(stdout);
+        btdm_controller_enable_sleep(false);
         return ESP_ERR_INVALID_STATE;
     }
     coex_pti_v2();
@@ -762,6 +811,7 @@ esp_err_t esp_bt_controller_disable(void) {
     if (s_bt_status != ESP_BT_CONTROLLER_STATUS_ENABLED) {
         return ESP_ERR_INVALID_STATE;
     }
+    btdm_controller_enable_sleep(false);
     btdm_controller_disable();
     esp_phy_disable(PHY_MODEM_BT);
     s_bt_status = ESP_BT_CONTROLLER_STATUS_INITED;
@@ -796,8 +846,25 @@ bool esp_vhci_host_check_send_available(void) {
     return API_vhci_host_check_send_available();
 }
 
+extern bool btdm_power_state_active(void);
+extern void btdm_in_wakeup_requesting_set(bool in_wakeup_requesting);
+
 void esp_vhci_host_send_packet(uint8_t *data, uint16_t len) {
+    /* While the controller sleeps, a host HCI packet must wake it first and
+     * hold off re-entering sleep until the packet is queued, like IDF's
+     * esp_vhci_host_send_packet wrapper around async_wakeup_request(VHCI). */
+    bool waking = !btdm_power_state_active();
+    if (waking) {
+        btdm_in_wakeup_requesting_set(true);
+        btdm_wakeup_request();
+        while (!btdm_power_state_active()) {
+            bt_wait_park();
+        }
+    }
     API_vhci_host_send_packet(data, len);
+    if (waking) {
+        btdm_in_wakeup_requesting_set(false);
+    }
 }
 
 esp_err_t esp_vhci_host_register_callback(const esp_vhci_host_callback_t *callback) {

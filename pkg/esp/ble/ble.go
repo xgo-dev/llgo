@@ -161,6 +161,7 @@ package ble
 import (
 	"github.com/xgo-dev/llgo/pkg/esp/esperr"
 	"github.com/xgo-dev/llgo/pkg/esp/pm"
+	"github.com/xgo-dev/llgo/pkg/esp/sleep"
 )
 
 // noLightSleep is the NimBLE stack's pm.NoLightSleep lock: Init takes it
@@ -1126,6 +1127,19 @@ func Init() error {
 				pm.ReleaseNoLightSleep(&noLightSleep)
 				return nimbleErr(ev.Status)
 			}
+			if sleepControllerEnabled() {
+				// The controller sleeps between events and its sleep
+				// handshake takes over the NoLightSleep lock: hand it the
+				// lock hooks, start the wake-up timer, and drop the
+				// bring-up reference so automatic light sleep can run.
+				setSleepHooks(acquireBLELock, releaseBLELock)
+				startSleepTimer()
+				// Arm the BT wakeup trigger so a baseband event wakes
+				// the chip from light sleep, and keep the main XTAL
+				// powered in S3 light sleep (the controller's LP clock).
+				sleep.EnableBLE()
+				releaseBLELock()
+			}
 			return nil
 		case EvReset:
 			// The controller reset while the host was waiting for sync;
@@ -1157,6 +1171,10 @@ func Ready() bool { return ready() == 1 }
 // any call outside a live stack - reports ESP_ERR_INVALID_STATE rather than
 // pretending there was something to stop.
 func Deinit() error {
+	if sleepControllerEnabled() {
+		stopSleepTimer()
+		sleep.DisableBLE()
+	}
 	err := espErr(deinitHost())
 	if err == nil {
 		gsvcs = nil

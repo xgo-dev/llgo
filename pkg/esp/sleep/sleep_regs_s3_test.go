@@ -333,3 +333,12 @@ func TestS3Regi2cConsts(t *testing.T) {
 		t.Errorf("PWC force bits = %#x/%#x/%#x", slS3PwcForceNoIso, slS3PwcForceIso, slS3PwcForcePd)
 	}
 }
+
+func TestS3LightKeepXtal(t *testing.T) {
+	if s3LightKeepXtal(false) {
+		t.Error("s3LightKeepXtal(false) = true, want false")
+	}
+	if !s3LightKeepXtal(true) {
+		t.Error("s3LightKeepXtal(true) = false, want true")
+	}
+}

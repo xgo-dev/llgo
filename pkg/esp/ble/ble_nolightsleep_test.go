@@ -115,3 +115,63 @@ func TestInitAndDeinitHoldNoLightSleep(t *testing.T) {
 		t.Fatalf("Deinit left the lock held: count=%d", noLightSleep.Count())
 	}
 }
+
+// TestControllerSleepReleasesLockAfterInit pins the controller-sleep policy:
+// when the controller sleeps between events, Init drops the bring-up
+// NoLightSleep reference after sync and hands the lock to the sleep
+// handshake hooks; Deinit stops the timer and leaves the lock released.
+func TestControllerSleepReleasesLockAfterInit(t *testing.T) {
+	resetBLENoLightSleep(t)
+	override(t, &sleepControllerEnabled, func() bool { return true })
+	started, stopped := 0, 0
+	override(t, &startSleepTimer, func() { started++ })
+	override(t, &stopSleepTimer, func() { stopped++ })
+	var acquire, release func()
+	override(t, &setSleepHooks, func(a, r func()) { acquire, release = a, r })
+	override(t, &initHost, func() int32 {
+		dispatch(Event{Kind: EvSync})
+		return 0
+	})
+
+	if err := Init(); err != nil {
+		t.Fatalf("Init = %v", err)
+	}
+	if noLightSleep == nil || noLightSleep.Count() != 0 {
+		t.Fatalf("Init with controller sleep left the lock held: %+v", noLightSleep)
+	}
+	if started != 1 || acquire == nil || release == nil {
+		t.Fatalf("Init handshake = started %d acquire %v release %v", started, acquire != nil, release != nil)
+	}
+
+	// The sleep handshake re-acquires the lock when the controller wakes and
+	// releases it when the controller enters sleep again.
+	acquire()
+	if noLightSleep.Count() != 1 {
+		t.Fatalf("acquire hook count = %d, want 1", noLightSleep.Count())
+	}
+	release()
+	if noLightSleep.Count() != 0 {
+		t.Fatalf("release hook count = %d, want 0", noLightSleep.Count())
+	}
+
+	override(t, &deinitHost, func() int32 { return 0 })
+	if err := Deinit(); err != nil {
+		t.Fatalf("Deinit = %v", err)
+	}
+	if stopped != 1 {
+		t.Fatalf("Deinit stopped the sleep timer %d times, want 1", stopped)
+	}
+	if noLightSleep.Count() != 0 {
+		t.Fatalf("Deinit left the lock held: count=%d", noLightSleep.Count())
+	}
+
+	// A failed Init does not start the handshake.
+	started, stopped = 0, 0
+	override(t, &initHost, func() int32 { return 0x101 })
+	if err := Init(); errCodeOf(err) != 0x101 {
+		t.Fatalf("Init(error) = %v", err)
+	}
+	if started != 0 || noLightSleep.Count() != 0 {
+		t.Fatalf("failed Init started=%d count=%d, want 0/0", started, noLightSleep.Count())
+	}
+}

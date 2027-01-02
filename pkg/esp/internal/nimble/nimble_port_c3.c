@@ -227,6 +227,12 @@ esp_err_t nimble_port_init(void) {
     if (s_port_inited) return ESP_OK;
 
     esp_bt_controller_config_t bt_cfg = BT_CONTROLLER_INIT_CONFIG_DEFAULT();
+    /* Controller sleep: BTDM sleep mode 1 with the main XTAL as the 1 MHz
+     * low-power clock. The controller sleeps between BLE events; the OSI
+     * sleep callbacks in btdm_c3.c/btdm_s3.c run the host-side handshake
+     * (wake-up timer, NoLightSleep lock, PHY power). */
+    bt_cfg.sleep_mode = ESP_BT_SLEEP_MODE_1;
+    bt_cfg.sleep_clock = ESP_BT_SLEEP_CLOCK_MAIN_XTAL;
     esp_err_t rc = esp_bt_controller_init(&bt_cfg);
     if (rc != ESP_OK) return rc;
 

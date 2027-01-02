@@ -325,6 +325,13 @@ const (
 	slS3SlowHzNominal uint32 = 136_000 // SOC_CLK_RC_SLOW_FREQ_APPROX
 )
 
+// s3LightKeepXtal reports whether a light sleep must keep the main crystal
+// powered (XTL_FORCE_PU + XTAL_GLOBAL_FORCE_NOGATING): the BLE controller's
+// sleep clock is the main XTAL divided to 1 MHz, so gating the crystal in
+// light sleep stops the controller's low-power timer. IDF keeps the XTAL
+// powered for this case via CONFIG_BT_CTRL_MAIN_XTAL_PU_DURING_LIGHT_SLEEP.
+func s3LightKeepXtal(bleArmed bool) bool { return bleArmed }
+
 // s3WakeupCause maps the raw SLP_WAKEUP_CAUSE trigger bits onto the
 // package's Cause values. The S3 reports the RTC_*_TRIG_EN bits the wakeup
 // was armed with.
