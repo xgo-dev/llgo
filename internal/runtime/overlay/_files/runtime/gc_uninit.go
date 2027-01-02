@@ -70,7 +70,7 @@ func gcAllocFromPM(size uintptr, rtti unsafe.Pointer) unsafe.Pointer {
 			return gcAllocObjectSlow(gTLS.m, size, true, 4)
 		}
 		p := gcAllocObjectSlow(gTLS.m, size, false, 4)
-		if size <= gcMaxSmallSize && rtTypeHasFlatGCData(rt) && rt.size > 0 && size >= rt.size {
+		if size <= gcMaxSmallSize && rtTypeNeedsSmallHeapBits(rt) && size >= rt.size {
 			gcSetSmallHeapBits(p, size, rt)
 		}
 		return p

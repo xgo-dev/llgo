@@ -30,6 +30,7 @@ type byValCellPlan struct {
 	elemTID  goir.TypeID
 	storeID  ssa.ValueID // ssa.NoValue if zero-initialized
 	storeVal ssa.ValueID // ssa.NoValue if zero-initialized
+	zeros    []ssa.ValueID
 	loads    []ssa.ValueID
 	cloUses  []byValCloUse
 	zeroInit bool
@@ -377,6 +378,7 @@ func planCallerByValCells(
 			var storeBlk ssa.BlockID
 			storePos := -1
 			storeCount := 0
+			var zeros []ssa.ValueID
 			var loads []ssa.ValueID
 			var cloUses []byValCloUse
 			valid := true
@@ -394,6 +396,8 @@ func planCallerByValCells(
 					storeVal = uv.ArgID(1)
 					storeBlk = uv.BlockID()
 					storePos = valPos[uid]
+				case uv.Op() == goir.OpMemZero && uv.NumArgs() == 1 && uv.ArgID(0) == ptrID:
+					zeros = append(zeros, uid)
 				case isWholeLoadFrom(uv, ptrID, elemT) && !uv.Type().IsTuple():
 					loads = append(loads, uid)
 				case uv.Op() == goir.OpMakeClosure:
@@ -446,6 +450,15 @@ func planCallerByValCells(
 				if !loopInfo.SameOrOuterLoops(bid, storeBlk) {
 					continue
 				}
+				for _, zid := range zeros {
+					if !domPos(fn.ValueBlock(zid), valPos[zid], storeBlk, storePos) {
+						valid = false
+						break
+					}
+				}
+				if !valid {
+					continue
+				}
 				for _, cu := range cloUses {
 					if !domPos(storeBlk, storePos, fn.ValueBlock(cu.cloID), valPos[cu.cloID]) {
 						valid = false
@@ -474,6 +487,7 @@ func planCallerByValCells(
 				elemTID:  elemT.ID(),
 				storeID:  storeID,
 				storeVal: storeVal,
+				zeros:    zeros,
 				loads:    loads,
 				cloUses:  cloUses,
 				zeroInit: storeCount == 0,

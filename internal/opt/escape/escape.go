@@ -67,15 +67,32 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			continue
 		}
 		for range 2 {
-			if !eliminateReadOnlyStructAllocs(pkg, fn) {
+			changed := false
+			if eliminateZeroOnlyAllocs(pkg, fn) {
+				fn = pkg.FuncAt(fi)
+				changed = true
+			}
+			if eliminateReadOnlyStructAllocs(pkg, fn) {
+				fn = pkg.FuncAt(fi)
+				changed = true
+			}
+			if !changed {
 				break
 			}
-			fn = pkg.FuncAt(fi)
 		}
 		if sinkColdClosures(pkg, fn, opts.Cache) {
 			fn = pkg.FuncAt(fi)
 		}
-		edits, splitPlans := analyzeFunc(pkg, fn, facts, opts, true)
+	}
+
+	ov := refinePkgEscape(pkg, facts, opts.SpecFacts)
+
+	for fi := range pkg.NumFuncs() {
+		fn := pkg.FuncAt(fi)
+		if !fn.IsDefined() {
+			continue
+		}
+		edits, splitPlans := analyzeFunc(pkg, fn, facts, ov, opts, true)
 		rebuilt := false
 		if len(splitPlans) > 0 {
 			rebuildWithSplitAllocs(pkg, fn, splitPlans)
@@ -87,7 +104,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 			rebuilt = true
 		}
 		if rebuilt {
-			edits, _ = analyzeFunc(pkg, fn, facts, opts, false)
+			edits, _ = analyzeFunc(pkg, fn, facts, ov, opts, false)
 		}
 		if len(edits) == 0 {
 			continue
@@ -112,7 +129,7 @@ func Run(pkg *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
 	return nil
 }
 
-func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts Options, allowSplit bool) ([]valueEdit, []allocSplitPlan) {
+func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, ov *pkgEscapeOverlay, opts Options, allowSplit bool) ([]valueEdit, []allocSplitPlan) {
 	// O(1) feature fast-skip: functions without any allocation/convert site skip DomTree/Loops zero-clone.
 	if !fn.HasFeature(goir.FeatHasAllocSite) {
 		return nil, nil
@@ -321,13 +338,20 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 				}
 
 			case goir.OpMakeClosure:
-				es := lookupFuncFacts(pkg, facts, opts.SpecFacts, v.SymName()).Escape()
+				cSym := v.SymName()
+				es := ov.lookupEscape(cSym)
 				for ai := range v.NumArgs() {
 					capArg := v.ArgID(ai)
 					addFlow(capArg, vid)
 					mutated[capArg] = true
 					if es.EnvFieldEscapes(ai) {
-						escapes[capArg] = true
+						if ov.isEnvCellNoEscape(cSym, ai) {
+							contentEscArgs = append(contentEscArgs, capArg)
+						} else {
+							escapes[capArg] = true
+						}
+					} else if ov != nil && ov.envContent != nil && ov.envFieldContentEscapes(cSym, ai) {
+						contentEscArgs = append(contentEscArgs, capArg)
 					}
 				}
 
@@ -480,7 +504,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					continue
 				}
 				if isNoEscapeCall(callee, v) {
-					es := lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape()
+					es := ov.lookupEscape(calleeSym)
 					for ai := range v.NumArgs() {
 						if !es.ParamReadOnly(ai) {
 							mutated[v.ArgID(ai)] = true
@@ -488,7 +512,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					}
 					continue
 				}
-				applyCallEscapeSummary(v, lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape(), callProjs[vid], escapes, mutated, &contentEscArgs, addAlias)
+				applyCallEscapeSummary(v, ov.lookupEscape(calleeSym), callProjs[vid], escapes, mutated, &contentEscArgs, addAlias)
 
 			case goir.OpIfaceCall:
 				sf := facts.IfaceSlotForPkg(pkg.PkgPath(), goir.IfaceCallSlotKey(v))
@@ -525,7 +549,7 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 					if calleeSym, cloID, ok := resolveStaticFuncVal(fn, v.ArgID(0)); ok {
 						callee := pkg.Func(calleeSym)
 						if !callee.Valid() || !callee.HasUintptrEscapes() {
-							es := lookupFuncFacts(pkg, facts, opts.SpecFacts, calleeSym).Escape()
+							es := ov.lookupEscape(calleeSym)
 							applyShiftedCallEscapeSummary(v, 1, es, callProjs[vid], escapes, mutated, &contentEscArgs, addAlias)
 							if cloID != ssa.NoValue {
 								cloV := fn.Value(cloID)
@@ -533,7 +557,13 @@ func analyzeFunc(pkg *goir.Package, fn goir.Func, facts *ipa.ProgramFacts, opts 
 									capArg := cloV.ArgID(ci)
 									mutated[capArg] = true
 									if es.EnvFieldEscapes(ci) {
-										escapes[capArg] = true
+										if ov.isEnvCellNoEscape(calleeSym, ci) {
+											contentEscArgs = append(contentEscArgs, capArg)
+										} else {
+											escapes[capArg] = true
+										}
+									} else if ov != nil && ov.envContent != nil && ov.envFieldContentEscapes(calleeSym, ci) {
+										contentEscArgs = append(contentEscArgs, capArg)
 									}
 								}
 							}
