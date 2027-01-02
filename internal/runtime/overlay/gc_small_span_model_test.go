@@ -89,6 +89,9 @@ func TestGCCompactSmallSpanPolicyModel(t *testing.T) {
 	if largeBucketShift != 14 {
 		t.Fatalf("gcIdleLargeBucketShift = %d, want 14", largeBucketShift)
 	}
+	if !strings.Contains(heap, "gcSmallHeapBitsBytes(gcCompactSmallSpanBytes)") {
+		t.Fatal("gcSmallSpanBytes must check the inline heapBits before using a 4 KiB scan span")
+	}
 	if compactBytes != 4096 || maxClass != 17 || bitmapWords != 8 ||
 		spanBootLen != 16 || hdrSlabBytes != 4096 || idxBootLen != 128 || pageShift != 12 {
 		t.Fatalf("unexpected compact constants: compact=%d maxClass=%d words=%d boot=%d hdrSlab=%d idxBoot=%d pageShift=%d",
@@ -101,26 +104,37 @@ func TestGCCompactSmallSpanPolicyModel(t *testing.T) {
 		var span int
 		switch {
 		case cls <= maxClass && compactBytes != 0:
-			span = compactBytes
+			// Scan spans reserve an inline bit per Go word at the tail of
+			// the span; on 32-bit that is span>>5 bytes. A compact class
+			// whose scan object does not fit after the heapBits falls back
+			// to a 16 KiB span (class 17 is 4096 B).
+			if size <= compactBytes-(compactBytes>>5) {
+				span = compactBytes
+			} else {
+				span = 16384
+			}
 		case cls <= 17:
 			span = 16384
 		default:
 			span = 65536
 		}
 		spanByClass[cls] = span
-		slots := span / size
-		// Classes 0..13 keep at least four slots per compact span; classes
-		// 14..17 are allowed single-slot 4 KiB spans on bare metal to keep
-		// the C3 net/http startup heap inside SRAM.
+		slots := (span - (span >> 5)) / size
+		// Classes 0..12 keep at least four scan slots per compact span;
+		// class 13 has three, classes 14..16 are allowed single-slot spans
+		// on bare metal, and class 17 scan uses the 16 KiB fallback (3 slots).
 		minSlots := 1
-		if cls <= 13 {
+		if cls <= 12 {
 			minSlots = 4
 		}
-		if cls <= maxClass && slots < minSlots {
-			t.Fatalf("compact class %d (%d B) has only %d slots in %d B span", cls, size, slots, span)
+		if slots < minSlots {
+			t.Fatalf("class %d (%d B) has only %d scan slots in %d B span", cls, size, slots, span)
 		}
-		if cls >= 14 && cls <= 17 && maxClass < 14 && span != 16384 {
-			t.Fatalf("class %d (%d B) must keep 16 KiB spans, got %d", cls, size, span)
+		if cls <= maxClass && span == 0 {
+			t.Fatalf("compact class %d has no span", cls)
+		}
+		if cls == 17 && maxClass >= 17 && span != 16384 {
+			t.Fatalf("class 17 scan span = %d, want 16 KiB fallback", span)
 		}
 		if spanByClass[cls] > 4096 && slots > 16 {
 			t.Fatalf("class %d unexpectedly has %d slots in %d B span", cls, slots, span)

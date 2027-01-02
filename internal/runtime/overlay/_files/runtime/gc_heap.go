@@ -16,10 +16,10 @@ const (
 	gcSmallSpan16K   = 16384 // Native classes 0..2 and non-compact classes 0..17 (max 2048 slots)
 	gcSmallSpan64K   = 65536 // Native classes 3..17 and all targets' classes 18..23
 
-	// Compact 4 KiB spans are used only for classes that keep at least four
-	// slots per span (class 13 = 1024 B -> 4 slots). Larger small classes keep
-	// 16 KiB spans so class 14..17 do not get 1-2 slot spans and repeated
-	// gcAcquireSmallSpan contention.
+	// Compact 4 KiB spans are used for the compact classes where a scan
+	// object fits after the inline tail heapBits are reserved; class 17
+	// (4096 B) falls back to 16 KiB for scan spans, while noscan class 17
+	// still uses a 4 KiB span.
 	gcIdleLargeBucketShift = 14 // 16 KiB granularity for large idle buckets
 
 	gcSpanSmall uint8 = 0
@@ -157,7 +157,7 @@ func gcIsNativeOS() bool {
 }
 
 //go:nosplit
-func gcSmallSpanBytes(cls int) uintptr {
+func gcSmallSpanBytes(cls int, ns uint8) uintptr {
 	if gcIsNativeOS() {
 		if cls <= 15 {
 			return gcSmallSpan16K
@@ -165,7 +165,11 @@ func gcSmallSpanBytes(cls int) uintptr {
 		return gcSmallSpan64K
 	}
 	if cls <= gcCompactSmallSpanMaxClass && gcCompactSmallSpanBytes != 0 {
-		return gcCompactSmallSpanBytes
+		// Scan spans reserve their inline heapBits at the tail; class 17
+		// (4096 B) does not fit a 4 KiB span once that bitmap is subtracted.
+		if ns != 0 || gcClassSize(cls) <= gcCompactSmallSpanBytes-gcSmallHeapBitsBytes(gcCompactSmallSpanBytes) {
+			return gcCompactSmallSpanBytes
+		}
 	}
 	if cls <= 17 {
 		return gcSmallSpan16K

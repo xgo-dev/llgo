@@ -190,7 +190,7 @@ func gcMaybeFinishSweepLocked() (deadList, scavList *gcSpan, startedScav bool) {
 					var scavCount uint32
 					warmBudget, agedFloor, scavList, scavCount = gcTrimIdleLargeLocked(warmBudget, agedFloor, scavList, scavCount, now, ageNow)
 					gcIdleSmall64KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall64K, warmBudget, agedFloor, scavList, scavCount, now, ageNow)
-					gcIdleSmall16KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall16K, warmBudget, agedFloor, scavList, scavCount, now, ageNow)
+					gcIdleSmall16KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall16K, warmBudget, agedFloor, scavList, scavCount, now, ageNow)
 					gcIdleSmall4KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall4K, warmBudget, agedFloor, scavList, scavCount, now, ageNow)
 				}
 			}

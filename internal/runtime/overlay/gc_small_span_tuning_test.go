@@ -158,6 +158,8 @@ func TestGCCompactSmallSpanTuning(t *testing.T) {
 				{"gc_heap.go", "gcIdleSmall4K"},
 				{"gc_heap.go", "gcShouldTrimIdleSpans"},
 				{"gc_sweep_conc.go", "gcIdleSmall4KCount"},
+				{"gc_sweep_conc.go", "gcIdleSmall16KCount, warmBudget, agedFloor, scavList, scavCount = gcTrimIdlePoolLocked(&gcIdleSmall16K"},
+				{"gc_sweep_conc.go", "gcIdleSmall4KCount, _, _, scavList, _ = gcTrimIdlePoolLocked(&gcIdleSmall4K, warmBudget, agedFloor"},
 				{"gc_sweep.go", "gcIdleSmall4KCount"},
 				{"gc_sweep.go", "gcDrainIdleSpanList(&gcIdleSmall4K)"},
 				{"gc_memlimit.go", "gcIdleSmall4KCount"},

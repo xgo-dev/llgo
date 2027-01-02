@@ -15,8 +15,9 @@ const (
 	gcPageCacheShift                = 12 // 4 KiB page granularity for compact spans
 
 	// Bare-metal C3/S31/S3 memory budgets use smaller GC bootstrap tables and
-	// allow compact 4 KiB spans for classes 14..17 so net/http startup does not
-	// strand 16 KiB per size class.
+	// allow compact 4 KiB spans for classes 14..16 (and noscan class 17) so
+	// net/http startup does not strand 16 KiB per size class; scan class 17
+	// falls back to 16 KiB because its inline heapBits do not fit in 4 KiB.
 	gcCompactSmallSpanMaxClass = 17
 	gcFinBootCap               = 8
 	gcWeakBucketCount          = 64

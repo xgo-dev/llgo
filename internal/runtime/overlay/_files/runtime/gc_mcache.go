@@ -192,7 +192,7 @@ func gcAcquireSmallSpan(cls int, ns uint8) *gcSpan {
 			return sp
 		}
 	}
-	spanBytes := gcSmallSpanBytes(cls)
+	spanBytes := gcSmallSpanBytes(cls, ns)
 	gcHeapLock.lock()
 	sp := gcPopIdleSmallLocked(spanBytes)
 	for tries := 0; sp == nil && tries < 4 && gcHasPendingSweepWork(); tries++ {
