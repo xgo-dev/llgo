@@ -352,12 +352,14 @@ func parseUint(b []byte, pos int) (int, int, bool) {
 	if pos >= len(b) || b[pos] < '0' || b[pos] > '9' {
 		return 0, pos, false
 	}
+	const maxValue = 1 << 30
 	v := 0
 	for pos < len(b) && b[pos] >= '0' && b[pos] <= '9' {
-		if v > (1 << 30) {
+		d := int(b[pos] - '0')
+		if v > (maxValue-d)/10 {
 			return 0, pos, false
 		}
-		v = v*10 + int(b[pos]-'0')
+		v = v*10 + d
 		pos++
 	}
 	return v, pos, true

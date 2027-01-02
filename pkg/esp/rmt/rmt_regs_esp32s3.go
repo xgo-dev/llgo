@@ -153,3 +153,9 @@ func bmChipInitGroup() {
 	sc &^= rmtSysMemForcePd
 	mmio.Write32(rmtBase+rmtRegSysConf, sc)
 }
+
+// bmRmtRxMemBase returns the RMT memory window base for a public RX channel.
+// S3 maps RX0..RX3 (4..7) to hardware channels 4..7.
+func bmRmtRxMemBase(ch int32) uintptr {
+	return rmtMemBase + uintptr(ch-int32(RX0)+4)*MaxSymbols*4
+}

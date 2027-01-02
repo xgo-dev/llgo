@@ -68,3 +68,12 @@ func TestRegisters(t *testing.T) {
 		t.Fatal("idle threshold drifted")
 	}
 }
+
+func TestRXMemoryWindow(t *testing.T) {
+	if got, want := bmRmtRxMemBase(int32(RX0)), rmtMemBase+2*MaxSymbols*4; got != want {
+		t.Fatalf("RX0 memory base = %#x, want %#x (hardware channel 2)", got, want)
+	}
+	if got, want := bmRmtRxMemBase(int32(RX1)), rmtMemBase+3*MaxSymbols*4; got != want {
+		t.Fatalf("RX1 memory base = %#x, want %#x (hardware channel 3)", got, want)
+	}
+}

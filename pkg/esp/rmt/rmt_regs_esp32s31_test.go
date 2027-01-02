@@ -151,3 +151,12 @@ func TestRMTGroupInitS31Clean(t *testing.T) {
 		t.Fatalf("RMT_SYS_CONF = %#x, want 0x8000000B", got)
 	}
 }
+
+func TestRXMemoryWindow(t *testing.T) {
+	if got, want := bmRmtRxMemBase(int32(RX0)), rmtMemBase+4*MaxSymbols*4; got != want {
+		t.Fatalf("RX0 memory base = %#x, want %#x (hardware channel 4)", got, want)
+	}
+	if got, want := bmRmtRxMemBase(int32(RX3)), rmtMemBase+7*MaxSymbols*4; got != want {
+		t.Fatalf("RX3 memory base = %#x, want %#x (hardware channel 7)", got, want)
+	}
+}

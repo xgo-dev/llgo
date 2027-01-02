@@ -470,6 +470,12 @@ func TestInternalBranches(t *testing.T) {
 	if _, _, ok := parseUint([]byte("999999999999"), 0); ok {
 		t.Fatal("parseUint overflow accepted")
 	}
+	if _, _, ok := parseUint([]byte("10737418241"), 0); ok {
+		t.Fatal("parseUint accepted a value above 1<<30")
+	}
+	if v, _, ok := parseUint([]byte("1073741824"), 0); !ok || v != 1<<30 {
+		t.Fatalf("parseUint boundary = %d, %v; want 1<<30", v, ok)
+	}
 
 	// PowerCycle error on power off and on.
 	boom := errors.New("gpio")

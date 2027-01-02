@@ -241,7 +241,7 @@ func receive_(ch int32, out []uint32, timeoutMs int32, n *int32) int32 {
 		count = MaxSymbols
 	}
 	*n = count
-	mem := rmtMemBase + uintptr(ch)*MaxSymbols*4
+	mem := bmRmtRxMemBase(ch)
 	for i := int32(0); i < count && int(i) < len(out); i++ {
 		out[i] = mmio.Read32(mem + uintptr(i)*4)
 	}
