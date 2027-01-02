@@ -40,6 +40,7 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `ws` | all (host tests); C3/S31/S3 on device | Pure-Go RFC 6455 WebSocket client over the transport `Conn` interface; SHA-1/base64 in-package, automatic ping/pong and close handshake |
 | `sntp` | C3 flash, S31 f-flash, S3 | SNTP client over `pkg/esp/net` UDP; anchors `pkg/esp/wallclock` / `runtime.SetWallTime` |
 | `internal/mbedtls` | C3, S3, S31 (archives) | Prebuilt mbedTLS 4.1.1 archives and headers (`_lib` RV32IMC, `_lib-f` RV32F, `_lib-s3` Xtensa) with reproducible build scripts and MANIFEST |
+| `internal/blobs/esp32s31` | S31 (vendored) | ESP-IDF v6.1.1 S31 radio/Bluetooth/Wi-Fi headers, archives and extraction/build scripts |
 | `opus` | C3, S3, S31 | Fixed-point Opus codec binding (encode/decode S16 PCM, packet-loss concealment, bitrate/complexity/frame-size ctls); prebuilt archives via `internal/opus` |
 | `internal/opus` | C3, S3, S31 (archives) | Prebuilt fixed-point Opus archives and headers (`_lib` C3/S31 soft-float, `_lib-f` S31 hard-float, `_lib-s3` Xtensa) with MANIFEST |
 | `wakenet` | S31 f-flash, S3 psram/flash | ESP-SR WakeNet wake-word engine over the prebuilt `internal/espsr` archives; loads the flash `model`/`srmodels` container and feeds 16 kHz S16 chunks (S31 runs the engine on core 1, S3 on core 0) |
@@ -69,6 +70,12 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `twai` | C3, S3, S31 | CAN controller (classic TWAI on C3/S3, TWAIFD in classic mode on S31); timeouts in milliseconds |
 | `lpcore` | S3, S31 | LP core (ULP-RISC-V on S3, LP core on S31) image load, run, stop and wakeup sources |
 | `core1` | S3, S31 | Second HP core boot and one-job work slot; hardware side only (the runtime has no core-1 worker binding yet) |
+| `internal/vendortask` | C3, S3 | Stackful vendor-task runtime with per-task stacks and cooperative yield/resume; host fakes for tests |
+| `internal/neterr` | all (host tests) | Shared errno naming and deadline helpers for `net`/`tls` |
+| `internal/radio/semantics/*` | all (host tests) | Pure-Go OSAL, event, netif, spinlock and Wi-Fi config semantics shared by radio targets |
+| `internal/ccov` | host tool | Clang source-based C coverage harnesses and `TestCScope` ownership manifest |
+| `internal/regscheck` | host tool | Register-table cross-check against ESP-IDF SOC headers |
+| `wakenet/wakewordpcm` | all (host test) | Generated 16 kHz wake-word PCM fixture shared by voice demos |
 
 `wifi` provides the radio bring-up state machine, trusted hardware entropy
 (C3 SAR/RNG with a fail-closed gate; S31 LP TRNG; S3 WDEV RNG), and STA association for C3,
@@ -177,8 +184,8 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   gate additionally builds the net/tls/sntp/ws, stdlib net/http
   (`esp-http-dev`), Wi-Fi STA/association/IP/coexistence, classic BT/A2DP,
   perf, opus, wakenet, audio, voice-loop, voice-net, BLE, BLE-pair,
-  sleep-s31, SoftAP/APSTA, ESP-NOW and C3 runtime/entropy/vtask probes
-  across their targets (69 build combinations total).
+  BLE+PM, sleep-s31, SoftAP/APSTA, ESP-NOW and C3 runtime/entropy/vtask probes
+  across their targets (71 build combinations total).
 - Emulator smoke: `llgo run -force-esp-clang -target=esp32c3-emu
   -emulator` on `_demo/esp-hello-dev` must print `hello esp baremetal`.
   `esp32c3-emu` is `esp32c3-basic` plus the UART0 console hook in

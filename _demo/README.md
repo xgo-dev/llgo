@@ -18,6 +18,7 @@ gitignored `creds_local.go`; nothing in this tree contains real credentials.
 | [`esp-vtask-c3`](esp-vtask-c3/README.md) | Stackful vendor-task scheduling | `esp32c3-flash-basic` |
 | [`esp-vtask-isr-c3`](esp-vtask-isr-c3/README.md) | Vendor-task ISR yield guard | `esp32c3-flash-basic` |
 | [`esp-sleep-s31`](esp-sleep-s31/README.md) | Sleep/wake and goroutine regression | `esp32s31-flash` |
+| [`esp-psram-s31`](esp-psram-s31/README.md) | PSRAM read/write bandwidth probe | `esp32s31-f-flash` |
 
 ## Wi-Fi, network and entropy
 
@@ -27,6 +28,7 @@ gitignored `creds_local.go`; nothing in this tree contains real credentials.
 | [`esp-wifi-assoc-c3`](esp-wifi-assoc-c3/README.md) | STA association (no DHCP) | `esp32c3-flash-basic` |
 | [`esp-wifi-ip-c3`](esp-wifi-ip-c3/README.md) | STA + DHCP IP | `esp32c3-flash-basic` |
 | [`esp-wifi-s31`](esp-wifi-s31/README.md) | S31 STA scan/assoc/DHCP | `esp32s31-f-flash` |
+| [`esp-wifi-pm-s31`](esp-wifi-pm-s31/README.md) | S31 Wi-Fi modem sleep + automatic light sleep | `esp32s31-f-flash` |
 | [`esp-softap-c3`](esp-softap-c3/README.md) | C3 SoftAP / APSTA / WPA2 | `esp32c3-flash-basic` |
 | [`esp-softap-s3`](esp-softap-s3/README.md) | S3 SoftAP / APSTA / WPA2 | `esp32s3` |
 | [`esp-softap-s31`](esp-softap-s31/README.md) | S31 SoftAP | `esp32s31-f-flash` |
@@ -48,6 +50,7 @@ gitignored `creds_local.go`; nothing in this tree contains real credentials.
 |---|---|---|
 | [`esp-ble-pair`](esp-ble-pair/README.md) | BLE GATT periph/central + pairing/bond | C3, S3, S31 (S31 uses radio target) |
 | [`esp-ble-s3`](esp-ble-s3/README.md) | S3 BLE scan/advertise | `esp32s3`, `esp32s3-psram` |
+| [`esp-ble-pm-s3`](esp-ble-pm-s3/README.md) | S3 BLE advertising + automatic light sleep | `esp32s3` |
 | [`esp-wifi-ble-c3`](esp-wifi-ble-c3/README.md) | C3 Wi-Fi + BLE coexistence | `esp32c3-flash-basic` |
 | [`esp-wifi-ble-s3`](esp-wifi-ble-s3/README.md) | S3 Wi-Fi + BLE coexistence | `esp32s3`, `esp32s3-psram` |
 | [`esp-wifi-ble-s31`](esp-wifi-ble-s31/README.md) | S31 Wi-Fi + BLE/classic BT coexistence | `esp32s31-f-flash-radio` |
