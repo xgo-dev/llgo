@@ -241,7 +241,7 @@ func llgo_wifi_events_register() int32 {
 func llgo_wifi_print_version() int32 {
 	var used, cap uint32
 	cArenaStats(&used, &cap)
-	println("esp32c3-baremetal idf-v6.1.1 arena=", used, "/", cap)
+	println("esp-baremetal idf-v6.1.1 arena=", used, "/", cap)
 	return 0
 }
 

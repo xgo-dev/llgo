@@ -1,7 +1,7 @@
-// Build-matrix link probe for pkg/esp/tls. On the ESP32-C3 flash target it
-// pulls the mbedTLS archive, lwIP socket ABI and radio entropy provider into
-// the link; other targets compile the stub. It is not meant to be run without
-// a configured network and TLS server.
+// Build-matrix link probe for pkg/esp/tls. The C3 flash-basic and S31
+// f-flash targets pull the mbedTLS archive, lwIP socket ABI and radio entropy
+// provider into the link; other targets compile the stub. It is not meant to
+// be run without a configured network and TLS server.
 package main
 
 import "github.com/xgo-dev/llgo/pkg/esp/tls"

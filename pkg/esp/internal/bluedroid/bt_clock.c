@@ -113,9 +113,7 @@ static void btclk_uncrit(unsigned prev) {
 }
 
 void modem_clock_module_enable(shared_periph_module_t module) {
-    extern int ets_printf(const char *, ...);
     unsigned btck = btclk_crit();
-    { extern int ets_printf(const char *, ...); ets_printf("[LP] a\n"); }
     switch (module) {
     case PERIPH_BT_MODULE:
         /* BLE_CLOCK_DEPS: SOC_PLL_SOURCE_CG, COEXIST, ETM, BT_MAC,
@@ -131,7 +129,6 @@ void modem_clock_module_enable(shared_periph_module_t module) {
             modem_syscon_ll_set_modem_apb_icg_bitmap(SYSCON, ICG_MAP_STD);
             modem_lpcon_ll_set_coex_icg_bitmap(LPCON, ICG_MAP_STD);
             modem_lpcon_ll_set_i2c_master_icg_bitmap(LPCON, ICG_MAP_STD);
-            { extern int ets_printf(const char *, ...); ets_printf("[LP] b\n"); }
             /* SOC_PLL_SOURCE_CG: the PLL gate is the modem_conf.pll_clk_en
              * bit hp_sys_clkrst_modem_on() already set (the upstream
              * modem_clock_ll_enable_pll_clock_source does the same bit
@@ -159,12 +156,7 @@ void modem_clock_module_enable(shared_periph_module_t module) {
             modem_syscon_ll_enable_wifibb_44m_clock(SYSCON, true);
             modem_syscon_ll_enable_wifi_apb_clock(SYSCON, true);
             modem_lpcon_ll_enable_coex_clock(LPCON, true);
-            { extern int ets_printf(const char *, ...); ets_printf("[LP] c\n"); }
             bt_clk_on = true;
-            {
-                extern int ets_printf(const char *, ...);
-                ets_printf("[P2L] c post bt_enable (no read)\n");
-            }
         }
         break;
     case PERIPH_BT_APB_MODULE:

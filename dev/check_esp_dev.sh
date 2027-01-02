@@ -25,11 +25,13 @@
 # `-tags esp32s3` and `-tags esp32s31`, all coverage-gated),
 # an llgo build matrix of `_demo/esp-hello-dev` and `_demo/esp-periph-dev`
 # (gpio + i2c + spi + uart plus link probes for wdt/twai/lpcore/core1/fs/nvs/sdcard/usbhost/lcd/camera/sleep/pm)
-# across the ESP32-C3/S3/S31 targets, C3 flash-basic link probe for TLS,
-# opus link/roundtrip probes for C3/S3/S31, the ESP32-S3 emulator Wi-Fi loop
-# (scan/assoc/DHCP/TCP/UDP/TLS/WS against local host services), and the
-# emulator checks: a hello smoke (esp32c3-emu by default) and an optional
-# ESP32-S31 main-return regression with an IDF boot fixture.
+# across the ESP32-C3/S3/S31 targets, plus net/tls/sntp/ws, perf, opus,
+# wakenet, audio, voice-loop/voice-net, BLE, Wi-Fi+BLE, sleep, SoftAP/APSTA
+# and ESP-NOW probes (the matrix currently has 51 build combinations), the
+# ESP32-S3 emulator Wi-Fi loop (scan/assoc/DHCP/TCP/UDP/TLS/WS against local
+# host services), and the emulator checks: a hello smoke (esp32c3-emu by
+# default) and an optional ESP32-S31 main-return regression with an IDF boot
+# fixture.
 #
 # Usage:
 #   dev/check_esp_dev.sh            # full check

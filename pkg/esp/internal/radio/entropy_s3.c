@@ -19,6 +19,11 @@ static inline uint32_t s3_rnd_read(void) {
     return *(volatile uint32_t *)(uintptr_t)S3_WDEV_RND_REG;
 }
 
+/* The S3 WDEV RNG register is readable without an explicit RF ownership
+ * gate, so readiness is reported as 1. The WiFi/BT bring-up enables the PHY
+ * before STA/AP authentication; fill() rejects stuck all-zero/all-one words.
+ * No strong llgo_baremetal_rand_fill exists here, so crypto/rand stays
+ * fail-closed on S3. */
 int espradio_entropy_ready(void) { return 1; }
 void espradio_entropy_rf_enable(void) {}
 void espradio_entropy_rf_disable(void) {}

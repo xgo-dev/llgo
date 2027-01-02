@@ -28,12 +28,12 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `chipinfo` | C3, S3, S31 | eFuse model/revision/MAC and SPI flash JEDEC ID via RDID |
 | `wallclock` | C3, S3, S31 | Settable bare-metal wall clock anchored via `runtime.SetWallTime` (SNTP/TLS) |
 | `dac` | S3, S31 | 8-bit DAC API (S3 RTC DAC on GPIO17/18; S31 LP_DAC) |
-| `wifi` | C3 flash, S31 flash, S3 | Wi-Fi radio binding, trusted hardware entropy, STA/SoftAP/APSTA (C3: SAR/RNG + C3 blobs, STA/SoftAP/APSTA and WPA2 SoftAP verified on hardware; S31: LP TRNG + shared S31 radio/Bluetooth OSAL; S3: WDEV RNG, STA/SoftAP/APSTA verified in esp-emu and on hardware, WPA2 SoftAP verified on hardware) |
-| `lwip` | C3 flash, S31 flash, S3 | Bare-metal lwIP 2.2.0 netif/DHCP stack; shares the radio arena and registers station netif hooks (S3 uses the PSRAM heap window or a 24 KiB SRAM fallback) |
-| `net` | C3 flash, S31 flash, S3 | Bounded-quantum TCP/UDP sockets over lwIP, with `esperr` transport sentinels and relative-ms deadlines |
-| `tls` | C3 flash, S31 flash, S3 | mbedTLS 4.1.1 client over the lwIP non-blocking socket ABI; fail-closed hardware entropy, wall-clock certificate dates, TLS 1.2/1.3, `Dial`/`Read`/`Write`/`Close`/`State` (S3 C allocations route to the radio arena; host-only `net.Conn` adapter) |
+| `wifi` | C3 flash, S31 flash, S3 | Wi-Fi radio binding, trusted hardware entropy, STA/SoftAP/APSTA (C3: SAR/RNG + C3 blobs, STA/SoftAP/APSTA and WPA2 SoftAP verified on hardware; S31: LP TRNG + shared S31 radio/Bluetooth OSAL, STA and SoftAP verified on hardware; S3: WDEV RNG, STA/SoftAP/APSTA verified in esp-emu and on hardware, WPA2 SoftAP verified on hardware) |
+| `lwip` | C3 flash, S31 f-flash, S3 | Bare-metal lwIP 2.2.0 netif/DHCP stack; shares the radio arena and registers station netif hooks (S3 uses the PSRAM heap window or a 24 KiB SRAM fallback) |
+| `net` | C3 flash, S31 f-flash, S3 | Bounded-quantum TCP/UDP sockets over lwIP, with `esperr` transport sentinels and relative-ms deadlines |
+| `tls` | C3 flash, S31 f-flash, S3 | mbedTLS 4.1.1 client over the lwIP non-blocking socket ABI; fail-closed hardware entropy, wall-clock certificate dates, TLS 1.2/1.3, `Dial`/`Read`/`Write`/`Close`/`State` (S3 C allocations route to the radio arena; host-only `net.Conn` adapter) |
 | `ws` | all (host tests); C3/S31/S3 on device | Pure-Go RFC 6455 WebSocket client over the transport `Conn` interface; SHA-1/base64 in-package, automatic ping/pong and close handshake |
-| `sntp` | C3 flash, S31 flash, S3 | SNTP client over `pkg/esp/net` UDP; anchors `pkg/esp/wallclock` / `runtime.SetWallTime` |
+| `sntp` | C3 flash, S31 f-flash, S3 | SNTP client over `pkg/esp/net` UDP; anchors `pkg/esp/wallclock` / `runtime.SetWallTime` |
 | `internal/mbedtls` | C3, S3, S31 (archives) | Prebuilt mbedTLS 4.1.1 archives and headers (`_lib` RV32IMC, `_lib-f` RV32F, `_lib-s3` Xtensa) with reproducible build scripts and MANIFEST |
 | `opus` | C3, S3, S31 | Fixed-point Opus codec binding (encode/decode S16 PCM, packet-loss concealment, bitrate/complexity/frame-size ctls); prebuilt archives via `internal/opus` |
 | `internal/opus` | C3, S3, S31 (archives) | Prebuilt fixed-point Opus archives and headers (`_lib` C3/S31 soft-float, `_lib-f` S31 hard-float, `_lib-s3` Xtensa) with MANIFEST |
@@ -41,16 +41,16 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `internal/espsr` | S31 f-flash, S3 (archives) | Prebuilt esp-sr/wakenet/esp-dl archives, headers, build scripts and MANIFEST; dev weak shims and `_sbrk` pool keep allocations off the Go heap |
 | `bmperf` | C3, S3, S31 | Bare-metal cycle counter and spin helpers |
 | `internal/flash` | C3, S3, S31 | Cache-safe SPI flash read/write/erase (ROM primitives in sibling C) and ESP-IDF partition table lookup |
-| `ota` | C3 flash, S31 flash | OTA application update: partition/otadata handling, streaming image validation (chip, flash mode, checksum, SHA-256) and HTTP(S) download via `pkg/esp/net`/`tls`; host-testable fake flash and connections |
+| `ota` | C3 flash, S31 f-flash | OTA application update: partition/otadata handling, streaming image validation (chip, flash mode, checksum, SHA-256) and HTTP(S) download via `pkg/esp/net`/`tls`; host-testable fake flash and connections |
 | `espnow` | C3 flash, S31 flash, S3 | ESP-NOW peer/send/receive binding over the vendor `libespnow.a` stack; static C ring + Go pump, host-testable state machine; S31 starts the shared wifi poller for TXQ service; S3 uses the shared Xtensa glue (C3↔S3 hardware exchange verified) |
-| `ble` | C3 flash, S31 (`esp32s31-f-flash`), S3 | BLE central/peripheral API (scan, connect, GATT client/server, advertising); C3 and S3 use NimBLE, S31 uses Bluedroid, host-testable state machines; host builds use the honest stub |
-| `bt` | S31 (`esp32s31-f-flash`) | Classic Bluetooth Bluedroid API: lifecycle, SPP server data channel, GAP discovery and event mailbox; shares the S31 BTDM/Bluedroid stack with `ble`; host-testable state machines |
-| `bt/a2dpsink` | S31 (`esp32s31-f-flash`) | A2DP sink profile over `bt` (PSRAM PCM ring, decoded audio drain); host-testable state machine |
-| `bt/a2dpsrc` | S31 (`esp32s31-f-flash`) | A2DP source profile over `bt` (PSRAM PCM ring, SBC streaming); host-testable state machine |
-| `bt/avrc` | S31 (`esp32s31-f-flash`) | AVRCP controller profile over `bt`; host-testable state machine |
-| `bt/hfpclient` | S31 (`esp32s31-f-flash`) | HFP hands-free client profile over `bt` (HCI SCO audio); host-testable state machine |
+| `ble` | C3 flash, S31 (`esp32s31-f-flash-radio`), S3 | BLE central/peripheral API (scan, connect, GATT client/server, advertising); C3 and S3 use NimBLE, S31 uses Bluedroid, host-testable state machines; host builds use the honest stub |
+| `bt` | S31 (`esp32s31-f-flash-radio`) | Classic Bluetooth Bluedroid API: lifecycle, SPP server data channel, GAP discovery and event mailbox; shares the S31 BTDM/Bluedroid stack with `ble`; host-testable state machines |
+| `bt/a2dpsink` | S31 (`esp32s31-f-flash-radio`) | A2DP sink profile over `bt` (PSRAM PCM ring, decoded audio drain); host-testable state machine |
+| `bt/a2dpsrc` | S31 (`esp32s31-f-flash-radio`) | A2DP source profile over `bt` (PSRAM PCM ring, SBC streaming); host-testable state machine |
+| `bt/avrc` | S31 (`esp32s31-f-flash-radio`) | AVRCP controller profile over `bt`; host-testable state machine |
+| `bt/hfpclient` | S31 (`esp32s31-f-flash-radio`) | HFP hands-free client profile over `bt` (HCI SCO audio); host-testable state machine |
 | `internal/nimble` | C3 flash, S3 (sources/headers) | Vendored ESP-IDF v6.1.1 NimBLE host, tinycrypt and C3/S3 BTDM controller/VHCI/NPL glue; links `libbtdm_app_flash.a`/`libbtbb.a` |
-| `internal/bluedroid` | S31 (`esp32s31-f-flash`) | Shared S31 BTDM/Bluedroid OSAL, CLIC/coex/arena glue, BLE and classic-BT adapters |
+| `internal/bluedroid` | S31 (`esp32s31-f-flash-radio`) | Shared S31 BTDM/Bluedroid OSAL, CLIC/coex/arena glue, BLE and classic-BT adapters |
 | `internal/radio` | C3 flash, S31 flash, S3 (Wi-Fi + BLE) | Wi-Fi/Bluetooth radio OSAL and driver glue over the vendored blobs |
 | `nvs` | C3, S3, S31 | NVS v2 key-value store on a flash partition (pure-Go store engine, fixed default offsets when no partition table entry names an NVS partition) |
 | `fs` | C3, S3, S31 | Copy-on-write flash filesystem: Format/Mount on a partition or explicit offset, Open/Read/Write/Seek/Stat/Remove/Rename/Mkdir/ReadDir |
@@ -153,8 +153,9 @@ dev/check_esp_dev.sh --quick    # host vet + Go/C coverage gates only
   are built with `llgo build -force-esp-clang` for
   `esp32c3-basic`, `esp32c3-emu`, `esp32c3-flash-basic`, `esp32c3-flash`,
   `esp32s3`, `esp32s3-psram`, `esp32s31-flash` and `esp32s31-basic`. The full
-  gate additionally builds the TLS/net/opus/wakenet/audio/voice-loop/ble-s3/
-  ble-pair/sleep-s31/softap-s31 probes across their targets (51 build
+  gate additionally builds the net/tls/sntp/ws, perf, opus, wakenet, audio,
+  voice-loop, voice-net, ble-s3, wifi-ble-s3, ble-pair, sleep-s31,
+  softap-s3/c3/s31 and espnow probes across their targets (51 build
   combinations total).
 - Emulator smoke: `llgo run -force-esp-clang -target=esp32c3-emu
   -emulator` on `_demo/esp-hello-dev` must print `hello esp baremetal`.
