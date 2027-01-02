@@ -469,7 +469,7 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	prep.pgoProfile, prep.pgoDigest = pgoProf, pgoDigest
 	prep.memProfilePruned = computeRuntimeMemProfilePruned(cfg, spec, prep)
 	releaseUnreachableL2Pkgs(prep)
-	if goirSpillStoreFrom(ctx) != nil {
+	if goirSpillStoreFrom(ctx).didSpill() {
 		for _, l2 := range prep.l2ByPkg {
 			if l2 != nil && diskCache != nil && l2.summarySaved.Load() {
 				l2.clearRawSummary()

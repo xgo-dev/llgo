@@ -660,9 +660,7 @@ func pendingPlanSlots(cap int, memEstBytes int64) int {
 	switch {
 	case memEstBytes >= 8<<20:
 		return min(max(cap/2, 2), cap)
-	case memEstBytes >= 2<<20:
-		return min(max(cap/3, 2), cap)
-	case memEstBytes >= 512<<10:
+	case memEstBytes >= 4<<20:
 		return min(max(cap/4, 2), cap)
 	default:
 		return 1

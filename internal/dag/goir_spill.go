@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -13,16 +14,17 @@ import (
 )
 
 const (
-	// defaultGoIRResidentBudget caps estimated frontend *goir.Package bytes
-	// retained in memory between frontend GoIR construction and optimization.
-	// Because estimateGoIRBytes excludes embedded RawSummary and slice/debug
-	// overhead (~3x actual Go heap), 16 MiB estimated keeps ~48-55 MiB of
-	// actual GoIR resident so small and medium builds stay 100% in memory with
-	// zero spill overhead while large multi-hundred-package builds spill excess
-	// frozen packages.
+	// defaultGoIRResidentBudget caps estimated non-runtime frontend
+	// *goir.Package bytes retained in memory between GoIR construction and
+	// optimization. Because estimateGoIRBytes excludes slice/debug overhead
+	// (~3x actual Go heap) and package runtime is kept resident separately,
+	// 16 MiB estimated keeps small and medium builds (including stdlib
+	// testing/fmt/net suites) 100% in memory with zero spill overhead while
+	// large multi-hundred-package builds spill excess frozen packages to disk.
 	defaultGoIRResidentBudget int64 = 16 << 20
-	lowMemGoIRResidentBudget  int64 = 8 << 20
+	lowMemGoIRResidentBudget  int64 = 12 << 20
 	minGoIRResidentBudget     int64 = 8 << 20
+	defaultMinSpillPkgBytes   int64 = 64 << 10
 )
 
 type goirSpillCtxKey struct{}
@@ -60,13 +62,32 @@ func goirSpillBudgetForLimit(workBytes, memLimit int64) int64 {
 	return budget
 }
 
+// withSessionGoIRSpill attaches a disk-backed build-scoped GoIR spill store
+// rooted under diskCache.Dir()/spill (never RAM-backed /tmp tmpfs) unless the
+// Go race detector is active or an outer session already attached one.
+func (d *Driver) withSessionGoIRSpill(ctx context.Context, diskCache *DiskCache) (context.Context, func()) {
+	if goirSpillRaceEnabled || diskCache == nil || goirSpillStoreFrom(ctx) != nil {
+		return ctx, func() {}
+	}
+	baseDir := ""
+	if cacheDir := diskCache.Dir(); cacheDir != "" {
+		baseDir = filepath.Join(cacheDir, "spill")
+	}
+	spill := newGoIRSpillStore(baseDir, goirSpillBudget(d.memory.WorkBytes))
+	return withGoIRSpillStore(ctx, spill), spill.Close
+}
+
 // goirSpillStore bounds in-memory frontend *goir.Package residency for one
-// build session by spilling excess frozen packages to a lazily created temp
-// directory. Close clears all spill references and removes the temp directory.
+// build session by spilling excess frozen packages to a lazily created
+// directory under baseDir. Close clears all spill references and removes the
+// directory completely.
 type goirSpillStore struct {
-	budget   int64
-	resident atomic.Int64
-	spilled  atomic.Int64
+	baseDir   string
+	budget    int64
+	minPkg    int64
+	resident  atomic.Int64
+	spilled   atomic.Int64
+	encodeSem chan struct{}
 
 	dirOnce sync.Once
 	dir     string
@@ -78,30 +99,43 @@ type goirSpillStore struct {
 	entries []*l2Entry
 }
 
-func newGoIRSpillStore(budget int64) *goirSpillStore {
+func newGoIRSpillStore(baseDir string, budget int64) *goirSpillStore {
 	if budget <= 0 {
 		budget = defaultGoIRResidentBudget
 	}
-	return &goirSpillStore{budget: budget}
+	minPkg := defaultMinSpillPkgBytes
+	if budget < minPkg {
+		minPkg = 0
+	}
+	encCap := min(max(runtime.GOMAXPROCS(0)/2, 2), 4)
+	return &goirSpillStore{
+		baseDir:   baseDir,
+		budget:    budget,
+		minPkg:    minPkg,
+		encodeSem: make(chan struct{}, encCap),
+	}
+}
+
+func (s *goirSpillStore) didSpill() bool {
+	return s != nil && s.spilled.Load() > 0
 }
 
 func (s *goirSpillStore) ensureDir() (string, error) {
 	s.dirOnce.Do(func() {
-		s.dir, s.dirErr = os.MkdirTemp("", "llgo-goir-spill-*")
+		if s.baseDir != "" {
+			if err := os.MkdirAll(s.baseDir, 0o700); err != nil {
+				s.dirErr = err
+				return
+			}
+		}
+		s.dir, s.dirErr = os.MkdirTemp(s.baseDir, "llgo-goir-spill-*")
 	})
 	return s.dir, s.dirErr
 }
 
-func (s *goirSpillStore) reserve(estBytes int64) {
-	if s == nil || estBytes <= 0 {
-		return
-	}
-	s.resident.Add(estBytes)
-}
-
 // maybeSpill spills pkg to a build-scoped file and clears l2.pkg when keeping
 // pkg resident would exceed s.budget. Returns true iff l2.pkg was spilled and
-// released. Small builds below budget never create the temp directory.
+// released. Small builds below budget never create the spill directory.
 func (s *goirSpillStore) maybeSpill(l2 *l2Entry, pkg *goir.Package, estBytes int64) bool {
 	if s == nil || l2 == nil || pkg == nil || estBytes <= 0 {
 		return false
@@ -109,10 +143,15 @@ func (s *goirSpillStore) maybeSpill(l2 *l2Entry, pkg *goir.Package, estBytes int
 	if !l2.hasExportBackup() {
 		return false
 	}
+	if s.minPkg > 0 && estBytes < s.minPkg {
+		return false
+	}
 	if s.resident.Add(estBytes) <= s.budget {
 		return false
 	}
+	s.encodeSem <- struct{}{}
 	raw, err := goir.EncodePackage(pkg)
+	<-s.encodeSem
 	if err != nil || len(raw) == 0 {
 		return false
 	}

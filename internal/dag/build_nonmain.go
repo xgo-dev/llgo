@@ -180,9 +180,8 @@ func (d *Driver) buildSingleNonMainRoot(
 
 	pool := d.resolveWorkerPool(ctx, cfg.Jobs)
 	ctx = withBuildWorkerPool(ctx, pool)
-	spill := newGoIRSpillStore(goirSpillBudget(d.memory.WorkBytes))
-	defer spill.Close()
-	ctx = withGoIRSpillStore(ctx, spill)
+	ctx, closeSpill := d.withSessionGoIRSpill(ctx, diskCache)
+	defer closeSpill()
 	sched := d.newSessionScheduler(pool.maxWorkers)
 	trace := newTraceRecorderWithLanes(cfg.DebugTrace != "", sched.maxWorkers)
 

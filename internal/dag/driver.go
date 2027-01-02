@@ -397,9 +397,8 @@ func (d *Driver) buildWithGraphAndDiag(
 
 	pool := d.resolveWorkerPool(ctx, cfg.Jobs)
 	ctx = withBuildWorkerPool(ctx, pool)
-	spill := newGoIRSpillStore(goirSpillBudget(d.memory.WorkBytes))
-	defer spill.Close()
-	ctx = withGoIRSpillStore(ctx, spill)
+	ctx, closeSpill := d.withSessionGoIRSpill(ctx, diskCache)
+	defer closeSpill()
 	sched := d.newSessionScheduler(pool.maxWorkers)
 	nativeProbe := d.startNativeToolchainProbe(cfg, diskCache.Dir())
 	sharedTrace, testPkg := traceFromContext(ctx)
@@ -479,7 +478,7 @@ func (d *Driver) buildWithGraphAndDiag(
 		return nil, metrics, rtRes.err
 	}
 	releaseAllL2Pkgs(prepared)
-	spill.Close()
+	closeSpill()
 
 	// Stage 7 Link: pure-Go runtime unit + synthesized LIR entry main (or
 	// llgo.entry.cinit for host-owned/library builds) + L4 LinkKey cache.

@@ -85,12 +85,12 @@ func midendGuardSlots(midCap int, memEstBytes int64, isExec bool, cpuInUse, cpuC
 		return 1
 	}
 	switch {
-	case memEstBytes >= 8<<20:
+	case memEstBytes >= 12<<20:
 		return min(max(midCap/2, 2), midCap)
-	case memEstBytes >= 2<<20:
+	case memEstBytes >= 4<<20:
 		return min(max(midCap/4, 2), midCap)
 	case cpuCap > 2 && cpuInUse >= cpuCap-2:
-		return min(max(midCap/3, 2), midCap)
+		return min(max(midCap/4, 2), midCap)
 	default:
 		return 1
 	}
@@ -101,9 +101,9 @@ func frontInFlightCap(workerCap int) int {
 	if w == 1 {
 		return 1
 	}
-	// Bound suspended decoupled frontend goroutines holding ASTs and
-	// go/types.Info while typecheck L1 export runs at higher priority than GoIR.
-	return min(max(w/2, 4), 8)
+	// Preserve full concurrency on <=8-core machines while capping runaway
+	// suspended AST/typecheck residency on high-core workstations.
+	return min(w+min(max(w/4, 1), 4), 10)
 }
 
 func linkGuardCap(workerCap int) int {
@@ -432,12 +432,8 @@ func (d *Driver) startDecoupledFrontPkg(
 		l1Cost := int64(len(builtL1.ExportData())) + 128
 		enqueueSaveDiskL1L2(diskWriter, diskCache, l1Key, l2Key, builtL1, builtL2, pkg)
 		spilled := false
-		if spill := goirSpillStoreFrom(ctx); diskCache != nil && spill != nil {
-			if pkgPath == "runtime" {
-				spill.reserve(estBytes)
-			} else {
-				spilled = spill.maybeSpill(builtL2, pkg, estBytes)
-			}
+		if spill := goirSpillStoreFrom(ctx); diskCache != nil && spill != nil && pkgPath != "runtime" {
+			spilled = spill.maybeSpill(builtL2, pkg, estBytes)
 		}
 		if useMemCache {
 			d.l1Cache.Put(l1Key, builtL1, l1Cost)
@@ -556,12 +552,8 @@ func (d *Driver) compileFrontPkgAfterMiss(
 		l1Cost := int64(len(builtL1.ExportData())) + 128
 		enqueueSaveDiskL1L2(diskWriter, diskCache, l1Key, l2Key, builtL1, builtL2, pkg)
 		spilled := false
-		if spill := goirSpillStoreFrom(ctx); diskCache != nil && spill != nil {
-			if pkgPath == "runtime" {
-				spill.reserve(estBytes)
-			} else {
-				spilled = spill.maybeSpill(builtL2, pkg, estBytes)
-			}
+		if spill := goirSpillStoreFrom(ctx); diskCache != nil && spill != nil && pkgPath != "runtime" {
+			spilled = spill.maybeSpill(builtL2, pkg, estBytes)
 		}
 		if useMemCache {
 			d.l1Cache.Put(l1Key, builtL1, l1Cost)
