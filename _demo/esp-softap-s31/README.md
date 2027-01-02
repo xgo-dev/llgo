@@ -1,8 +1,8 @@
 # esp-softap-s31
 
-Open SoftAP validation for the ESP32-S31 WiFi stack. Brings up
-`llgo-s31-ap` on channel 1, reports the AP address and associated station
-DHCP leases, and echoes one TCP message per connection on port 18080.
+SoftAP validation for the ESP32-S31 Wi-Fi stack. Brings up `llgo-s31-ap` on
+channel 1, reports the AP address and associated station DHCP leases, and
+echoes one TCP message per connection on port 18080.
 
 Build and flash (S31 flash target):
 
@@ -24,5 +24,8 @@ ap: station <mac> rssi <rssi> ip 192.168.4.2
 ap: tcp echo ok 7
 ```
 
-A client connected to `llgo-s31-ap` should receive a `192.168.4.x` DHCP
-lease from the AP's built-in server and can echo data at `192.168.4.1:18080`.
+For WPA2 SoftAP, build with `-tags wpa2`: the demo configures
+`AuthMode: wifi.AuthWPA2PSK` with password `llgopass123`. For APSTA, copy
+`creds_local.go.example` to the gitignored `creds_local.go` with the local
+upstream AP credentials and build with `-tags apsta,creds_local` (combine
+with `wpa2` if desired).

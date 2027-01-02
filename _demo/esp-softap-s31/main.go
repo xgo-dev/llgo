@@ -1,5 +1,5 @@
-// SoftAP validation demo for ESP32-S31: bring up an open AP, report the
-// built-in DHCP leases, and echo TCP data on port 18080.
+// SoftAP validation demo for ESP32-S31: bring up an open AP, report the AP
+// address and associated station DHCP leases, and echo TCP data on port 18080.
 package main
 
 import (
@@ -19,16 +19,26 @@ func main() {
 		println("ap: events register failed:", err.Error())
 		return
 	}
-	if err := wifi.SetModeAP(); err != nil {
+	if apstaMode {
+		if err := wifi.SetModeAPSTA(); err != nil {
+			println("ap: apsta mode failed:", err.Error())
+			return
+		}
+	} else if err := wifi.SetModeAP(); err != nil {
 		println("ap: mode failed:", err.Error())
 		return
 	}
-	if err := wifi.SetAP(wifi.APConfig{
+	apCfg := wifi.APConfig{
 		SSID:     "llgo-s31-ap",
 		Channel:  1,
 		MaxSTA:   4,
 		AuthMode: wifi.AuthOpen,
-	}); err != nil {
+	}
+	if wpa2Mode {
+		apCfg.Password = "llgopass123"
+		apCfg.AuthMode = wifi.AuthWPA2PSK
+	}
+	if err := wifi.SetAP(apCfg); err != nil {
 		println("ap: setap failed:", err.Error())
 		return
 	}
@@ -42,6 +52,70 @@ func main() {
 		return
 	}
 	println("ap: up ip", wifi.IPString(ip))
+	if apstaMode {
+		var target wifi.ApInfo
+		found := false
+		for tries := 0; tries < 20 && !found; tries++ {
+			_ = wifi.ScanFill()
+			aps, err := wifi.ScanFetch(16)
+			if err == nil {
+				for _, ap := range aps {
+					if ap.SsidString() == staSSID {
+						target = ap
+						found = true
+						break
+					}
+				}
+			}
+			if !found {
+				time.Sleep(100 * time.Millisecond)
+			}
+		}
+		if !found {
+			println("ap: sta ssid not found")
+			return
+		}
+		println("ap: sta target ch", int(target.Channel), "rssi", int(target.Rssi))
+		// ScanFetch consumes the blob's scan table; refill it before
+		// DirectConnect looks up the BSS record.
+		for tries := 0; tries < 20 && !wifi.BssListHas(target.Bssid); tries++ {
+			_ = wifi.ScanFill()
+			time.Sleep(100 * time.Millisecond)
+		}
+		wifi.LockBSSID(target.Bssid, int(target.Channel))
+		if err := wifi.SetSTA(staSSID, staPass); err != nil {
+			println("ap: setsta failed:", err.Error())
+			return
+		}
+		wifi.SetSweepDwell(250)
+		wifi.AuthTimerStretch(true)
+		if rc := wifi.DirectConnect(target.Bssid, int(target.Channel)); rc != 0 {
+			println("ap: sta direct connect rc", int(rc))
+		}
+		for i := 0; i < 600 && wifi.GetIP() == 0; i++ {
+			time.Sleep(50 * time.Millisecond)
+		}
+		println("ap: sta ip", wifi.IPString(wifi.GetIP()))
+		if peerHost != "" {
+			if got, err := espnet.Resolve(peerHost); err == nil {
+				if conn, err := espnet.Dial(got, 18080, 5000); err == nil {
+					_ = conn.SetDeadline(3000)
+					_, _ = conn.Write([]byte("ping-s3-sta"))
+					var buf [64]byte
+					if n, err := conn.Read(buf[:]); err == nil {
+						println("ap: sta tcp OK", string(buf[:n]))
+					} else {
+						println("ap: sta tcp read failed:", err.Error())
+					}
+					_ = conn.Close()
+				} else {
+					println("ap: sta tcp dial failed:", err.Error())
+				}
+			} else {
+				println("ap: sta resolve failed:", err.Error())
+			}
+		}
+	}
 	sub := wifi.Subscribe(wifi.EvAPStart, wifi.EvAPStaConnected,
 		wifi.EvAPStaDisconnected, wifi.EvAPStaIPAssigned)
 	defer sub.Close()

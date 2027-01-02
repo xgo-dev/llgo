@@ -1,0 +1,8 @@
+//go:build creds_local
+
+package main
+
+// Local board AP credentials (copy to creds_local.go, gitignored).
+var staSSID = "your-ssid"
+var staPass = "your-password"
+var peerHost = "192.168.1.101"
