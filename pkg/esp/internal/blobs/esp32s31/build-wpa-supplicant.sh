@@ -3,10 +3,11 @@
 #
 # The S31 libnet80211 blob (v6.1.1) calls the supplicant's hostap_sta_join
 # through the v6.1.1 one-argument ABI (a pointer to the join-params struct).
-# The ESP32-C3 archive in ../esp32c3/_lib was built from an older IDF where
-# hostap_sta_join took the fields in eight registers, so reusing it for S31
-# leaves the register arguments unset and the AP station-join path faults in
-# cnx_node_search.
+# The C3 and S31 libnet80211 blobs are built from IDF v6.1.1 and call
+# hostap_sta_join through the one-argument ABI (a pointer to the join-params
+# struct). Build each chip's supplicant from the same tree rather than reusing
+# an archive from another chip or an older IDF, or the AP station-join path
+# faults in cnx_node_search.
 #
 # The supplicant is built with its internal crypto: mbedtls crypto and SHA
 # are disabled so CONFIG_CRYPTO_INTERNAL is defined (the mbedtls-PSA variant

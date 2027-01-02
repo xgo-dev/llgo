@@ -72,7 +72,7 @@ func main() {
 			if got, err := espnet.Resolve(peerHost); err == nil {
 				if conn, err := espnet.Dial(got, 18080, 5000); err == nil {
 					_ = conn.SetDeadline(3000)
-					_, _ = conn.Write([]byte("ping-s3-sta"))
+					_, _ = conn.Write([]byte("ping-c3-sta"))
 					var buf [64]byte
 					if n, err := conn.Read(buf[:]); err == nil {
 						println("ap: sta tcp OK", string(buf[:n]))
