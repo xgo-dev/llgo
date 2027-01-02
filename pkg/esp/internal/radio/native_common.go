@@ -60,6 +60,9 @@ func cSTASetConfig(ssid *byte, ssidLen int32, pwd *byte, pwdLen int32) int32
 //go:linkname cSTASetListenInterval C.espradio_sta_set_listen_interval
 func cSTASetListenInterval(n int32)
 
+//go:linkname cWiFiSetLightSleep C.espradio_wifi_set_light_sleep
+func cWiFiSetLightSleep(on int32, wakeAheadUs uint32)
+
 //go:linkname cWiFiDisconnectInternal C.espradio_c3_wifi_disconnect
 func cWiFiDisconnectInternal() int32
 

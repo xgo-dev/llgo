@@ -418,6 +418,16 @@ int32_t espradio_s31_wifi_init(void) {
     cfg.rx_ba_win = 6;
     cfg.wifi_task_core_id = 0;
 
+    /* IDF's esp_wifi_init power-management defaults (Kconfig: 50 ms minimum
+     * active time, 10 s keep-alive, 15 ms broadcast wait; SLP_IRAM_OPT with
+     * PM light sleep uses the light-sleep default params scaled to the CPU
+     * frequency range). The blob's own defaults leave these timing knobs at
+     * zero, which breaks modem sleep with automatic light sleep. */
+    esp_wifi_set_sleep_min_active_time(50u * 1000u);
+    esp_wifi_set_keep_alive_time(10u * 1000u * 1000u);
+    esp_wifi_set_sleep_wait_broadcast_data_time(15u * 1000u);
+    esp_wifi_internal_update_light_sleep_default_params(80, 320);
+
     esp_err_t rc = esp_wifi_init_internal(&cfg);
     printf("s31-wifi: esp_wifi_init_internal rc=%d\n", (int)rc);
     /* MAC window 0x40a8/0x40ac probe: both read 0 right after init and are
@@ -1442,6 +1452,18 @@ int32_t llgo_wifi_lock_bssid(const uint8_t *bssid, int32_t channel) {
 }
 
 static uint16_t s_sta_listen_interval;
+
+/* WiFi light-sleep handshake with the blob: the IDF wrapper calls
+ * esp_wifi_internal_light_sleep_configure() when light sleep is enabled and
+ * passes the out-of-sleep overhead to the stack so its modem sleep schedules
+ * its wake-up ahead of TBTT (esp_wifi_internal_update_light_sleep_wake_ahead_time).
+ * Without the overhead the stack can wake too late and miss beacons. */
+void espradio_wifi_set_light_sleep(int32_t on, uint32_t wake_ahead_us) {
+    esp_wifi_internal_light_sleep_configure(on != 0);
+    if (on != 0 && wake_ahead_us != 0) {
+        esp_wifi_internal_update_light_sleep_wake_ahead_time(wake_ahead_us);
+    }
+}
 
 void espradio_sta_set_listen_interval(int32_t n) {
     if (n < 0) n = 0;

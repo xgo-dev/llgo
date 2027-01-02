@@ -70,6 +70,21 @@ var setListenInterval = func(n int32) int32 {
 }
 var getListenInterval = func() int32 { return 0 }
 
+// staConnected and wifiScanning report the radio glue's association and scan
+// state; the host stub has no radio, so they report the idle values and the
+// tests replace them to drive the power policy.
+var staConnected = func() bool { return false }
+var wifiScanning = func() bool { return false }
+
+// setWiFiStateHook registers the power-policy callback with the radio glue;
+// the host stub has no radio to call it back.
+var setWiFiStateHook = func(func()) {}
+
+// setLightSleep tells the radio glue whether the WiFi stack should expect
+// automatic light sleep and how much out-of-sleep overhead to assume when it
+// schedules its beacon wake-up. The host stub has no stack to inform.
+var setLightSleep = func(on int32, wakeAheadUs uint32) {}
+
 var setMaxTxPower = func(qdbm int32) int32 {
 	_ = qdbm
 	return errUnsupported

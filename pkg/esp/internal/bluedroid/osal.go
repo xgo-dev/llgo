@@ -76,9 +76,10 @@
 //
 // The MAC ISR posts queue items from true hardware interrupt context where
 // calling the Go scheduler is forbidden. Receivers therefore park in bounded
-// slices (queuePollSlice) and re-check the queue on every wake: the runtime's
+// slices (pollSlice) and re-check the queue on every wake: the runtime's
 // timer machinery drives the wake-ups, giving <=1 ms delivery latency for
-// ISR-posted items without any scheduler access from interrupt context.
+// ISR-posted items without any scheduler access from interrupt context while
+// automatic light sleep is off, and a bounded idle slice while it is on.
 package bluedroid
 
 import (
@@ -91,6 +92,7 @@ import (
 
 	"github.com/xgo-dev/llgo/pkg/esp/internal/radio/semantics/osal"
 	"github.com/xgo-dev/llgo/pkg/esp/internal/vendortask"
+	"github.com/xgo-dev/llgo/pkg/esp/pm"
 )
 
 // assocTimeoutAddr / authTimeoutAddr are the runtime addresses of the
@@ -732,9 +734,26 @@ func queueSendInner(h uintptr, item uintptr, tickMs uint32, front bool) bool {
 	}
 }
 
-// queuePollSlice bounds one park while waiting for ISR-posted items (see
-// the package comment).
-const queuePollSlice = time.Millisecond
+// minPollSlice bounds one park while waiting for ISR-posted items when
+// automatic light sleep is not available. idlePollSlice is the longer
+// quantum used while pm reports automatic light sleep enabled: with the
+// radio stacks idle between beacons a 1 ms pending Go timer would keep the
+// scheduler's idle park (which only light-sleeps when the next deadline is
+// at least 2 ms away) from ever entering light sleep. The longer slice lets
+// the idle park run; the park is bounded so OSAL timers and posted events are
+// still serviced promptly when the CPU wakes.
+const (
+	minPollSlice  = time.Millisecond
+	idlePollSlice = 4 * time.Millisecond
+)
+
+// pollSlice returns the park quantum for the blocking OSAL waits.
+func pollSlice() time.Duration {
+	if pm.GetStats().LightSleep {
+		return idlePollSlice
+	}
+	return minPollSlice
+}
 
 //go:linkname rtCgoCallbackStep runtime.rtCgoCallbackStep
 func rtCgoCallbackStep() bool
@@ -756,7 +775,7 @@ func cgoCallbackStep() {
 
 func cgoCallbackWait() {
 	if vendortask.Active() {
-		vendortask.Sleep(int64(queuePollSlice))
+		vendortask.Sleep(int64(pollSlice()))
 		return
 	}
 	rtCgoCallbackStep()
@@ -820,9 +839,6 @@ func queueBufPut(b []byte) {
 	}
 	queueBufMu.Unlock()
 }
-
-// timerPollSlice bounds one park of the timer service goroutine.
-const timerPollSlice = time.Millisecond
 
 func queueRecv(h uintptr, item uintptr, tickMs uint32) bool {
 	blkEnter("qrecv")
@@ -1457,13 +1473,13 @@ func timerServiceIter() {
 		timerArmUs(req.h, req.us, req.repeat == 1)
 	}
 
-	// Park at most timerPollSlice so a deadline is always consumed even
-	// if a kick is lost or arrives between the scan above and this park
-	// (the same bounded-park discipline queueRecv uses for ISR posts).
-	// A missed wake-up would otherwise park the service goroutine past
-	// its own deadline forever - observed as blob timers armed 26 times
-	// with zero callbacks fired.
-	d := timerPollSlice
+	// Park at most pollSlice() so a deadline is always consumed even if a
+	// kick is lost or arrives between the scan above and this park (the same
+	// bounded-park discipline queueRecv uses for ISR posts). A missed
+	// wake-up would otherwise park the service goroutine past its own
+	// deadline forever - observed as blob timers armed 26 times with zero
+	// callbacks fired.
+	d := pollSlice()
 	if haveNext {
 		if r := time.Until(next); r < d {
 			d = r

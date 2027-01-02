@@ -21,11 +21,10 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/pm"
 )
 
-// noLightSleep is the WiFi driver's pm.NoLightSleep lock: Setup and Start
-// take it before the blocking bring-up (Setup drops it again when setup
-// fails) and Stop releases it. The radio stack's OSAL timers and beacon
-// handling depend on the runtime clock, which is frozen while the chip is in
-// light sleep, so automatic light sleep stays off while the driver is up.
+// noLightSleep is the WiFi driver's pm.NoLightSleep lock. Setup and Start take
+// it for the blocking bring-up, and the steady-state policy in wifi_pm.go
+// holds it unless the station is associated with modem sleep enabled (where
+// the WiFi wakeup trigger takes over and automatic light sleep may run).
 var noLightSleep *pm.Lock
 
 // ErrTimeout reports a bounded wifi wait that found nothing - a
@@ -331,14 +330,18 @@ func Setup() error {
 	}
 	// The lock is held before the bring-up: setup() blocks while the IDF
 	// event loop and the radio come up, and the idle park must not enter
-	// light sleep (freezing the runtime clock) in the middle of it.
+	// light sleep (freezing the runtime clock) in the middle of it. The
+	// reference goes once setup returns; the steady-state policy takes over
+	// from Start.
 	if err := pm.HoldNoLightSleep(&noLightSleep, "wifi"); err != nil {
 		return esperr.Wrap("wifi: setup", err)
 	}
-	if err := errOf(setup()); err != nil {
-		pm.ReleaseNoLightSleep(&noLightSleep)
+	err := errOf(setup())
+	pm.ReleaseNoLightSleep(&noLightSleep)
+	if err != nil {
 		return err
 	}
+	setWiFiStateHook(syncPowerLock)
 	return nil
 }
 
@@ -388,10 +391,18 @@ func SetModeAPSTA() error { return errOf(setMode(modeAPSTA)) }
 // asynchronous WIFI_EVENT_STA_START or WIFI_EVENT_AP_START shows up in the
 // mailbox (EvStaStart / EvAPStart); an APSTA start delivers both.
 func Start() error {
+	// Hold the lock across the blocking start; once the driver is up, the
+	// steady-state policy decides whether modem sleep lets automatic light
+	// sleep run (wifi_pm.go).
+	if err := pm.HoldNoLightSleep(&noLightSleep, "wifi"); err != nil {
+		return esperr.Wrap("wifi: start", err)
+	}
 	if err := errOf(start()); err != nil {
+		pm.ReleaseNoLightSleep(&noLightSleep)
 		return err
 	}
-	pm.HoldNoLightSleep(&noLightSleep, "wifi")
+	wifiStarted = true
+	syncPowerLock()
 	return nil
 }
 
@@ -404,11 +415,11 @@ func Start() error {
 func Stop() error {
 	err := errOf(stop())
 	// The glue marks the stack stopped before calling the driver, so the
-	// lock goes whether or not the driver reported an error: a failed stop
-	// must not disable automatic light sleep for the rest of the run.
-	if rerr := pm.ReleaseNoLightSleep(&noLightSleep); err == nil {
-		err = rerr
-	}
+	// policy drops the lock and disarms the wake trigger whether or not the
+	// driver reported an error: a failed stop must not disable automatic
+	// light sleep for the rest of the run.
+	wifiStarted = false
+	syncPowerLock()
 	return err
 }
 
@@ -870,7 +881,14 @@ func (m PowerSaveMode) String() string {
 // station interface - mode NULL (before Setup, or after it before anything
 // picks a mode) or AP; the soft AP never sleeps, while an APSTA mode passes
 // and the setting applies to its station half.
-func SetPowerSave(mode PowerSaveMode) error { return errOf(setPowerSave(int32(mode))) }
+func SetPowerSave(mode PowerSaveMode) error {
+	if err := errOf(setPowerSave(int32(mode))); err != nil {
+		return err
+	}
+	wifiPSMode = mode
+	syncPowerLock()
+	return nil
+}
 
 // GetPowerSave reads the mode back out of the driver (esp_wifi_get_ps) -
 // the answer to "which strategy is the station actually running", as

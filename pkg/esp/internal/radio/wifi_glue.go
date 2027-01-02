@@ -226,6 +226,11 @@ func bringUpNetifAfterConnect(seq uint32) {
 //export llgo_wifi_glue_abi
 func llgo_wifi_glue_abi() int32 { return wifiGlueABIVersion }
 
+//export llgo_wifi_set_light_sleep
+func llgo_wifi_set_light_sleep(on int32, wakeAheadUs uint32) {
+	cWiFiSetLightSleep(on, wakeAheadUs)
+}
+
 //export llgo_wifi_setup
 func llgo_wifi_setup() int32 {
 	return Enable(0)
@@ -269,6 +274,8 @@ func llgo_wifi_stop() int32 {
 	cNetifSetTxEnabled(0)
 	netifState.Reset()
 	wifiStarted.Store(0)
+	wifiScanning.Store(0)
+	notifyWiFiState()
 	return cWiFiStop()
 }
 
@@ -347,12 +354,21 @@ func llgo_wifi_scan(blocking int32) int32 {
 	}
 	cEnsureOSIPtr()
 	cSetCountryEU()
-	return cScanStart(blocking)
+	rc := cScanStart(blocking)
+	if rc == 0 {
+		wifiScanning.Store(1)
+		notifyWiFiState()
+	}
+	return rc
 }
 
 //export llgo_wifi_scan_stop
 func llgo_wifi_scan_stop() int32 {
-	return cScanStop()
+	rc := cScanStop()
+	if wifiScanning.Swap(0) != 0 {
+		notifyWiFiState()
+	}
+	return rc
 }
 
 //export llgo_wifi_scan_fetch

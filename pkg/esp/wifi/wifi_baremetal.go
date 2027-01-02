@@ -61,6 +61,18 @@ func setListenInterval(n int32) int32
 //go:linkname getListenInterval llgo_wifi_get_listen_interval
 func getListenInterval() int32
 
+//go:linkname staConnected github.com/xgo-dev/llgo/pkg/esp/internal/radio.WiFiStaConnected
+func staConnected() bool
+
+//go:linkname wifiScanning github.com/xgo-dev/llgo/pkg/esp/internal/radio.WiFiScanning
+func wifiScanning() bool
+
+//go:linkname setWiFiStateHook github.com/xgo-dev/llgo/pkg/esp/internal/radio.SetWiFiStateHook
+func setWiFiStateHook(f func())
+
+//go:linkname setLightSleep llgo_wifi_set_light_sleep
+func setLightSleep(on int32, wakeAheadUs uint32)
+
 //go:linkname setMaxTxPower llgo_wifi_set_max_tx_power
 func setMaxTxPower(qdbm int32) int32
 

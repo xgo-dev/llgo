@@ -545,6 +545,7 @@ if [[ "$quick" != 1 ]]; then
 			"esp-wifi-ble-c3 esp32c3-flash-basic" \
 			"esp-wifi-dev esp32c3-flash-basic" \
 			"esp-wifi-s31 esp32s31-f-flash" \
+			"esp-wifi-pm-s31 esp32s31-f-flash" \
 			"esp-net-s31 esp32s31-f-flash" \
 			"esp-wifi-ip-c3 esp32c3-flash-basic" \
 			"esp-wifi-assoc-c3 esp32c3-flash-basic" \

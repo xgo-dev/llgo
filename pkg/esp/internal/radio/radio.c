@@ -482,6 +482,16 @@ esp_err_t espradio_set_country_eu_manual(void) {
     return esp_wifi_set_country(&c);
 }
 
+/* C3/S3 blob keeps the light-sleep wake-ahead path in
+ * esp_wifi_internal_update_light_sleep_wake_ahead_time; the older blob has no
+ * esp_wifi_internal_light_sleep_configure. */
+void espradio_wifi_set_light_sleep(int32_t on, uint32_t wake_ahead_us) {
+    extern void esp_wifi_internal_update_light_sleep_wake_ahead_time(uint32_t);
+    if (on != 0 && wake_ahead_us != 0) {
+        esp_wifi_internal_update_light_sleep_wake_ahead_time(wake_ahead_us);
+    }
+}
+
 static uint16_t s_sta_listen_interval;
 
 void espradio_sta_set_listen_interval(int32_t n) {

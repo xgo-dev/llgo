@@ -58,9 +58,14 @@ func handleRadioEvent(eventID int32, data unsafe.Pointer) {
 	case wifiEventSTAConnected:
 		netifState.SetConnected(true)
 		cNetifSetConnected(1)
+		notifyWiFiState()
 	case wifiEventSTADisconnected, wifiEventSTAStop:
 		netifState.SetConnected(false)
 		cNetifSetConnected(0)
+		notifyWiFiState()
+	case wifiEventScanDone:
+		wifiScanning.Store(0)
+		notifyWiFiState()
 	}
 	onWifiEventGlue(eventID, data)
 }

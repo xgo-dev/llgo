@@ -45,6 +45,32 @@ var (
 	netifState netif.State
 )
 
+// wifiScanning is 1 between a successful scan start and its SCAN_DONE /
+// stop, so the wifi package's PM policy can keep NoLightSleep held while the
+// station is sweeping channels.
+var wifiScanning atomic.Uint32
+
+// wifiStateHook is called (in task/event context, never ISR) whenever the
+// station association or scan state changes, so pkg/esp/wifi can re-evaluate
+// its NoLightSleep policy without polling.
+var wifiStateHook func()
+
+// SetWiFiStateHook installs the wifi package's state-change callback.
+func SetWiFiStateHook(f func()) { wifiStateHook = f }
+
+func notifyWiFiState() {
+	if wifiStateHook != nil {
+		wifiStateHook()
+	}
+}
+
+// WiFiStaConnected reports the station association state tracked from the
+// driver's events.
+func WiFiStaConnected() bool { return netifState.Connected() }
+
+// WiFiScanning reports whether a scan is in flight.
+func WiFiScanning() bool { return wifiScanning.Load() != 0 }
+
 // txqPumpHook drives the S31 TXQ pump from the event poll pass; the c3
 // build leaves it nil. It is wired by Enable, not by a package init:
 // this package is only blank-imported from the wifi package, and the
