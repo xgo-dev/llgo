@@ -18,7 +18,8 @@ import "sync/atomic"
 //
 // The state is only touched with atomics: phase1..phase3 run on the
 // controller task (phase1 with CPU interrupts masked by the OSI glue) while
-// step runs on the timer goroutine. None of the phase methods block.
+// step runs on the timer goroutine. phase1 is lock-free; phase2/phase3 call
+// the PM/PHY hooks (which may take the PM mutex) after updating the state.
 type sleepCtrl struct {
 	// Platform hooks. A nil hook is a no-op (host tests install fakes).
 	acquire    func() error // take the NoLightSleep reference

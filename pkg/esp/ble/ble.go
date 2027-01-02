@@ -1069,6 +1069,16 @@ func dispatch(ev Event) {
 // sleepConns counts the live BLE connections seen on the event stream.
 var sleepConns int
 
+// resetSleepHold clears connection tracking across stack lifetimes. The
+// controller is re-created by Init, so stale connection counts from a previous
+// stack must not suppress the next connection hold or leave it stuck.
+func resetSleepHold() {
+	sleepConns = 0
+	if sleepControllerEnabled() {
+		setSleepHold(false)
+	}
+}
+
 // updateSleepHold keeps the CPU awake while a BLE connection is active: the
 // controller sleep handshake then leaves the NoLightSleep reference held
 // (the controller still sleeps between events) so connection events are
@@ -1090,6 +1100,10 @@ func updateSleepHold(ev Event) {
 		if sleepConns > 0 {
 			sleepConns--
 		}
+	case EvReset:
+		// A host/controller reset drops every connection without delivering
+		// per-connection disconnect events.
+		sleepConns = 0
 	}
 	if held := sleepConns > 0; held != wasHeld {
 		setSleepHold(held)
@@ -1135,6 +1149,9 @@ func Init() error {
 	// the controller and host task are coming up.
 	if err := pm.HoldNoLightSleep(&noLightSleep, "ble"); err != nil {
 		return err
+	}
+	if !Ready() {
+		resetSleepHold()
 	}
 	if err := espErr(preInitHost()); err != nil {
 		pm.ReleaseNoLightSleep(&noLightSleep)
@@ -1207,6 +1224,7 @@ func Deinit() error {
 		stopSleepTimer()
 		sleep.DisableBLE()
 	}
+	resetSleepHold()
 	err := espErr(deinitHost())
 	if err == nil {
 		gsvcs = nil

@@ -205,8 +205,11 @@ func TestConnectionHoldsSleep(t *testing.T) {
 	dispatch(Event{Kind: EvDisconnect, ConnID: 4})
 	// Stray disconnect does not go negative.
 	dispatch(Event{Kind: EvDisconnect, ConnID: 9})
+	// A reset drops all connections without disconnect events.
+	dispatch(Event{Kind: EvPeriphConnect, ConnID: 5})
+	dispatch(Event{Kind: EvReset})
 
-	want := []bool{true, false, true, false, true, false}
+	want := []bool{true, false, true, false, true, false, true, false}
 	if len(holds) != len(want) {
 		t.Fatalf("hold transitions = %v, want %v", holds, want)
 	}
@@ -216,4 +219,45 @@ func TestConnectionHoldsSleep(t *testing.T) {
 		}
 	}
 	sleepConns = 0
+}
+
+// TestConnectionHoldResetsAcrossLifecycle pins that stale connection counts
+// from a previous BLE stack cannot suppress the connection hold after Init or
+// keep the CPU awake after Deinit.
+func TestConnectionHoldResetsAcrossLifecycle(t *testing.T) {
+	resetBLENoLightSleep(t)
+	t.Cleanup(func() { sleepConns = 0 })
+	override(t, &sleepControllerEnabled, func() bool { return true })
+	var holds []bool
+	override(t, &setSleepHold, func(on bool) { holds = append(holds, on) })
+	override(t, &setSleepHooks, func(acquire, release func() error) {})
+	override(t, &startSleepTimer, func() {})
+	override(t, &stopSleepTimer, func() {})
+	override(t, &initHost, func() int32 {
+		dispatch(Event{Kind: EvSync})
+		return 0
+	})
+	override(t, &deinitHost, func() int32 { return 0 })
+
+	sleepConns = 2
+	if err := Init(); err != nil {
+		t.Fatalf("Init = %v", err)
+	}
+	if sleepConns != 0 {
+		t.Fatalf("Init left stale sleepConns=%d", sleepConns)
+	}
+	if len(holds) == 0 || holds[len(holds)-1] {
+		t.Fatalf("Init hold reset = %v, want final false", holds)
+	}
+
+	sleepConns = 1
+	if err := Deinit(); err != nil {
+		t.Fatalf("Deinit = %v", err)
+	}
+	if sleepConns != 0 {
+		t.Fatalf("Deinit left stale sleepConns=%d", sleepConns)
+	}
+	if len(holds) < 2 || holds[len(holds)-1] {
+		t.Fatalf("Deinit hold reset = %v, want final false", holds)
+	}
 }

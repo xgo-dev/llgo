@@ -71,18 +71,16 @@ func signalSleep() {
 	}
 }
 
-// pmLightSleepConfigured reports whether the application asked pm.Configure
-// for automatic light sleep (independent of the NoLightSleep locks).
-func pmLightSleepConfigured() bool {
-	return pm.GetStats().LightSleepConfigured
-}
-
 // syncSleepPoll turns the 4 ms vendor-task parking on only while automatic
-// light sleep is actually configured and the CPU is allowed to sleep: with
-// PM light sleep off, or while a connection hold keeps the CPU awake, the
-// BLE OSI/NPL waits keep yielding (no 4 ms latency, prompt event service).
+// light sleep is actually allowed: PM must have been configured with
+// LightSleep, no NoLightSleep reference may be held (including the BLE
+// handshake's own reference while the controller is awake), and the handshake
+// must not be stopped or held for an active connection. Otherwise the BLE
+// OSI/NPL waits keep yielding (no 4 ms latency, prompt event service).
 func syncSleepPoll() {
-	on := pmLightSleepConfigured() && sleepCtrlState.stopped.Load() == 0 && sleepCtrlState.hold.Load() == 0
+	st := pm.GetStats()
+	on := st.LightSleepConfigured && st.LightSleep &&
+		sleepCtrlState.stopped.Load() == 0 && sleepCtrlState.hold.Load() == 0
 	if on {
 		cSetSleepPoll(1)
 	} else {
@@ -151,6 +149,7 @@ func sleepTimerLoop() {
 	for {
 		syncSleepPoll()
 		waitUs := sleepCtrlState.step(monoNowUs())
+		syncSleepPoll()
 		if waitUs <= 0 {
 			<-sleepWakeCh
 			continue
@@ -177,17 +176,11 @@ func llgo_nimble_sleep_phase1(lpcycles uint32) {
 //export llgo_nimble_sleep_phase2
 func llgo_nimble_sleep_phase2() {
 	sleepCtrlState.phase2()
+	syncSleepPoll()
 }
 
 //export llgo_nimble_sleep_phase3
 func llgo_nimble_sleep_phase3() {
 	sleepCtrlState.phase3()
-}
-
-//export llgo_nimble_sleep_phy_on
-func llgo_nimble_sleep_phy_on() int32 {
-	if sleepCtrlState.phyOn.Load() != 0 {
-		return 1
-	}
-	return 0
+	syncSleepPoll()
 }

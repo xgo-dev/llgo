@@ -34,6 +34,8 @@ extern bool espradio_in_hw_isr(void);
 extern uint64_t espradio_time_us_now(void);
 extern void espradio_task_yield_go(void);
 static void bt_wait_park(void);
+static bool s_bt_phy_on;
+static bool s_bt_sleep_enabled;
 extern int32_t espradio_task_create_pinned_to_core(void *task_func, const char *name,
     uint32_t stack_depth, void *param, uint32_t prio, void *task_handle, uint32_t core_id);
 extern void espradio_task_delete(void *task_handle);
@@ -617,8 +619,18 @@ static void bt_sleep_enter_p2(void) { llgo_nimble_sleep_phase2(); }
 static void bt_sleep_exit_p3(void) { llgo_nimble_sleep_phase3(); }
 
 /* C helpers called from the Go sleep bridge (sleep_llgo.go). */
-void llgo_nimble_bt_phy_disable(void) { esp_phy_disable(PHY_MODEM_BT); }
-void llgo_nimble_bt_phy_enable(void) { esp_phy_enable(PHY_MODEM_BT); }
+void llgo_nimble_bt_phy_disable(void) {
+    if (s_bt_phy_on) {
+        esp_phy_disable(PHY_MODEM_BT);
+        s_bt_phy_on = false;
+    }
+}
+void llgo_nimble_bt_phy_enable(void) {
+    if (!s_bt_phy_on) {
+        esp_phy_enable(PHY_MODEM_BT);
+        s_bt_phy_on = true;
+    }
+}
 void llgo_nimble_bt_sleep_clock_sync(void) { while (btdm_sleep_clock_sync()) {} }
 static void bt_coex_wifi_sleep_set(bool sleep) { (void)sleep; }
 static void bt_hw_power_down(void) {}
@@ -791,6 +803,7 @@ esp_err_t esp_bt_controller_enable(esp_bt_mode_t mode) {
     }
 
     esp_phy_enable(PHY_MODEM_BT);
+    s_bt_phy_on = true;
     (void)coex_enable();
     sdk_config_extend_set_pll_track(false);
 
@@ -803,11 +816,17 @@ esp_err_t esp_bt_controller_enable(esp_bt_mode_t mode) {
      * handshake in btdm_s3.c/btdm_c3.c. */
     if (btdm_controller_get_sleep_mode() == ESP_BT_SLEEP_MODE_1) {
         btdm_controller_enable_sleep(true);
+        s_bt_sleep_enabled = true;
     }
 
     if (btdm_controller_enable(mode) != 0) {
         printf("btdm: btdm_controller_enable failed\n"); fflush(stdout);
         btdm_controller_enable_sleep(false);
+        s_bt_sleep_enabled = false;
+        if (s_bt_phy_on) {
+            esp_phy_disable(PHY_MODEM_BT);
+            s_bt_phy_on = false;
+        }
         return ESP_ERR_INVALID_STATE;
     }
     coex_pti_v2();
@@ -816,14 +835,22 @@ esp_err_t esp_bt_controller_enable(esp_bt_mode_t mode) {
     return ESP_OK;
 }
 
-extern int llgo_nimble_sleep_phy_on(void);
+/* Wait for a controller wake-up with a real-time bound. A yield loop is not
+ * a time bound: when the 4 ms sleep park is disabled, 50 yields can finish
+ * before the controller's wake latency. */
+static void bt_wake_wait(int tries) {
+    for (int i = 0; i < tries && !btdm_power_state_active(); i++) {
+        espradio_task_delay(16000u); /* 1 ms on the 16 MHz tick base */
+    }
+}
 
 /* Wake a sleeping controller before disabling it, like IDF's
  * async_wakeup_request(BTDM_ASYNC_WAKEUP_SRC_DISA) + wait for
  * btdm_power_state_active(). The wait is bounded so a controller that never
  * answers cannot hang the host task. */
 static void bt_wake_for_disable(void) {
-    if (btdm_controller_get_sleep_mode() != ESP_BT_SLEEP_MODE_1) {
+    if (!s_bt_sleep_enabled ||
+        btdm_controller_get_sleep_mode() != ESP_BT_SLEEP_MODE_1) {
         return;
     }
     if (btdm_power_state_active()) {
@@ -831,9 +858,7 @@ static void bt_wake_for_disable(void) {
     }
     btdm_in_wakeup_requesting_set(true);
     btdm_wakeup_request();
-    for (int i = 0; i < 50 && !btdm_power_state_active(); i++) {
-        bt_wait_park();
-    }
+    bt_wake_wait(50);
     btdm_in_wakeup_requesting_set(false);
 }
 
@@ -843,10 +868,12 @@ esp_err_t esp_bt_controller_disable(void) {
     }
     bt_wake_for_disable();
     btdm_controller_disable();
-    if (llgo_nimble_sleep_phy_on()) {
+    if (s_bt_phy_on) {
         esp_phy_disable(PHY_MODEM_BT);
+        s_bt_phy_on = false;
     }
     btdm_controller_enable_sleep(false);
+    s_bt_sleep_enabled = false;
     s_bt_status = ESP_BT_CONTROLLER_STATUS_INITED;
     return ESP_OK;
 }
@@ -886,14 +913,13 @@ void esp_vhci_host_send_packet(uint8_t *data, uint16_t len) {
      * The wait is bounded: a controller that does not answer must not hang
      * the host task. */
     bool waking = false;
-    if (btdm_controller_get_sleep_mode() == ESP_BT_SLEEP_MODE_1 &&
+    if (s_bt_sleep_enabled &&
+        btdm_controller_get_sleep_mode() == ESP_BT_SLEEP_MODE_1 &&
         !btdm_power_state_active()) {
         waking = true;
         btdm_in_wakeup_requesting_set(true);
         btdm_wakeup_request();
-        for (int i = 0; i < 25 && !btdm_power_state_active(); i++) {
-            bt_wait_park();
-        }
+        bt_wake_wait(50);
     }
     API_vhci_host_send_packet(data, len);
     if (waking) {
