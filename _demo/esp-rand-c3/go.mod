@@ -1,4 +1,4 @@
-module github.com/xgo-dev/llgo/pkg/esp/demo/randprobe
+module github.com/xgo-dev/llgo/_demo/esp-rand-c3
 
 go 1.24
 

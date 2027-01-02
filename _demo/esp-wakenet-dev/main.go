@@ -3,7 +3,10 @@
 // contract and feeds one synthetic 16 kHz chunk.
 package main
 
-import "github.com/xgo-dev/llgo/pkg/esp/wakenet"
+import (
+	"github.com/xgo-dev/llgo/pkg/esp/wakenet"
+	"github.com/xgo-dev/llgo/pkg/esp/wakenet/wakewordpcm"
+)
 
 func main() {
 	println("wakenet: start")
@@ -23,7 +26,7 @@ func main() {
 	// Feed the embedded 16 kHz mono "你好小智。小智小智。" utterance in
 	// engine-sized chunks.  Decode one chunk at a time so the probe does not
 	// keep a second copy of the whole clip on the heap.
-	total := len(wakewordPCMRaw) / 2
+	total := len(wakewordpcm.Raw) / 2
 	pcm := make([]int16, n)
 	detected := false
 	for off := 0; off < total; off += n {
@@ -33,7 +36,7 @@ func main() {
 		}
 		for i := 0; i < cnt; i++ {
 			j := 2 * (off + i)
-			pcm[i] = int16(uint16(wakewordPCMRaw[j]) | uint16(wakewordPCMRaw[j+1])<<8)
+			pcm[i] = int16(uint16(wakewordpcm.Raw[j]) | uint16(wakewordpcm.Raw[j+1])<<8)
 		}
 		for i := cnt; i < n; i++ {
 			pcm[i] = 0

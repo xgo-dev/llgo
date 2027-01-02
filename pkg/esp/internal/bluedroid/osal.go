@@ -1352,9 +1352,6 @@ func timerRecord(h uintptr) *timerState {
 
 func timerDrop(h uintptr) {
 	timerMu.Lock()
-	if timerTrace {
-		println("bt-raw: timer drop h=", int(h), "armed=", tArmed(timers[h]))
-	}
 	delete(timers, h)
 	timerMu.Unlock()
 }
@@ -1510,12 +1507,6 @@ var timerArmRing [8]struct {
 }
 var timerArmN uint32
 
-// timerTrace enables per-call disarm logging (set by the demo's gate-4
-// window; off during scan so the console stays readable).
-var timerTrace bool
-
-func TimerTraceSet(on bool) { timerTrace = on }
-
 // authTimerStretch widens the blob's 1000 ms AUTH-state timer (cnx_auth_timeout)
 // to 10 s. The auth response lands ~2.1 s after the auth frame - the very
 // moment the unstretched timer expires - so the widened window separates a
@@ -1534,23 +1525,11 @@ func timerArm(h uintptr, ms uint32, repeat bool) {
 	// full arm trace: the state-3 RX stop has no config write, so check
 	// whether the blob arms any short timer/callback right after the
 	// auth->assoc transition.
-	if timerTrace {
-		println("[tarm] ms=", int(ms), "fn=", int(fn), "rep=", repeat)
-	}
 	if ms == 1000 {
-		if timerTrace {
-			println("[tarm1000] h=", int(h), "fn=", int(fn))
-		}
 		if fn == assocTimeoutAddr {
-			if timerTrace {
-				println("[tarm1000] assoc timeout: stretch 1000->10000")
-			}
 			ms = 10000
 		}
 		if fn == authTimeoutAddr && authTimerStretch {
-			if timerTrace {
-				println("[tarm1000] auth timeout: stretch 1000->10000")
-			}
 			ms = 10000
 		}
 	}
@@ -1599,9 +1578,6 @@ func timerDisarm(h uintptr) {
 	t.armed = false
 	timerMu.Unlock()
 	cSchmRec(9, uint32(h), uint32(armed), 0)
-	if timerTrace && armed == 1 {
-		println("bt-raw: disarm h=", int(h))
-	}
 }
 
 func timerSetFn(h uintptr, fn, arg uintptr) {

@@ -21,6 +21,7 @@ import (
 	"github.com/xgo-dev/llgo/pkg/esp/i2s"
 	"github.com/xgo-dev/llgo/pkg/esp/opus"
 	"github.com/xgo-dev/llgo/pkg/esp/wakenet"
+	"github.com/xgo-dev/llgo/pkg/esp/wakenet/wakewordpcm"
 )
 
 const (
@@ -203,7 +204,7 @@ func listenWake(rx *i2s.Channel) (string, error) {
 
 	// No microphone wake word: replay the embedded utterance so the rest of
 	// the pipeline can still be verified without someone speaking.
-	total := len(wakewordPCMRaw) / 2
+	total := len(wakewordpcm.Raw) / 2
 	detected := false
 	for off := 0; off < total; off += n {
 		cnt := n
@@ -212,7 +213,7 @@ func listenWake(rx *i2s.Channel) (string, error) {
 		}
 		for i := 0; i < cnt; i++ {
 			j := 2 * (off + i)
-			pcm[i] = int16(uint16(wakewordPCMRaw[j]) | uint16(wakewordPCMRaw[j+1])<<8)
+			pcm[i] = int16(uint16(wakewordpcm.Raw[j]) | uint16(wakewordpcm.Raw[j+1])<<8)
 		}
 		for i := cnt; i < n; i++ {
 			pcm[i] = 0

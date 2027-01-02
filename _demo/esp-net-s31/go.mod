@@ -1,4 +1,4 @@
-module github.com/xgo-dev/llgo/_demo/esp-wifi-assoc-c3
+module github.com/xgo-dev/llgo/_demo/esp-net-s31
 
 go 1.24
 

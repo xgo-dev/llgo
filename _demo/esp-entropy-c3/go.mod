@@ -1,4 +1,4 @@
-module github.com/xgo-dev/llgo/pkg/esp/demo/entropyprobe
+module github.com/xgo-dev/llgo/_demo/esp-entropy-c3
 
 go 1.24
 
