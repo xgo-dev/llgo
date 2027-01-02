@@ -111,6 +111,26 @@ func (p Pin) Toggle() error {
 	return errOf(toggle(int32(p)))
 }
 
+// Hold latches the pad's current configuration - output level, direction,
+// pull resistors and function - so it survives a deep sleep, matching
+// gpio_hold_en. While the pad is held, SetLevel has no effect until Unhold is
+// called (IDF's documented behavior). The chip's hold registers are the ones
+// gpio_hold_en drives: RTC_CNTL_PAD_HOLD_REG for the RTC pads and
+// RTC_CNTL_DIG_PAD_HOLD_REG for the digital pads on the C3/S3, and the
+// LP_SYS pad-hold / HP GPIO hold-control registers on the S31.
+//
+// Errors: ESP_ERR_INVALID_ARG (0x102) for a pin this chip does not have
+// (including the S3's 22..25 and the S31's 29 and 41 holes).
+func (p Pin) Hold() error {
+	return errOf(holdPin(int32(p), true))
+}
+
+// Unhold releases a pad hold taken by Hold, so the pad follows its peripheral
+// configuration again. It is the gpio_hold_dis counterpart.
+func (p Pin) Unhold() error {
+	return errOf(holdPin(int32(p), false))
+}
+
 // Peek reads one 32-bit register word (board-run debugging aid: bring-up
 // scripts dump raw pad/controller state through it; the host build reads
 // the mmio stub, which returns 0).

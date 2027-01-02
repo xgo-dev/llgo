@@ -52,4 +52,12 @@ const (
 	// 0x04, XTAL_32K_N_U 0x08, GPIO2_U 0x0C, ..., GPIO21_U 0x58).
 	ioMuxFirstOffset = 0x04
 	ioMuxStride      = 4
+
+	// Pad hold registers (rtc_cntl_reg.h:1989,2027). Pins 0..5 hold through
+	// RTC_CNTL_PAD_HOLD_REG bit n; pins 6..21 through
+	// RTC_CNTL_DIG_PAD_HOLD_REG bit n (gpio_ll_hold_en, gpio_ll.h:448).
+	rtcCntlBase          uintptr = 0x60008000 // DR_REG_RTCCNTL_BASE (reg_base.h)
+	rtcCntlPadHoldOff    uintptr = 0x0D0      // RTC_CNTL_PAD_HOLD_REG
+	rtcCntlDigPadHoldOff uintptr = 0x0D4      // RTC_CNTL_DIG_PAD_HOLD_REG
+	rtcioHoldPinMax      int32   = 5          // GPIO_NUM_5 is the last RTC-pad hold
 )

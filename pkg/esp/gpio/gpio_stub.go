@@ -17,3 +17,7 @@ func setLevel(pin int32, level int32) int32 {
 }
 func getLevel(pin int32) int32 { _ = pin; return 0 }
 func toggle(pin int32) int32   { _ = pin; return errUnsupported }
+func holdPin(pin int32, on bool) int32 {
+	_, _ = pin, on
+	return errUnsupported
+}

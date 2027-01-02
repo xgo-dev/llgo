@@ -19,3 +19,9 @@ func pinOK(pin int32) bool {
 func ioMuxAddr(pin int32) uintptr {
 	return ioMuxBase + ioMuxFirstOffset + uintptr(pin)*ioMuxStride
 }
+
+// holdAccess is the host-test seam for setPadHold: when nil (every device
+// build) the hold bit is written through pkg/esp/internal/mmio. The host
+// register tests install a recorder because mmio has no register layer in a
+// hosted build.
+var holdAccess func(addr uintptr, mask uint32, set bool)

@@ -55,4 +55,16 @@ const (
 	// U_GPIO62 0xF8).
 	ioMuxFirstOffset = 0x00
 	ioMuxStride      = 4
+
+	// Pad hold registers in the LP system block (reg_base.h:83,
+	// lp_system_reg.h:1094,1512,1524; gpio_ll_hold_en, gpio_ll.h:580):
+	// pads 0..7 through LP_SYSTEM_REG_PADCTRL_REG.pad_hold[15:8] (bit pin+8),
+	// pads 8..39 through LP_SYSTEM_REG_HP_GPIO_O_HOLD_CTRL0_REG bit pin-8,
+	// pads 40..61 through LP_SYSTEM_REG_HP_GPIO_O_HOLD_CTRL1_REG bit pin-40.
+	lpSysBase                uintptr = 0x20700000 // DR_REG_LP_SYS_BASE
+	lpSysPadCtrlOff          uintptr = 0x1C4      // LP_SYSTEM_REG_PADCTRL_REG
+	lpSysPadHoldBase         uint32  = 8          // LP_SYSTEM_REG_PAD_HOLD_S
+	lpSysHpGpioOHoldCtrl0Off uintptr = 0x274      // LP_SYSTEM_REG_HP_GPIO_O_HOLD_CTRL0_REG
+	lpSysHpGpioOHoldCtrl1Off uintptr = 0x270      // LP_SYSTEM_REG_HP_GPIO_O_HOLD_CTRL1_REG
+	lpSysRtcioPinCount       int32   = 8          // SOC_RTCIO_PIN_COUNT (soc_caps.h:259)
 )

@@ -57,4 +57,15 @@ const (
 	// GPIO1_U 0x08, ..., SPICLK_N_U / GPIO48 0xc4).
 	ioMuxFirstOffset = 0x04
 	ioMuxStride      = 4
+
+	// Pad hold registers (rtc_cntl_reg.h:2399,2533). Pins 0..21 are the RTC
+	// pads and hold through RTC_CNTL_PAD_HOLD_REG bit n (rtc_io_desc hold_force
+	// is BIT(n), rtc_io_periph.c); the digital pads 26..48 hold through
+	// RTC_CNTL_DIG_PAD_HOLD_REG with GPIO_HOLD_MASK[pin] = BIT(pin-21)
+	// (gpio_periph.c, gpio_ll.h:471).
+	rtcCntlBase          uintptr = 0x60008000 // DR_REG_RTCCNTL_BASE (reg_base.h)
+	rtcCntlPadHoldOff    uintptr = 0x0D8      // RTC_CNTL_PAD_HOLD_REG
+	rtcCntlDigPadHoldOff uintptr = 0x0DC      // RTC_CNTL_DIG_PAD_HOLD_REG
+	rtcioPinCount        int32   = 22         // SOC_RTCIO_PIN_COUNT (soc_caps.h:282)
+	digHoldBitBase       int32   = 21         // GPIO_HOLD_MASK[pin] = BIT(pin-21)
 )

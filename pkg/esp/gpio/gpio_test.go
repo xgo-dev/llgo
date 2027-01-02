@@ -33,6 +33,12 @@ func TestStubReportsUnsupported(t *testing.T) {
 	if err := p.Toggle(); !errors.Is(err, unsupported) {
 		t.Fatalf("Toggle on a host build = %v, want errUnsupported", err)
 	}
+	if err := p.Hold(); !errors.Is(err, unsupported) {
+		t.Fatalf("Hold on a host build = %v, want errUnsupported", err)
+	}
+	if err := p.Unhold(); !errors.Is(err, unsupported) {
+		t.Fatalf("Unhold on a host build = %v, want errUnsupported", err)
+	}
 }
 
 // TestErrorShape pins the shape of the forwarded-code errors: they match

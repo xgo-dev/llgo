@@ -156,6 +156,17 @@ func getLevel(pin int32) int32 {
 	return int32(mmio.Read32(gpioBase+gpioRegIn1) >> uint(pin-32) & 1)
 }
 
+// holdPin validates the pin and lets the chip's hold table program the pad
+// hold register(s). Pin validation is the same range/gap check every other
+// entry uses, so a held pad is always a real GPIO.
+func holdPin(pin int32, on bool) int32 {
+	if e := unsupported(pin); e != 0 {
+		return e
+	}
+	setPadHold(pin, on)
+	return 0
+}
+
 // toggle inverts an output pin. The driver output register carries every pin's
 // driven level; only the one bit is written back through the W1T registers.
 func toggle(pin int32) int32 {
