@@ -9,25 +9,6 @@ import "unsafe"
 
 // --- sync & internal/sync ---
 
-//go:linkname internalSyncFatal internal/sync.fatal
-func internalSyncFatal(s string) { gopanic(plainError(s)) }
-
-//go:linkname internalSyncThrow internal/sync.throw
-func internalSyncThrow(s string) { gopanic(plainError(s)) }
-
-//go:linkname internalSyncSemacquireMutex internal/sync.runtime_SemacquireMutex
-//go:nosplit
-func internalSyncSemacquireMutex(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
-
-//go:linkname internalSyncSemrelease internal/sync.runtime_Semrelease
-func internalSyncSemrelease(s *uint32, handoff bool, skipframes int) {
-	_ = skipframes
-	rtSemaRelease(s, handoff)
-}
-
 //go:linkname internalSyncCanSpin internal/sync.runtime_canSpin
 //go:nosplit
 func internalSyncCanSpin(i int) bool { return rtSyncCanSpin(i) }
@@ -35,40 +16,6 @@ func internalSyncCanSpin(i int) bool { return rtSyncCanSpin(i) }
 //go:linkname internalSyncDoSpin internal/sync.runtime_doSpin
 //go:nosplit
 func internalSyncDoSpin() { rtSyncDoSpin() }
-
-//go:linkname internalSyncNanotime internal/sync.runtime_nanotime
-func internalSyncNanotime() int64 { return osNanotime() }
-
-//go:linkname syncFatal sync.fatal
-func syncFatal(s string) { gopanic(plainError(s)) }
-
-//go:linkname syncThrow sync.throw
-func syncThrow(s string) { gopanic(plainError(s)) }
-
-//go:linkname syncSemacquire sync.runtime_Semacquire
-//go:nosplit
-func syncSemacquire(s *uint32) { rtSemaAcquire(s, false) }
-
-//go:linkname syncSemacquireMutex sync.runtime_SemacquireMutex
-//go:nosplit
-func syncSemacquireMutex(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
-
-//go:linkname syncSemacquireRWMutex sync.runtime_SemacquireRWMutex
-//go:nosplit
-func syncSemacquireRWMutex(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
-
-//go:linkname syncSemacquireRWMutexR sync.runtime_SemacquireRWMutexR
-//go:nosplit
-func syncSemacquireRWMutexR(s *uint32, lifo bool, skipframes int) {
-	_ = skipframes
-	rtSemaAcquire(s, lifo)
-}
 
 //go:linkname syncSemrelease sync.runtime_Semrelease
 func syncSemrelease(s *uint32, handoff bool, skipframes int) {
@@ -84,12 +31,6 @@ func syncCanSpin(i int) bool { return rtSyncCanSpin(i) }
 //go:nosplit
 func syncDoSpin() { rtSyncDoSpin() }
 
-//go:linkname syncNanotime sync.runtime_nanotime
-func syncNanotime() int64 { return osNanotime() }
-
-//go:linkname syncNotifyListAdd sync.runtime_notifyListAdd
-func syncNotifyListAdd(l unsafe.Pointer) uint32 { return rtNotifyAdd(l) }
-
 //go:linkname syncNotifyListWait sync.runtime_notifyListWait
 //go:nosplit
 func syncNotifyListWait(l unsafe.Pointer, t uint32) { rtSynctestNotifyWait(l, t) }
@@ -103,14 +44,6 @@ func syncNotifyListNotifyOne(l unsafe.Pointer) { rtSynctestNotifyOne(l) }
 //go:linkname syncNotifyListCheck sync.runtime_notifyListCheck
 func syncNotifyListCheck(sz uintptr) { _ = sz }
 
-//go:linkname syncProcPin sync.runtime_procPin
-//go:nosplit
-func syncProcPin() int { return rtSyncProcPin() }
-
-//go:linkname syncProcUnpin sync.runtime_procUnpin
-//go:nosplit
-func syncProcUnpin() { rtSyncProcUnpin() }
-
 //go:linkname syncRegisterPoolCleanup sync.runtime_registerPoolCleanup
 //go:nosplit
 func syncRegisterPoolCleanup(f func()) {
@@ -118,12 +51,6 @@ func syncRegisterPoolCleanup(f func()) {
 }
 
 // --- time & internal/poll ---
-
-//go:linkname timeNow time.now
-func timeNow() (sec int64, nsec int32, mono int64) {
-	sec, nsec = osWalltime()
-	return sec, nsec, osNanotime()
-}
 
 //go:linkname timeRuntimeNow time.runtimeNow
 func timeRuntimeNow() (sec int64, nsec int32, mono int64) {
@@ -181,13 +108,6 @@ func timeResetTimer(p unsafe.Pointer, when, period int64) bool {
 	return rtTimerReset(p, when, period)
 }
 
-//go:linkname pollSemacquire internal/poll.runtime_Semacquire
-//go:nosplit
-func pollSemacquire(sema *uint32) { rtSemaAcquire(sema, false) }
-
-//go:linkname pollSemrelease internal/poll.runtime_Semrelease
-func pollSemrelease(sema *uint32) { rtSemaRelease(sema, false) }
-
 //go:linkname pollServerInit internal/poll.runtime_pollServerInit
 func pollServerInit() { rtPollServerInit() }
 
@@ -199,10 +119,6 @@ func pollClose(ctx uintptr) { netpollCloseCtx(ctx) }
 
 //go:linkname pollReset internal/poll.runtime_pollReset
 func pollReset(ctx uintptr, mode int) int { return netpollResetCtx(ctx, mode) }
-
-//go:linkname pollWait internal/poll.runtime_pollWait
-//go:nosplit
-func pollWait(ctx uintptr, mode int) int { return rtPollWait(ctx, mode) }
 
 //go:linkname pollWaitCanceled internal/poll.runtime_pollWaitCanceled
 func pollWaitCanceled(ctx uintptr, mode int) { netpollWaitCanceled(ctx, mode) }
@@ -348,12 +264,6 @@ func osSigpipe() { rtSignalSigpipe() }
 //go:linkname osExecutablePath os.executablePath
 var osExecutablePath string
 
-//go:linkname osIgnoreSIGSYS os.ignoreSIGSYS
-func osIgnoreSIGSYS() {}
-
-//go:linkname osRestoreSIGSYS os.restoreSIGSYS
-func osRestoreSIGSYS() {}
-
 //go:linkname syscallRuntimeEnvs syscall.runtime_envs
 func syscallRuntimeEnvs() []string { return rtGetEnvs() }
 
@@ -395,11 +305,6 @@ func syscallRuntimeClearenv(env map[string]int) {
 	}
 }
 
-//go:linkname syscallNow syscall.now
-func syscallNow() (sec int64, nsec int32) {
-	return osWalltime()
-}
-
 //go:linkname syscallBeforeFork syscall.runtime_BeforeFork
 //go:nosplit
 func syscallBeforeFork() { gcBeforeFork() }
@@ -422,9 +327,6 @@ func syscallAfterExec() {}
 //go:linkname syscallExit syscall.Exit
 func syscallExit(code int) { osExit(int32(code)) }
 
-//go:linkname syscallGetpagesize syscall.Getpagesize
-func syscallGetpagesize() int { return osPageSize() }
-
 //go:linkname godebugSetUpdate internal/godebug.setUpdate
 func godebugSetUpdate(update func(string, string)) {
 	godebugUpdateFn = update
@@ -436,30 +338,7 @@ func godebugSetNewIncNonDefault(fn func(string) func()) {
 	godebugNewIncNonDefault = fn
 }
 
-// --- internal/reflectlite & reflect (pure-Go reflect offset registry) ---
-
-type rtSliceHdr struct {
-	Data unsafe.Pointer
-	Len  int
-	Cap  int
-}
-
-func rtIfaceE2I(t *_type, src any, dst unsafe.Pointer) {
-	ef := *(*efaceWord)(unsafe.Pointer(&src))
-	if ef.typ == nil {
-		panicAssert(unsafe.Pointer(t), 1, nil)
-		return
-	}
-	tab := assertI2ITab(unsafe.Pointer(t), 1, ef.typ)
-	if tab == nil {
-		panicAssert(unsafe.Pointer(t), 1, ef.typ)
-		return
-	}
-	*(*ifaceWord)(dst) = ifaceWord{tab: tab, data: ef.data}
-}
-
-//go:linkname reflectliteChanlen internal/reflectlite.chanlen
-func reflectliteChanlen(p unsafe.Pointer) int { return chanlen(p) }
+// --- internal/reflectlite & reflect (hosted SwissMap-backed hooks) ---
 
 //go:linkname reflectliteUnsafeNew internal/reflectlite.unsafe_New
 func reflectliteUnsafeNew(t *_type) unsafe.Pointer {
@@ -469,9 +348,6 @@ func reflectliteUnsafeNew(t *_type) unsafe.Pointer {
 
 //go:linkname reflectliteTypedmemmove internal/reflectlite.typedmemmove
 func reflectliteTypedmemmove(t *_type, dst, src unsafe.Pointer) { mapsTypedmemmove(t, dst, src) }
-
-//go:linkname reflectliteIfaceE2I internal/reflectlite.ifaceE2I
-func reflectliteIfaceE2I(t *_type, src any, dst unsafe.Pointer) { rtIfaceE2I(t, src, dst) }
 
 //go:linkname reflectUnsafeNew reflect.unsafe_New
 func reflectUnsafeNew(t *_type) unsafe.Pointer {
@@ -491,133 +367,7 @@ func reflectTypedmemmove(t *_type, dst, src unsafe.Pointer) { mapsTypedmemmove(t
 //go:linkname reflectTypedmemclr reflect.typedmemclr
 func reflectTypedmemclr(t *_type, ptr unsafe.Pointer) { mapsTypedmemclr(t, ptr) }
 
-//go:linkname reflectMemmove reflect.memmove
-func reflectMemmove(to, from unsafe.Pointer, n uintptr) { memmove(to, from, n) }
-
-//go:linkname reflectMemclrNoHeapPointers reflect.memclrNoHeapPointers
-func reflectMemclrNoHeapPointers(ptr unsafe.Pointer, n uintptr) { memclrNoHeapPointers(ptr, n) }
-
-//go:linkname reflectTypehash reflect.typehash
-func reflectTypehash(t *_type, p unsafe.Pointer, h uintptr) uintptr {
-	return rtTypeHash((*rtABIType)(unsafe.Pointer(t)), p, h)
-}
-
-//go:linkname reflectUnsafeslice reflect.unsafeslice
-func reflectUnsafeslice(et *_type, ptr unsafe.Pointer, n int) {
-	if n < 0 {
-		gopanic(plainError("unsafe.Slice: len out of range"))
-	}
-	if ptr == nil && n > 0 {
-		gopanic(plainError("unsafe.Slice: ptr is nil and len is not zero"))
-	}
-	if et != nil && et.Size_ > 0 && uintptr(n) > (^uintptr(0))/et.Size_ {
-		gopanic(plainError("unsafe.Slice: len out of range"))
-	}
-}
-
-//go:linkname reflectVerifyNotInHeapPtr reflect.verifyNotInHeapPtr
-func reflectVerifyNotInHeapPtr(p uintptr) bool { _ = p; return true }
-
-//go:linkname reflectTypedmemclrpartial reflect.typedmemclrpartial
-func reflectTypedmemclrpartial(t *_type, ptr unsafe.Pointer, off, size uintptr) {
-	// Per Go's reflect.typedmemclrpartial ABI, ptr already points off bytes
-	// into the value; do not re-apply off.
-	_ = off
-	if ptr == nil || size == 0 {
-		return
-	}
-	if t != nil && t.PtrBytes > 0 {
-		gcWriteBarrierRange(ptr, size)
-	}
-	memclrNoHeapPointers(ptr, size)
-}
-
-//go:linkname reflectTypedarrayclear reflect.typedarrayclear
-func reflectTypedarrayclear(elemT *_type, ptr unsafe.Pointer, n int) {
-	if elemT == nil || ptr == nil || n <= 0 || elemT.Size_ == 0 {
-		return
-	}
-	total := elemT.Size_ * uintptr(n)
-	if elemT.PtrBytes > 0 {
-		wbSize := uintptr(n-1)*elemT.Size_ + elemT.PtrBytes
-		gcWriteBarrierRange(ptr, wbSize)
-	}
-	memclrNoHeapPointers(ptr, total)
-}
-
-//go:linkname reflectTypedslicecopy reflect.typedslicecopy
-func reflectTypedslicecopy(elemT *_type, dst, src rtSliceHdr) int {
-	if elemT == nil {
-		return 0
-	}
-	n := dst.Len
-	if src.Len < n {
-		n = src.Len
-	}
-	if n <= 0 {
-		return 0
-	}
-	if elemT.Size_ == 0 || dst.Data == nil || src.Data == nil || dst.Data == src.Data {
-		return n
-	}
-	total := elemT.Size_ * uintptr(n)
-	var wbSize uintptr
-	if elemT.PtrBytes > 0 {
-		wbSize = uintptr(n-1)*elemT.Size_ + elemT.PtrBytes
-		gcWriteBarrierRange(dst.Data, wbSize)
-	}
-	memmove(dst.Data, src.Data, total)
-	if wbSize > 0 {
-		gcWriteBarrierRange(dst.Data, wbSize)
-	}
-	return n
-}
-
-//go:linkname reflectGrowslice reflect.growslice
-func reflectGrowslice(elemT *_type, old rtSliceHdr, num int) rtSliceHdr {
-	rtCheckReflectNotInHeap((*rtABIType)(unsafe.Pointer(elemT)), "Growslice")
-	var newCap int
-	nd := growsliceImpl(old.Data, old.Len, old.Cap, num, elemT.Size_, unsafe.Pointer(elemT), &newCap, elemT.PtrBytes == 0)
-	return rtSliceHdr{Data: nd, Len: old.Len, Cap: newCap}
-}
-
-//go:linkname reflectIfaceE2I reflect.ifaceE2I
-func reflectIfaceE2I(t *_type, src any, dst unsafe.Pointer) { rtIfaceE2I(t, src, dst) }
-
-//go:linkname reflectMakechan reflect.makechan
-func reflectMakechan(t unsafe.Pointer, size int) unsafe.Pointer {
-	if t != nil {
-		rtCheckReflectNotInHeap((*rtABIChanType)(t).elem, "MakeChan")
-	}
-	return makechan(t, size)
-}
-
-//go:linkname reflectChancap reflect.chancap
-func reflectChancap(ch unsafe.Pointer) int { return chancap(ch) }
-
-//go:linkname reflectChanlen reflect.chanlen
-func reflectChanlen(ch unsafe.Pointer) int { return chanlen(ch) }
-
-//go:linkname reflectChanclose reflect.chanclose
-func reflectChanclose(ch unsafe.Pointer) { closechan(ch) }
-
-//go:linkname reflectChanrecv reflect.chanrecv
-func reflectChanrecv(ch unsafe.Pointer, nb bool, val unsafe.Pointer) (bool, bool) {
-	return chanrecv(ch, val, !nb)
-}
-
-//go:linkname reflectChansend0 reflect.chansend0
-func reflectChansend0(ch, val unsafe.Pointer, nb bool) bool { return chansend(ch, val, !nb) }
-
-//go:linkname reflectRselect reflect.rselect
-func reflectRselect(cases []rtSelectCase) (int, bool) {
-	if len(cases) == 0 {
-		return selectgo(nil, 0)
-	}
-	return selectgo(unsafe.Pointer(&cases[0]), len(cases))
-}
-
-// --- crypto/fips140, weak, unique, internal/synctest, internal/bytealg ---
+// --- crypto/fips140, weak, unique, internal/synctest ---
 
 var (
 	fipsBypassed  bool
@@ -714,30 +464,5 @@ func synctestInBubble(bubble any, f func()) {
 	}
 }
 
-//go:linkname abiFuncPCABI0 internal/abi.FuncPCABI0
-//go:nosplit
-func abiFuncPCABI0(f any) uintptr {
-	ef := *(*efaceWord)(unsafe.Pointer(&f))
-	if ef.data == nil {
-		return 0
-	}
-	return *(*uintptr)(ef.data)
-}
-
-//go:linkname abiFuncPCABIInternal internal/abi.FuncPCABIInternal
-//go:nosplit
-func abiFuncPCABIInternal(f any) uintptr { return abiFuncPCABI0(f) }
-
-//go:linkname bytealgMakeNoZero internal/bytealg.MakeNoZero
-func bytealgMakeNoZero(n int) []byte { return makeByteNoZero(n) }
-
-//go:linkname sysGetCallerPC internal/runtime/sys.GetCallerPC
-//go:nosplit
-func sysGetCallerPC() uintptr { return 0 }
-
 //go:linkname unixGostring internal/syscall/unix.gostring
 func unixGostring(p *byte) string { return rtCStringToGo(p) }
-
-//go:linkname reflectAdjustAIXGCData reflect.adjustAIXGCDataForRuntime
-//go:nosplit
-func reflectAdjustAIXGCData(addr *byte) *byte { return addr }

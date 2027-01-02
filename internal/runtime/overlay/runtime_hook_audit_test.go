@@ -511,18 +511,9 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 		name string
 		cfg  overlay.Config
 	}{
-		{
-			"wasip1_wasm_freestanding",
-			overlay.Config{Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}, GoMinor: 27, Freestanding: true},
-		},
-		{
-			"baremetal_nogc_schednone",
-			overlay.Config{Target: &target.Spec{GOOS: "none", GOARCH: "arm"}, GoMinor: 27, Freestanding: true, GCProfile: "none", Scheduler: "none"},
-		},
-		{
-			"windows_amd64",
-			overlay.Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, GoMinor: 27, GCProfile: "precise", Scheduler: "stackless"},
-		},
+		{"wasip1_wasm_freestanding", overlay.Config{Target: &target.Spec{GOOS: "wasip1", GOARCH: "wasm"}, GoMinor: 27, Freestanding: true}},
+		{"baremetal_nogc_schednone", overlay.Config{Target: &target.Spec{GOOS: "none", GOARCH: "arm"}, GoMinor: 27, Freestanding: true, GCProfile: "none", Scheduler: "none"}},
+		{"windows_amd64", overlay.Config{Target: &target.Spec{GOOS: "windows", GOARCH: "amd64"}, GoMinor: 27, GCProfile: "precise", Scheduler: "stackless"}},
 	} {
 		t.Run("resolve_"+tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -646,16 +637,16 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 		},
 		{
 			name:      "Mutant_ReflectPartialDoubleOffset",
-			file:      "stdlib_hooks.go",
+			file:      "stdlib_hooks_common.go",
 			oldText:   "\t_ = off\n\tif ptr == nil || size == 0 {",
 			newText:   "\tptr = unsafe.Add(ptr, off)\n\tif ptr == nil || size == 0 {",
 			wantMatch: "must not double-apply off via unsafe.Add",
 		},
 		{
 			name:      "Mutant_ReflectCopyMissingWB",
-			file:      "stdlib_hooks.go",
-			oldText:   "func reflectTypedslicecopy(elemT *_type, dst, src rtSliceHdr) int {\n\tif elemT == nil {\n\t\treturn 0\n\t}\n\tn := dst.Len\n\tif src.Len < n {\n\t\tn = src.Len\n\t}\n\tif n <= 0 {\n\t\treturn 0\n\t}\n\tif elemT.Size_ == 0 || dst.Data == nil || src.Data == nil || dst.Data == src.Data {\n\t\treturn n\n\t}\n\ttotal := elemT.Size_ * uintptr(n)\n\tvar wbSize uintptr\n\tif elemT.PtrBytes > 0 {\n\t\twbSize = uintptr(n-1)*elemT.Size_ + elemT.PtrBytes\n\t\tgcWriteBarrierRange(dst.Data, wbSize)\n\t}\n\tmemmove(dst.Data, src.Data, total)\n\tif wbSize > 0 {\n\t\tgcWriteBarrierRange(dst.Data, wbSize)\n\t}\n\treturn n\n}",
-			newText:   "func reflectTypedslicecopy(elemT *_type, dst, src rtSliceHdr) int { return slicecopy(dst.Data, dst.Len, src.Data, src.Len, elemT.Size_) }",
+			file:      "stdlib_hooks_common.go",
+			oldText:   "func reflectTypedslicecopy(elemT *rtABIType, dst, src rtSliceHdr) int {\n\tif elemT == nil {\n\t\treturn 0\n\t}\n\tn := dst.Len\n\tif src.Len < n {\n\t\tn = src.Len\n\t}\n\tif n <= 0 {\n\t\treturn 0\n\t}\n\tif elemT.size == 0 || dst.Data == nil || src.Data == nil || dst.Data == src.Data {\n\t\treturn n\n\t}\n\ttotal := elemT.size * uintptr(n)\n\tvar wbSize uintptr\n\tif elemT.ptrBytes > 0 {\n\t\twbSize = uintptr(n-1)*elemT.size + elemT.ptrBytes\n\t\tgcWriteBarrierRange(dst.Data, wbSize)\n\t}\n\tmemmove(dst.Data, src.Data, total)\n\tif wbSize > 0 {\n\t\tgcWriteBarrierRange(dst.Data, wbSize)\n\t}\n\treturn n\n}",
+			newText:   "func reflectTypedslicecopy(elemT *rtABIType, dst, src rtSliceHdr) int { return slicecopy(dst.Data, dst.Len, src.Data, src.Len, elemT.size) }",
 			wantMatch: "reflectTypedslicecopy missing gcWriteBarrierRange",
 		},
 		{
@@ -713,4 +704,39 @@ func TestFormalBeforeForkHookWiring(t *testing.T) {
 			t.Fatalf("%s was NOT caught (want %q, got %v)", tc.name, tc.wantMatch, errs)
 		})
 	}
+}
+
+func collectLinknameDecls(t *testing.T, sources []overlay.SourceFile) (map[string][]string, map[string]*ast.FuncDecl) {
+	t.Helper()
+	fset, defs, funcs := token.NewFileSet(), make(map[string][]string, 160), make(map[string]*ast.FuncDecl, 160)
+	for _, sf := range sources {
+		if sf.FromGOROOT {
+			continue
+		}
+		f, err := parser.ParseFile(fset, sf.Name, sf.Src, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse %s: %v", sf.Name, err)
+		}
+		for _, decl := range f.Decls {
+			var doc *ast.CommentGroup
+			fn, isFn := decl.(*ast.FuncDecl)
+			if isFn && fn.Body != nil {
+				doc = fn.Doc
+			} else if gd, ok := decl.(*ast.GenDecl); ok {
+				doc = gd.Doc
+			}
+			if doc == nil {
+				continue
+			}
+			for _, c := range doc.List {
+				if fs := strings.Fields(strings.TrimSpace(c.Text)); len(fs) == 3 && fs[0] == "//go:linkname" {
+					defs[fs[2]] = append(defs[fs[2]], sf.Name)
+					if isFn && fn.Name.Name == fs[1] {
+						funcs[fs[2]] = fn
+					}
+				}
+			}
+		}
+	}
+	return defs, funcs
 }
