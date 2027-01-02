@@ -22,6 +22,7 @@ pkg/esp/internal/opus/scripts/obj*/
 
 test.db
 demo.ll
+/llgo
 llgo_autogen*.ll
 stories*.bin
 .DS_Store
