@@ -559,7 +559,8 @@ func checkFuncWithCache(f *Func, domCache *ssa.Cache, checkDominance bool) error
 	}
 
 	if !checkDominance {
-		return ssa.VerifyStructure(f)
+		_, err := ssa.VerifyStructure(f)
+		return err
 	}
 
 	var dt *ssa.DomTree

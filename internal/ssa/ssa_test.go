@@ -300,7 +300,7 @@ func TestVerifySSACFGEdgeMultisetAndDefErrors(t *testing.T) {
 			{id: 2, preds: []BlockID{1}},
 		},
 	}
-	if err := VerifyStructure(badEdge); err == nil {
+	if _, err := VerifyStructure(badEdge); err == nil {
 		t.Fatal("structural verifier accepted badEdge")
 	}
 	if err := BuildDomTree(badEdge).VerifySSA(badEdge); err == nil {
@@ -314,7 +314,7 @@ func TestVerifySSACFGEdgeMultisetAndDefErrors(t *testing.T) {
 		},
 		vals: []testVal{{}, {blk: 0}},
 	}
-	if err := VerifyStructure(badCtrl); err == nil {
+	if _, err := VerifyStructure(badCtrl); err == nil {
 		t.Fatal("structural verifier accepted badCtrl")
 	}
 	if err := BuildDomTree(badCtrl).VerifySSA(badCtrl); err == nil {
@@ -328,7 +328,7 @@ func TestVerifySSACFGEdgeMultisetAndDefErrors(t *testing.T) {
 		},
 		vals: []testVal{{}, {blk: 0, mem: 2}, {blk: 0}},
 	}
-	if err := VerifyStructure(badMem); err == nil {
+	if _, err := VerifyStructure(badMem); err == nil {
 		t.Fatal("structural verifier accepted badMem")
 	}
 	if err := BuildDomTree(badMem).VerifySSA(badMem); err == nil {
@@ -342,7 +342,7 @@ func TestVerifySSACFGEdgeMultisetAndDefErrors(t *testing.T) {
 		},
 		vals: []testVal{{}, {blk: 0, args: []ValueID{2}}, {blk: 0}},
 	}
-	if err := VerifyStructure(useBeforeDef); err == nil {
+	if _, err := VerifyStructure(useBeforeDef); err == nil {
 		t.Fatal("structural verifier accepted useBeforeDef")
 	}
 	if err := BuildDomTree(useBeforeDef).VerifySSA(useBeforeDef); err == nil {
@@ -356,8 +356,24 @@ func TestVerifySSACFGEdgeMultisetAndDefErrors(t *testing.T) {
 			{id: 1, preds: []BlockID{0}, succs: []BlockID{3}, values: []ValueID{1}},
 			{id: 2, preds: []BlockID{0}, succs: []BlockID{3}},
 			{id: 3, preds: []BlockID{1, 2}, values: []ValueID{2}},
+			{id: 4}, // Unreachable.
 		},
 		vals: []testVal{{}, {blk: 1}, {blk: 3, args: []ValueID{1}}},
+	}
+	// The structural verifier accepts cross-block dominance violations.
+	blocks, err := VerifyStructure(nonDom)
+	if err != nil {
+		t.Fatalf("valid structure rejected for a dominance violation: %v", err)
+	}
+	if len(blocks) != 4 || blocks[0] != nonDom.EntryBlock() {
+		t.Fatalf("want four reachable blocks with entry first, got %v", blocks)
+	}
+	var seen [4]bool
+	for _, b := range blocks {
+		if b >= 4 || seen[b] {
+			t.Fatalf("invalid reachable blocks: %v", blocks)
+		}
+		seen[b] = true
 	}
 	if err := BuildDomTree(nonDom).VerifySSA(nonDom); err == nil {
 		t.Fatal("expected non-dominating use error")

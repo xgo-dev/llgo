@@ -21,29 +21,31 @@ func (d *DomTree) VerifySSA(f FuncView) error {
 	if d == nil && f.NumBlocks() != 0 {
 		return fmt.Errorf("ssa: missing DomTree")
 	}
-	return verifySSA(f, d)
+	_, err := verifySSA(f, d)
+	return err
 }
 
 // VerifyStructure checks the CFG and value placement without computing
-// dominance. Compiler replies use this when full verification is disabled.
-func VerifyStructure(f FuncView) error {
+// dominance. On success it returns the reachable blocks, entry first,
+// so callers can check other invariants without a second CFG traversal.
+func VerifyStructure(f FuncView) ([]BlockID, error) {
 	return verifySSA(f, nil)
 }
 
-func verifySSA(f FuncView, d *DomTree) error {
+func verifySSA(f FuncView, d *DomTree) ([]BlockID, error) {
 	nBlocks := f.NumBlocks()
 	if nBlocks == 0 {
-		return nil
+		return nil, nil
 	}
 	entry := f.EntryBlock()
 	if uint64(entry) >= uint64(nBlocks) {
-		return fmt.Errorf("ssa: entry block %s out of range [0, %d)", entry, nBlocks)
+		return nil, fmt.Errorf("ssa: entry block %s out of range [0, %d)", entry, nBlocks)
 	}
 	if d != nil && len(d.rpoIndex) != nBlocks {
-		return fmt.Errorf("ssa: DomTree block count mismatch (%d vs %d)", len(d.rpoIndex), nBlocks)
+		return nil, fmt.Errorf("ssa: DomTree block count mismatch (%d vs %d)", len(d.rpoIndex), nBlocks)
 	}
 	if np := f.BlockView(entry).NumPreds(); np != 0 {
-		return fmt.Errorf("ssa: entry block %s must have 0 predecessors, got %d", entry, np)
+		return nil, fmt.Errorf("ssa: entry block %s must have 0 predecessors, got %d", entry, np)
 	}
 
 	// 1. Verify BlockID consistency and exact edge multiset symmetry between Succ and Pred.
@@ -53,27 +55,27 @@ func verifySSA(f FuncView, d *DomTree) error {
 		b := BlockID(bi)
 		bv := f.BlockView(b)
 		if bv.BlockID() != b {
-			return fmt.Errorf("ssa: block %s reports BlockID %s", b, bv.BlockID())
+			return nil, fmt.Errorf("ssa: block %s reports BlockID %s", b, bv.BlockID())
 		}
 		ns := bv.NumSuccs()
 		for i := range ns {
 			s := bv.Succ(i)
 			if uint64(s) >= uint64(nBlocks) {
-				return fmt.Errorf("ssa: block %s successor %s out of range [0, %d)", b, s, nBlocks)
+				return nil, fmt.Errorf("ssa: block %s successor %s out of range [0, %d)", b, s, nBlocks)
 			}
 		}
 		np := bv.NumPreds()
 		for i := range np {
 			p := bv.Pred(i)
 			if uint64(p) >= uint64(nBlocks) {
-				return fmt.Errorf("ssa: block %s predecessor %s out of range [0, %d)", b, p, nBlocks)
+				return nil, fmt.Errorf("ssa: block %s predecessor %s out of range [0, %d)", b, p, nBlocks)
 			}
 		}
 		totalSuccs += ns
 		totalPreds += np
 	}
 	if totalSuccs != totalPreds {
-		return verifyCFGEdgesSlow(f, nBlocks)
+		return nil, verifyCFGEdgesSlow(f, nBlocks)
 	}
 	if totalSuccs > 0 {
 		// Pack (from, to) edges into a single non-pointer []uint64 allocation
@@ -98,7 +100,7 @@ func verifySSA(f FuncView, d *DomTree) error {
 		slices.Sort(succEdges)
 		slices.Sort(predEdges)
 		if !slices.Equal(succEdges, predEdges) {
-			return verifyCFGEdgesSlow(f, nBlocks)
+			return nil, verifyCFGEdgesSlow(f, nBlocks)
 		}
 	}
 
@@ -114,17 +116,17 @@ func verifySSA(f FuncView, d *DomTree) error {
 		for pos := range bv.NumValues() {
 			v := bv.ValueID(pos)
 			if v == NoValue || uint64(v) >= uint64(nValues) {
-				return fmt.Errorf("ssa: %s instruction %d has invalid ValueID %s", b, pos, v)
+				return nil, fmt.Errorf("ssa: %s instruction %d has invalid ValueID %s", b, pos, v)
 			}
 			if prev := defLoc[v]; prev != 0 {
-				return fmt.Errorf("ssa: %s defined in multiple locations (%s and %s)", v, BlockID(prev>>32), b)
+				return nil, fmt.Errorf("ssa: %s defined in multiple locations (%s and %s)", v, BlockID(prev>>32), b)
 			}
 			if gotB := f.ValueBlock(v); gotB != b {
-				return fmt.Errorf("ssa: %s in %s reports ValueBlock %s", v, b, gotB)
+				return nil, fmt.Errorf("ssa: %s in %s reports ValueBlock %s", v, b, gotB)
 			}
 			if f.IsPhi(v) {
 				if seenNonPhi {
-					return fmt.Errorf("ssa: Phi %s in %s appears after non-Phi instruction", v, b)
+					return nil, fmt.Errorf("ssa: Phi %s in %s appears after non-Phi instruction", v, b)
 				}
 			} else {
 				seenNonPhi = true
@@ -182,27 +184,27 @@ func verifySSA(f FuncView, d *DomTree) error {
 			if f.IsPhi(v) {
 				nPreds := bv.NumPreds()
 				if nPreds == 0 {
-					return fmt.Errorf("ssa: Phi %s in %s with 0 predecessors", v, b)
+					return nil, fmt.Errorf("ssa: Phi %s in %s with 0 predecessors", v, b)
 				}
 				if f.NumValueArgs(v) != nPreds {
-					return fmt.Errorf("ssa: Phi %s in %s has %d args, want %d (NumPreds)", v, b, f.NumValueArgs(v), nPreds)
+					return nil, fmt.Errorf("ssa: Phi %s in %s has %d args, want %d (NumPreds)", v, b, f.NumValueArgs(v), nPreds)
 				}
 				if mem := f.ValueMem(v); mem != NoValue {
-					return fmt.Errorf("ssa: Phi %s in %s must not carry separate ValueMem %s", v, b, mem)
+					return nil, fmt.Errorf("ssa: Phi %s in %s must not carry separate ValueMem %s", v, b, mem)
 				}
 				for k := range nPreds {
 					pred := bv.Pred(k)
 					arg := f.ValueArg(v, k)
 					if arg == NoValue || uint64(arg) >= uint64(nValues) {
-						return fmt.Errorf("ssa: Phi %s in %s pred[%d]=%s has invalid arg %s", v, b, k, pred, arg)
+						return nil, fmt.Errorf("ssa: Phi %s in %s pred[%d]=%s has invalid arg %s", v, b, k, pred, arg)
 					}
 					loc := defLoc[arg]
 					if loc == 0 {
-						return fmt.Errorf("ssa: Phi %s in %s pred[%d]=%s references unplaced %s", v, b, k, pred, arg)
+						return nil, fmt.Errorf("ssa: Phi %s in %s pred[%d]=%s references unplaced %s", v, b, k, pred, arg)
 					}
 					db := BlockID(loc >> 32)
 					if d != nil && d.rpoIndex[pred] >= 0 && !d.Dominates(db, pred) {
-						return fmt.Errorf("ssa: Phi %s in %s pred[%d]=%s uses %s from %s which does not dominate %s",
+						return nil, fmt.Errorf("ssa: Phi %s in %s pred[%d]=%s uses %s from %s which does not dominate %s",
 							v, b, k, pred, arg, db, pred)
 					}
 				}
@@ -212,12 +214,12 @@ func verifySSA(f FuncView, d *DomTree) error {
 			nArgs := f.NumValueArgs(v)
 			for k := range nArgs {
 				if err := checkDefAvailable(f.ValueArg(v, k), b, pos, v, verifyUseArg, k); err != nil {
-					return err
+					return nil, err
 				}
 			}
 			if mem := f.ValueMem(v); mem != NoValue {
 				if err := checkDefAvailable(mem, b, pos, v, verifyUseMem, 0); err != nil {
-					return err
+					return nil, err
 				}
 			}
 		}
@@ -225,12 +227,12 @@ func verifySSA(f FuncView, d *DomTree) error {
 		nCtrls := bv.NumControls()
 		for k := range nCtrls {
 			if err := checkDefAvailable(bv.Control(k), b, nInst, NoValue, verifyUseControl, k); err != nil {
-				return err
+				return nil, err
 			}
 		}
 	}
 
-	return nil
+	return blocks, nil
 }
 
 func formatVerifyDefErr(reason string, defVal ValueID, defBlk, useBlk BlockID, useVal ValueID, useKind uint8, useIdx int) error {

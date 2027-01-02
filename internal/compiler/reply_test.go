@@ -111,3 +111,77 @@ func TestCompilerReplyVerification(t *testing.T) {
 	defer lir.PopVerify()
 	strict(self)
 }
+
+// Generate each malformed input through the real encoder so transport
+// checksums and the LIR content hash are valid.
+func TestCompilerReplyStructure(t *testing.T) {
+	goir.SetVerifyModeForTest(-1)
+	lir.SetVerifyModeForTest(-1)
+	defer goir.SetVerifyModeForTest(0)
+	defer lir.SetVerifyModeForTest(0)
+	self, err := NewSelfExec("-action")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("GoIR use before definition", func(t *testing.T) {
+		p := goir.NewPackage("p", 8, 8)
+		i := p.AddBasicType(goir.TypeInt32)
+		f := p.NewFuncBuilder("p.f", p.AddFuncType(nil, []goir.TypeID{i}, directive.CallConvGo, false))
+		b := f.NewBlock()
+		x := b.AddConstInt(i, 1)
+		sum := b.AddOp(goir.OpAdd, i, 0, 0, 0, 0, x.ID(), x.ID())
+		sum.SetArg(1, b.AddConstInt(i, 2).ID())
+		b.Set(goir.Ret(sum.ID()))
+		p.AddFunc(f)
+		p.Freeze()
+		data, err := goir.EncodePackage(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := self.decodePackageReply(data); err == nil || !strings.Contains(err.Error(), "before its definition") {
+			t.Fatalf("GoIR use before definition: %v", err)
+		}
+	})
+
+	t.Run("LIR use before definition", func(t *testing.T) {
+		u := lir.NewCGU("p", 8)
+		i := u.AddType(lir.PhysI32, 4, 4)
+		f := u.AddFunc(lir.FuncSpec{Sym: "p.f", Sig: lir.FuncSig{Results: []lir.TypeID{i}}})
+		b := f.AddBlock()
+		x := f.AddValue(b, lir.OpConstInt, i, 1, "")
+		sum := f.AddValue(b, lir.OpIAdd, i, 0, "", x, x)
+		f.SetValueArgs(sum, x, f.AddValue(b, lir.OpConstInt, i, 2, ""))
+		f.SetBlock(b, lir.BlockRet, []lir.ValueID{sum}, nil)
+		u.Freeze()
+		data, err := lir.EncodeCGU(u)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := self.decodeCGUReply(data); err == nil || !strings.Contains(err.Error(), "before its definition") {
+			t.Fatalf("LIR use before definition: %v", err)
+		}
+	})
+
+	t.Run("GoIR stale memory after store", func(t *testing.T) {
+		p := goir.NewPackage("p", 8, 8)
+		i := p.AddBasicType(goir.TypeInt32)
+		ptr := p.AddPointerType(i)
+		f := p.NewFuncBuilder("p.f", p.AddFuncType([]goir.TypeID{ptr}, []goir.TypeID{i}, directive.CallConvGo, false))
+		b := f.NewBlock()
+		addr, mem := f.Param(0), f.InitMem()
+		b.AddOp(goir.OpStore, p.MemType(), mem, 0, 0, 0, addr, b.AddConstInt(i, 1).ID())
+		// The store produced a new memory token. The load uses the old one.
+		load := b.AddOp(goir.OpLoad, i, mem, 0, 0, 0, addr)
+		b.Set(goir.Ret(load.ID()))
+		p.AddFunc(f)
+		p.Freeze()
+		data, err := goir.EncodePackage(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := self.decodePackageReply(data); err == nil || !strings.Contains(err.Error(), "consumes stale memory") {
+			t.Fatalf("GoIR load after store: %v", err)
+		}
+	})
+}

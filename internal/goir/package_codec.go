@@ -209,8 +209,8 @@ func DecodePackage(data []byte) (*Package, error) {
 }
 
 // DecodePackageFromCompiler is only for replies from the driver's own executable.
-// Keep the full structural checks but follow the in-process verification
-// policy for dominance checks. Use DecodePackage for all other inputs.
+// Always check structure and memory threading. Follow the in-process policy
+// for dominance checks. Use DecodePackage for all other inputs.
 func DecodePackageFromCompiler(data []byte) (*Package, error) {
 	return decodePackage(data, VerifyEnabled())
 }
