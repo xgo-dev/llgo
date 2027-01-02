@@ -252,9 +252,10 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Pla
 		args = append(args, "-nostdlib")
 	}
 	args = append(args, ldFlag("--gc-sections"))
+	llgoRoot := effectiveScriptLLGORoot(cfg.Target)
 	var resolvedScripts []string
 	if script := cmp.Or(cfg.LinkerScript, cfg.Target.LinkerScript); script != "" {
-		resolved := resolveEmbeddedScriptPath(script, cfg.WorkDir)
+		resolved := resolveEmbeddedScriptPathWithRoot(script, cfg.WorkDir, llgoRoot)
 		resolvedScripts = append(resolvedScripts, resolved)
 		args = append(args, "-T", resolved)
 	}
@@ -273,9 +274,9 @@ func planEmbedded(cfg Config, tools toolchain.NativeToolchain, crt CRTMode) *Pla
 	}
 	args = appendLinkerKeyValues(args, direct, "-u", cfg.KeepSymbols)
 	args = appendUnixInputsAndLibs(args, cfg, false)
-	targetLDFlags := resolveTargetLDFlagScripts(cfg.Target.LDFlags, cfg.WorkDir)
+	targetLDFlags := resolveTargetLDFlagScripts(cfg.Target.LDFlags, cfg.WorkDir, llgoRoot)
 	resolvedScripts = append(resolvedScripts, collectScriptPathsFromFlags(targetLDFlags)...)
-	args = appendEmbeddedScriptSearchDirs(args, resolvedScripts)
+	args = appendEmbeddedScriptSearchDirs(args, resolvedScripts, llgoRoot)
 	args = appendTargetLDFlags(args, targetLDFlags, direct, true)
 	args = appendExtraFlags(args, cfg.ExtraFlags, direct)
 	args = appendExtraFlags(args, cfg.ExtLDFlags, direct)

@@ -168,12 +168,19 @@ func extractLinkerScriptIncludes(clean string) []string {
 	return out
 }
 
-func scriptNeedsSymbol(scripts []string, workDir, sym string) bool {
+func effectiveScriptLLGORoot(spec *target.Spec) string {
+	if root := strings.TrimSpace(spec.RootDir()); root != "" {
+		return root
+	}
+	return target.ResolveLLGORoot()
+}
+
+func scriptNeedsSymbol(scripts []string, workDir, llgoRoot, sym string) bool {
 	referenced := false
 	visited := make(map[string]bool)
 	queue := append([]string(nil), scripts...)
 	for head := 0; head < len(queue); head++ {
-		readPath := resolveEmbeddedScriptPath(queue[head], workDir)
+		readPath := resolveEmbeddedScriptPathWithRoot(queue[head], workDir, llgoRoot)
 		if !filepath.IsAbs(readPath) && workDir != "" {
 			readPath = filepath.Join(workDir, readPath)
 		}
@@ -201,11 +208,14 @@ func scriptNeedsSymbol(scripts []string, workDir, sym string) bool {
 	return referenced
 }
 
-func appendEmbeddedScriptSearchDirs(args []string, scripts []string) []string {
+func appendEmbeddedScriptSearchDirs(args []string, scripts []string, llgoRoot string) []string {
 	if len(scripts) == 0 {
 		return args
 	}
-	root := target.ResolveLLGORoot()
+	root := strings.TrimSpace(llgoRoot)
+	if root == "" {
+		root = target.ResolveLLGORoot()
+	}
 	if root == "" {
 		return args
 	}
@@ -223,16 +233,21 @@ func appendEmbeddedScriptDefaults(args []string, cfg Config, scripts []string, l
 	if len(scripts) == 0 || cfg.Target == nil {
 		return args
 	}
-	if cfg.Target.DefaultStackSize > 0 && !hasDefsymFlag(cfg, "_stack_size") && scriptNeedsSymbol(scripts, cfg.WorkDir, "_stack_size") {
+	llgoRoot := effectiveScriptLLGORoot(cfg.Target)
+	if cfg.Target.DefaultStackSize > 0 && !hasDefsymFlag(cfg, "_stack_size") && scriptNeedsSymbol(scripts, cfg.WorkDir, llgoRoot, "_stack_size") {
 		args = append(args, ldFlag(fmt.Sprintf("--defsym=_stack_size=%d", cfg.Target.DefaultStackSize)))
 	}
-	if !hasDefsymFlag(cfg, "_bootloader_size") && scriptNeedsSymbol(scripts, cfg.WorkDir, "_bootloader_size") {
+	if !hasDefsymFlag(cfg, "_bootloader_size") && scriptNeedsSymbol(scripts, cfg.WorkDir, llgoRoot, "_bootloader_size") {
 		args = append(args, ldFlag("--defsym=_bootloader_size=0"))
 	}
 	return args
 }
 
 func resolveEmbeddedScriptPath(script, workDir string) string {
+	return resolveEmbeddedScriptPathWithRoot(script, workDir, "")
+}
+
+func resolveEmbeddedScriptPathWithRoot(script, workDir, llgoRoot string) string {
 	script = strings.TrimSpace(script)
 	if script == "" || filepath.IsAbs(script) {
 		return script
@@ -244,7 +259,11 @@ func resolveEmbeddedScriptPath(script, workDir string) string {
 	if _, err := os.Stat(local); err == nil {
 		return script
 	}
-	if root := target.ResolveLLGORoot(); root != "" {
+	root := strings.TrimSpace(llgoRoot)
+	if root == "" {
+		root = target.ResolveLLGORoot()
+	}
+	if root != "" {
 		cand := filepath.Join(root, script)
 		if _, err := os.Stat(cand); err == nil {
 			return cand
@@ -253,7 +272,7 @@ func resolveEmbeddedScriptPath(script, workDir string) string {
 	return script
 }
 
-func resolveTargetLDFlagScripts(flags []string, workDir string) []string {
+func resolveTargetLDFlagScripts(flags []string, workDir, llgoRoot string) []string {
 	if len(flags) == 0 {
 		return flags
 	}
@@ -262,7 +281,7 @@ func resolveTargetLDFlagScripts(flags []string, workDir string) []string {
 		f := flags[i]
 		switch {
 		case (f == "-T" || f == "--script") && i+1 < len(flags):
-			resolved := resolveEmbeddedScriptPath(flags[i+1], workDir)
+			resolved := resolveEmbeddedScriptPathWithRoot(flags[i+1], workDir, llgoRoot)
 			if resolved != flags[i+1] {
 				if out == nil {
 					out = slices.Clone(flags)
@@ -272,7 +291,7 @@ func resolveTargetLDFlagScripts(flags []string, workDir string) []string {
 			i++
 		case strings.HasPrefix(f, "-T") && len(f) > 2:
 			raw := f[2:]
-			if resolved := resolveEmbeddedScriptPath(raw, workDir); resolved != raw {
+			if resolved := resolveEmbeddedScriptPathWithRoot(raw, workDir, llgoRoot); resolved != raw {
 				if out == nil {
 					out = slices.Clone(flags)
 				}
@@ -280,7 +299,7 @@ func resolveTargetLDFlagScripts(flags []string, workDir string) []string {
 			}
 		case strings.HasPrefix(f, "--script="):
 			raw := strings.TrimPrefix(f, "--script=")
-			if resolved := resolveEmbeddedScriptPath(raw, workDir); resolved != raw {
+			if resolved := resolveEmbeddedScriptPathWithRoot(raw, workDir, llgoRoot); resolved != raw {
 				if out == nil {
 					out = slices.Clone(flags)
 				}

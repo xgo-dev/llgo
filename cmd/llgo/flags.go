@@ -339,7 +339,13 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 	}
 	goos := pickEnvValue("GOOS", fileEnv, "")
 	goarch := pickEnvValue("GOARCH", fileEnv, "")
-	llgoRoot := resolveEffectiveLLGORootInDir(fileEnv, dir)
+	cacheDir := strings.TrimSpace(f.cacheDir)
+	if cacheDir != "" {
+		cacheDir = resolvePathFromDir(dir, cacheDir)
+	} else {
+		cacheDir = pickEnvValue("LLGO_CACHE", fileEnv, "")
+	}
+	llgoRoot := resolveEffectiveLLGORootInDirWithCache(fileEnv, dir, cacheDir)
 	targetName := strings.TrimSpace(f.targetName)
 	if targetName == "" {
 		targetName = pickEnvValue("LLGO_TARGET", fileEnv, "")
@@ -422,12 +428,6 @@ func (f *cliFlags) toBuildConfigWithEnv(dir string, isIR bool, fileEnv map[strin
 				tags = append(tags, tok)
 			}
 		}
-	}
-	cacheDir := strings.TrimSpace(f.cacheDir)
-	if cacheDir != "" {
-		cacheDir = resolvePathFromDir(dir, cacheDir)
-	} else {
-		cacheDir = pickEnvValue("LLGO_CACHE", fileEnv, "")
 	}
 	debugTrace := strings.TrimSpace(f.debugTrace)
 	if debugTrace != "" {

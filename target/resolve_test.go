@@ -457,7 +457,7 @@ func TestFindTargetsDirResolution(t *testing.T) {
 			return "", os.ErrNotExist
 		})
 		defer restoreExe()
-		restoreEmb := target.SetEmbeddedTargetsFallbackForTest(func() (string, error) {
+		restoreEmb := target.SetEmbeddedTargetsFallbackForTest(func(string) (string, error) {
 			return "", os.ErrNotExist
 		})
 		defer restoreEmb()

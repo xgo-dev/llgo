@@ -197,6 +197,73 @@ else
   echo "==> [compat-targets] 4. SKIP Cortex-M QEMU runtime (qemu-system-arm not found)"
 fi
 
+# 4b. RISC-V32 QEMU preset (riscv-qemu println + time.NewTimer/fmt.Printf + exit status)
+if command -v qemu-system-riscv32 >/dev/null 2>&1; then
+  T0="$(date +%s)"
+  echo "==> [compat-targets] 4b. RISC-V32 QEMU runtime (riscv-qemu)"
+  RV_DIR="$TMP_WORK/rv-qemu"
+  mkdir -p "$RV_DIR/hello" "$RV_DIR/timer" "$RV_DIR/exit7"
+  cat > "$RV_DIR/go.mod" <<'EOF'
+module example.com/rvqemutest
+
+go 1.24
+EOF
+  cat > "$RV_DIR/hello/main.go" <<'EOF'
+package main
+
+func main() {
+	println("RVQEMU-OK", 42)
+}
+EOF
+  cat > "$RV_DIR/timer/main.go" <<'EOF'
+package main
+
+import (
+	"fmt"
+	"time"
+)
+
+func main() {
+	t := time.NewTimer(10 * time.Millisecond)
+	<-t.C
+	fmt.Printf("RVQEMU-TIMER-OK\n")
+}
+EOF
+  cat > "$RV_DIR/exit7/main.go" <<'EOF'
+package main
+
+import "syscall"
+
+func main() {
+	println("RVQEMU-EXIT7")
+	syscall.Exit(7)
+}
+EOF
+  (
+    cd "$RV_DIR"
+    OUT_RV_HELLO="$("$LLGO_ABS" run -target=riscv-qemu -gc=none -scheduler=none -emulator ./hello 2>&1)"
+    printf '%s\n' "$OUT_RV_HELLO"
+    grep -q "RVQEMU-OK 42" <<< "$OUT_RV_HELLO"
+
+    OUT_RV_TIMER="$("$LLGO_ABS" run -target=riscv-qemu -emulator ./timer 2>&1)"
+    printf '%s\n' "$OUT_RV_TIMER"
+    grep -q "RVQEMU-TIMER-OK" <<< "$OUT_RV_TIMER"
+
+    set +e
+    OUT_RV_EXIT="$("$LLGO_ABS" run -target=riscv-qemu -gc=none -scheduler=none -emulator ./exit7 2>&1)"
+    RV_RC=$?
+    set -e
+    printf '%s\n' "$OUT_RV_EXIT"
+    test "$RV_RC" -eq 7
+    grep -q "RVQEMU-EXIT7" <<< "$OUT_RV_EXIT"
+  )
+  SEC=$(( $(date +%s) - T0 ))
+  SUMMARY_ROWS+=("| RISC-V32 QEMU (riscv-qemu) | 3 runs | ${SEC}s |")
+  echo "==> [compat-targets] RISC-V32 QEMU runtime passed (${SEC}s)"
+else
+  echo "==> [compat-targets] 4b. SKIP RISC-V32 QEMU runtime (qemu-system-riscv32 not found)"
+fi
+
 # 5. _demo/embed/test_esp32c3_startup.sh
 T0="$(date +%s)"
 HAS_ESPTOOL=0

@@ -10,7 +10,7 @@ func SetExecutablePathForTest(fn func() (string, error)) func() {
 
 // SetEmbeddedTargetsFallbackForTest overrides embeddedTargetsFallback for unit
 // tests and returns a restore function.
-func SetEmbeddedTargetsFallbackForTest(fn func() (string, error)) func() {
+func SetEmbeddedTargetsFallbackForTest(fn func(string) (string, error)) func() {
 	prev := embeddedTargetsFallback
 	embeddedTargetsFallback = fn
 	return func() { embeddedTargetsFallback = prev }

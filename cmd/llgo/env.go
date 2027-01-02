@@ -72,7 +72,26 @@ type envVarEntry struct {
 	changed bool
 }
 
-func resolveDefaultLLGORootFrom(wd string) string {
+func walkUpForLLGORoot(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return ""
+	}
+	cur := dir
+	for {
+		if target.IsValidLLGORoot(cur) {
+			return cur
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return ""
+}
+
+func resolveOnDiskLLGORootFrom(wd string) string {
 	if executablePath != nil {
 		if exe, err := executablePath(); err == nil && strings.TrimSpace(exe) != "" {
 			candidates := []string{exe}
@@ -89,36 +108,43 @@ func resolveDefaultLLGORootFrom(wd string) string {
 			}
 		}
 	}
-	if wd == "" {
-		wd, _ = os.Getwd()
+	if root := walkUpForLLGORoot(wd); root != "" {
+		return root
 	}
-	if wd != "" {
-		cur := wd
-		for {
-			if target.IsValidLLGORoot(cur) {
-				return cur
-			}
-			parent := filepath.Dir(cur)
-			if parent == cur {
-				break
-			}
-			cur = parent
+	if cwd, err := os.Getwd(); err == nil && cwd != "" && cwd != wd {
+		if root := walkUpForLLGORoot(cwd); root != "" {
+			return root
 		}
 	}
-	return target.ResolveEmbeddedLLGORoot()
+	return ""
 }
 
-func resolveEffectiveLLGORootInDir(fileEnv map[string]string, wd string) string {
+func resolveDefaultLLGORootFromWithCache(wd, cacheDir string) string {
+	if root := resolveOnDiskLLGORootFrom(wd); root != "" {
+		return root
+	}
+	return target.ResolveEmbeddedLLGORootInCache(cacheDir)
+}
+
+func resolveEffectiveLLGORootInDirWithCache(fileEnv map[string]string, wd, explicitCacheDir string) string {
 	if root := strings.TrimSpace(os.Getenv("LLGO_ROOT")); target.IsValidLLGORoot(root) {
-		return resolveLLGORoot()
+		return root
 	}
 	if root := strings.TrimSpace(fileEnv["LLGO_ROOT"]); target.IsValidLLGORoot(root) {
 		return root
 	}
-	if root := resolveDefaultLLGORootFrom(wd); root != "" {
+	if root := resolveOnDiskLLGORootFrom(wd); root != "" {
 		return root
 	}
-	return resolveLLGORoot()
+	cacheDir := strings.TrimSpace(explicitCacheDir)
+	if cacheDir == "" {
+		cacheDir = pickEnvValue("LLGO_CACHE", fileEnv, "")
+	}
+	return target.ResolveEmbeddedLLGORootInCache(cacheDir)
+}
+
+func resolveEffectiveLLGORootInDir(fileEnv map[string]string, wd string) string {
+	return resolveEffectiveLLGORootInDirWithCache(fileEnv, wd, "")
 }
 
 func resolveEffectiveLLGORoot(fileEnv map[string]string) string {
@@ -240,11 +266,8 @@ func resolveEffectiveClang(fileEnv map[string]string, defaultClang string) strin
 
 func resolveTargetSpecForEnv(goos, goarch, namedTarget, llgoRoot string) (*target.Spec, error) {
 	namedTarget = strings.TrimSpace(namedTarget)
-	if namedTarget != "" {
-		isFile := strings.HasSuffix(namedTarget, ".json") || filepath.IsAbs(namedTarget) || strings.ContainsAny(namedTarget, `/\`)
-		if !isFile && llgoRoot != "" {
-			return target.ResolveWithTargetsDir(goos, goarch, namedTarget, filepath.Join(llgoRoot, "targets"))
-		}
+	if namedTarget != "" && llgoRoot != "" {
+		return target.ResolveWithTargetsDir(goos, goarch, namedTarget, filepath.Join(llgoRoot, "targets"))
 	}
 	return target.Resolve(goos, goarch, namedTarget)
 }
@@ -274,13 +297,13 @@ func collectEnvEntriesInDir(targetFlag string, fileEnv map[string]string, envPat
 	if dir, err := dag.DefaultCacheDir(); err == nil {
 		defCacheDir = dir
 	}
-	defLLGORoot := resolveDefaultLLGORootFrom(workDir)
-	effLLGORoot := resolveEffectiveLLGORootInDir(fileEnv, workDir)
+	effCacheDir := pickEnvValue("LLGO_CACHE", fileEnv, defCacheDir)
+	defLLGORoot := resolveDefaultLLGORootFromWithCache(workDir, effCacheDir)
+	effLLGORoot := resolveEffectiveLLGORootInDirWithCache(fileEnv, workDir, effCacheDir)
 	defGOROOT := resolveDefaultGOROOT()
 	effGOROOT := resolveEffectiveGOROOT(fileEnv, defGOROOT)
 	defClang := resolveDefaultClang()
 	effClang := resolveEffectiveClang(fileEnv, defClang)
-	effCacheDir := pickEnvValue("LLGO_CACHE", fileEnv, defCacheDir)
 	exePath := ""
 	if executablePath != nil {
 		exePath, _ = executablePath()

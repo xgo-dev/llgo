@@ -1,4 +1,5 @@
-// RISC-V 32-bit NS16550A UART stdio and SiFive test finisher support for QEMU virt.
+// RISC-V 32-bit NS16550A UART stdio, CLINT runtime clock, and SiFive test
+// finisher support for QEMU virt targets.
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -17,10 +18,11 @@
 #define UART_LSR_DR       0x01u
 #define UART_LSR_THRE     0x20u
 
-// QEMU virt CLINT mtime (10 MHz timebase).
+// QEMU virt CLINT mtime (10 MHz monotonic timebase: 100 ns per tick).
 #define CLINT_MTIME_LO    ((volatile uint32_t *)0x0200bff8u)
 #define CLINT_MTIME_HI    ((volatile uint32_t *)0x0200bffcu)
-#define CLINT_FREQ_HZ     10000000ull
+#define CLINT_NS_PER_TICK 100ull
+#define CLINT_TICKS_PER_US 10ull
 
 // Picolibc only builds newlib/libc/errno/errno.c for ARM targets; provide a
 // weak errno storage definition for single-context RISC-V QEMU programs.
@@ -58,8 +60,8 @@ static int put_char(char value, FILE *stream) {
 
 static int get_char(FILE *stream) {
     (void)stream;
-    if ((*UART0_LSR & UART_LSR_DR) == 0u) {
-        return EOF;
+    // Block until UART0 receives a byte instead of returning premature EOF.
+    while ((*UART0_LSR & UART_LSR_DR) == 0u) {
     }
     return (int)(*UART0_RBR);
 }
@@ -84,11 +86,7 @@ ssize_t read(int fd, void *buf, size_t n) {
     if (n == 0) {
         return 0;
     }
-    int ch = get_char(NULL);
-    if (ch == EOF) {
-        return 0;
-    }
-    *(char *)buf = (char)ch;
+    *(char *)buf = (char)get_char(NULL);
     return 1;
 }
 
@@ -119,11 +117,12 @@ _Noreturn void exit(int status) {
 }
 
 time_t time(time_t *result) {
-    time_t now = (time_t)(read_mtime() / CLINT_FREQ_HZ);
+    // CLINT mtime is monotonic uptime, not calendar epoch time.
+    errno = ENOSYS;
     if (result != NULL) {
-        *result = now;
+        *result = (time_t)-1;
     }
-    return now;
+    return (time_t)-1;
 }
 
 char *getenv(const char *name) {
@@ -135,14 +134,30 @@ int usleep(unsigned usec) {
     if (usec == 0u) {
         return 0;
     }
-    uint64_t ticks = (uint64_t)usec * (CLINT_FREQ_HZ / 1000000ull);
-    if (ticks == 0ull) {
-        ticks = 1ull;
-    }
+    uint64_t ticks = (uint64_t)usec * CLINT_TICKS_PER_US;
     uint64_t start = read_mtime();
     while ((read_mtime() - start) < ticks) {
     }
     return 0;
+}
+
+// Go bare-metal runtime monotonic clock and sleep hooks.
+int64_t llgo_baremetal_nanotime(void) {
+    return (int64_t)(read_mtime() * CLINT_NS_PER_TICK);
+}
+
+void llgo_baremetal_sleep_ns(int64_t ns) {
+    if (ns <= 0) {
+        return;
+    }
+    uint64_t uns = (uint64_t)ns;
+    uint64_t ticks = uns / CLINT_NS_PER_TICK;
+    if ((uns % CLINT_NS_PER_TICK) != 0ull) {
+        ticks++;
+    }
+    uint64_t start = read_mtime();
+    while ((read_mtime() - start) < ticks) {
+    }
 }
 
 // Programs can provide their own RISC-V QEMU trap handler.

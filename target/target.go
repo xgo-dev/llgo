@@ -121,6 +121,7 @@ type Spec struct {
 	MSDVolumeName      []string
 	MSDFirmwareName    string
 	RP2040BootPatch    bool
+	rootDir            string
 	info               Info
 }
 
@@ -128,6 +129,15 @@ func (s *Spec) Info() Info      { return s.info }
 func (s *Spec) Caps() Caps      { return s.info.Caps }
 func (s *Spec) PtrSize() int64  { return s.info.PtrSize }
 func (s *Spec) WordSize() int64 { return s.info.WordSize }
+
+// RootDir returns the LLGo root directory from which s was resolved when
+// loaded from a targets/ directory, or empty otherwise.
+func (s *Spec) RootDir() string {
+	if s == nil {
+		return ""
+	}
+	return s.rootDir
+}
 func (s *Spec) IsEmbedded() bool {
 	return s != nil && s.info.Caps.Has(CapEmbedded)
 }
