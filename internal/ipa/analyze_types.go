@@ -590,6 +590,7 @@ func (a *analyzeState) analyzeTypeDomain() {
 	openWorld = a.isOpenIfaceWorld() || a.anyMissingReach
 	if len(visible) > 0 && !a.opts.PluginHostOpenWorld && !a.anyMissingReach {
 		a.reachableVisibleTypes = visible
+		a.reflectObtainableTypes = a.computeReflectObtainableTypes(canSynthesizePtr)
 	}
 	if openWorld {
 		a.pf.closedTypeDomain = false
@@ -600,6 +601,66 @@ func (a *analyzeState) analyzeTypeDomain() {
 	} else if len(visible) > 0 {
 		a.pf.visibleTypes = visible
 	}
+}
+
+// computeReflectObtainableTypes computes the exact monotone closure of Go types
+// obtainable as reflect.Type values from statically boxed roots without direct
+// typelinks scanning. Unlike visibleTypes (which also retains unexported
+// concrete method types for live interface RTTI), Go's reflect.Type.Method and
+// MethodByName only expose exported methods on concrete types; unexported
+// interface method types are only obtainable when the interface type itself is
+// boxed (covered by typeChildren[I]).
+func (a *analyzeState) computeReflectObtainableTypes(canSynthesizePtr bool) map[string]bool {
+	vis := make(map[string]bool)
+	var queue []string
+	enqueue := func(tk string) {
+		if tk == "" || tk == "invalid" || vis[tk] {
+			return
+		}
+		vis[tk] = true
+		queue = append(queue, tk)
+	}
+	for _, pkgPath := range a.sortedPkgPaths {
+		s := a.pkgByPath[pkgPath]
+		if s == nil || !a.pkgReachable[pkgPath] {
+			continue
+		}
+		for i := range s.Funcs {
+			fs := &s.Funcs[i]
+			if fs.Sym == "" || !a.funcReachable[fs.Sym] {
+				continue
+			}
+			for _, tk := range fs.BoxedTypes {
+				enqueue(tk)
+			}
+		}
+		a.forEachReachableGlobalBoxedType(pkgPath, s, nil, enqueue)
+	}
+	for head := 0; head < len(queue); head++ {
+		tk := queue[head]
+		for _, ch := range a.typeChildren[tk] {
+			enqueue(ch)
+		}
+		for _, edge := range a.methodEdgesByRecv[tk] {
+			if edge.MethodKey == "" || strings.HasPrefix(edge.MethodKey, "iface:") || !isExportedMethodKey(edge.MethodKey) {
+				continue
+			}
+			for _, mt := range edge.Types {
+				enqueue(mt)
+			}
+		}
+		if canSynthesizePtr && !strings.HasPrefix(tk, "*") {
+			ptrKey := "*" + tk
+			for _, edge := range a.methodEdgesByRecv[ptrKey] {
+				if edge.MethodKey == "" || strings.HasPrefix(edge.MethodKey, "iface:") || !isExportedMethodKey(edge.MethodKey) {
+					continue
+				}
+				enqueue(ptrKey)
+				break
+			}
+		}
+	}
+	return vis
 }
 
 func (a *analyzeState) expandVisibleType(tk string, allMethodMeta, canSynthesizePtr bool, enqueue func(string), markMethodOwner func(string)) {

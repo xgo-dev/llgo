@@ -521,7 +521,8 @@ func ResolveLocalStructFieldIfaceArgs(
 		arg.Type().Kind() != TypePointer || !structHasIfaceField(arg.Type().Elem()) {
 		return nil, nil
 	}
-	if arg.Op() != OpSelectN || arg.IsMemory() || arg.AuxInt() != 0 || arg.NumArgs() != 1 || arg.Arg(0).Op() != OpAlloc {
+	if arg.Op() != OpSelectN || arg.IsMemory() || arg.AuxInt() != 0 || arg.NumArgs() != 1 ||
+		(arg.Arg(0).Op() != OpAlloc && arg.Arg(0).Op() != OpHeapAlloc) {
 		return nil, nil
 	}
 	allocID := arg.ArgID(0)
@@ -576,6 +577,11 @@ func ResolveLocalStructFieldIfaceArgs(
 				return nil, nil
 			case OpMemZero:
 				if (usesPtr || usesFld) && !usesAlloc && v.NumArgs() >= 1 && v.ArgID(0) == ptrID {
+					continue
+				}
+				return nil, nil
+			case OpNilCheck, OpCmpEQ, OpCmpNE:
+				if !usesAlloc {
 					continue
 				}
 				return nil, nil

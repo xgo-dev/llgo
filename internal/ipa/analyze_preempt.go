@@ -500,6 +500,11 @@ func (a *analyzeState) collectClosedFuncSigs(reachFuncs []funcRecord, funcID map
 				sigSet[gc.SigKey] = struct{}{}
 			}
 		}
+		for _, ffc := range rec.fs.FieldFuncCalls {
+			if ffc.SigKey != "" {
+				sigSet[ffc.SigKey] = struct{}{}
+			}
+		}
 	}
 	idx := closedFuncSigIndex{enabled: true}
 	if len(sigSet) == 0 {

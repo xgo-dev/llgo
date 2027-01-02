@@ -26,6 +26,11 @@ type (
 	ImmutableGlobalBinding = summary.ImmutableGlobalBinding
 	GlobalFuncCall         = summary.GlobalFuncCall
 	GlobalIfaceCall        = summary.GlobalIfaceCall
+	FuncStoreKind          = summary.FuncStoreKind
+	FuncSlotStore          = summary.FuncSlotStore
+	FieldFuncCall          = summary.FieldFuncCall
+	StructFuncFieldMeta    = summary.StructFuncFieldMeta
+	GlobalAddrCallEdge     = summary.GlobalAddrCallEdge
 	NonNilCallArgs         = summary.NonNilCallArgs
 	FuncSummary            = summary.FuncSummary
 	FuncTypeMeta           = summary.FuncTypeMeta
@@ -47,6 +52,10 @@ const (
 	ImmutableGlobalFunc          = summary.ImmutableGlobalFunc
 	ImmutableGlobalFactory       = summary.ImmutableGlobalFactory
 	ImmutableGlobalIfaceConcrete = summary.ImmutableGlobalIfaceConcrete
+	ImmutableGlobalFuncSet       = summary.ImmutableGlobalFuncSet
+	FuncStoreStatic              = summary.FuncStoreStatic
+	FuncStoreFactory             = summary.FuncStoreFactory
+	FuncStoreParam               = summary.FuncStoreParam
 	MakeFuncGeneralBit           = summary.MakeFuncGeneralBit
 )
 

@@ -13,14 +13,17 @@ const (
 	globalFuncNil
 	globalFuncDirect
 	globalFuncFactory
+	globalFuncSet
 )
 
 type resolvedGlobalFunc struct {
-	kind        globalFuncKind
-	targetSym   string
-	callArgs    goir.ParamCallEdge
-	factorySite goir.FactoryCallSite
-	sigKey      string
+	kind         globalFuncKind
+	targetSym    string
+	targets      []string
+	callArgs     goir.ParamCallEdge
+	factorySite  goir.FactoryCallSite
+	factorySites []goir.FactoryCallSite
+	sigKey       string
 }
 
 type globalIfaceKind uint8
@@ -107,12 +110,15 @@ type callResolution struct {
 	funcSigIdx              closedFuncSigIndex
 	sigIdxByKey             map[string]int
 	paramMeta               paramCallMeta
+	funcSlots               funcSlotResolution
 	paramIface              paramIfaceIndex
+	paramFieldFuncs         paramFieldFuncIndex
 	specialIfaceSlot        []map[string]bool
 
 	// Precomputed structural parametric call-graph facts shared by MayAtomic,
 	// MaySuspend, and Safepoint/Panic/Recover/Alloc solvers.
 	paramMask            []uint64
+	paramDirectFuncMask  []uint64
 	paramFailReason      []string
 	factoryOwner         []int
 	factoryOwnerMask     []uint64
@@ -147,12 +153,15 @@ func (a *analyzeState) newCallResolution(
 		paramMeta:               a.buildParamCallMeta(reachFuncs, funcID, calledSlots, funcSigIdx, sigIdxByKey, escRes),
 		specialIfaceSlot:        make([]map[string]bool, numFuncs),
 		paramMask:               make([]uint64, numFuncs),
+		paramDirectFuncMask:     make([]uint64, numFuncs),
 		paramFailReason:         make([]string, numFuncs),
 		factoryOwner:            make([]int, numFuncs),
 		factoryOwnerMask:        make([]uint64, numFuncs),
 		factoryConflictCalle:    make([][]int, numFuncs),
 	}
+	cr.funcSlots = cr.buildFuncSlotResolution()
 	cr.paramIface = cr.buildParamIfaceIndex()
+	cr.paramFieldFuncs = cr.buildParamFieldFuncIndex()
 	if a.attrTrace != nil {
 		cr.paramFwdCallee = make([]map[uint8]int, numFuncs)
 	}
@@ -243,6 +252,12 @@ func (cr *callResolution) initParametricStructure() {
 				cr.setParamFail(uid, "param-call-conservative")
 			} else {
 				cr.paramMask[uid] |= fs.ParamCallMask
+				cr.paramDirectFuncMask[uid] |= fs.ParamCallMask
+			}
+		}
+		for pIdx := range cr.paramFieldFuncs.funcFields[uid] {
+			if pIdx < 64 {
+				cr.paramMask[uid] |= 1 << pIdx
 			}
 		}
 		if len(fs.ParamIfaceCalls) > 0 || len(fs.GlobalIfaceCalls) > 0 {
@@ -305,6 +320,7 @@ func (cr *callResolution) propagateParametricStructure() {
 		changed := false
 		mask := cr.paramMask[cid]
 		cIfaceMap := cr.paramIface.funcSlots[cid]
+		cFieldMap := cr.paramFieldFuncs.funcFields[cid]
 		for j := uint8(0); mask != 0 && j < 64; j++ {
 			bit := uint64(1) << j
 			if mask&bit == 0 {
@@ -328,14 +344,22 @@ func (cr *callResolution) propagateParametricStructure() {
 						}
 					}
 				}
+			}
+			if fieldRefs := cFieldMap[j]; len(fieldRefs) > 0 {
+				if cr.propagateFieldFuncFwd(uid, cid, j, args, fieldRefs) {
+					changed = true
+				}
+			}
+			if cr.paramDirectFuncMask[cid]&bit == 0 {
 				continue
 			}
 			arg := cr.resolveFuncArg(cid, j, args)
 			switch arg.kind {
 			case funcArgForward:
 				pBit := uint64(1) << arg.callerParam
-				if cr.paramMask[uid]&pBit == 0 {
+				if cr.paramMask[uid]&pBit == 0 || cr.paramDirectFuncMask[uid]&pBit == 0 {
 					cr.paramMask[uid] |= pBit
+					cr.paramDirectFuncMask[uid] |= pBit
 					cr.recordParamFwd(uid, arg.callerParam, cid)
 					changed = true
 				}
@@ -437,18 +461,8 @@ func (cr *callResolution) propagateParametricStructure() {
 					changed = true
 				}
 			}
-			for _, gc := range fs.GlobalFuncCalls {
-				rg := cr.resolveGlobalFuncCall(uid, gc)
-				switch rg.kind {
-				case globalFuncDirect:
-					if stepDirectStruct(uid, rg.targetSym, rg.callArgs) {
-						changed = true
-					}
-				case globalFuncFactory:
-					if stepFactoryStruct(uid, rg.factorySite) {
-						changed = true
-					}
-				}
+			if cr.stepResolvedFuncCallsStruct(uid, fs, stepDirectStruct, stepFactoryStruct) {
+				changed = true
 			}
 		}
 	}
@@ -456,31 +470,10 @@ func (cr *callResolution) propagateParametricStructure() {
 
 func (cr *callResolution) resolveGlobalFuncCall(uid int, gc goir.GlobalFuncCall) resolvedGlobalFunc {
 	a := cr.a
-	isShared := a.effectiveSharedStd[cr.reachFuncs[uid].pkgPath]
-	if b, ok := a.validImmutableGlobals[gc.GlobalSym]; ok && !b.IsIface && !isShared && !a.opts.PluginHostOpenWorld {
-		switch b.Kind {
-		case goir.ImmutableGlobalNil:
-			return resolvedGlobalFunc{kind: globalFuncNil}
-		case goir.ImmutableGlobalFunc:
-			return resolvedGlobalFunc{
-				kind:      globalFuncDirect,
-				targetSym: b.StaticSym,
-				callArgs:  gc.CallArgs,
-			}
-		case goir.ImmutableGlobalFactory:
-			return resolvedGlobalFunc{
-				kind: globalFuncFactory,
-				factorySite: goir.FactoryCallSite{
-					FactoryEdge: b.FactoryEdge,
-					CallArgs:    gc.CallArgs,
-				},
-			}
-		}
+	if a.effectiveSharedStd[cr.reachFuncs[uid].pkgPath] || a.opts.PluginHostOpenWorld {
+		return resolvedGlobalFunc{kind: globalFuncSig, sigKey: gc.SigKey}
 	}
-	return resolvedGlobalFunc{
-		kind:   globalFuncSig,
-		sigKey: gc.SigKey,
-	}
+	return slotToResolvedGlobalFunc(cr.funcSlots.resolveGlobalSlot(gc.GlobalSym), gc.SigKey, gc.CallArgs)
 }
 
 func (cr *callResolution) resolveEncodedIfaceRecv(spec string) string {

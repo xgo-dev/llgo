@@ -107,6 +107,8 @@ func buildRichRawSummary() *RawSummary {
 					StaticArgs: []ParamStaticArg{
 						{ParamIdx: 1, TargetSym: "example.com/pkg.cb"},
 						{ParamIdx: 2, TargetSym: "example.com/pkg.iter", IsFactoryRet: true},
+						{ParamIdx: 3, FieldIdxPlus1: 1, TargetSym: "example.com/pkg.cb"},
+						{ParamIdx: 4, FieldIdxPlus1: 2, IsGlobalSlot: true, TargetSym: "example.com/pkg.pool#1"},
 					},
 					ForwardParams: []ParamForward{
 						{CallerParam: 0, CalleeParam: 0},
@@ -153,6 +155,37 @@ func buildRichRawSummary() *RawSummary {
 					GlobalSym: "example.com/pkg.testReader",
 					SlotKey:   "Read([]uint8)(int,error)",
 				}},
+				FieldFuncCalls: []FieldFuncCall{
+					{
+						FieldKey:      `N("example.com/pkg.Node")#1`,
+						SigKey:        "func()->(any)",
+						ParamIdx:      0,
+						FieldIdxPlus1: 2,
+						CallArgs:      ParamCallEdge{Callee: "func()->(any)"},
+					},
+					{
+						FieldKey: `N("example.com/pkg.Node")#2`,
+						SigKey:   "func()->()",
+						CallArgs: ParamCallEdge{Callee: "func()->()"},
+					},
+				},
+				FuncSlotStores: []FuncSlotStore{
+					{SlotKey: "example.com/pkg.hook", Kind: FuncStoreStatic, TargetSym: ""},
+					{SlotKey: `N("example.com/pkg.Node")#1`, Kind: FuncStoreStatic, TargetSym: repeatedSym},
+					{SlotKey: `N("example.com/pkg.Node")#2`, Kind: FuncStoreParam, ParamIdx: 1},
+					{
+						SlotKey: "example.com/pkg.onceFn",
+						Kind:    FuncStoreFactory,
+						FactoryEdge: ParamCallEdge{
+							Callee:     "example.com/pkg.make",
+							StaticArgs: []ParamStaticArg{{ParamIdx: 0, TargetSym: "example.com/pkg.cb"}},
+						},
+					},
+				},
+				OpenStructFuncFields: []string{`N("example.com/pkg.Node")#3`},
+				GlobalAddrCallEdges: []GlobalAddrCallEdge{
+					{GlobalSym: "example.com/pkg.pool", Callee: repeatedSym, ParamIdx: 0},
+				},
 				HasIndirectCall:              true,
 				LocalSuspend:                 true,
 				LocalSafepoint:               true,
@@ -268,6 +301,7 @@ func buildRichRawSummary() *RawSummary {
 			{Sym: "example.com/pkg.testReader", Kind: ImmutableGlobalNil, IsIface: true},
 			{Sym: "example.com/pkg.fixedWriter", Kind: ImmutableGlobalIfaceConcrete, IsIface: true, StaticSym: "*bytes.Buffer"},
 			{Sym: "example.com/pkg.staticFn", Kind: ImmutableGlobalFunc, StaticSym: repeatedSym},
+			{Sym: "example.com/pkg.fnList", Kind: ImmutableGlobalFuncSet, StaticSyms: []string{"example.com/pkg.cb", repeatedSym}},
 			{
 				Sym:  "example.com/pkg.onceFn",
 				Kind: ImmutableGlobalFactory,
@@ -276,6 +310,10 @@ func buildRichRawSummary() *RawSummary {
 					StaticArgs: []ParamStaticArg{{ParamIdx: 0, TargetSym: "example.com/pkg.cb"}},
 				},
 			},
+		},
+		StructFuncFields: []StructFuncFieldMeta{
+			{FieldKey: `N("example.com/pkg.Node")#1`, Exported: true, InitSyms: []string{"example.com/pkg.cb"}},
+			{FieldKey: `N("example.com/pkg.Node")#2`, Exported: false},
 		},
 		HasTypelinks: true,
 	}
@@ -299,14 +337,14 @@ func TestRawSummaryCodecCoversAllFields(t *testing.T) {
 	}
 	// Also verify nested FuncSummary, ReachSummary, and LocalEscape field counts
 	// stay in sync with codec.go.
-	if got := reflect.TypeOf(RawSummary{}).NumField(); got != 18 {
-		t.Fatalf("RawSummary field count changed (%d != 18); update codec.go", got)
+	if got := reflect.TypeOf(RawSummary{}).NumField(); got != 19 {
+		t.Fatalf("RawSummary field count changed (%d != 19); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachSummary{}).NumField(); got != 9 {
 		t.Fatalf("ReachSummary field count changed (%d != 9); update codec.go", got)
 	}
-	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 62 {
-		t.Fatalf("FuncSummary field count changed (%d != 62); update codec.go", got)
+	if got := reflect.TypeOf(FuncSummary{}).NumField(); got != 66 {
+		t.Fatalf("FuncSummary field count changed (%d != 66); update codec.go", got)
 	}
 	if got := reflect.TypeOf(ReachUses{}).NumField(); got != 9 {
 		t.Fatalf("ReachUses field count changed (%d != 9); update codec.go", got)

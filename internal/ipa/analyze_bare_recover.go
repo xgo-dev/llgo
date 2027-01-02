@@ -142,6 +142,16 @@ func (a *analyzeState) buildBareRecoverMeta(cr *callResolution) *bareRecoverMeta
 				}
 			}
 		}
+		if !hasOpen {
+			for _, ffc := range cr.paramFieldFuncs.nonParam[uid] {
+				if rg := cr.resolveFieldFuncCall(uid, ffc); rg.kind == globalFuncSig {
+					if _, kind, _ := cr.resolveIndirectSig(uid, rg.sigKey); kind == indirectSigOpen {
+						hasOpen = true
+						break
+					}
+				}
+			}
+		}
 		if hasOpen {
 			m.runtimeOpenIndFuncs = append(m.runtimeOpenIndFuncs, uid)
 		}
@@ -625,7 +635,8 @@ func seedLocalMayBareRecover(
 		len(fs.ParamIfaceCalls) > 0 ||
 		len(fs.FactoryClosureCalls) > 0 ||
 		fs.FactoryOwnerParamMask != 0 ||
-		len(fs.GlobalFuncCalls) > 0 {
+		len(fs.GlobalFuncCalls) > 0 ||
+		len(fs.FieldFuncCalls) > 0 {
 		return true
 	}
 	openIface := unresolvedIfaceConservative || opts.PluginHostOpenWorld || isShared
