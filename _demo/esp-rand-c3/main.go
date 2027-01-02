@@ -4,7 +4,7 @@ import (
 	"crypto/rand"
 	_ "unsafe"
 
-	_ "github.com/xgo-dev/llgo/pkg/esp/internal/radio"
+	_ "github.com/xgo-dev/llgo/pkg/esp/wifi"
 )
 
 //go:linkname sarBegin C.espradio_entropy_sar_begin
