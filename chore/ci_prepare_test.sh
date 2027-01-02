@@ -570,6 +570,30 @@ assert "-parallel 4 -run \"$PATTERN\"" in embed_wasm_run, (
 )
 print("PASS [compat.yml blocking, cache parity & embedded-wasm -parallel 4]: verified")
 
+# Verify parity suites wired in ci_compat_extras.sh and ci_compat_targets.sh (and no stale -deadcodedrop note).
+extras_raw = open(os.path.join(root, "chore/ci_compat_extras.sh"), encoding="utf-8").read()
+targets_raw = open(os.path.join(root, "chore/ci_compat_targets.sh"), encoding="utf-8").read()
+assert "-deadcodedrop" not in extras_raw, "ci_compat_extras.sh must not retain stale -deadcodedrop note"
+for needle in (
+    "test/sizebuild/runtest.py",
+    "--target native",
+    "dev/test_helloworld.sh",
+    "dev/test_std_buildmodes.sh",
+    "dev/test_runtime_go_versions.sh",
+    "doc/_readme/scripts/check_std_cover.sh",
+    "test/debug/native/runtest.sh",
+    "dev/test_darwin_arm64_lto.sh",
+):
+    assert needle in extras_raw, f"ci_compat_extras.sh missing parity suite wiring: {needle}"
+for needle in (
+    "dev/test_helloworld.sh",
+    "test/sizebuild/runtest.py",
+    "--target emscripten",
+    "--target wasi",
+):
+    assert needle in targets_raw, f"ci_compat_targets.sh missing target parity wiring: {needle}"
+print("PASS [compat parity wiring]: ci_compat_extras.sh and ci_compat_targets.sh verified")
+
 # Verify compat-tsan Linux concurrency gate wiring and package list.
 tsan_job = compat_jobs["compat-tsan"]
 assert tsan_job["name"] == "Compatibility TSan concurrency (Linux)", f"unexpected compat-tsan name: {tsan_job.get('name')!r}"

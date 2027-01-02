@@ -17,12 +17,19 @@
 #  10. test/debug (CLI validation, hardware opt-in guard, embedded cortex-m3 DWARF build, live LLDB/GDB sessions & plugin ABI guards)
 #  11. test/buildcache (DAG incremental cache matrix: ExportHash early-cutoff, multi-pkg llgo test L3 reuse, -ldflags -X isolation)
 #  12. test/cmptest (_cmptest/* 41 Go-vs-LLGo differential output fixtures)
+#  13. test/sizebuild/runtest.py --target native (-Oz/-Os/-lto=thin/-lto=full, codec, env, pipe/SIGPIPE, cache-switch, traceback/recover; Unix only)
+#  14. dev/test_helloworld.sh 1.24 (CGo + fmt + println smoke with LLGO_HELLO_EMBED=0; Unix only)
+#  15. dev/test_std_buildmodes.sh (c-shared and c-archive test libraries for strings and bytes; Unix only)
+#  16. dev/test_runtime_go_versions.sh (runtime overlay smoke across Go 1.26 and Go 1.27 + internal/runtime/gc; Unix only)
+#  17. doc/_readme/scripts/check_std_cover.sh (public stdlib package and exported-symbol coverage audit; Unix only)
+#  18. test/debug/native/runtest.sh (native LLDB O0/O2 + LTO panic, inline, and aggregate acceptance; macOS only)
+#  19. dev/test_darwin_arm64_lto.sh (GOARM64 v8.0 vs v8.0,lse full/thin LTO instruction and test verification; macOS arm64 only)
 #
 # Suites audited and intentionally deferred until their underlying dev features land:
-#   - test/cgo (lib/c & legacy)   : c_test/cgo_string_test depend on goplus/lib#76; allthreads_linux_test uses retired LLGoFiles/bdw-gc; foreigncallback/capi uses retired package C auto-export; linkname_vars/TestCFault depend on legacy implicit C-funcptr/unconditional C-fault semantics
+#   - test/cgo (lib/c & legacy)   : c_test/cgo_string_test depend on goplus/lib#76; allthreads_linux_test tests retired split allthreads transport and bdw-gc/libffi; foreigncallback/capi uses retired package C auto-export; linkname_vars/TestCFault depend on legacy implicit C-funcptr/unconditional C-fault semantics
 #   - test/llgoext{,/intrinsics}  : uses retired //llgo:type (LLGO0105) and llgo.umulOverflow (LLGO0106)
-#   - test/debug/{native,runtime,embedded/runtest.py,wasi,wasm} : sub-fixtures pending retired LLGoFiles/C.llgo_traceback_* cleanup, native __llgo_debugger_abi_v1 emission, embedded extra-files, or custom WASI/Chrome hosts
-#   - test/sizebuild/runtest.py   : requires -deadcodedrop / -globaldce flags not yet wired in dev cmd/llgo
+#   - test/debug/{runtime,wasi,wasm} : runtime pending DWARF local/type/value emission; wasi/wasm require custom Rust llgo-wasi-debug or Chrome DevTools extension hosts (embedded/runtest.py runs in ci_compat_targets.sh)
+#   - test/sizebuild/runtest.py (cortex-m-mps2, esp32c3) : fmtprintf-struct pending bare-metal syscall.Timespec overlay (native runs here; wasi and emscripten run in ci_compat_targets.sh)
 #   - test/wasm/{frontendcache,optimization/test.py,workers,wasi-thread-exit,reflect-workers,reflect-native-convert} : depend on removed legacy internal/build/testdata, retired LLGoFiles, WASI/Emscripten pthreads, or //llgo:cdecl reflect.Convert
 #   - _demo/c/* (other 17 dirs)   : depend on retired github.com/goplus/lib/c, LLGoFiles, or LLGoPackage
 
@@ -182,7 +189,7 @@ if [[ -n "$PYTHON_BIN" ]]; then
     "$PYTHON_BIN" -m unittest discover -s test/sizebuild -p '*_test.py'
   )
   SEC=$(( $(date +%s) - T0 ))
-  SUMMARY_ROWS+=("| test/sizebuild (*_test.py) | 2 tests | ${SEC}s |")
+  SUMMARY_ROWS+=("| test/sizebuild (*_test.py) | 4 tests | ${SEC}s |")
   echo "==> [compat-extras] test/sizebuild unit tests passed (${SEC}s)"
 fi
 
@@ -285,6 +292,84 @@ echo "==> [compat-extras] 12. test/cmptest (_cmptest/* 41 differential fixtures)
 SEC=$(( $(date +%s) - T0 ))
 SUMMARY_ROWS+=("| test/cmptest (_cmptest/*) | 41 fixtures | ${SEC}s |")
 echo "==> [compat-extras] test/cmptest passed (${SEC}s)"
+
+# 13. test/sizebuild/runtest.py --target native (Unix only)
+if [[ "$MODE" == "unix" && -n "$PYTHON_BIN" ]]; then
+  T0="$(date +%s)"
+  echo "==> [compat-extras] 13. test/sizebuild/runtest.py --target native"
+  "$PYTHON_BIN" "$REPO_ROOT/test/sizebuild/runtest.py" \
+    --target native \
+    --llgo "$LLGO_ABS" \
+    --cache-dir "$CACHE_ABS"
+  SEC=$(( $(date +%s) - T0 ))
+  SUMMARY_ROWS+=("| test/sizebuild/runtest.py (native) | -Oz/-Os/LTO + guards | ${SEC}s |")
+  echo "==> [compat-extras] test/sizebuild native passed (${SEC}s)"
+fi
+
+# 14. dev/test_helloworld.sh 1.24 (native CGo + fmt + println smoke; Unix only)
+if [[ "$MODE" == "unix" ]]; then
+  T0="$(date +%s)"
+  echo "==> [compat-extras] 14. dev/test_helloworld.sh 1.24 (LLGO_HELLO_EMBED=0)"
+  LLGO="$LLGO_ABS" LLGO_CACHE="$CACHE_ABS" LLGO_HELLO_EMBED=0 \
+    bash "$REPO_ROOT/dev/test_helloworld.sh" 1.24
+  SEC=$(( $(date +%s) - T0 ))
+  SUMMARY_ROWS+=("| dev/test_helloworld.sh (1.24, native) | 1 program | ${SEC}s |")
+  echo "==> [compat-extras] dev/test_helloworld.sh passed (${SEC}s)"
+fi
+
+# 15. dev/test_std_buildmodes.sh (c-shared + c-archive test libraries; Unix only)
+if [[ "$MODE" == "unix" ]]; then
+  T0="$(date +%s)"
+  echo "==> [compat-extras] 15. dev/test_std_buildmodes.sh (strings, bytes)"
+  LLGO="$LLGO_ABS" LLGO_CACHE="$CACHE_ABS" \
+    bash "$REPO_ROOT/dev/test_std_buildmodes.sh" ./test/std/strings ./test/std/bytes
+  SEC=$(( $(date +%s) - T0 ))
+  SUMMARY_ROWS+=("| dev/test_std_buildmodes.sh | c-shared + c-archive (2 pkgs) | ${SEC}s |")
+  echo "==> [compat-extras] dev/test_std_buildmodes.sh passed (${SEC}s)"
+fi
+
+# 16. dev/test_runtime_go_versions.sh (Go 1.26 + Go 1.27 runtime overlay smoke; Unix only)
+if [[ "$MODE" == "unix" ]]; then
+  T0="$(date +%s)"
+  echo "==> [compat-extras] 16. dev/test_runtime_go_versions.sh (1.26, 1.27)"
+  LLGO="$LLGO_ABS" bash "$REPO_ROOT/dev/test_runtime_go_versions.sh"
+  SEC=$(( $(date +%s) - T0 ))
+  SUMMARY_ROWS+=("| dev/test_runtime_go_versions.sh | Go 1.26 + 1.27 | ${SEC}s |")
+  echo "==> [compat-extras] dev/test_runtime_go_versions.sh passed (${SEC}s)"
+fi
+
+# 17. doc/_readme/scripts/check_std_cover.sh (public stdlib symbol coverage; Unix only)
+if [[ "$MODE" == "unix" ]]; then
+  T0="$(date +%s)"
+  echo "==> [compat-extras] 17. doc/_readme/scripts/check_std_cover.sh"
+  bash "$REPO_ROOT/doc/_readme/scripts/check_std_cover.sh"
+  SEC=$(( $(date +%s) - T0 ))
+  SUMMARY_ROWS+=("| doc/_readme/scripts/check_std_cover.sh | full stdlib audit | ${SEC}s |")
+  echo "==> [compat-extras] check_std_cover.sh passed (${SEC}s)"
+fi
+
+# 18. test/debug/native/runtest.sh (macOS LLDB O0/O2 + LTO panic/inline/aggregate)
+if [[ "$MODE" == "unix" && "$(uname -s)" == "Darwin" ]]; then
+  T0="$(date +%s)"
+  echo "==> [compat-extras] 18. test/debug/native/runtest.sh"
+  LLGO="$LLGO_ABS" LLGO_CACHE="$CACHE_ABS" \
+    bash "$REPO_ROOT/test/debug/native/runtest.sh"
+  SEC=$(( $(date +%s) - T0 ))
+  SUMMARY_ROWS+=("| test/debug/native/runtest.sh | O0/O2 + 4 LTO modes | ${SEC}s |")
+  echo "==> [compat-extras] test/debug/native passed (${SEC}s)"
+fi
+
+# 19. dev/test_darwin_arm64_lto.sh (macOS arm64 GOARM64 + full/thin LTO verification)
+if [[ "$MODE" == "unix" && "$(uname -s)" == "Darwin" && "$(uname -m)" == "arm64" ]] && \
+   command -v llvm-objdump >/dev/null 2>&1; then
+  T0="$(date +%s)"
+  echo "==> [compat-extras] 19. dev/test_darwin_arm64_lto.sh"
+  LLGO="$LLGO_ABS" LLGO_CACHE="$CACHE_ABS" \
+    bash "$REPO_ROOT/dev/test_darwin_arm64_lto.sh"
+  SEC=$(( $(date +%s) - T0 ))
+  SUMMARY_ROWS+=("| dev/test_darwin_arm64_lto.sh | v8.0 + v8.0,lse LTO | ${SEC}s |")
+  echo "==> [compat-extras] dev/test_darwin_arm64_lto.sh passed (${SEC}s)"
+fi
 
 TOTAL_SEC=$(( $(date +%s) - START_TS ))
 echo "==> [compat-extras] ALL EXTRAS PASSED (${TOTAL_SEC}s total)"

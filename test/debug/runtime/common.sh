@@ -16,6 +16,8 @@ find_lldb() {
     lldb_paths+=(
         "/opt/homebrew/bin/lldb"
         "/usr/local/bin/lldb"
+        "/usr/bin/lldb-23"
+        "lldb-23"
         "/usr/bin/lldb"
         "lldb"  # This will use the system PATH
     )

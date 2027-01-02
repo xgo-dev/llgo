@@ -2,7 +2,7 @@
 
 import os
 from pathlib import Path
-from typing import Iterable, List
+from typing import List
 
 import lldb
 
@@ -88,6 +88,7 @@ def create_session(executable: str) -> tuple[lldb.SBDebugger, lldb.SBTarget]:
     # The fixtures contain their DWARF. Keep inferior launch and unwinding
     # independent of external symbol servers, as in the runtime debug suite.
     debugger.HandleCommand("settings set symbols.enable-external-lookup false")
+    debugger.HandleCommand("settings set target.disable-aslr false")
     target = debugger.CreateTarget(executable)
     if not target.IsValid():
         lldb.SBDebugger.Destroy(debugger)
@@ -111,20 +112,30 @@ def destroy_session(debugger: lldb.SBDebugger, process: lldb.SBProcess) -> None:
         lldb.SBDebugger.Destroy(debugger)
 
 
-def set_panic_breakpoint(target: lldb.SBTarget) -> lldb.SBBreakpoint:
-    candidates: Iterable[str] = (
-        "runtime.gopanic",
-        "runtime.Panic",
-    )
-    for name in candidates:
+PANIC_ENTRY_NAMES = (
+    "runtime.ehRaisePanicVal",
+    "runtime.ehRaiseFaultVal",
+    "runtime.gopanic",
+    "runtime.Panic",
+)
+
+
+def set_panic_breakpoints(target: lldb.SBTarget) -> List[lldb.SBBreakpoint]:
+    breakpoints: List[lldb.SBBreakpoint] = []
+    for name in PANIC_ENTRY_NAMES:
         breakpoint = target.BreakpointCreateByName(name)
         if breakpoint.IsValid() and breakpoint.GetNumLocations() > 0:
-            return breakpoint
-        target.BreakpointDelete(breakpoint.GetID())
-    breakpoint = target.BreakpointCreateByRegex(r"(^|/)runtime\.(go)?[Pp]anic$")
+            breakpoints.append(breakpoint)
+        else:
+            target.BreakpointDelete(breakpoint.GetID())
+    if breakpoints:
+        return breakpoints
+    breakpoint = target.BreakpointCreateByRegex(
+        r"(^|/)runtime\.(ehRaise(Panic|Fault)Val|(go)?[Pp]anic)$"
+    )
     if not breakpoint.IsValid() or breakpoint.GetNumLocations() == 0:
         raise AcceptanceError("could not resolve the LLGo runtime panic entry")
-    return breakpoint
+    return [breakpoint]
 
 
 def check_go_panic(
@@ -137,15 +148,40 @@ def check_go_panic(
     debugger, target = create_session(executable)
     process = lldb.SBProcess()
     try:
-        set_panic_breakpoint(target)
+        set_panic_breakpoints(target)
         process = launch(target, scenario, cwd)
-        top = process.GetSelectedThread().GetFrameAtIndex(0)
-        if not frame_name(top).endswith(("runtime.gopanic", "runtime.Panic")):
+        thread = process.GetSelectedThread()
+        reason = thread.GetStopReason()
+        # Hardware nil-pointer dereferences trap directly at the faulting Go
+        # instruction before the runtime signal handler transfers to the fault
+        # panic path.
+        if scenario == "invalid-memory" and reason in (
+            lldb.eStopReasonException,
+            lldb.eStopReasonSignal,
+        ):
+            find_frame(process, function, "main.go", line)
+            return
+        # Under -O2/LTO, LLVM may inline runtime helper prologues at the entry
+        # PC of the panic entry; scan leading inline frames to locate the
+        # physical runtime panic entry frame.
+        entry_index = None
+        for index, frame in enumerate(frames(process)):
+            if frame_name(frame).endswith(PANIC_ENTRY_NAMES):
+                entry_index = index
+                break
+            if not frame.IsInlined():
+                break
+        if entry_index is None:
             raise AcceptanceError(
                 f"{scenario} did not stop at the shared runtime panic entry:\n"
                 f"{describe_process(process)}"
             )
-        find_frame(process, function, "main.go", line)
+        caller_index = find_frame(process, function, "main.go", line)
+        if caller_index <= entry_index:
+            raise AcceptanceError(
+                f"{scenario} caller frame #{caller_index} is not below panic entry #{entry_index}:\n"
+                f"{describe_process(process)}"
+            )
     finally:
         destroy_session(debugger, process)
 
@@ -265,6 +301,7 @@ def main() -> None:
 def current_session(source_root: str) -> None:
     global session_target
     lldb.debugger.SetAsync(False)
+    lldb.debugger.HandleCommand("settings set target.disable-aslr false")
     session_target = lldb.debugger.GetSelectedTarget()
     executable = str(session_target.GetExecutable())
     try:
