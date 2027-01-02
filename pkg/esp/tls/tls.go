@@ -209,6 +209,7 @@ import (
 	"unsafe" // cString scans and copies the mbedtls-owned state strings
 
 	"github.com/xgo-dev/llgo/pkg/esp/esperr"
+	"github.com/xgo-dev/llgo/pkg/esp/internal/neterr"
 )
 
 // The default poll quantum: how long every retry loop waits for the socket
@@ -954,7 +955,7 @@ func (c *TLSConn) pace(wantWrite bool) int32 {
 // "no deadline" is carried by TLSConn.hasDeadline instead of a 0-value
 // sentinel.
 func past(deadline uint32) bool {
-	return uint32(nowMs()-deadline) < 1<<31
+	return neterr.Past(deadline, nowMs())
 }
 
 // ErrName maps the codes this pipeline can hit to their names. Three
@@ -1038,94 +1039,14 @@ func ErrName(code int32) string {
 		return "TLS_ERR_NO_ROOT_CAS"
 	case tlsNoPeerCert:
 		return "TLS_ERR_NO_PEER_CERT"
-	case 4:
-		return "EINTR"
-	case 5:
-		return "EIO"
-	case 9:
-		return "EBADF"
-	case 11:
-		return "EAGAIN"
-	case 12:
-		return "ENOMEM"
-	case 13:
-		return "EACCES"
-	case 22:
-		return "EINVAL"
-	case 32:
-		return "EPIPE"
-	case 91:
-		return "ENAMETOOLONG"
-	case 95:
-		return "EOPNOTSUPP"
-	case 104:
-		return "ECONNRESET"
-	case 105:
-		return "ENOBUFS"
-	case 106:
-		return "EAFNOSUPPORT"
-	case 107:
-		return "EPROTOTYPE"
-	case 108:
-		return "ENOTSOCK"
-	case 109:
-		return "ENOPROTOOPT"
-	case 110:
-		return "ESHUTDOWN"
-	case 111:
-		return "ECONNREFUSED"
-	case 112:
-		return "EADDRINUSE"
-	case 113:
-		return "ECONNABORTED"
-	case 114:
-		return "ENETUNREACH"
-	case 115:
-		return "ENETDOWN"
-	case 116:
-		return "ETIMEDOUT"
-	case 117:
-		return "EHOSTDOWN"
-	case 118:
-		return "EHOSTUNREACH"
-	case 119:
-		return "EINPROGRESS"
-	case 120:
-		return "EALREADY"
-	case 121:
-		return "EDESTADDRREQ"
-	case 122:
-		return "EMSGSIZE"
-	case 123:
-		return "EPROTONOSUPPORT"
-	case 125:
-		return "EADDRNOTAVAIL"
-	case 126:
-		return "ENETRESET"
-	case 127:
-		return "EISCONN"
-	case 128:
-		return "ENOTCONN"
-	case 134:
-		return "ENOTSUP"
 	}
-	return "errno " + dec(uint32(code))
+	if name, ok := neterr.ErrnoName(code); ok {
+		return name
+	}
+	return "errno " + neterr.Decimal(uint32(code))
 }
 
-// dec formats v in decimal (fmt is not imported in pkg/esp packages).
-func dec(v uint32) string {
-	if v == 0 {
-		return "0"
-	}
-	var buf [10]byte
-	i := len(buf)
-	for v > 0 {
-		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
-	}
-	return string(buf[i:])
-}
+func dec(v uint32) string { return neterr.Decimal(v) }
 
 // hex formats v in lowercase hex (mbedtls error codes are conventionally
 // printed in hex; mbedtls -0x6900 names the code unambiguously).
