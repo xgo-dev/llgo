@@ -85,7 +85,7 @@ func midendGuardSlots(midCap int, memEstBytes int64, isExec bool, cpuInUse, cpuC
 		return 1
 	}
 	switch {
-	case memEstBytes >= 16<<20:
+	case memEstBytes >= 12<<20:
 		return min(max(midCap/2, 2), midCap)
 	case memEstBytes >= 4<<20:
 		return min(max(midCap/4, 2), midCap)
@@ -101,7 +101,9 @@ func frontInFlightCap(workerCap int) int {
 	if w == 1 {
 		return 1
 	}
-	return w + min(max(w/4, 1), 4)
+	// Preserve full concurrency on <=8-core machines while capping runaway
+	// suspended AST/typecheck residency on high-core workstations.
+	return min(w+min(max(w/4, 1), 4), 10)
 }
 
 func linkGuardCap(workerCap int) int {
@@ -422,11 +424,25 @@ func (d *Driver) startDecoupledFrontPkg(
 			return frontFlightResult{diags: pkgDiags, err: err}
 		}
 		pkg := builtL2.pkg
-		if useMemCache {
-			d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
-			d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		estBytes := builtL2.goirEstBytes
+		if estBytes <= 0 {
+			estBytes = estimateGoIRBytes(pkg)
+			builtL2.goirEstBytes = estBytes
 		}
+		l1Cost := int64(len(builtL1.ExportData())) + 128
 		enqueueSaveDiskL1L2(diskWriter, diskCache, l1Key, l2Key, builtL1, builtL2, pkg)
+		spilled := false
+		if spill := goirSpillStoreFrom(ctx); diskCache != nil && spill != nil && pkgPath != "runtime" {
+			spilled = spill.maybeSpill(builtL2, pkg, estBytes)
+		}
+		if useMemCache {
+			d.l1Cache.Put(l1Key, builtL1, l1Cost)
+			l2Cost := estBytes + 4096
+			if spilled {
+				l2Cost = 4096
+			}
+			d.l2Cache.Put(l2Key, builtL2, l2Cost)
+		}
 		return frontFlightResult{l1: builtL1, l2: builtL2, diags: pkgDiags, timings: timings}
 	}
 
@@ -528,11 +544,25 @@ func (d *Driver) compileFrontPkgAfterMiss(
 			return frontFlightResult{diags: pkgDiags, err: err}
 		}
 		pkg := builtL2.pkg
-		if useMemCache {
-			d.l1Cache.Put(l1Key, builtL1, int64(len(builtL1.exportData))+128)
-			d.l2Cache.Put(l2Key, builtL2, estimateGoIRBytes(pkg)+4096)
+		estBytes := builtL2.goirEstBytes
+		if estBytes <= 0 {
+			estBytes = estimateGoIRBytes(pkg)
+			builtL2.goirEstBytes = estBytes
 		}
+		l1Cost := int64(len(builtL1.ExportData())) + 128
 		enqueueSaveDiskL1L2(diskWriter, diskCache, l1Key, l2Key, builtL1, builtL2, pkg)
+		spilled := false
+		if spill := goirSpillStoreFrom(ctx); diskCache != nil && spill != nil && pkgPath != "runtime" {
+			spilled = spill.maybeSpill(builtL2, pkg, estBytes)
+		}
+		if useMemCache {
+			d.l1Cache.Put(l1Key, builtL1, l1Cost)
+			l2Cost := estBytes + 4096
+			if spilled {
+				l2Cost = 4096
+			}
+			d.l2Cache.Put(l2Key, builtL2, l2Cost)
+		}
 		return frontFlightResult{l1: builtL1, l2: builtL2, diags: pkgDiags, timings: timings}
 	}
 

@@ -25,13 +25,13 @@ import (
 )
 
 type l1Entry struct {
+	dataMu     sync.Mutex
 	exportData []byte
 	exportHash [32]byte
 	goVersion  string
 	diskPath   string
 	dataOff    int64
 	diskLoc    atomic.Pointer[l1DiskLoc]
-	loadOnce   sync.Once
 }
 
 // l2Entry stores strictly pure data (never closures capturing prior ctx/cfg).
@@ -40,9 +40,11 @@ type l2Entry struct {
 	srcDigest       [32]byte
 	l2Key           [32]byte
 	srcBytes        int64
+	goirEstBytes    int64
 	codegenWorkCost int64
 	pkgMu           sync.Mutex
 	pkg             *goir.Package
+	pkgSpillPath    string
 	exportPkg       *goir.Package
 	exportRaw       []byte
 	rawSummary      *goir.RawSummary
@@ -59,6 +61,15 @@ type l2Entry struct {
 	asmSigs         map[string]plan9asm.FuncSig
 	asmGoAsmH       string
 	asmSymAliases   map[string]string
+}
+
+func (e *l2Entry) clearSpillPath() {
+	if e == nil {
+		return
+	}
+	e.pkgMu.Lock()
+	e.pkgSpillPath = ""
+	e.pkgMu.Unlock()
 }
 
 func (e *l2Entry) pkgSnapshot() *goir.Package {
@@ -458,6 +469,16 @@ func (d *Driver) prepareFrontendAndIPAWithGraph(ctx context.Context, cfg build.C
 	prep.pgoProfile, prep.pgoDigest = pgoProf, pgoDigest
 	prep.memProfilePruned = computeRuntimeMemProfilePruned(cfg, spec, prep)
 	releaseUnreachableL2Pkgs(prep)
+	if goirSpillStoreFrom(ctx).didSpill() {
+		for _, l2 := range prep.l2ByPkg {
+			if l2 != nil && diskCache != nil && l2.summarySaved.Load() {
+				l2.clearRawSummary()
+			}
+		}
+		for _, l1 := range prep.l1ByPkg {
+			l1.releaseExportDataIfSaved()
+		}
+	}
 	prep.spec = applySanitizerCFlags(spec, cfg)
 	prep.pkgOverrides = build.PartitionStringOverrides(ldSpec.StringOverrides, entryNode.PkgPath, entryNode.Name == "main", entryPkgPath)
 	return prep, nil
@@ -616,6 +637,7 @@ func (d *Driver) compileStage12PackageWithHook(
 		srcDigest:       srcDigest,
 		l2Key:           l2Key,
 		srcBytes:        srcBytes,
+		goirEstBytes:    estimateGoIRBytes(gpkg),
 		codegenWorkCost: estimateGoIRCodegenCost(gpkg),
 		pkg:             gpkg,
 		rawSummary:      rawSum,
@@ -643,6 +665,19 @@ func (d *Driver) materializeGoIR(ctx context.Context, cfg build.Config, prep *pr
 	l2 := prep.l2ByPkg[pkgPath]
 	if l2 == nil {
 		return nil, fmt.Errorf("dag: missing l2Entry for %s", pkgPath)
+	}
+	l2.pkgMu.Lock()
+	if l2.pkg != nil {
+		p := l2.pkg
+		l2.pkgMu.Unlock()
+		return p, nil
+	}
+	spillPath := l2.pkgSpillPath
+	l2.pkgMu.Unlock()
+	if spillPath != "" {
+		if p, derr := decodeSpilledGoIR(spillPath); derr == nil && p != nil {
+			return p, nil
+		}
 	}
 	l2.pkgMu.Lock()
 	if l2.pkg != nil {
