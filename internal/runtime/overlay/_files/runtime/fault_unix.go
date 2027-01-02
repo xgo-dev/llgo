@@ -115,3 +115,95 @@ func rtFaultShouldRecover(isSync, hasAddr bool, faultAddr, faultPC uintptr) bool
 	}
 	return rtFaultIsGoPC(faultPC)
 }
+
+//go:nosplit
+//go:nowritebarrierrec
+//go:norace
+func rtFaultHexDigit(v byte) byte {
+	if v < 10 {
+		return '0' + v
+	}
+	return 'a' + (v - 10)
+}
+
+// rtFaultWriteHexUintptr writes 0x<hex> for v to stderr using only scalar
+// stack storage (zero memset/memcpy libcalls, async-signal-safe).
+//
+//go:nosplit
+//go:nowritebarrierrec
+//go:norace
+func rtFaultWriteHexUintptr(v uintptr) {
+	const prefix = "0x"
+	_ = osWriteFD(2, unsafe.Pointer(unsafe.StringData(prefix)), int32(len(prefix)))
+	if v == 0 {
+		const zero = "0"
+		_ = osWriteFD(2, unsafe.Pointer(unsafe.StringData(zero)), 1)
+		return
+	}
+	shift := uint(unsafe.Sizeof(uintptr(0))*8 - 4)
+	started := false
+	for {
+		d := byte((v >> shift) & 0xF)
+		if d != 0 || started || shift == 0 {
+			started = true
+			ch := rtFaultHexDigit(d)
+			_ = osWriteFD(2, printNoEscape(unsafe.Pointer(&ch)), 1)
+		}
+		if shift == 0 {
+			break
+		}
+		shift -= 4
+	}
+}
+
+// rtFaultWriteHexByte writes " 0x<hex>" for a single byte to stderr using one
+// 8-byte scalar (zero memset/memcpy libcalls, async-signal-safe).
+//
+//go:nosplit
+//go:nowritebarrierrec
+//go:norace
+func rtFaultWriteHexByte(b byte) {
+	var word uint64
+	p := printNoEscape(unsafe.Pointer(&word))
+	*(*byte)(p) = ' '
+	*(*byte)(unsafe.Add(p, 1)) = '0'
+	*(*byte)(unsafe.Add(p, 2)) = 'x'
+	n := int32(3)
+	if hi := b >> 4; hi != 0 {
+		*(*byte)(unsafe.Add(p, uintptr(n))) = rtFaultHexDigit(hi)
+		n++
+	}
+	*(*byte)(unsafe.Add(p, uintptr(n))) = rtFaultHexDigit(b & 0xF)
+	n++
+	_ = osWriteFD(2, p, n)
+}
+
+// rtFaultDumpSigill writes a Go-compatible SIGILL crash header and up to 16
+// hex instruction bytes starting at pc (clamped to the current 4 KiB page) to
+// stderr. Strictly async-signal-safe, zero heap allocation, zero memset/memcpy.
+//
+//go:nosplit
+//go:nowritebarrierrec
+//go:norace
+func rtFaultDumpSigill(pc uintptr) {
+	const (
+		hdr   = "SIGILL: illegal instruction\nPC="
+		label = "\ninstruction bytes:"
+		nl    = "\n"
+		maxN  = uintptr(16)
+		pgSz  = uintptr(4096)
+	)
+	_ = osWriteFD(2, unsafe.Pointer(unsafe.StringData(hdr)), int32(len(hdr)))
+	rtFaultWriteHexUintptr(pc)
+	if pc >= pgSz {
+		n := maxN
+		if rem := pgSz - (pc & (pgSz - 1)); n > rem {
+			n = rem
+		}
+		_ = osWriteFD(2, unsafe.Pointer(unsafe.StringData(label)), int32(len(label)))
+		for i := uintptr(0); i < n; i++ {
+			rtFaultWriteHexByte(*(*byte)(unsafe.Pointer(pc + i)))
+		}
+	}
+	_ = osWriteFD(2, unsafe.Pointer(unsafe.StringData(nl)), int32(len(nl)))
+}

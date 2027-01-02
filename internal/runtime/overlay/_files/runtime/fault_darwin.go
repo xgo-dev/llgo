@@ -8,6 +8,7 @@ import "unsafe"
 // zero-allocation dladdr symbol lookup for direct-defer recover().
 
 const (
+	darwinSIGILL            int32  = 4
 	darwinSIGBUS            int32  = 10
 	darwinSIGSEGV           int32  = 11
 	darwinSASiginfo         int32  = 0x40
@@ -28,6 +29,7 @@ var (
 	rtFaultInstalled uint32
 	rtFaultPrevSEGV  darwinFaultSigactionT
 	rtFaultPrevBUS   darwinFaultSigactionT
+	rtFaultPrevILL   darwinFaultSigactionT
 )
 
 //go:noescape
@@ -108,11 +110,34 @@ func rtDarwinChainOldHandler(sig int32, info, uctx unsafe.Pointer, prev *darwinF
 }
 
 //go:nosplit
+//go:nowritebarrierrec
+//go:norace
+func rtDarwinFaultPC(uctx unsafe.Pointer) uintptr {
+	if uctx == nil {
+		return 0
+	}
+	mctx := *(*unsafe.Pointer)(unsafe.Add(uctx, 48))
+	if mctx == nil {
+		return 0
+	}
+	if GOARCH == "arm64" {
+		return uintptr(*(*uint64)(unsafe.Add(mctx, 272)))
+	}
+	if GOARCH == "amd64" {
+		return uintptr(*(*uint64)(unsafe.Add(mctx, 144)))
+	}
+	return 0
+}
+
+//go:nosplit
 //go:norace
 func rtDarwinFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
-	if sig == darwinSIGBUS {
+	switch sig {
+	case darwinSIGBUS:
 		rtDarwinChainOldHandler(sig, info, uctx, &rtFaultPrevBUS)
-	} else {
+	case darwinSIGILL:
+		rtDarwinChainOldHandler(sig, info, uctx, &rtFaultPrevILL)
+	default:
 		rtDarwinChainOldHandler(sig, info, uctx, &rtFaultPrevSEGV)
 	}
 }
@@ -120,6 +145,23 @@ func rtDarwinFallbackFatal(sig int32, info, uctx unsafe.Pointer) {
 //go:nosplit
 //go:norace
 func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
+	if sig == darwinSIGILL {
+		if rtFaultPrevILL.handler != 0 && rtFaultPrevILL.handler != 1 {
+			rtDarwinChainOldHandler(sig, info, uctx, &rtFaultPrevILL)
+			return
+		}
+		isSync := rtDarwinIsSyncFault(info)
+		if rtFaultPrevILL.handler == 1 && !isSync {
+			return
+		}
+		if isSync {
+			rtFaultDumpSigill(rtDarwinFaultPC(uctx))
+			osRawExit(2)
+			return
+		}
+		rtDarwinChainOldHandler(sig, info, uctx, &rtFaultPrevILL)
+		return
+	}
 	if uctx == nil {
 		rtDarwinFallbackFatal(sig, info, uctx)
 		return
@@ -139,12 +181,7 @@ func rtDarwinFaultSigHandler(sig int32, info, uctx unsafe.Pointer) {
 		faultAddr = uintptr(*(*uint64)(mctx))
 		hasAddr = true
 	}
-	var faultPC uintptr
-	if GOARCH == "arm64" {
-		faultPC = uintptr(*(*uint64)(unsafe.Add(mctx, 272)))
-	} else if GOARCH == "amd64" {
-		faultPC = uintptr(*(*uint64)(unsafe.Add(mctx, 144)))
-	}
+	faultPC := rtDarwinFaultPC(uctx)
 	if !rtFaultShouldRecover(rtDarwinIsSyncFault(info), hasAddr, faultAddr, faultPC) {
 		rtDarwinFallbackFatal(sig, info, uctx)
 		return
@@ -211,6 +248,12 @@ func rtFaultInstall() {
 	}
 	if darwinFaultSigaction(darwinSIGBUS, &act, &rtFaultPrevBUS) != 0 {
 		_ = darwinFaultSigaction(darwinSIGSEGV, &rtFaultPrevSEGV, nil)
+		rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
+		return
+	}
+	if darwinFaultSigaction(darwinSIGILL, &act, &rtFaultPrevILL) != 0 {
+		_ = darwinFaultSigaction(darwinSIGSEGV, &rtFaultPrevSEGV, nil)
+		_ = darwinFaultSigaction(darwinSIGBUS, &rtFaultPrevBUS, nil)
 		rtAtomicStore32(&rtFaultInstalled, rtFaultStateUninstalled)
 		return
 	}
