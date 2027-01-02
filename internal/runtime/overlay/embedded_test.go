@@ -311,3 +311,75 @@ func TestBareMetalStdioOverlayTagAndGOOSNone(t *testing.T) {
 		t.Fatal("BuildOverlayMap missing internal/goos/llgo_overlay_zgoos_none.go for bare-metal target")
 	}
 }
+
+func TestBareMetalStdlibOverlaysAndHooks(t *testing.T) {
+	goroot := runtime.GOROOT()
+	if goroot == "" {
+		t.Skip("runtime.GOROOT() is empty")
+	}
+	for _, targetName := range []string{"cortex-m-mps2", "esp32c3"} {
+		t.Run(targetName, func(t *testing.T) {
+			spec, err := target.Resolve("", "", targetName)
+			if err != nil {
+				t.Fatalf("target.Resolve(%s): %v", targetName, err)
+			}
+			ps, err := overlay.Resolve("runtime", overlay.Config{Target: spec, GoMinor: 27})
+			if err != nil {
+				t.Fatalf("overlay.Resolve(runtime): %v", err)
+			}
+			var rtNames []string
+			for _, sf := range ps.Sources {
+				rtNames = append(rtNames, sf.Name)
+			}
+			for _, want := range []string{"stdlib_hooks_common.go", "baremetal_stdlib_hooks.go", "baremetal_sync_atomic.go"} {
+				if !slices.Contains(rtNames, want) {
+					t.Fatalf("%s missing runtime hook %s in %v", targetName, want, rtNames)
+				}
+			}
+			for _, forbid := range []string{"stdlib_hooks_poll_os.go", "stdlib_hooks.go", "wasm_stdlib_hooks.go"} {
+				if slices.Contains(rtNames, forbid) {
+					t.Fatalf("%s unexpectedly selected %s", targetName, forbid)
+				}
+			}
+
+			ov, err := overlay.BuildOverlayMap(overlay.Config{
+				GOROOT:  goroot,
+				Target:  spec,
+				GoMinor: 27,
+			})
+			if err != nil {
+				t.Fatalf("BuildOverlayMap: %v", err)
+			}
+			wantOverlays := map[string]string{
+				"llgo_overlay_syscall_none.go": "type Timespec struct",
+				"llgo_overlay_time_none.go":    "func initLocal()",
+				"llgo_overlay_os_none.go":      "func (f *File) Write(",
+				"llgo_overlay_atomic_none.go":  "func Load(",
+				"llgo_overlay_maps_none.go":    "type Map struct",
+			}
+			seen := make(map[string]bool, len(wantOverlays))
+			deletedSyncAtomicAsm := false
+			for path, src := range ov {
+				if strings.HasSuffix(path, "sync/atomic/asm.s") && src == nil {
+					deletedSyncAtomicAsm = true
+				}
+				for suffix, needle := range wantOverlays {
+					if strings.HasSuffix(path, suffix) {
+						seen[suffix] = true
+						if !strings.Contains(string(src), needle) {
+							t.Fatalf("%s overlay %s missing %q", targetName, suffix, needle)
+						}
+					}
+				}
+			}
+			for suffix := range wantOverlays {
+				if !seen[suffix] {
+					t.Fatalf("%s BuildOverlayMap missing %s", targetName, suffix)
+				}
+			}
+			if !deletedSyncAtomicAsm {
+				t.Fatalf("%s BuildOverlayMap did not suppress sync/atomic/asm.s", targetName)
+			}
+		})
+	}
+}

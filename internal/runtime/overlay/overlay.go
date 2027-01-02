@@ -408,7 +408,7 @@ func BuildOverlayMap(cfg Config) (map[string][]byte, error) {
 		}
 	}
 	if cfg.Target.IsBareMetal() {
-		addBareMetalGOOSOverlay(ov, cfg.GOROOT)
+		addBareMetalStdlibOverlays(ov, cfg.GOROOT)
 	}
 	return ov, nil
 }
