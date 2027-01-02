@@ -122,6 +122,9 @@ static inline int shim_no_go(void) {
 /* Queue-tagged primitives resolve straight to the C ring (the unified
  * storage both harts see); sem/mutex tags resolve to their C mirrors. */
 static inline BaseType_t shim_send_dispatch(QueueHandle_t q, const void *item, uint8_t pos) {
+    /* The CPU1/ISR C ring only has a back-insertion primitive
+     * (llgo_osal_isr_ring_put); no CPU1/ISR caller relies on front ordering.
+     * Non-ISR xQueueSendToFront keeps front semantics via the Go queue. */
     (void)pos;
     switch ((uintptr_t)q & 0xF0000000u) {
     case 0x20000000u:

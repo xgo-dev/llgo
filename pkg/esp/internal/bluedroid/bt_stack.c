@@ -490,14 +490,16 @@ int esp_unregister_shutdown_handler(shutdown_handler_t fn) {
 #include <stdlib.h>
 #include <string.h>
 
-/* S31 controller workaround: an IO Capability Request Reply (0x042b) that
- * reaches the controller after a Change Connection Packet Type command
- * (0x040f) is accepted but never produces the User Confirmation Request,
- * leaving the link to time out after 30 s. The two commands are queued by
- * different Bluedroid paths and can race (observed when the remote-features
- * page arrives before the IO capability request). Hold 0x040f while an SSP
- * exchange is active (0x31/0x32 until 0x36/0x06/0x05) and flush it when the
- * exchange finishes. */
+/* S31 controller workaround: Change Connection Packet Type (0x040f) must
+ * not reach the controller before the IO Capability Request Reply (0x042b)
+ * for an incoming SSP exchange. If it does, the controller never sends the
+ * User Confirmation Request and the link times out after 30 s. The two
+ * commands are queued by different Bluedroid paths and can race (observed
+ * when the remote-features page completes before the IO capability request
+ * is processed). Hold 0x040f only until 0x042b has been sent, then flush it
+ * immediately; holding it past that point starves the HCI command queue.
+ * The hold is cleared on disconnection/authentication completion, on
+ * callback re-registration, and after a bounded timeout. */
 typedef struct {
     void (*notify_host_send_available)(void);
     int (*notify_host_recv)(uint8_t *data, uint16_t len);
@@ -505,31 +507,66 @@ typedef struct {
 static llgo_vhci_cb_t s_vhci_cb;
 static int (*s_vhci_recv)(uint8_t *, uint16_t);
 static void (*s_vhci_avail)(void);
-static volatile int s_ssp_active;
+static volatile uint32_t s_vhci_lock;
+static volatile int s_ssp_hold_040f;
+static volatile long long s_ssp_hold_us;
+static volatile int s_deferred_count;
+static volatile int s_defer_overflow_logged;
 typedef struct { uint8_t data[64]; uint16_t len; } llgo_deferred_pkt_t;
 static llgo_deferred_pkt_t s_deferred_pkt[4];
-static volatile int s_deferred_count;
+extern long long llgo_osal_esp_timer_get_time(void);
 extern void __real_esp_vhci_host_send_packet(uint8_t *data, uint16_t len);
-static void llgo_flush_deferred(void) {
-    int n = s_deferred_count;
-    s_deferred_count = 0;
-    for (int i = 0; i < n; i++) {
-        __real_esp_vhci_host_send_packet(s_deferred_pkt[i].data, s_deferred_pkt[i].len);
+static inline void llgo_vhci_lock(void) {
+    for (;;) {
+        uint32_t old;
+        __asm__ volatile("amoswap.w.aq %0, %1, (%2)"
+                         : "=r"(old) : "r"(1u), "r"(&s_vhci_lock) : "memory");
+        if (old == 0u) return;
     }
 }
+static inline void llgo_vhci_unlock(void) {
+    __asm__ volatile("amoswap.w.rl zero, zero, (%0)" :: "r"(&s_vhci_lock) : "memory");
+}
+static void llgo_flush_deferred(void) {
+    llgo_vhci_lock();
+    int n = s_deferred_count;
+    s_deferred_count = 0;
+    llgo_deferred_pkt_t local[4];
+    for (int i = 0; i < n; i++) local[i] = s_deferred_pkt[i];
+    llgo_vhci_unlock();
+    for (int i = 0; i < n; i++) {
+        __real_esp_vhci_host_send_packet(local[i].data, local[i].len);
+    }
+}
+static void llgo_drop_deferred(void) {
+    llgo_vhci_lock();
+    s_ssp_hold_040f = 0;
+    s_deferred_count = 0;
+    llgo_vhci_unlock();
+}
 static int llgo_vhci_recv(uint8_t *data, uint16_t len) {
+    int flush = 0;
     if (data && len >= 2 && data[0] == 4) {
-        if (data[1] == 0x31 || data[1] == 0x32) {
-            s_ssp_active = 1;
-        } else if (data[1] == 0x36 || data[1] == 0x06 || data[1] == 0x05) {
-            s_ssp_active = 0;
+        uint8_t ev = data[1];
+        if (ev == 0x31) {
+            llgo_vhci_lock();
+            s_ssp_hold_040f = 1;
+            s_ssp_hold_us = llgo_osal_esp_timer_get_time();
+            llgo_vhci_unlock();
+        } else if (ev == 0x05 || ev == 0x06) {
+            /* Disconnection Complete (0x05) and Authentication Complete
+             * (0x06): discard any stale deferred command instead of
+             * replaying it after the link/auth exchange is gone. */
+            llgo_drop_deferred();
+        } else if (ev == 0x36) {
+            llgo_vhci_lock();
+            s_ssp_hold_040f = 0;
+            llgo_vhci_unlock();
+            flush = 1;
         }
     }
     int ret = s_vhci_recv ? s_vhci_recv(data, len) : 0;
-    if (data && len >= 2 && data[0] == 4 &&
-        (data[1] == 0x36 || data[1] == 0x06 || data[1] == 0x05)) {
-        llgo_flush_deferred();
-    }
+    if (flush) llgo_flush_deferred();
     return ret;
 }
 static void llgo_vhci_avail(void) {
@@ -537,22 +574,55 @@ static void llgo_vhci_avail(void) {
 }
 extern int __real_esp_vhci_host_register_callback(const void *cb);
 int __wrap_esp_vhci_host_register_callback(const llgo_vhci_cb_t *cb) {
-    s_vhci_recv = cb ? cb->notify_host_recv : 0;
-    s_vhci_avail = cb ? cb->notify_host_send_available : 0;
+    if (cb == NULL) {
+        s_vhci_recv = NULL;
+        s_vhci_avail = NULL;
+        llgo_drop_deferred();
+        return __real_esp_vhci_host_register_callback(NULL);
+    }
+    s_vhci_recv = cb->notify_host_recv;
+    s_vhci_avail = cb->notify_host_send_available;
     s_vhci_cb.notify_host_send_available = llgo_vhci_avail;
     s_vhci_cb.notify_host_recv = llgo_vhci_recv;
+    llgo_drop_deferred();
     return __real_esp_vhci_host_register_callback(&s_vhci_cb);
 }
 void __wrap_esp_vhci_host_send_packet(uint8_t *data, uint16_t len) {
     if (data && len >= 3 && data[0] == 1) {
         unsigned op = (unsigned)data[1] | ((unsigned)data[2] << 8);
-        if (op == 0x040f && s_ssp_active && s_deferred_count < 4 &&
-            len <= sizeof(s_deferred_pkt[0].data)) {
-            llgo_deferred_pkt_t *d = &s_deferred_pkt[s_deferred_count++];
-            for (unsigned i = 0; i < len; i++) d->data[i] = data[i];
-            d->len = len;
+        if (op == 0x040f) {
+            int defer = 0;
+            llgo_vhci_lock();
+            if (s_ssp_hold_040f) {
+                long long now = llgo_osal_esp_timer_get_time();
+                if (now - s_ssp_hold_us <= 2000000LL) {
+                    if (s_deferred_count < 4 && len <= sizeof(s_deferred_pkt[0].data)) {
+                        llgo_deferred_pkt_t *d = &s_deferred_pkt[s_deferred_count++];
+                        for (unsigned i = 0; i < len; i++) d->data[i] = data[i];
+                        d->len = len;
+                        defer = 1;
+                    } else if (!s_defer_overflow_logged) {
+                        extern int ets_printf(const char *, ...);
+                        s_defer_overflow_logged = 1;
+                        ets_printf("[vhci] 0x040f defer overflow\n");
+                    }
+                } else {
+                    s_ssp_hold_040f = 0;
+                }
+            }
+            llgo_vhci_unlock();
+            if (defer) return;
+            __real_esp_vhci_host_send_packet(data, len);
             return;
         }
+        __real_esp_vhci_host_send_packet(data, len);
+        if (op == 0x042b) {
+            llgo_vhci_lock();
+            s_ssp_hold_040f = 0;
+            llgo_vhci_unlock();
+            llgo_flush_deferred();
+        }
+        return;
     }
     __real_esp_vhci_host_send_packet(data, len);
 }
