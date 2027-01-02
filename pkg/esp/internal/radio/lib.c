@@ -207,7 +207,13 @@ void __wrap__exit(int code) {
     for (;;) { ESPRADIO_HALT_LOOP(); }
 }
 
+#if defined(__XTENSA__)
+/* S3 keeps __wrap_exit beside crt1-boards.S at the end of .text; the plain
+ * .text.* wildcard would otherwise pull it back to lib.c's input-file order
+ * and Xtensa call8 can only reach +-512 KiB. RISC-V targets keep the normal
+ * section so their image layout does not gain an orphan segment. */
 __attribute__((section(".wrap_exit")))
+#endif
 void __wrap_exit(int code) {
     __wrap__exit(code);
 }
