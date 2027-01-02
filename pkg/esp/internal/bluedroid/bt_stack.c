@@ -553,11 +553,21 @@ static int llgo_vhci_recv(uint8_t *data, uint16_t len) {
             s_ssp_hold_040f = 1;
             s_ssp_hold_us = llgo_osal_esp_timer_get_time();
             llgo_vhci_unlock();
-        } else if (ev == 0x05 || ev == 0x06) {
-            /* Disconnection Complete (0x05) and Authentication Complete
-             * (0x06): discard any stale deferred command instead of
-             * replaying it after the link/auth exchange is gone. */
+        } else if (ev == 0x05) {
+            /* Disconnection Complete: discard any stale deferred command
+             * instead of replaying it after the link is gone. */
             llgo_drop_deferred();
+        } else if (ev == 0x06) {
+            /* Authentication Complete: flush a pending command on success;
+             * drop it on failure. */
+            if (len >= 4 && data[3] == 0) {
+                llgo_vhci_lock();
+                s_ssp_hold_040f = 0;
+                llgo_vhci_unlock();
+                flush = 1;
+            } else {
+                llgo_drop_deferred();
+            }
         } else if (ev == 0x36) {
             llgo_vhci_lock();
             s_ssp_hold_040f = 0;
