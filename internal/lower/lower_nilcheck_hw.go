@@ -618,6 +618,7 @@ func (fl *funcLowerer) markImplicitNilGuardVolatile(goOp goir.Op, beforeVals int
 				fl.lirFn.MutateValue(id, lir.OpConstInt, fl.tl.i1T, 1, "")
 			} else if op == lir.OpLoad {
 				fl.lirFn.AddValueFlags(id, lir.FlagVolatile)
+				fl.stampPairedIfaceTypeNilCheckDebug(id, beforeVals)
 				return
 			}
 		case goir.OpCallIndirect, goir.OpIfaceCall:

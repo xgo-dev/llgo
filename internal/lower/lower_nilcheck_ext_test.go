@@ -93,12 +93,14 @@ func TestImplicitNilCheckExtendedPatterns(t *testing.T) {
 	as0.Set(goir.Ret())
 	pkg.AddFunc(fbAtomS)
 
-	// 4. Non-empty interface OpIfaceType -> OpNilCheck(OpIfaceType).
+	// 4. Non-empty interface OpIfaceType (missing Loc) -> OpNilCheck(OpIfaceType) (line 143).
+	fileIdx := pkg.InternSrcFile("multiline_iface.go")
 	fbIfc := pkg.NewFuncBuilder("example.com/nilcheckext.IfaceTypeNil",
 		pkg.AddFuncType([]goir.TypeID{nonEmptyIface}, []goir.TypeID{ptrRaw}, directive.CallConvGo, false))
 	ib0 := fbIfc.NewBlock()
 	it := ib0.AddOp(goir.OpIfaceType, ptrRaw, ssa.NoValue, 0, 0, 0, fbIfc.Param(0))
-	_ = ib0.AddOp(goir.OpNilCheck, pkg.MemType(), fbIfc.InitMem(), 0, 0, 0, it.ID())
+	ifcNC := ib0.AddOp(goir.OpNilCheck, pkg.MemType(), fbIfc.InitMem(), 0, 0, 0, it.ID())
+	ifcNC.SetLoc(goir.SrcLoc{FileIdx: fileIdx, Line: 143, Col: 5})
 	ib0.Set(goir.Ret(it.ID()))
 	pkg.AddFunc(fbIfc)
 
@@ -108,8 +110,9 @@ func TestImplicitNilCheckExtendedPatterns(t *testing.T) {
 	raw := goir.ComputeSummary(pkg)
 	facts := ipa.Analyze([]*goir.RawSummary{raw}, ipa.PlanOptions{EntryID: pkg.PkgPath()})
 	cgu, err := lower.Run(pkg, facts, lower.Options{
-		Target: spec,
-		GCCaps: gc.ProfilePrecise.Caps(),
+		Target:    spec,
+		GCCaps:    gc.ProfilePrecise.Caps(),
+		DebugInfo: true,
 	})
 	if err != nil {
 		t.Fatalf("lower.Run: %v", err)
@@ -141,6 +144,20 @@ func TestImplicitNilCheckExtendedPatterns(t *testing.T) {
 	if countCallSym(ifcFn, "runtime.panicNil") != 0 || countVolatileOp(ifcFn, lir.OpLoad) == 0 {
 		t.Fatalf("IfaceTypeNil: panicNil=%d volLoad=%d, want 0 and >=1",
 			countCallSym(ifcFn, "runtime.panicNil"), countVolatileOp(ifcFn, lir.OpLoad))
+	}
+	// Verify the faulting volatile OpLoad inherited OpNilCheck's exact line 143.
+	foundLine143 := false
+	for bi := range ifcFn.NumBlocks() {
+		b := ifcFn.Block(ssa.BlockID(bi))
+		for vi := range b.NumValues() {
+			v := ifcFn.Value(b.ValueID(vi))
+			if v.Op == lir.OpLoad && v.HasFlag(lir.FlagVolatile) && v.Loc.Line == 143 {
+				foundLine143 = true
+			}
+		}
+	}
+	if !foundLine143 {
+		t.Fatal("IfaceTypeNil faulting volatile OpLoad did not preserve elided OpNilCheck line 143")
 	}
 }
 

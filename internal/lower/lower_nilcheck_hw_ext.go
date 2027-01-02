@@ -5,6 +5,7 @@ import (
 
 	"github.com/xgo-dev/llgo/internal/goir"
 	"github.com/xgo-dev/llgo/internal/ipa"
+	"github.com/xgo-dev/llgo/internal/lir"
 	"github.com/xgo-dev/llgo/internal/ssa"
 )
 
@@ -212,4 +213,58 @@ func (fl *funcLowerer) findGuaranteedFollowingNilCheck(
 		curBID, curGB, startPos = nextID, nextGB, 0
 	}
 	return ssa.NoValue, false
+}
+
+// stampPairedIfaceTypeNilCheckDebug copies the exact source location and inline
+// site of the elided OpNilCheck(OpIfaceType) onto the faulting itab.typ OpLoad
+// so hardware nil-interface panics report the exact call/dereference line
+// (e.g. devirtualized multiline interface calls where OpIfaceType carries no Loc).
+func (fl *funcLowerer) stampPairedIfaceTypeNilCheckDebug(loadID ssa.ValueID, beforeVals int) {
+	if !fl.pl.opts.DebugInfo || fl.lirFn.NumValues() <= beforeVals {
+		return
+	}
+	resID := ssa.ValueID(fl.lirFn.NumValues() - 1)
+	gb := fl.goFn.Block(fl.curGoBlk)
+	pos := -1
+	typePtrID := ssa.NoValue
+	for i := range gb.NumValues() {
+		gv := gb.Value(i)
+		if gv.Op() == goir.OpIfaceType && fl.valMap[gv.ID()] == resID {
+			pos = i
+			typePtrID = gv.ID()
+			break
+		}
+	}
+	if pos < 0 {
+		return
+	}
+	curGB, startPos := gb, pos+1
+	for range 4 {
+		for j := startPos; j < curGB.NumValues(); j++ {
+			w := curGB.Value(j)
+			if w.Op() == goir.OpNilCheck && w.NumArgs() >= 1 && w.ArgID(0) == typePtrID {
+				loc := fl.pl.mapLoc(w.Loc())
+				hasLoc := loc.FileIdx != 0 || loc.Line != 0 || loc.Col != 0
+				inl := w.InlSite()
+				stamp := func(vid ssa.ValueID) {
+					if hasLoc {
+						fl.lirFn.Value(vid).SetLoc(loc)
+					}
+					if inl != 0 {
+						fl.lirFn.Value(vid).SetInlSite(inl)
+					}
+				}
+				stamp(loadID)
+				if int(loadID)-1 >= beforeVals && fl.lirFn.ValOp(loadID-1) == lir.OpFieldPtr {
+					stamp(loadID - 1)
+				}
+				return
+			}
+		}
+		if curGB.Kind() != goir.BlockPlain || curGB.NumSuccs() != 1 {
+			return
+		}
+		curGB = fl.goFn.Block(curGB.Succ(0))
+		startPos = 0
+	}
 }
