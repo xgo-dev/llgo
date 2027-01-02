@@ -213,6 +213,30 @@ func TestClockTreeMspiSyncOrder(t *testing.T) {
 	}
 }
 
+// TestClockTreeRestoreTimeoutSkipsMspiExit pins the failure path: if the
+// saved clock tree does not latch, the CPU may still be on the parked XTAL,
+// so the PSRAM bus must stay at the safe low speed instead of being raised.
+func TestClockTreeRestoreTimeoutSkipsMspiExit(t *testing.T) {
+	r := newFakeRegs(regUpdate)
+	load320MHz(r)
+	tree := testClockTree(regUpdate)
+	var log []string
+	m := &fakeMspi{log: &log}
+	tree.mspi = m
+	sel, div := tree.saveAndPark(r)
+	r.stuck = true
+	log = log[:0]
+	tree.restore(r, sel, div)
+	if !m.slowed {
+		t.Fatal("restore timeout raised the PSRAM speed while the CPU tree did not latch")
+	}
+	for _, ev := range log {
+		if ev == "mspi-exit" {
+			t.Fatalf("restore timeout events = %v, want no mspi-exit", log)
+		}
+	}
+}
+
 // TestClockTreeNoMspiSync keeps the nil-sync path: a tree without an MSPI
 // speed mode still parks and restores exactly as before.
 func TestClockTreeNoMspiSync(t *testing.T) {

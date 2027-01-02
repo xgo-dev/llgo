@@ -240,6 +240,9 @@ func (s31MspiSpeed) exitLowSpeed(reg regAccess) {
 	if highDiv == 0 {
 		return
 	}
+	if srcMHz != highDiv*coreDiv*slPsramConfiguredMHz {
+		return // non-integral source/divider pair: keep the safe low speed
+	}
 	bits := psramBusClockBits(highDiv)
 	writePsramBusClock(reg, bits, bits)
 }

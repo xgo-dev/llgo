@@ -71,8 +71,7 @@ func (t clockTree) restore(reg regAccess, sel uint32, div [4]uint32) {
 	for i, addr := range t.divAddr {
 		reg.write(addr, div[i])
 	}
-	t.update(reg)
-	if t.mspi != nil {
+	if t.update(reg) && t.mspi != nil {
 		t.mspi.exitLowSpeed(reg)
 	}
 }

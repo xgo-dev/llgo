@@ -352,6 +352,23 @@ func TestS31MspiSpeedSkips(t *testing.T) {
 	}
 }
 
+// TestS31MspiSpeedExitNonIntegralSourceSkips pins the restore guard: a
+// PSRAM source that cannot produce 200 MHz exactly must not be raised to an
+// undivided source (for example 320 MHz CPLL -> CLK_EQU_SYSCLK).
+func TestS31MspiSpeedExitNonIntegralSourceSkips(t *testing.T) {
+	r := newCountingRegs(2, 1, 20, true, 320) // CPLL 320 MHz PSRAM source
+	low := r.words[slPsramMspi0ClkAddr]
+	var m s31MspiSpeed
+	m.exitLowSpeed(r)
+	if len(r.writes) != 0 {
+		t.Fatalf("non-integral source wrote %#x, want no write", r.writes)
+	}
+	if r.words[slPsramMspi0ClkAddr] != low {
+		t.Fatalf("non-integral source bus clock = %#x, want unchanged %#x",
+			r.words[slPsramMspi0ClkAddr], low)
+	}
+}
+
 // TestS31MspiSpeedPairWrite pins the cache-safe binding: a register window
 // implementing setPsramBusClock gets one pair call for both controllers, not
 // two single register writes.
