@@ -499,17 +499,22 @@ func hwEnter(req sleepReq) int32 {
 		return errSleepRejected
 	}
 
-	// IDF also switches the CPU clock to XTAL and gates the BBPLL before
-	// sleeping (rtc_clk_cpu_freq_set_xtal_for_sleep) and restores the
-	// previous clock config afterwards. The baremetal boot leaves the CPU
-	// on XTAL, so this backend does not touch the CPU clock; an
-	// application that has enabled the PLL must switch back to XTAL
-	// before calling LightSleep.
+	// The C3 flash bootloader boots from the PLL; the light-sleep state
+	// machine expects the 40 MHz XTAL source. Save the CPU clock configuration,
+	// park on XTAL, and restore the saved PLL row after any wake/reject.
+	savedCPU := mmio.Read32(slC3SystemBase + slC3CpuPerConfOff)
+	savedSys := mmio.Read32(slC3SystemBase + slC3SysClkConfOff)
+	curSys := savedSys &^ slC3PreDivCntMsk
+	mmio.Write32(slC3SystemBase+slC3SysClkConfOff, curSys)
+	mmio.Write32(slC3SystemBase+slC3SysClkConfOff, c3ClockParkRegs(savedSys))
 	c3SleepInitLight()
 	c3SleepLowInitLight(hwSlowClockHz())
 	// Light sleep rejects an already asserted wakeup source instead of
 	// losing it (IDF passes wakeup_triggers & RTC_SLEEP_REJECT_MASK).
 	code := c3SleepStart(wakeupOpt, wakeupOpt&slC3RejectOptMsk)
+	mmio.Write32(slC3SystemBase+slC3CpuPerConfOff, savedCPU)
+	restoredSys := mmio.Read32(slC3SystemBase + slC3SysClkConfOff)
+	mmio.Write32(slC3SystemBase+slC3SysClkConfOff, c3ClockRestoreRegs(savedSys, restoredSys))
 	if code != 0 {
 		return code
 	}

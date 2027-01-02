@@ -316,3 +316,25 @@ func TestC3UARTWakeupRegs(t *testing.T) {
 			slC3UartActiveThreshMsk, slC3UartIntWakeup, slC3UartNum)
 	}
 }
+
+func TestC3LightSleepClockParkRestore(t *testing.T) {
+	// PLL 160 MHz: PRE_DIV_CNT=0 (divider 1), SOC_CLK_SEL=1, reserved bits kept.
+	saved := uint32(0x55)<<24 | 1<<slC3SysClkSelSh | 0
+	parked := c3ClockParkRegs(saved)
+	if parked&slC3SysClkSelMsk != 0 {
+		t.Fatalf("parked SOC_CLK_SEL = %#x, want XTAL", parked&slC3SysClkSelMsk)
+	}
+	if parked&slC3PreDivCntMsk != 0 {
+		t.Fatalf("parked PRE_DIV_CNT = %#x, want 0", parked&slC3PreDivCntMsk)
+	}
+	if parked&(0x55<<24) != 0x55<<24 {
+		t.Fatalf("parked reserved bits = %#x", parked&0xff000000)
+	}
+	restored := c3ClockRestoreRegs(saved, parked|0x3)
+	if restored&(slC3SysClkSelMsk|slC3PreDivCntMsk) != 1<<slC3SysClkSelSh {
+		t.Fatalf("restored sysclk fields = %#x, want PLL divider 1", restored)
+	}
+	if restored&(0x55<<24) != 0x55<<24 {
+		t.Fatalf("restored reserved bits = %#x", restored&0xff000000)
+	}
+}

@@ -294,6 +294,41 @@ const (
 	slC3SlowHzNominal uint32 = 136_000 // SOC_CLK_RC_SLOW_FREQ_APPROX
 )
 
+// C3 SYSTEM clock mux registers (soc/esp32c3/register/soc/system_reg.h:
+// SYSTEM_CPU_PER_CONF_REG +0x08, SYSTEM_SYSCLK_CONF_REG +0x58). The IDF
+// light-sleep path parks the CPU on the 40 MHz XTAL before entering sleep
+// and restores the PLL configuration on wake; the C3 bootloader boots with
+// the PLL selected, so leaving the source untouched wedges the state machine.
+const (
+	slC3SystemBase    uintptr = 0x600C0000
+	slC3CpuPerConfOff uintptr = 0x08
+	slC3SysClkConfOff uintptr = 0x58
+
+	slC3CpuPeriodSelMsk uint32 = 0x3
+	slC3SysClkSelSh     uint   = 10
+	slC3SysClkSelMsk    uint32 = 0x3 << slC3SysClkSelSh
+	slC3SysClkXtal      uint32 = 0
+	slC3PreDivCntMsk    uint32 = 0x3FF
+)
+
+// c3ClockParkRegs computes the SYSTEM_SYSCLK_CONF value that selects XTAL
+// (divider 1) while preserving the read-only/reserved bits. The CPU_PER_CONF
+// PLL source selection is left untouched so restoring the saved pair puts the
+// core back on the same PLL row.
+func c3ClockParkRegs(sysClk uint32) uint32 {
+	v := sysClk &^ slC3PreDivCntMsk
+	v &^= slC3SysClkSelMsk
+	v |= slC3SysClkXtal << slC3SysClkSelSh
+	return v
+}
+
+// c3ClockRestoreRegs restores the divider and source fields saved before
+// parking; CPU_PER_CONF is written separately with the saved PLL row.
+func c3ClockRestoreRegs(saved, current uint32) uint32 {
+	const fields = slC3PreDivCntMsk | slC3SysClkSelMsk
+	return (current &^ fields) | (saved & fields)
+}
+
 // c3WakeupCause maps the raw SLP_WAKEUP_CAUSE trigger bits onto the
 // package's Cause values. The C3 reports the RTC_*_TRIG_EN bits the
 // wakeup was armed with, not the S31 PMU bit layout.

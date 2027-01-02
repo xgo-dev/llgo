@@ -1,4 +1,4 @@
-//go:build !esp32s3
+//go:build !esp32s3 && !esp32c3
 
 // Host-build tests for the idle-hook readiness check and the NoLightSleep
 // helpers' error handling.

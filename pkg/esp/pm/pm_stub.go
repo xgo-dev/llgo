@@ -1,4 +1,4 @@
-//go:build !(llgo && baremetal && (esp32s31 || esp32s3))
+//go:build !(llgo && baremetal && (esp32s31 || esp32s3 || esp32c3))
 
 // Host build (go build / go vet / gopls) and baremetal targets without a
 // clock-tree backend: the policy layer still tracks locks and the

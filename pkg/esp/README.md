@@ -59,7 +59,7 @@ All packages are compiled with the target build tags (`esp32c3`, `esp32s3`,
 | `lcd` | C3, S3, S31 | SPI TFT panel driver (ST7789, ILI9341), framebuffer-free RGB565 streaming on `spi` + `gpio` |
 | `camera` | S3 | LCD_CAM DVP camera capture via AHB-GDMA; other targets return `ErrUnsupported` |
 | `sleep` | C3, S3, S31 | Deep/light sleep with timer/GPIO/touch/UART/WiFi/BLE wakeups (per-chip), wake cause, retention memory |
-| `pm` | S3, S31 | Reference-counted PM locks and CPU frequency scaling (S3/S31 clock backends); other targets return `ErrUnsupported` |
+| `pm` | C3, S3, S31 | Reference-counted PM locks and CPU frequency scaling (C3 80/160 MHz, S3 80/160/240 MHz, S31 53/80/160/320 MHz); other targets return `ErrUnsupported` |
 | `wdt` | C3, S3, S31 | Main watchdog timer (TIMG0 MWDT0) enable/feed/disable |
 | `twai` | C3, S3, S31 | CAN controller (classic TWAI on C3/S3, TWAIFD in classic mode on S31); timeouts in milliseconds |
 | `lpcore` | S3, S31 | LP core (ULP-RISC-V on S3, LP core on S31) image load, run, stop and wakeup sources |

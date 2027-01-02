@@ -14,7 +14,8 @@ LLGO_ROOT=$PWD/../.. llgo build -force-esp-clang -target=esp32s31-flash -obin -o
 
 The pins are the ESP-IDF example defaults (I2C SDA 8 / SCL 9, SPI MOSI 11 /
 MISO 12 / SCLK 13 / CS 10, UART1 TX 17 / RX 18) plus GPIO 4 for the GPIO
-read-back check. Output on the console (USB-Serial/JTAG) is one line per
+read-back check. On the C3 the UART1 smoke uses TX 5 / RX 6 because
+GPIO17/18 are the flash and USB-Serial-JTAG pads. Output on the console (USB-Serial/JTAG) is one line per
 driver: `gpio ok`, `i2c ...`, `spi ...`, `uart ...`, then `wdt enabled: ...`,
 `twai ok`, `lpcore ok` (or `lpcore run: err` on the C3, which has no LP core),
 `core1 idle: true`, `storage probes ok`, `sdcard probe ok`, `usbhost probe ok`,

@@ -175,6 +175,10 @@ var cExcluded = []cExclusion{
 		reason: "ROM ets_update_cpu_frequency call at a fixed RISC-V ROM address; no host path",
 	},
 	{
+		path:   "pkg/esp/pm/pm_c3.c",
+		reason: "C3 ROM ets_update_cpu_frequency call at a fixed RISC-V ROM address (0x40000588); no host path",
+	},
+	{
 		path:   "pkg/esp/sleep/sleep_s3.c",
 		reason: "S3 light-sleep clock switch: BBPLL setup, ROM regi2c writes and analog calibration on fixed SoC MMIO/ROM addresses; no host path",
 	},

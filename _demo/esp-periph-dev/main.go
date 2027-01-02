@@ -42,9 +42,6 @@ const (
 	spiMISO = 12
 	spiSCLK = 13
 	spiCS   = 10
-
-	uartTX = 17
-	uartRX = 18
 )
 
 func main() {

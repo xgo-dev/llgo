@@ -1,9 +1,12 @@
-// Package pm is the bare-metal power-management layer for the ESP32-S31
-// and the ESP32-S3: reference-counted PM locks and runtime CPU frequency
-// scaling (DFS).
+// Package pm is the bare-metal power-management layer for the ESP32-C3,
+// ESP32-S3 and ESP32-S31: reference-counted PM locks and runtime CPU
+// frequency scaling (DFS).
 //
 // # The clock tree
 //
+// On the ESP32-C3 the core runs from the 480 MHz BBPLL through
+// SYSTEM_CPU_PER_CONF.CPUPERIOD_SEL; clock_esp32c3.go carries its rows
+// (Freq160MHz, Freq80MHz) from esp_hw_support/port/esp32c3/rtc_clk.c.
 // On the ESP32-S31 the core runs from the 320 MHz CPLL through
 // HP_SYS_CLKRST's integer dividers; clock_esp32s31.go carries the usable
 // combinations (Freq320MHz, Freq160MHz, Freq80MHz, Freq53MHz) that IDF
@@ -79,11 +82,11 @@
 //
 // # Targets
 //
-// The ESP32-S31 (HP_SYS_CLKRST dividers) and the ESP32-S3
-// (SYSTEM_CPU_PER_CONF period selector) have the frequency backend, each
-// with its ROM ticks-per-us hook. A host build and every other baremetal
-// target keep the policy state and honest stubs: a hardware switch reports
-// ErrUnsupported.
+// The ESP32-C3 (SYSTEM_CPU_PER_CONF 80/160 MHz rows), the ESP32-S3
+// (SYSTEM_CPU_PER_CONF 80/160/240 MHz rows) and the ESP32-S31
+// (HP_SYS_CLKRST dividers) have the frequency backend, each with its ROM
+// ticks-per-us hook. A host build and every other baremetal target keep the
+// policy state and honest stubs: a hardware switch reports ErrUnsupported.
 package pm
 
 import (
@@ -141,8 +144,7 @@ var (
 	// selector table is computed for the 480 MHz root only.
 	ErrPLLNot480 error
 	// ErrUnsupported reports that this build has no CPU frequency backend
-	// (a host build or a baremetal target other than the ESP32-S31 and the
-	// ESP32-S3).
+	// (a host build or a baremetal target other than the ESP32-C3/S3/S31).
 	ErrUnsupported error
 )
 
