@@ -88,7 +88,7 @@ func DefaultPasses() []Pass {
 		{
 			Name: "inline",
 			Fn: func(work *goir.Package, facts *ipa.ProgramFacts, opts Options) error {
-				if opts.FastO0 || opts.DisableInline {
+				if opts.DisableInline {
 					return nil
 				}
 				maxCost := inline.DefaultMaxCost

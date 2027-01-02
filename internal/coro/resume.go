@@ -96,6 +96,7 @@ type resumeEmitter struct {
 	nodeReachesSafepoint []bool
 	sharedResusp         *sharedResuspCollector
 	singleBody           bool
+	origDefMap           map[ssa.ValueID]ssa.ValueID
 	sbSave               *singleBodySaveCollector
 	saveBuf              *saveBufState
 	curSegSaveVals       map[ssa.ValueID]ssa.ValueID

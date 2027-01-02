@@ -140,11 +140,36 @@ func debugTypeExprName(gt goir.Type, depth int) string {
 			return "chan " + elem
 		}
 	case goir.TypeFunc:
+		if gt.IsNativeFunc() {
+			return "unsafe.Pointer"
+		}
 		return debugFuncTypeName(gt, depth)
 	case goir.TypeInterface:
 		return debugInterfaceBaseName(gt)
 	case goir.TypeStruct:
-		return "struct{}"
+		nFields := gt.NumFields()
+		if nFields == 0 {
+			return "struct{}"
+		}
+		var b strings.Builder
+		b.WriteString("struct{ ")
+		limit := min(nFields, 4)
+		for i := range limit {
+			if i > 0 {
+				b.WriteString("; ")
+			}
+			f := gt.Field(i)
+			if f.Name != "" {
+				b.WriteString(f.Name)
+				b.WriteByte(' ')
+			}
+			b.WriteString(debugTypeExprName(gt.FieldType(i), depth+1))
+		}
+		if nFields > limit {
+			b.WriteString("; ...")
+		}
+		b.WriteString(" }")
+		return b.String()
 	default:
 		return gt.Kind().String()
 	}
@@ -284,12 +309,28 @@ func (pl *pkgLowerer) debugTypeOf(gt goir.Type) lir.DebugTypeID {
 		return id
 	case goir.TypeMap:
 		mapName := fmt.Sprintf("map[%s]%s", debugTypeExprName(gt.Key(), 0), debugTypeExprName(gt.Elem(), 0))
-		baseID := pl.debugTypedefType(mapName, pl.debugPtrType(0), ws, ws)
+		// Point the map typedef's pointer to a synthetic descriptor struct
+		// holding *key and *elem pointers so LLDB resolves exact key/value
+		// DIEs directly without name collisions or anonymous-aggregate failures.
+		descID := pl.cgu.AddDebugType(lir.DebugType{
+			Kind:       lir.DebugTypeStruct,
+			SizeBytes:  2 * ws,
+			AlignBytes: ws,
+		})
+		baseID := pl.debugTypedefType(mapName, pl.debugPtrType(descID), ws, ws)
 		id := pl.wrapNamedDebugType(gt, baseID, mapName)
 		pl.debugTypeMap[gt.ID()] = id
-		// Lower key and element types so LLDB's FindFirstType resolves them.
-		_ = pl.debugTypeOf(gt.Key())
-		_ = pl.debugTypeOf(gt.Elem())
+		keyDT := pl.debugTypeOf(gt.Key())
+		elemDT := pl.debugTypeOf(gt.Elem())
+		pl.cgu.SetDebugType(descID, lir.DebugType{
+			Kind:       lir.DebugTypeStruct,
+			SizeBytes:  2 * ws,
+			AlignBytes: ws,
+			Fields: []lir.DebugField{
+				{Name: "key", Type: pl.debugPtrType(keyDT), OffsetBytes: 0},
+				{Name: "elem", Type: pl.debugPtrType(elemDT), OffsetBytes: ws},
+			},
+		})
 		return id
 	case goir.TypeChan:
 		elemName := debugTypeExprName(gt.Elem(), 0)
@@ -300,13 +341,33 @@ func (pl *pkgLowerer) debugTypeOf(gt goir.Type) lir.DebugTypeID {
 		case 2:
 			chanName = "chan<- " + elemName
 		}
-		baseID := pl.debugTypedefType(chanName, pl.debugPtrType(0), ws, ws)
+		descID := pl.cgu.AddDebugType(lir.DebugType{
+			Kind:       lir.DebugTypeStruct,
+			SizeBytes:  ws,
+			AlignBytes: ws,
+		})
+		baseID := pl.debugTypedefType(chanName, pl.debugPtrType(descID), ws, ws)
 		id := pl.wrapNamedDebugType(gt, baseID, chanName)
 		pl.debugTypeMap[gt.ID()] = id
-		// Lower element type so LLDB's FindFirstType resolves it.
-		_ = pl.debugTypeOf(gt.Elem())
+		elemDT := pl.debugTypeOf(gt.Elem())
+		pl.cgu.SetDebugType(descID, lir.DebugType{
+			Kind:       lir.DebugTypeStruct,
+			SizeBytes:  ws,
+			AlignBytes: ws,
+			Fields: []lir.DebugField{
+				{Name: "elem", Type: pl.debugPtrType(elemDT), OffsetBytes: 0},
+			},
+		})
 		return id
 	case goir.TypeFunc:
+		if gt.IsNativeFunc() {
+			// Native C/stdcall function pointers hold raw code addresses rather
+			// than Go *runtime.rtFuncVal headers; keep them out of Go closure
+			// typedef formatting.
+			id := pl.wrapNamedDebugType(gt, pl.debugPtrType(0), "")
+			pl.debugTypeMap[gt.ID()] = id
+			return id
+		}
 		funcName := debugFuncTypeName(gt, 0)
 		baseID := pl.debugTypedefType(funcName, pl.debugPtrType(0), ws, ws)
 		id := pl.wrapNamedDebugType(gt, baseID, funcName)

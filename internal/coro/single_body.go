@@ -371,6 +371,7 @@ func lowerSingleBodyFunc(
 		retMergeBlk:          ssa.NoBlock,
 		nodeReachesSafepoint: nodeReachesSafepoint,
 		singleBody:           true,
+		origDefMap:           make(map[ssa.ValueID]ssa.ValueID),
 		sbSave:               sbSave,
 		saveBuf:              saveBuf,
 		namedResCellSlots:    namedResCellSlots,
@@ -382,7 +383,9 @@ func lowerSingleBodyFunc(
 		vid := ob0.ValueID(pos)
 		v := fn.Value(vid)
 		if v.Op() == goir.OpParam {
-			em.bindLocal(g.entryID, vid, fb.Param(int(v.AuxInt())))
+			pVal := fb.Param(int(v.AuxInt()))
+			em.bindLocal(g.entryID, vid, pVal)
+			em.origDefMap[vid] = pVal
 		}
 	}
 	em.absGoIR[ssaPlan.memOut[g.entryID]] = mAfterEntry
@@ -417,29 +420,29 @@ func lowerSingleBodyFunc(
 		return err
 	}
 
-	// Remap VarDebug entries defined in entryID, entrySeg, or any single-body
-	// resume segment so locals declared after a suspend point survive lowering.
-	// Single-body functions never contain recover() (checked by
-	// shouldUseSingleBody), so explicit ResultSlots are unneeded and would
-	// violate GoIR's entry-block b0 requirement for allocations inside entrySeg.
+	// Remap VarDebug entries strictly to their original definitions in entryID
+	// or rnSeg (never rnChildDone frame reloads), falling back to the defining
+	// rnSeg's curDef only for simplified original OpPhis. Single-body functions
+	// never contain recover() (checked by shouldUseSingleBody), so explicit
+	// ResultSlots are unneeded and would violate GoIR's entry-block b0
+	// requirement for allocations inside entrySeg.
+	origPhiSeg := make(map[ssa.BlockID]int)
+	for _, nid := range g.rpoNodes {
+		n := g.nodes[nid]
+		if n.kind == rnSeg && n.segIdx == 0 {
+			origPhiSeg[n.origB] = nid
+		}
+	}
 	remap := func(id ssa.ValueID) ssa.ValueID {
-		if av, ok := ssaPlan.curDef[g.entryID][id]; ok {
-			if gid := em.absGoIR[ssaPlan.deref(av)]; gid != ssa.NoValue {
-				return gid
-			}
+		if gid, ok := em.origDefMap[id]; ok && gid != ssa.NoValue {
+			return gid
 		}
-		if av, ok := ssaPlan.curDef[g.entrySegID][id]; ok {
-			if gid := em.absGoIR[ssaPlan.deref(av)]; gid != ssa.NoValue {
-				return gid
-			}
-		}
-		for _, nid := range g.rpoNodes {
-			if nid == g.entryID || nid == g.entrySegID {
-				continue
-			}
-			if av, ok := ssaPlan.curDef[nid][id]; ok {
-				if gid := em.absGoIR[ssaPlan.deref(av)]; gid != ssa.NoValue {
-					return gid
+		if origV := fn.Value(id); origV.Op() == goir.OpPhi {
+			if nid, ok := origPhiSeg[origV.BlockID()]; ok {
+				if av, ok := ssaPlan.curDef[nid][id]; ok {
+					if gid := em.absGoIR[ssaPlan.deref(av)]; gid != ssa.NoValue {
+						return gid
+					}
 				}
 			}
 		}

@@ -1,6 +1,7 @@
 package llvm_test
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
@@ -14,6 +15,7 @@ import (
 func TestEmitIRDebugO0AddrSymAddrCoroResumeAndRetainedTypes(t *testing.T) {
 	cgu := lir.NewCGU("example.com/dbghomes", 8)
 	fIdx := cgu.InternSrcFile("/src/main.go")
+	i1T := cgu.AddType(lir.PhysI1, 1, 1)
 	i64T := cgu.AddType(lir.PhysI64, 8, 8)
 	ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
 	voidT := cgu.AddType(lir.PhysVoid, 0, 1)
@@ -40,6 +42,10 @@ func TestEmitIRDebugO0AddrSymAddrCoroResumeAndRetainedTypes(t *testing.T) {
 		Sym: "runtime.gcAlloc", Linkage: lir.LinkExternal,
 		Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{ptrT}},
 	})
+	cgu.AddFunc(lir.FuncSpec{
+		Sym: "runtime.tlsPtr", Linkage: lir.LinkExternal,
+		Sig: lir.FuncSig{Results: []lir.TypeID{ptrT}},
+	})
 
 	fn := cgu.AddFunc(lir.FuncSpec{
 		Sym:     "example.com/dbghomes.Run",
@@ -48,22 +54,35 @@ func TestEmitIRDebugO0AddrSymAddrCoroResumeAndRetainedTypes(t *testing.T) {
 	})
 	b0 := fn.AddBlock()
 	bReload := fn.AddBlock()
+	bEntrySeg := fn.AddBlock()
 	bMerge := fn.AddBlock()
 
-	pFrame := fn.AddValue(b0, lir.OpParam, ptrT, 0, "frame")
-	c8 := fn.AddValue(b0, lir.OpConstInt, i64T, 8, "")
-	heapObj := fn.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.gcAlloc", c8)
-	fn.Value(heapObj).SetLoc(lir.SrcLoc{FileIdx: fIdx, Line: 10})
-	plainSym := fn.AddValue(b0, lir.OpSymAddr, ptrT, 0, "main.Plain$fval")
-	cond := fn.AddValue(b0, lir.OpICmp, cgu.AddType(lir.PhysI1, 1, 1), lir.ICmpNE, "", pFrame, fn.AddValue(b0, lir.OpConstNull, ptrT, 0, ""))
-	fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bReload, bMerge})
+	pRef := fn.AddValue(b0, lir.OpParam, ptrT, 0, "ptrRef")
+	// Single-body coroutine entry: load tls.suspFrame at offset 8 and dispatch.
+	tlsPtr := fn.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.tlsPtr")
+	suspSlot := fn.AddValue(b0, lir.OpFieldPtr, ptrT, 8, "", tlsPtr)
+	inFrame := fn.AddValue(b0, lir.OpLoad, ptrT, 8, "", suspSlot)
+	nullPtr := fn.AddValue(b0, lir.OpConstNull, ptrT, 0, "")
+	cond := fn.AddValue(b0, lir.OpICmp, i1T, lir.ICmpNE, "", inFrame, nullPtr)
+	cFalse := fn.AddValue(b0, lir.OpConstInt, i1T, 0, "")
+	expCond := fn.AddValue(b0, lir.OpLLVMIntrinsic, i1T, 0, "llvm.expect.i1", cond, cFalse)
+	fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{expCond}, []ssa.BlockID{bReload, bEntrySeg})
 
-	// Synthetic coroutine frame reload block (no user SrcLoc on reload OpLoad).
-	reloaded := fn.AddValue(bReload, lir.OpLoad, ptrT, 8, "", pFrame)
+	// Initial entry segment: heap-allocated object + SymAddr value.
+	c8 := fn.AddValue(bEntrySeg, lir.OpConstInt, i64T, 8, "")
+	heapObj := fn.AddValue(bEntrySeg, lir.OpCall, ptrT, 0, "runtime.gcAlloc", c8)
+	fn.Value(heapObj).SetLoc(lir.SrcLoc{FileIdx: fIdx, Line: 10})
+	plainSym := fn.AddValue(bEntrySeg, lir.OpSymAddr, ptrT, 0, "main.Plain$fval")
+	fn.SetBlock(bEntrySeg, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+
+	// Synthetic coroutine frame reload block (derived from inFrame, no user SrcLoc).
+	slotPtr := fn.AddValue(bReload, lir.OpFieldPtr, ptrT, 24, "", inFrame)
+	reloaded := fn.AddValue(bReload, lir.OpLoad, ptrT, 8, "", slotPtr)
 	fn.SetBlock(bReload, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
 
 	mergedObj := fn.AddValue(bMerge, lir.OpPhi, ptrT, 0, "", heapObj, reloaded)
-	_ = fn.AddValue(bMerge, lir.OpStore, voidT, 8, "", mergedObj, c8)
+	c9 := fn.AddValue(bMerge, lir.OpConstInt, i64T, 9, "")
+	_ = fn.AddValue(bMerge, lir.OpStore, voidT, 8, "", mergedObj, c9)
 	res := fn.AddValue(bMerge, lir.OpLoad, i64T, 8, "", mergedObj)
 	fn.Value(res).SetLoc(lir.SrcLoc{FileIdx: fIdx, Line: 15})
 	fn.SetBlock(bMerge, lir.BlockRet, []ssa.ValueID{res}, nil)
@@ -78,7 +97,7 @@ func TestEmitIRDebugO0AddrSymAddrCoroResumeAndRetainedTypes(t *testing.T) {
 			Vars: []lir.DebugVar{
 				{Name: "obj", TypeID: ptrT, DebugType: dtCounter, LocKind: lir.DebugLocAddr, ValueID: heapObj},
 				{Name: "plain", TypeID: ptrT, DebugType: dtMap, LocKind: lir.DebugLocValue, ValueID: plainSym},
-				{Name: "ptrRef", TypeID: ptrT, DebugType: dtCounterPtr, LocKind: lir.DebugLocValue, ValueID: pFrame, ArgIdx: 1},
+				{Name: "ptrRef", TypeID: ptrT, DebugType: dtCounterPtr, LocKind: lir.DebugLocValue, ValueID: pRef, ArgIdx: 1},
 			},
 		}},
 	}
@@ -88,11 +107,14 @@ func TestEmitIRDebugO0AddrSymAddrCoroResumeAndRetainedTypes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EmitIR(-O0): %v", err)
 	}
+	wantInitStore := fmt.Sprintf("store ptr %%v%d, ptr %%dbg.a.%d, align 8", heapObj, heapObj)
+	wantPhiStore := fmt.Sprintf("store ptr %%v%d, ptr %%dbg.a.%d, align 8", mergedObj, heapObj)
 	assertContainsAll(t, irO0,
-		"%dbg.a.", "= alloca ptr, align 8",
+		fmt.Sprintf("%%dbg.a.%d = alloca ptr, align 8", heapObj),
 		"!DIExpression(DW_OP_deref)",
-		`store ptr @"main.Plain$fval", ptr %dbg.l.`,
-		"store ptr %v", // both initial heapObj store and post-resume OpPhi store
+		fmt.Sprintf(`store ptr @"main.Plain$fval", ptr %%dbg.l.%d`, plainSym),
+		wantInitStore,
+		wantPhiStore,
 		`name: "*main.Counter"`,
 		"retainedTypes: !",
 	)
@@ -111,5 +133,98 @@ func TestEmitIRDebugO0AddrSymAddrCoroResumeAndRetainedTypes(t *testing.T) {
 	)
 	if strings.Contains(irO2, "call void @llvm.dbg.declare(metadata ptr %v") {
 		t.Fatalf("-O2 must emit dbg.value(DW_OP_deref), not dbg.declare, on non-alloca SSA pointer:\n%s", irO2)
+	}
+}
+
+func TestEmitIRDebugO0NonCoroAndUnrelatedLoadPhiDoNotReuseHome(t *testing.T) {
+	spec := &target.Spec{GOOS: "darwin", GOARCH: "arm64", Triple: "arm64-apple-darwin"}
+
+	buildAndEmit := func(t *testing.T, usesCoroFrame bool) (string, ssa.ValueID, ssa.ValueID) {
+		t.Helper()
+		cgu := lir.NewCGU("example.com/dbghomesneg", 8)
+		fIdx := cgu.InternSrcFile("/src/neg.go")
+		i1T := cgu.AddType(lir.PhysI1, 1, 1)
+		i64T := cgu.AddType(lir.PhysI64, 8, 8)
+		ptrT := cgu.AddType(lir.PhysPtr, 8, 8)
+		dtI64 := cgu.AddDebugType(lir.DebugType{
+			Kind: lir.DebugTypeBasic, Name: "int64", SizeBytes: 8, AlignBytes: 8, Encoding: lir.DWATESigned,
+		})
+		cgu.AddFunc(lir.FuncSpec{
+			Sym: "runtime.gcAlloc", Linkage: lir.LinkExternal,
+			Sig: lir.FuncSig{Params: []lir.ParamSpec{{TypeID: i64T}}, Results: []lir.TypeID{ptrT}},
+		})
+
+		sym := "example.com/dbghomesneg.Regular"
+		if usesCoroFrame {
+			sym = "example.com/dbghomesneg.Coro$resume"
+		}
+		fn := cgu.AddFunc(lir.FuncSpec{
+			Sym:     sym,
+			Linkage: lir.LinkExternal,
+			Sig: lir.FuncSig{
+				Params:  []lir.ParamSpec{{TypeID: ptrT}, {TypeID: ptrT}, {TypeID: ptrT}},
+				Results: []lir.TypeID{i64T},
+			},
+		})
+		b0 := fn.AddBlock()
+		bOther := fn.AddBlock()
+		bMerge := fn.AddBlock()
+
+		_ = fn.AddValue(b0, lir.OpParam, ptrT, 0, "tls")
+		_ = fn.AddValue(b0, lir.OpParam, ptrT, 1, "frame")
+		otherPtr := fn.AddValue(b0, lir.OpParam, ptrT, 2, "other")
+		c8 := fn.AddValue(b0, lir.OpConstInt, i64T, 8, "")
+		heapObj := fn.AddValue(b0, lir.OpCall, ptrT, 0, "runtime.gcAlloc", c8)
+		fn.Value(heapObj).SetLoc(lir.SrcLoc{FileIdx: fIdx, Line: 10})
+		cond := fn.AddValue(b0, lir.OpICmp, i1T, lir.ICmpNE, "", otherPtr, fn.AddValue(b0, lir.OpConstNull, ptrT, 0, ""))
+		fn.SetBlock(b0, lir.BlockIf, []ssa.ValueID{cond}, []ssa.BlockID{bOther, bMerge})
+
+		// Synthetic OpLoad with no SrcLoc from unrelated non-frame pointer otherPtr.
+		unrelatedLoad := fn.AddValue(bOther, lir.OpLoad, ptrT, 8, "", otherPtr)
+		fn.SetBlock(bOther, lir.BlockPlain, nil, []ssa.BlockID{bMerge})
+
+		mergedObj := fn.AddValue(bMerge, lir.OpPhi, ptrT, 0, "", heapObj, unrelatedLoad)
+		res := fn.AddValue(bMerge, lir.OpLoad, i64T, 8, "", mergedObj)
+		fn.Value(res).SetLoc(lir.SrcLoc{FileIdx: fIdx, Line: 15})
+		fn.SetBlock(bMerge, lir.BlockRet, []ssa.ValueID{res}, nil)
+
+		cgu.Debug = &lir.DebugInfo{
+			Producer: "LLGo", UnitName: cgu.ID, AddrSize: 8, DWARFVersion: 5,
+			Files: append([]string(nil), cgu.SrcFiles...),
+			Types: append([]lir.DebugType(nil), cgu.DebugTypes...),
+			Subprograms: []lir.DebugSubprogram{{
+				Sym: fn.Spec.Sym, Name: sym, LinkageName: fn.Spec.Sym,
+				IsDefined: true, UsesCoroFrame: usesCoroFrame,
+				Loc: lir.SrcLoc{FileIdx: fIdx, Line: 9}, Line: 9,
+				Vars: []lir.DebugVar{
+					{Name: "obj", TypeID: ptrT, DebugType: dtI64, LocKind: lir.DebugLocAddr, ValueID: heapObj},
+				},
+			}},
+		}
+		ir, err := llvm.EmitIR(cgu, backend.Options{Target: spec, OptLevel: backend.OptO0, DebugInfo: true})
+		if err != nil {
+			t.Fatalf("EmitIR: %v", err)
+		}
+		return ir, heapObj, mergedObj
+	}
+
+	for _, tc := range []struct {
+		name          string
+		usesCoroFrame bool
+	}{
+		{"non_coro_func", false},
+		{"coro_unrelated_load", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ir, heapObj, mergedObj := buildAndEmit(t, tc.usesCoroFrame)
+			wantInit := fmt.Sprintf("store ptr %%v%d, ptr %%dbg.a.%d, align 8", heapObj, heapObj)
+			forbidPhi := fmt.Sprintf("store ptr %%v%d, ptr %%dbg.a.%d, align 8", mergedObj, heapObj)
+			if !strings.Contains(ir, wantInit) {
+				t.Fatalf("expected initial home store %q:\n%s", wantInit, ir)
+			}
+			if strings.Contains(ir, forbidPhi) {
+				t.Fatalf("unrelated non-frame OpLoad PHI must NOT overwrite debug home %q:\n%s", forbidPhi, ir)
+			}
+		})
 	}
 }

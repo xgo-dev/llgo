@@ -9,9 +9,9 @@ import (
 	"go/ast"
 	"go/format"
 	goparser "go/parser"
-	"go/printer"
 	"go/token"
 	"maps"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -170,7 +170,13 @@ func hasImportC(file *ast.File) bool {
 	return false
 }
 
-func cloneFileForRewrite(pf *parser.ParsedFile, origFset *token.FileSet, rawSrc []byte) (*token.FileSet, *ast.File, error) {
+type srcEdit struct {
+	start int
+	end   int
+	repl  string
+}
+
+func cloneFileForRewrite(pf *parser.ParsedFile, origFset *token.FileSet, rawSrc []byte) ([]byte, *token.FileSet, *ast.File, error) {
 	src := rawSrc
 	if len(src) == 0 {
 		fset := origFset
@@ -179,26 +185,184 @@ func cloneFileForRewrite(pf *parser.ParsedFile, origFset *token.FileSet, rawSrc 
 		}
 		var buf bytes.Buffer
 		if err := format.Node(&buf, fset, pf.AST); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		src = buf.Bytes()
 	}
 	cloneFset := token.NewFileSet()
 	cloneFile, err := goparser.ParseFile(cloneFset, pf.Filename, src, goparser.ParseComments)
-	return cloneFset, cloneFile, err
+	return src, cloneFset, cloneFile, err
+}
+
+func blankPreservingNewlines(b []byte) string {
+	out := make([]byte, len(b))
+	for i, c := range b {
+		if c == '\n' || c == '\r' {
+			out[i] = c
+		} else {
+			out[i] = ' '
+		}
+	}
+	return string(out)
+}
+
+func replacePreservingNewlines(orig []byte, repl string) string {
+	nl := bytes.Count(orig, []byte{'\n'})
+	if nl == 0 {
+		return repl
+	}
+	return repl + strings.Repeat("\n", nl)
+}
+
+func extendPastSameLineSemi(src []byte, off int) int {
+	i := off
+	for i < len(src) && (src[i] == ' ' || src[i] == '\t') {
+		i++
+	}
+	if i < len(src) && src[i] == ';' {
+		return i + 1
+	}
+	return off
+}
+
+func isImportCSpec(sp ast.Spec) (*ast.ImportSpec, bool) {
+	is, ok := sp.(*ast.ImportSpec)
+	if !ok {
+		return nil, false
+	}
+	p, err := strconv.Unquote(is.Path.Value)
+	return is, err == nil && p == "C"
+}
+
+func collectImportCEdits(src []byte, tokFile *token.File, file *ast.File, needsUnsafe bool, unsafeIdent string) []srcEdit {
+	insertedUnsafe := !needsUnsafe || hasUnsafeImport(file, unsafeIdent)
+	unsafeSpec := strconv.Quote("unsafe")
+	if unsafeIdent != "" && unsafeIdent != "unsafe" {
+		unsafeSpec = unsafeIdent + " " + unsafeSpec
+	}
+
+	var edits []srcEdit
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.IMPORT {
+			continue
+		}
+		var cSpecs []*ast.ImportSpec
+		for _, sp := range gd.Specs {
+			if is, ok := isImportCSpec(sp); ok {
+				cSpecs = append(cSpecs, is)
+			}
+		}
+		if len(cSpecs) == 0 {
+			continue
+		}
+		if len(cSpecs) == len(gd.Specs) {
+			declStart := tokFile.Offset(gd.Pos())
+			docStart := declStart
+			if gd.Doc != nil {
+				if o := tokFile.Offset(gd.Doc.Pos()); o < docStart {
+					docStart = o
+				}
+			}
+			declEnd := tokFile.Offset(gd.End())
+			for _, is := range cSpecs {
+				if is.Comment != nil {
+					if o := tokFile.Offset(is.Comment.End()); o > declEnd {
+						declEnd = o
+					}
+				}
+			}
+			if !insertedUnsafe {
+				if docStart < declStart {
+					edits = append(edits, srcEdit{start: docStart, end: declStart, repl: blankPreservingNewlines(src[docStart:declStart])})
+				}
+				edits = append(edits, srcEdit{start: declStart, end: declEnd, repl: replacePreservingNewlines(src[declStart:declEnd], "import "+unsafeSpec)})
+				insertedUnsafe = true
+			} else {
+				declEnd = extendPastSameLineSemi(src, declEnd)
+				edits = append(edits, srcEdit{start: docStart, end: declEnd, repl: blankPreservingNewlines(src[docStart:declEnd])})
+			}
+			continue
+		}
+		for _, is := range cSpecs {
+			specStart := tokFile.Offset(is.Pos())
+			docStart := specStart
+			if is.Doc != nil {
+				if o := tokFile.Offset(is.Doc.Pos()); o < docStart {
+					docStart = o
+				}
+			}
+			specEnd := tokFile.Offset(is.End())
+			commentEnd := specEnd
+			if is.Comment != nil {
+				if o := tokFile.Offset(is.Comment.End()); o > commentEnd {
+					commentEnd = o
+				}
+			}
+			if !insertedUnsafe {
+				if docStart < specStart {
+					edits = append(edits, srcEdit{start: docStart, end: specStart, repl: blankPreservingNewlines(src[docStart:specStart])})
+				}
+				edits = append(edits, srcEdit{start: specStart, end: commentEnd, repl: replacePreservingNewlines(src[specStart:commentEnd], unsafeSpec)})
+				insertedUnsafe = true
+			} else {
+				commentEnd = extendPastSameLineSemi(src, commentEnd)
+				edits = append(edits, srcEdit{start: docStart, end: commentEnd, repl: blankPreservingNewlines(src[docStart:commentEnd])})
+			}
+		}
+	}
+	return edits
+}
+
+func applySourceEdits(src []byte, edits []srcEdit) []byte {
+	if len(edits) == 0 {
+		return slices.Clone(src)
+	}
+	slices.SortFunc(edits, func(a, b srcEdit) int {
+		if a.start != b.start {
+			return a.start - b.start
+		}
+		return a.end - b.end
+	})
+	var buf bytes.Buffer
+	buf.Grow(len(src) + 64)
+	cur := 0
+	for _, ed := range edits {
+		if ed.start < cur || ed.end < ed.start || ed.end > len(src) {
+			continue
+		}
+		buf.Write(src[cur:ed.start])
+		buf.WriteString(ed.repl)
+		cur = ed.end
+	}
+	buf.Write(src[cur:])
+	return buf.Bytes()
 }
 
 func rewriteGoFile(pf *parser.ParsedFile, origFset *token.FileSet, rawSrc []byte, analysis *PackageAnalysis, spec *target.Spec) ([]byte, error) {
-	fset, file, err := cloneFileForRewrite(pf, origFset, rawSrc)
+	src, fset, file, err := cloneFileForRewrite(pf, origFset, rawSrc)
 	if err != nil {
 		return nil, err
 	}
-	removeImportC(file)
+	tokFile := fset.File(file.Pos())
+	if tokFile == nil {
+		return nil, fmt.Errorf("missing token.File for %s", pf.Filename)
+	}
 
 	needsUnsafe := false
 	unsafeIdent := detectUnsafeImportAlias(file)
+	var edits []srcEdit
+	addExprEdit := func(e ast.Expr, repl string) {
+		start := tokFile.Offset(e.Pos())
+		end := tokFile.Offset(e.End())
+		if bytes.IndexByte(src[start:end], '\n') >= 0 {
+			endPos := tokFile.Position(e.End())
+			repl += fmt.Sprintf("/*line %s:%d:%d*/", filepath.Base(pf.Filename), endPos.Line, endPos.Column)
+		}
+		edits = append(edits, srcEdit{start: start, end: end, repl: repl})
+	}
 	if analysis != nil {
-		walkScopedFile(file, true, func(e ast.Expr, inCall bool, arity int, sc *scopeTracker) (ast.Expr, bool) {
+		walkScopedFile(file, false, func(e ast.Expr, inCall bool, arity int, sc *scopeTracker) (ast.Expr, bool) {
 			if sc.isLocallyShadowed("C") {
 				return e, true
 			}
@@ -207,83 +371,21 @@ func rewriteGoFile(pf *parser.ParsedFile, origFset *token.FileSet, rawSrc []byte
 				if sel, ok := x.X.(*ast.SelectorExpr); ok {
 					if id, ok := sel.X.(*ast.Ident); ok && id.Name == "C" && sel.Sel.Name == "void" {
 						needsUnsafe = true
-						pos := x.Pos()
-						return &ast.SelectorExpr{
-							X:   &ast.Ident{NamePos: pos, Name: unsafeIdent},
-							Sel: &ast.Ident{NamePos: pos, Name: "Pointer"},
-						}, false
+						addExprEdit(x, unsafeIdent+".Pointer")
+						return e, false
 					}
 				}
 			case *ast.SelectorExpr:
 				if id, ok := x.X.(*ast.Ident); ok && id.Name == "C" {
-					return rewriteCSymbol(pf.Filename, x.Sel.Name, x.Pos(), inCall, arity, analysis, spec), false
+					addExprEdit(x, rewriteCSymbolText(pf.Filename, x.Sel.Name, inCall, arity, analysis, spec))
+					return e, false
 				}
 			}
 			return e, true
 		})
 	}
-	if needsUnsafe && !hasUnsafeImport(file, unsafeIdent) {
-		addImport(file, unsafeIdent, "unsafe")
-	}
-	var buf bytes.Buffer
-	cfg := printer.Config{
-		Mode:     printer.UseSpaces | printer.TabIndent | printer.SourcePos,
-		Tabwidth: 8,
-	}
-	if err := cfg.Fprint(&buf, fset, file); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-func removeImportC(file *ast.File) {
-	removed := make(map[*ast.CommentGroup]bool)
-	var newDecls []ast.Decl
-	for _, decl := range file.Decls {
-		gd, ok := decl.(*ast.GenDecl)
-		if !ok || gd.Tok != token.IMPORT {
-			newDecls = append(newDecls, decl)
-			continue
-		}
-		standalone := gd.Lparen == token.NoPos && len(gd.Specs) == 1
-		var kept []ast.Spec
-		for _, sp := range gd.Specs {
-			if is, ok := sp.(*ast.ImportSpec); ok {
-				if p, err := strconv.Unquote(is.Path.Value); err == nil && p == "C" {
-					if is.Doc != nil {
-						removed[is.Doc] = true
-					}
-					if is.Comment != nil {
-						removed[is.Comment] = true
-					}
-					if standalone && gd.Doc != nil {
-						removed[gd.Doc] = true
-					}
-					continue
-				}
-			}
-			kept = append(kept, sp)
-		}
-		if len(kept) == 0 {
-			if gd.Doc != nil {
-				removed[gd.Doc] = true
-			}
-			continue
-		}
-		gd.Specs = kept
-		newDecls = append(newDecls, gd)
-	}
-	file.Decls = newDecls
-
-	file.Imports = slices.DeleteFunc(file.Imports, func(imp *ast.ImportSpec) bool {
-		p, err := strconv.Unquote(imp.Path.Value)
-		return err == nil && p == "C"
-	})
-	if len(removed) > 0 {
-		file.Comments = slices.DeleteFunc(file.Comments, func(cg *ast.CommentGroup) bool {
-			return removed[cg]
-		})
-	}
+	edits = append(edits, collectImportCEdits(src, tokFile, file, needsUnsafe, unsafeIdent)...)
+	return applySourceEdits(src, edits), nil
 }
 
 func detectUnsafeImportAlias(file *ast.File) string {
@@ -314,70 +416,56 @@ func hasUnsafeImport(file *ast.File, alias string) bool {
 	return false
 }
 
-func addImport(file *ast.File, alias, path string) {
-	spec := &ast.ImportSpec{Path: &ast.BasicLit{Kind: token.STRING, Value: strconv.Quote(path)}}
-	if alias != "" && alias != path {
-		spec.Name = ast.NewIdent(alias)
-	}
-	file.Decls = append([]ast.Decl{&ast.GenDecl{Tok: token.IMPORT, Specs: []ast.Spec{spec}}}, file.Decls...)
-	file.Imports = append([]*ast.ImportSpec{spec}, file.Imports...)
-}
-
-func rewriteCSymbol(filename, name string, pos token.Pos, inCall bool, arity int, pa *PackageAnalysis, spec *target.Spec) ast.Expr {
-	id := func(s string) *ast.Ident { return &ast.Ident{NamePos: pos, Name: s} }
+func rewriteCSymbolText(filename, name string, inCall bool, arity int, pa *PackageAnalysis, spec *target.Spec) string {
 	switch name {
 	case "CString", "CBytes", "GoString", "GoStringN", "GoBytes":
-		return id("_Cgo_" + name)
+		return "_Cgo_" + name
 	case "_CMalloc":
-		return id("_Cgo_malloc")
+		return "_Cgo_malloc"
 	case "void":
-		return &ast.ArrayType{Lbrack: pos, Len: &ast.BasicLit{ValuePos: pos, Kind: token.INT, Value: "0"}, Elt: id("byte")}
+		return "[0]byte"
 	}
 	if rest, ok := strings.CutPrefix(name, "sizeof_"); ok {
-		return id("_Csizeof_" + rest)
+		return "_Csizeof_" + rest
 	}
 	if strings.HasPrefix(name, "struct_") || strings.HasPrefix(name, "union_") || strings.HasPrefix(name, "enum_") {
-		return id("_Ctype_" + name)
+		return "_Ctype_" + name
 	}
 	if goType, ok := PrimitiveGoType(name, spec); ok {
-		return id(goType)
+		return goType
 	}
 	if _, ok := pa.Types[name]; ok {
-		return id("_Ctype_" + name)
+		return "_Ctype_" + name
 	}
 	if _, ok := pa.Consts[name]; ok {
-		return id("_Cconst_" + name)
+		return "_Cconst_" + name
 	}
 	if _, ok := pa.Vars[name]; ok {
-		return id("_Cvar_" + name)
+		return "_Cvar_" + name
 	}
 	if _, ok := pa.Macros[name]; ok {
-		return &ast.CallExpr{
-			Fun:    id("_Cmacro_" + name),
-			Lparen: pos,
-			Rparen: pos,
-		}
+		return "_Cmacro_" + name + "()"
 	}
 	if scopedKey := pa.scopedStaticKey(filename, name); scopedKey != "" {
 		if fn, ok := pa.Funcs[scopedKey]; ok {
 			if !inCall {
-				return id("_Cfpvar_fp_" + scopedKey)
+				return "_Cfpvar_fp_" + scopedKey
 			}
 			if arity == 2 || (arity == 1 && fn.IsVoid) {
-				return id("_Cfunc_" + scopedKey + "_errno")
+				return "_Cfunc_" + scopedKey + "_errno"
 			}
-			return id("_Cfunc_" + scopedKey)
+			return "_Cfunc_" + scopedKey
 		}
 	}
 	if fn, ok := pa.Funcs[name]; ok {
 		if !inCall {
-			return id("_Cfpvar_fp_" + name)
+			return "_Cfpvar_fp_" + name
 		}
 		if arity == 2 || (arity == 1 && fn.IsVoid) {
-			return id("_Cfunc_" + name + "_errno")
+			return "_Cfunc_" + name + "_errno"
 		}
 	}
-	return id("_Cfunc_" + name)
+	return "_Cfunc_" + name
 }
 
 func computeCgoHash(pkgPath string, spec *target.Spec, res *Result) [32]byte {
